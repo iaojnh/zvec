@@ -50,7 +50,9 @@ class InvertedIndexer {
     Ptr indexer =
         std::make_shared<InvertedIndexer>(collection_name, working_dir, fields);
     auto status = indexer->open(create_dir_if_missing, read_only);
-    if (open_status) *open_status = status;
+    if (open_status != nullptr) {
+      *open_status = status;
+    }
     if (status.ok()) {
       return indexer;
     } else {

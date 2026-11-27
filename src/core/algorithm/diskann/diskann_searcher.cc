@@ -15,10 +15,10 @@
 #include "diskann_searcher.h"
 #include <limits>
 #include <ailego/pattern/defer.h>
-#include <ailego/pattern/scope_guard.h>
 #include "diskann_context.h"
 #include "diskann_indexer.h"
 #include "diskann_params.h"
+#include "diskann_quantizer.h"
 
 namespace zvec {
 namespace core {
@@ -103,7 +103,7 @@ int DiskAnnSearcher::cleanup() {
 }
 
 int DiskAnnSearcher::load(IndexStorage::Pointer storage,
-                          IndexMetric::Pointer measure) {
+                          IndexMetric::Pointer measure) try {
   LOG_INFO("DiskAnnSearcher::load Begin");
 
   if (!storage) {
@@ -115,11 +115,11 @@ int DiskAnnSearcher::load(IndexStorage::Pointer storage,
     return IndexError_NoReady;
   }
 
-  diskann_indexer_.reset();
-  entity_.clear();
-  measure_.reset();
-  meta_.clear();
-  stats_.clear();
+  reset_loaded_index();
+  bool loaded = false;
+  AILEGO_DEFER([&] {
+    if (!loaded) reset_loaded_index();
+  });
 
   auto start_time = ailego::Monotime::MilliSeconds();
 
@@ -139,22 +139,17 @@ int DiskAnnSearcher::load(IndexStorage::Pointer storage,
   // only owns the bytes and the indexer receives the ready-to-use quantizer.
   // The implementation is resolved from the meta buffer header, so any
   // supported quantize type (PQ today, others later) plugs in transparently.
-  turbo::Quantizer::Pointer quantizer;
-  {
-    DiskAnnSearcherEntity::QuantizerMetaBuffer quantizer_meta_buffer;
-    ret = entity_.read_pq_quantizer_meta_buffer(&quantizer_meta_buffer);
-    if (ret != 0) {
-      LOG_ERROR("Read quantizer meta buffer failed, ret=%d", ret);
-      return ret;
-    }
-    quantizer = DiskAnnUtil::create_quantizer_from_meta_buffer(
-        quantizer_meta_buffer.bytes, meta_,
-        static_cast<uint32_t>(entity_.pq_chunk_num()),
-        entity_.legacy_pq_layout());
+  DiskAnnSearcherEntity::QuantizerMetaBuffer quantizer_meta_buffer;
+  ret = entity_.read_pq_quantizer_meta_buffer(&quantizer_meta_buffer);
+  if (ret != 0) {
+    LOG_ERROR("Read quantizer meta buffer failed, ret=%d", ret);
+    return ret;
   }
-  if (!quantizer) {
-    return IndexError_NoExist;
-  }
+  auto quantizer = DiskAnnQuantizer::create_quantizer_from_meta_buffer(
+      quantizer_meta_buffer.bytes, meta_,
+      static_cast<uint32_t>(entity_.pq_chunk_num()), entity_.legacy_pq_layout(),
+      &ret);
+  if (!quantizer) return ret;
 
   diskann_indexer_ = std::make_shared<DiskAnnIndexer>(meta_);
 
@@ -194,13 +189,19 @@ int DiskAnnSearcher::load(IndexStorage::Pointer storage,
   magic_ = IndexContext::GenerateMagic();
 
   LOG_INFO("DiskAnnSearcher::load Done");
-
+  loaded = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int DiskAnnSearcher::unload() {
   LOG_INFO("DiskAnnSearcher unload index");
+  reset_loaded_index();
+  return 0;
+}
 
+void DiskAnnSearcher::reset_loaded_index() {
   const State next_state = state_ == STATE_INIT ? STATE_INIT : STATE_INITED;
   diskann_indexer_.reset();
   entity_.clear();
@@ -208,15 +209,13 @@ int DiskAnnSearcher::unload() {
   meta_.clear();
   stats_.clear();
   state_ = next_state;
-
-  return 0;
 }
 
 int DiskAnnSearcher::update_context(DiskAnnContext *ctx) const {
   const DiskAnnEntity::Pointer entity = entity_.clone();
   if (!entity) {
     LOG_ERROR("Failed to clone search context entity");
-    return IndexError_Runtime;
+    return IndexError_NoMemory;
   }
 
   return ctx->update_context(DiskAnnContext::kSearcherContext, meta_, measure_,
@@ -229,17 +228,16 @@ int DiskAnnSearcher::ensure_compatible_context(ContextPointer &context,
     return 0;
   }
 
-  auto replacement = create_context();
-  if (!replacement) {
-    LOG_ERROR("Failed to recreate context for current searcher");
-    return IndexError_Runtime;
-  }
+  Context::Pointer replacement;
+  const int ret = create_search_context(replacement);
+  if (ret != 0) return ret;
   auto *replacement_ctx = dynamic_cast<DiskAnnContext *>(replacement.get());
   if (!replacement_ctx) {
     LOG_ERROR("Failed to cast recreated DiskAnn context");
     return IndexError_Cast;
   }
   replacement_ctx->copy_query_options_from(*ctx);
+  replacement_ctx->swap_results(*ctx);
   context = std::move(replacement);
   ctx = replacement_ctx;
   return 0;
@@ -272,16 +270,12 @@ int DiskAnnSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
     return ret;
   }
   AILEGO_DEFER(diskann_indexer_.get(), &DiskAnnIndexer::release_io_ctx, ctx);
-  auto release_candidates = ailego::ScopeGuard::Make([&] {
-    ctx->release_candidates();
-    if (ret || ctx->error()) ctx->clear();
-  });
   if (ailego_unlikely(!group_options_valid(ctx))) {
     LOG_ERROR("Group search requires a callback and a positive group topk");
     return IndexError_InvalidArgument;
   }
 
-  ctx->clear();
+  DiskAnnContext::SearchResults results(*ctx);
   ctx->resize_results(count);
 
   for (uint32_t i = 0; i < count; i++) {
@@ -297,15 +291,14 @@ int DiskAnnSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
     }
 
     ctx->topk_to_result(i);
-
-    if (ailego_unlikely(ctx->error())) return ctx->error_code();
+    if (ctx->error()) return ctx->error_code();
 
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
 
+  results.commit();
   return 0;
 } catch (const std::bad_alloc &) {
-  if (auto *ctx = dynamic_cast<DiskAnnContext *>(context.get())) ctx->clear();
   return IndexError_NoMemory;
 }
 
@@ -336,16 +329,12 @@ int DiskAnnSearcher::search_bf_impl(const void *query,
     return ret;
   }
   AILEGO_DEFER(diskann_indexer_.get(), &DiskAnnIndexer::release_io_ctx, ctx);
-  auto release_candidates = ailego::ScopeGuard::Make([&] {
-    ctx->release_candidates();
-    if (ret || ctx->error()) ctx->clear();
-  });
   if (ailego_unlikely(!group_options_valid(ctx))) {
     LOG_ERROR("Group search requires a callback and a positive group topk");
     return IndexError_InvalidArgument;
   }
 
-  ctx->clear();
+  DiskAnnContext::SearchResults results(*ctx);
   ctx->resize_results(count);
 
   for (size_t i = 0; i < count; ++i) {
@@ -357,6 +346,7 @@ int DiskAnnSearcher::search_bf_impl(const void *query,
     }
 
     ctx->topk_to_result(i);
+    if (ctx->error()) return ctx->error_code();
 
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
@@ -365,9 +355,9 @@ int DiskAnnSearcher::search_bf_impl(const void *query,
     return ctx->error_code();
   }
 
+  results.commit();
   return 0;
 } catch (const std::bad_alloc &) {
-  if (auto *ctx = dynamic_cast<DiskAnnContext *>(context.get())) ctx->clear();
   return IndexError_NoMemory;
 }
 
@@ -404,16 +394,12 @@ int DiskAnnSearcher::search_bf_by_p_keys_impl(
     return ret;
   }
   AILEGO_DEFER(diskann_indexer_.get(), &DiskAnnIndexer::release_io_ctx, ctx);
-  auto release_candidates = ailego::ScopeGuard::Make([&] {
-    ctx->release_candidates();
-    if (ret || ctx->error()) ctx->clear();
-  });
   if (ailego_unlikely(!group_options_valid(ctx))) {
     LOG_ERROR("Group search requires a callback and a positive group topk");
     return IndexError_InvalidArgument;
   }
 
-  ctx->clear();
+  DiskAnnContext::SearchResults results(*ctx);
   ctx->resize_results(count);
 
   for (size_t i = 0; i < count; ++i) {
@@ -425,6 +411,7 @@ int DiskAnnSearcher::search_bf_by_p_keys_impl(
     }
 
     ctx->topk_to_result(i);
+    if (ctx->error()) return ctx->error_code();
 
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
@@ -433,74 +420,82 @@ int DiskAnnSearcher::search_bf_by_p_keys_impl(
     return ctx->error_code();
   }
 
+  results.commit();
   return 0;
 } catch (const std::bad_alloc &) {
-  if (auto *ctx = dynamic_cast<DiskAnnContext *>(context.get())) ctx->clear();
   return IndexError_NoMemory;
 }
 
 int DiskAnnSearcher::get_vector(uint64_t key, Context::Pointer &context,
-                                std::string &vector) const {
-  vector.clear();
+                                std::string &vector) const try {
+  const auto fail = [&](int status) {
+    if (status != IndexError_NoMemory) vector.clear();
+    return status;
+  };
   if (state_ != STATE_LOADED) {
     LOG_ERROR("Load DiskAnnSearcher before fetching vectors");
-    return IndexError_NoReady;
+    return fail(IndexError_NoReady);
   }
   if (!context) {
     LOG_ERROR("Invalid context for get_vector");
-    return IndexError_Mismatch;
+    return fail(IndexError_Mismatch);
   }
   auto *ctx = dynamic_cast<DiskAnnContext *>(context.get());
   if (!ctx) {
     LOG_ERROR("Cast context to DiskAnnContext failed");
-    return IndexError_Cast;
+    return fail(IndexError_Cast);
   }
   int ret = ensure_compatible_context(context, ctx);
   if (ret != 0) {
-    return ret;
+    return fail(ret);
   }
 
   diskann_id_t id;
   ret = diskann_indexer_->find_id(key, &id);
-  if (ret != 0) return ret;
+  if (ret != 0) return fail(ret);
   if (id == kInvalidId) {
     LOG_ERROR("Vector key does not exist: %lu", (unsigned long)key);
-    return IndexError_NoExist;
+    return fail(IndexError_NoExist);
   }
-  return diskann_indexer_->get_vector(id, context, vector);
+  ret = diskann_indexer_->get_vector(id, context, vector);
+  return ret == 0 ? 0 : fail(ret);
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 IndexSearcher::Context::Pointer DiskAnnSearcher::create_context() const {
+  Context::Pointer context;
+  create_search_context(context);
+  return context;
+}
+
+int DiskAnnSearcher::create_search_context(Context::Pointer &context) const
+    try {
   if (state_ != STATE_LOADED) {
     LOG_ERROR("Load DiskAnnSearcher before creating a context");
-    return Context::Pointer();
+    return IndexError_NoReady;
   }
   const DiskAnnEntity::Pointer search_ctx_entity = entity_.clone();
   if (!search_ctx_entity) {
     LOG_ERROR("Failed to create search context entity");
-    return Context::Pointer();
+    return IndexError_NoMemory;
   }
 
-  DiskAnnContext *ctx = new (std::nothrow)
-      DiskAnnContext(meta_, measure_, search_ctx_entity, data_quantizer_);
-  if (ctx == nullptr) {
-    LOG_ERROR("Failed to allocate DiskAnn Context");
-    return Context::Pointer();
-  }
-  if (ailego_unlikely(ctx->init(
-          DiskAnnContext::kSearcherContext, search_ctx_entity->max_degree(),
-          search_ctx_entity->pq_chunk_num(), meta_.element_size(),
-          diskann_indexer_->requires_io_context())) != 0) {
-    LOG_ERROR("Init DiskAnn Context failed");
-    delete ctx;
-
-    return Context::Pointer();
-  }
+  auto ctx = std::make_unique<DiskAnnContext>(
+      meta_, measure_, search_ctx_entity, data_quantizer_);
+  const int status = ctx->init(
+      DiskAnnContext::kSearcherContext, search_ctx_entity->max_degree(),
+      search_ctx_entity->pq_chunk_num(), meta_.element_size(),
+      diskann_indexer_->requires_io_context());
+  if (status != 0) return status;
 
   ctx->set_list_size(list_size_);
   ctx->set_magic(magic_);
 
-  return Context::Pointer(ctx);
+  context = std::move(ctx);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 INDEX_FACTORY_REGISTER_SEARCHER(DiskAnnSearcher);

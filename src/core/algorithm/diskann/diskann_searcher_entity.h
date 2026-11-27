@@ -19,6 +19,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include "diskann_entity.h"
 #include "diskann_file_reader.h"
+#include "diskann_read_memory.h"
 
 namespace zvec {
 namespace core {
@@ -51,7 +52,7 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   //! to the indexer; the entity only owns the persisted bytes.  For a legacy
   //! layout the raw codebook is returned instead (see DiskAnnUtil).
   struct QuantizerMetaBuffer {
-    ailego::MemoryReservation charge;
+    DiskAnnReadReservation charge;
     std::string bytes;
   };
   int read_pq_quantizer_meta_buffer(QuantizerMetaBuffer *meta_buffer) const;
@@ -102,8 +103,8 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
 
   //! Shared so that clone() stays cheap for every search context.
   IndexStorage::MemoryBlock pq_codes_;
-  std::shared_ptr<const std::string> key_buffer_;
-  std::shared_ptr<const std::string> key_mapping_buffer_;
+  IndexStorage::MemoryBlock key_buffer_;
+  IndexStorage::MemoryBlock key_mapping_buffer_;
   std::vector<diskann_id_t> entrypoints_;
 };
 

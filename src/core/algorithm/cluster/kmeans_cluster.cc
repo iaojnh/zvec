@@ -184,6 +184,8 @@ class KmeansCluster : public IndexCluster, public HolderCluster {
   uint32_t thread_count_{0u};
   bool batch_{false};
   bool purge_empty_{false};
+  //! Effective dimensions for Cosine centroid normalization (0 disables)
+  size_t cosine_normalize_dim_{0u};
 };
 
 /*! Centroid Features
@@ -232,29 +234,6 @@ class KmeansCentroidFeatures : public IndexFeatures {
   size_t feature_dimension_;
   IndexMeta::DataType data_type_;
 };
-
-template <typename T>
-static void NormalizeCosineCentroid(void *data, size_t dimension) {
-  // Cosine stores unit coordinates followed by a float original-norm field.
-  // The mean of unit vectors is not itself unit length. Routing uses 1-dot,
-  // so normalize every updated centroid without including that metadata.
-  const size_t coordinates = dimension - sizeof(float) / sizeof(T);
-  auto *values = static_cast<T *>(data);
-  double squared_norm = 0;
-  for (size_t i = 0; i < coordinates; ++i) {
-    const double value = values[i];
-    squared_norm += value * value;
-  }
-  if (squared_norm > 0) {
-    const double inverse = 1.0 / std::sqrt(squared_norm);
-    for (size_t i = 0; i < coordinates; ++i) {
-      values[i] = static_cast<T>(double(values[i]) * inverse);
-    }
-  }
-  const float stored_norm = squared_norm > 0 ? 1.0f : 0.0f;
-  auto *norm_bytes = reinterpret_cast<uint8_t *>(values + coordinates);
-  std::memcpy(norm_bytes, &stored_norm, sizeof(stored_norm));
-}
 
 static inline std::shared_ptr<VectorMean> NewVectorMean(const IndexMeta &meta) {
   switch (meta.data_type()) {
@@ -449,6 +428,66 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
   }
 }
 
+// Cosine features store normalized components followed by the original norm;
+// CosineDistanceMatrix scores 1 - dot over the leading components only.
+// Re-normalizes the mean over those effective dimensions and refreshes the
+// trailing norm metadata. Returns false for degenerate (zero-norm) means.
+static bool NormalizeCosineCentroid(void *feature, size_t bytes,
+                                    size_t effective_dim,
+                                    IndexMeta::DataType type) {
+  static constexpr float kUnitNorm = 1.0f;
+
+  switch (type) {
+    case IndexMeta::DataType::DT_FP32: {
+      if (bytes != (effective_dim + 1) * sizeof(float)) {
+        return false;
+      }
+      auto *vec = static_cast<float *>(feature);
+      double accum = 0.0;
+      for (size_t i = 0; i < effective_dim; ++i) {
+        accum += static_cast<double>(vec[i]) * vec[i];
+      }
+      const float norm = static_cast<float>(std::sqrt(accum));
+      if (!(norm > 0.0f) || !std::isfinite(norm)) {
+        return false;
+      }
+      const float scale = 1.0f / norm;
+      for (size_t i = 0; i < effective_dim; ++i) {
+        vec[i] *= scale;
+      }
+      std::memcpy(vec + effective_dim, &kUnitNorm, sizeof(kUnitNorm));
+      return true;
+    }
+
+    case IndexMeta::DataType::DT_FP16: {
+      if (bytes != (effective_dim + 2) * sizeof(ailego::Float16)) {
+        return false;
+      }
+      auto *vec = static_cast<ailego::Float16 *>(feature);
+      double accum = 0.0;
+      for (size_t i = 0; i < effective_dim; ++i) {
+        const double value = static_cast<float>(vec[i]);
+        accum += value * value;
+      }
+      const float norm = static_cast<float>(std::sqrt(accum));
+      if (!(norm > 0.0f) || !std::isfinite(norm)) {
+        return false;
+      }
+      const float scale = 1.0f / norm;
+      for (size_t i = 0; i < effective_dim; ++i) {
+        vec[i] = static_cast<float>(vec[i]) * scale;
+      }
+      std::memcpy(reinterpret_cast<char *>(vec) +
+                      effective_dim * sizeof(ailego::Float16),
+                  &kUnitNorm, sizeof(kUnitNorm));
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
+
 int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
   if (meta.metric_name() == "Cosine" &&
       (meta.data_type() == IndexMeta::DT_FP32 ||
@@ -460,6 +499,30 @@ int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
   }
   meta_ = meta;
   this->update_params(params);
+
+  // Spherical kmeans for Cosine: the mean of unit features is not unit-length,
+  // so it is re-normalized every iteration over the dimensions the metric
+  // scores; the trailing norm metadata mirrors the metric's ignored extra
+  // dimension (sizeof(float) worth of storage units).
+  cosine_normalize_dim_ = 0u;
+  if (meta_.metric_name() == "Cosine") {
+    size_t extra_dim = 0u;
+    switch (meta_.data_type()) {
+      case IndexMeta::DataType::DT_FP32:
+        extra_dim = 1u;
+        break;
+
+      case IndexMeta::DataType::DT_FP16:
+        extra_dim = sizeof(float) / sizeof(ailego::Float16);
+        break;
+
+      default:
+        break;
+    }
+    if (extra_dim != 0u && meta_.dimension() > extra_dim) {
+      cosine_normalize_dim_ = meta_.dimension() - extra_dim;
+    }
+  }
 
   return this->init_seeker();
 }
@@ -1175,16 +1238,26 @@ void KmeansCluster::update_centroid_thread(
   IndexCluster::Centroid *centroid = &(out->at(column));
   centroid->set_score(cluster_score);
   centroid->set_follows(accum->count());
-  accum->mean(centroid->mutable_buffer());
-  if (meta_.metric_name() == "Cosine") {
-    if (meta_.data_type() == IndexMeta::DT_FP32) {
-      NormalizeCosineCentroid<float>(centroid->mutable_buffer()->data(),
-                                     meta_.dimension());
-    } else if (meta_.data_type() == IndexMeta::DT_FP16) {
-      NormalizeCosineCentroid<ailego::Float16>(
-          centroid->mutable_buffer()->data(), meta_.dimension());
-    }
+
+  if (cosine_normalize_dim_ == 0u) {
+    accum->mean(centroid->mutable_buffer());
+    return;
   }
+
+  // Normalizing every iteration keeps the 1 - dot assignment meaningful:
+  // unnormalized means shrink with cluster spread and skew the ranking
+  // across clusters of different tightness. Empty clusters and zero-norm
+  // means keep the previous feature instead of collapsing to NaN.
+  if (accum->count() == 0u) {
+    return;
+  }
+  ailego::BudgetedAlignedBuffer feature(centroid->size(), 32);
+  if (!accum->mean(feature.data(), feature.size()) ||
+      !NormalizeCosineCentroid(feature.data(), feature.size(),
+                               cosine_normalize_dim_, meta_.data_type())) {
+    return;
+  }
+  centroid->set_feature(feature.data(), feature.size());
 } catch (const std::bad_alloc &) {
   workspace_error_.store(IndexError_NoMemory, std::memory_order_relaxed);
 } catch (const std::exception &) {

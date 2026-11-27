@@ -36,6 +36,8 @@ constexpr size_t kEmbeddedJiebaModelMultiplier = 16;
 // is immutable and shared and retains its own budget through cache lifetime;
 // the decompressed text is released after parsing.
 Result<EmbeddedJiebaDict> get_embedded_jieba_dict();
+// Tokenizers without user words can also share the completed read-only trie.
+Result<std::shared_ptr<const cppjieba::DictTrie>> get_embedded_jieba_trie();
 Result<EmbeddedJiebaHmmModel> get_embedded_jieba_hmm_model();
 
 // Uncompressed input sizes for reserving tokenizer workspace before loading.

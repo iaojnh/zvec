@@ -108,7 +108,7 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
 
   // Retain the trained state for streaming export, including dump retries.
   // Do not keep another contiguous copy of its codebook / OPQ matrix.
-  void set_pq_quantizer(std::shared_ptr<const turbo::Quantizer> quantizer);
+  int set_pq_quantizer(std::shared_ptr<const turbo::Quantizer> quantizer);
   // Call only after final pruning has joined all graph workers. Packs the
   // existing chunks in place and makes the adjacency read-only.
   int compact_neighbors();
@@ -153,6 +153,7 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   IndexMeta meta_;
 
   std::shared_ptr<const turbo::Quantizer> pq_quantizer_;
+  std::string serialized_quantizer_;
   std::vector<uint8_t> block_compressed_data_;
 };
 

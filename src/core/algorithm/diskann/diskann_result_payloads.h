@@ -7,7 +7,7 @@
 #include <new>
 #include <type_traits>
 #include <utility>
-#include <zvec/ailego/buffer/memory_reservation.h>
+#include "diskann_read_memory.h"
 
 namespace zvec::core {
 
@@ -19,16 +19,22 @@ class DiskAnnResultPayloads {
   using Pool = ailego::MemoryLimitPool;
   struct Charge {
     Charge *next{nullptr};
-    ailego::MemoryReservation reservation;
+    DiskAnnReadReservation vector;
+    ailego::ProcessRssBudget::MaterializationStamp stamp{};
+    bool committed{false};
   };
 
  public:
   explicit DiskAnnResultPayloads(size_t count)
-      : count_(count),
-        pending_(Pool::get_instance(),
-                 Pool::PendingAllocation::Kind::kWorkspace),
-        previous_(std::exchange(active_, this)) {}
-  ~DiskAnnResultPayloads() { active_ = previous_; }
+      : count_(count), previous_(std::exchange(active_, this)) {}
+  ~DiskAnnResultPayloads() {
+    active_ = previous_;
+    if (pending_bytes_)
+      Pool::get_instance().finish_process_backing(pending_bytes_, false);
+  }
+
+  DiskAnnResultPayloads(const DiskAnnResultPayloads &) = delete;
+  DiskAnnResultPayloads &operator=(const DiskAnnResultPayloads &) = delete;
 
   template <typename T>
   struct Allocator {
@@ -54,9 +60,12 @@ class DiskAnnResultPayloads {
 
     void deallocate(T *value, size_t) noexcept {
       auto *block = reinterpret_cast<Block *>(value) - 1;
-      auto reservation = std::move(block->charge.reservation);
+      auto vector = std::move(block->charge.vector);
+      const auto stamp = block->charge.stamp;
+      const bool committed = block->charge.committed;
       block->~Block();
       ::operator delete(block, std::align_val_t{alignof(Block)});
+      if (committed) vector.release_with(sizeof(Block) + sizeof(T), stamp);
     }
 
     template <typename U>
@@ -69,22 +78,24 @@ class DiskAnnResultPayloads {
     }
 
    private:
-    struct alignas(alignof(T) > alignof(Charge) ? alignof(T) : alignof(Charge))
-        Block {
+    struct alignas(alignof(T) > alignof(Charge) ? alignof(T)
+                                                : alignof(Charge)) Block {
       Charge charge;
     };
   };
 
-  void attach_vector(ailego::MemoryReservation reservation) noexcept {
-    first_->reservation.swap(reservation);
+  void attach_vector(DiskAnnReadReservation vector) noexcept {
+    first_->vector = std::move(vector);
   }
 
   void commit() {
-    if (!charged_) return;
-    auto controls = ailego::MemoryReservation::commit_heap(
-        pending_, allocated_ * slot_bytes_);
+    if (!allocated_) return;
+    const size_t bytes = allocated_ * slot_bytes_;
+    const auto stamp = Pool::get_instance().finish_process_backing(bytes, true);
+    pending_bytes_ -= bytes;
     for (auto *entry = first_; entry; entry = entry->next) {
-      entry->reservation.absorb(controls.take(slot_bytes_));
+      entry->stamp = stamp;
+      entry->committed = true;
     }
   }
 
@@ -96,19 +107,17 @@ class DiskAnnResultPayloads {
       return;
     }
     slot_bytes_ = bytes;
-    if (!Pool::get_instance().capacity()) return;
     if (count_ > (std::numeric_limits<size_t>::max)() / bytes ||
-        !pending_.reserve(count_ * bytes))
+        !Pool::get_instance().try_reserve_process_backing(count_ * bytes))
       throw std::bad_alloc();
-    charged_ = true;
+    pending_bytes_ = count_ * bytes;
   }
 
   size_t count_;
-  Pool::PendingAllocation pending_;
+  size_t pending_bytes_{0};
   size_t slot_bytes_{0};
   size_t allocated_{0};
   Charge *first_{nullptr};
-  bool charged_{false};
   DiskAnnResultPayloads *previous_;
   inline static thread_local DiskAnnResultPayloads *active_{nullptr};
 };

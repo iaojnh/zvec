@@ -61,10 +61,10 @@ class DiskAnnContext : public IndexContext,
   ~DiskAnnContext() override;
 
   //! Create a lightweight context for reading vectors by id.
-  static int create_fetch_context(const IndexMeta &meta,
-                                  const IndexMetric::Pointer &measure,
-                                  const DiskAnnEntity::Pointer &entity,
-                                  IndexContext::Pointer *context);
+  static Pointer create_fetch_context(const IndexMeta &meta,
+                                      const IndexMetric::Pointer &measure,
+                                      const DiskAnnEntity::Pointer &entity,
+                                      int *status = nullptr);
 
  public:
   //! Init
@@ -77,14 +77,37 @@ class DiskAnnContext : public IndexContext,
                      const DiskAnnEntity::Pointer &entity, uint32_t magic_num,
                      const turbo::Quantizer::Pointer &data_quantizer = nullptr);
 
+  class SearchResults {
+   public:
+    explicit SearchResults(DiskAnnContext &context);
+    ~SearchResults();
+    SearchResults(const SearchResults &) = delete;
+    SearchResults &operator=(const SearchResults &) = delete;
+
+    void commit();
+
+   private:
+    friend class DiskAnnContext;
+    DiskAnnContext &context_;
+    std::vector<IndexDocumentList> results_;
+    std::vector<IndexGroupDocumentList> group_results_;
+    bool committed_{false};
+  };
+
+  void swap_results(DiskAnnContext &other) noexcept {
+    results_.swap(other.results_);
+    group_results_.swap(other.group_results_);
+  }
+
   //! Retrieve search result
   const IndexDocumentList &result() const override {
-    return results_[0];
+    return result(0);
   }
 
   //! Retrieve search result
   const IndexDocumentList &result(size_t idx) const override {
-    return results_[idx];
+    static const IndexDocumentList empty;
+    return idx < results_.size() ? results_[idx] : empty;
   }
 
   //! Retrieve result object for output
@@ -95,12 +118,13 @@ class DiskAnnContext : public IndexContext,
 
   //! Retrieve search group result with index
   const IndexGroupDocumentList &group_result() const override {
-    return group_results_[0];
+    return group_result(0);
   }
 
   //! Retrieve search group result with index
   const IndexGroupDocumentList &group_result(size_t idx) const override {
-    return group_results_[idx];
+    static const IndexGroupDocumentList empty;
+    return idx < group_results_.size() ? group_results_[idx] : empty;
   }
 
   IndexGroupDocumentList *mutable_group_result() override {
@@ -145,7 +169,8 @@ class DiskAnnContext : public IndexContext,
   //! Set topk of search result
   void set_topk(uint32_t val) override {
     topk_ = val;
-    topk_heap_.limit(val);
+    topk_heap_.clear();
+    topk_heap_.limit_on_demand(val);
   }
 
   void set_list_size(uint32_t list_size) {
@@ -155,6 +180,7 @@ class DiskAnnContext : public IndexContext,
   void set_fetch_vector(bool v) override {
     fetch_vector_ = v;
   }
+
   bool fetch_vector() const override {
     return fetch_vector_;
   }
@@ -172,7 +198,7 @@ class DiskAnnContext : public IndexContext,
     memcpy(query_, query, element_size_);
     memcpy(query_rotated_, query, element_size_);
 
-    dc_.reset_query(query_);
+    dc_.reset_query(query);
   }
 
   inline TopkHeap &topk_heap() {
@@ -191,15 +217,14 @@ class DiskAnnContext : public IndexContext,
     return coord_buffer_;
   }
 
-  inline void *sector_buffer() {
-    return sector_buffer_;
-  }
-
-  // Called at query boundaries, before constructing any read destinations.
   int ensure_sector_buffer(size_t sectors);
 
+  inline void *sector_buffer() {
+    return sector_buffer_.data();
+  }
+
   inline size_t sector_buffer_size() const {
-    return sector_buffer_size_;
+    return sector_buffer_.size();
   }
 
   inline IOContext &io_ctx() {
@@ -212,9 +237,12 @@ class DiskAnnContext : public IndexContext,
 
   inline void resize_results(size_t size) {
     if (group_by_search()) {
-      group_results_.resize(size);
+      mutable_group_results().resize(
+          size,
+          IndexGroupDocumentList(IndexGroupDocumentList::allocator_type(true)));
     } else {
-      results_.resize(size);
+      mutable_results().resize(
+          size, IndexDocumentList(IndexDocumentList::allocator_type(true)));
     }
   }
 
@@ -223,40 +251,28 @@ class DiskAnnContext : public IndexContext,
   }
 
   inline void set_error(bool err) {
-    error_code_ = err ? IndexError_ReadData : 0;
+    error_code_ = err ? IndexError_Runtime : 0;
   }
 
-  inline int error_code() const {
+  int error_code() const {
     return error_code_;
   }
 
-  inline void set_error_code(int code) {
-    error_code_ = code;
+  void set_error_code(int status) {
+    error_code_ = status;
   }
 
   inline void clear() {
-    release_candidates();
-    for (auto &it : results_) {
-      it.clear();
-    }
-    for (auto &it : group_results_) {
-      it.clear();
-    }
-
-    best_list_nodes_.clear();
-    expanded_nodes_.clear();
-    visit_filter_.clear();
-    error_code_ = 0;
+    clear_scratch();
+    for (auto &it : results_) it.clear();
+    for (auto &it : group_results_) it.clear();
   }
 
   //! Preserve query-time options when replacing an incompatible pooled
-  //! context. Search scratch space and previous results are intentionally not
-  //! copied.
+  //! context. Search scratch space is always owned by the original context.
   void copy_query_options_from(const DiskAnnContext &rhs) {
     copy_common_query_options_from(rhs);
-    topk_ = rhs.topk_;
-    topk_heap_.clear();
-    topk_heap_.limit(topk_);
+    set_topk(rhs.topk_);
     group_num_ = rhs.group_num_;
     group_topk_ = rhs.group_topk_;
     group_topk_heaps_.clear();
@@ -281,7 +297,7 @@ class DiskAnnContext : public IndexContext,
     return expanded_nodes_;
   }
 
-  std::vector<float, ailego::BudgetedAllocator<float>> &occlude_factor() {
+  ailego::BudgetedVector<float> &occlude_factor() {
     return occlude_factor_;
   }
 
@@ -289,9 +305,12 @@ class DiskAnnContext : public IndexContext,
     return visit_filter_;
   }
 
+  DiskAnnSearchVisitFilter &search_visit_filter() {
+    return search_visit_filter_;
+  }
+
   //! Reset context
   void reset() override {
-    clear();
     set_filter(nullptr);
     reset_threshold();
     set_fetch_vector(false);
@@ -299,10 +318,7 @@ class DiskAnnContext : public IndexContext,
     reset_group_by();
   }
 
-  using GroupHeaps = std::map<
-      std::string, TopkHeap, std::less<std::string>,
-      ailego::BudgetedAllocator<std::pair<const std::string, TopkHeap>>>;
-  inline GroupHeaps &group_topk_heaps() {
+  inline std::map<std::string, TopkHeap> &group_topk_heaps() {
     return group_topk_heaps_;
   }
 
@@ -326,20 +342,22 @@ class DiskAnnContext : public IndexContext,
     group_num_ = group_num;
     group_topk_ = group_topk;
 
-    topk_ = group_topk_ * group_num_;
-
-    topk_heap_.limit(topk_);
+    set_topk(group_topk_ * group_num_);
 
     group_topk_heaps_.clear();
   }
 
-  // TopkResultBuilder orders and filters the heap before materialization.
+  bool use_vector_candidates() const {
+    return fetch_vector_ && !group_by_search();
+  }
+
   void topk_to_result(uint32_t idx);
   void emplace_vector_candidate(diskann_id_t id, float score, const void *src);
   void release_candidates() {
-    topk_heap_.release();
-    group_topk_heaps_.clear();
-    decltype(candidate_vectors_){}.swap(candidate_vectors_);
+    if (candidate_vectors_.empty()) return;
+    topk_heap_.clear();
+    candidate_vectors_.clear();
+    candidate_slots_used_ = 0;
   }
 
   void set_to_result(uint32_t idx, const std::vector<diskann_id_t> &result_ids,
@@ -351,18 +369,22 @@ class DiskAnnContext : public IndexContext,
     uint32_t size = result_ids.size();
 
     for (uint32_t i = 0; i < size; ++i) {
-      results_[idx].emplace_back(result_ids[i], result_dists[i], 0);
+      mutable_results()[idx].emplace_back(result_ids[i], result_dists[i], 0);
     }
   }
 
  private:
+  void clear_scratch(bool discard_slots = false);
+  void release_result_scratch(bool discard_slots = false);
+  void prepare_vector_candidates();
+
   //! Hooks required by TopkResultBuilder.
-  ailego::BudgetedVector<IndexDocumentList> &mutable_results() {
-    return results_;
+  std::vector<IndexDocumentList> &mutable_results() {
+    return staged_results_ ? staged_results_->results_ : results_;
   }
 
-  ailego::BudgetedVector<IndexGroupDocumentList> &mutable_group_results() {
-    return group_results_;
+  std::vector<IndexGroupDocumentList> &mutable_group_results() {
+    return staged_results_ ? staged_results_->group_results_ : group_results_;
   }
 
   float result_score(const VectorInfo &info) const {
@@ -372,14 +394,13 @@ class DiskAnnContext : public IndexContext,
   void emplace_result_doc(IndexDocumentList &docs, diskann_id_t id, float score,
                           const VectorInfo &info) {
     diskann_key_t key;
-    const int ret = entity_->read_key(id, &key);
-    if (ret != 0) {
-      set_error_code(ret);
+    const int status = entity_->read_key(id, &key);
+    if (status != 0) {
+      set_error_code(status);
       return;
     }
     if (fetch_vector_) {
-      docs.emplace_back(key, score, id,
-                        std::shared_ptr<const VectorInfo::Payload>(info.vec_));
+      docs.emplace_back(key, score, id, info.vec_);
     } else {
       docs.emplace_back(key, score, id);
     }
@@ -404,40 +425,39 @@ class DiskAnnContext : public IndexContext,
   uint32_t list_size_{0};
 
   struct VectorCandidate {
-    ailego::MemoryReservation memory;
+    DiskAnnReadReservation memory;
     std::string bytes;
   };
-  ailego::BudgetedVector<VectorCandidate> candidate_vectors_;
+  DiskAnnReadVector<VectorCandidate> candidate_vectors_;
+  diskann_id_t candidate_slots_used_{0};
   TopkHeap topk_heap_{};
 
   uint32_t group_topk_{0};
   uint32_t group_num_{0};
-  GroupHeaps group_topk_heaps_{};
+  std::map<std::string, TopkHeap> group_topk_heaps_{};
 
   IOContext io_ctx_{};
   SearchStats query_stats_;
 
-  ailego::BudgetedAlignedBuffer query_memory_;
   void *query_{nullptr};
   void *query_rotated_{nullptr};
   void *coord_buffer_{nullptr};
-  void *sector_buffer_{nullptr};
-  size_t sector_buffer_size_{0};
-  size_t sector_buffer_charge_{0};
-  bool io_initialized_{false};
+  ailego::BudgetedAlignedBuffer query_workspace_;
+  ailego::BudgetedAlignedBuffer sector_buffer_;
 
-  ailego::BudgetedVector<IndexDocumentList> results_{};
-  ailego::BudgetedVector<IndexGroupDocumentList> group_results_{};
+  std::vector<IndexDocumentList> results_{};
+  std::vector<IndexGroupDocumentList> group_results_{};
+  SearchResults *staged_results_{nullptr};
 
   bool fetch_vector_{false};
   int error_code_{0};
 
   NeighborPriorityQueue best_list_nodes_;
   PruneCandidates expanded_nodes_;
-  std::vector<float, ailego::BudgetedAllocator<float>> occlude_factor_;
+  ailego::BudgetedVector<float> occlude_factor_;
 
   VisitFilter visit_filter_{};
-  uint32_t filter_mode_{VisitFilter::EpochBitMap};
+  DiskAnnSearchVisitFilter search_visit_filter_;
   float negative_probility_{DiskAnnEntity::kDefaultBFNegativeProbility};
 };
 

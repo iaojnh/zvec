@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_dist_calculator.h"
+#include "algorithm/diskann/diskann_quantizer.h"
 #include "algorithm/diskann/diskann_searcher_entity.h"
 #include "algorithm/diskann/diskann_util.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
@@ -155,7 +156,7 @@ TEST(DiskAnnPagedMetadataTest, LazyReadsCloneLifetimeAndIoErrors) {
   codebook.append(reinterpret_cast<const char *>(mean.data()),
                   mean.size() * sizeof(float));
   codebook.append(reinterpret_cast<const char *>(offsets), sizeof(offsets));
-  auto quantizer = DiskAnnUtil::create_quantizer_from_meta_buffer(
+  auto quantizer = DiskAnnQuantizer::create_quantizer_from_meta_buffer(
       codebook, meta, kChunks, true);
   ASSERT_NE(quantizer, nullptr);
   auto measure = IndexFactory::CreateMetric("SquaredEuclidean");
@@ -221,8 +222,7 @@ TEST(DiskAnnPagedMetadataTest, LazyReadsCloneLifetimeAndIoErrors) {
     dc.quantize_query(query);
     const diskann_id_t ids[]{2, 0, 2, 1};
     float distances[4]{};
-    dc.quantized_dist(ids, 4, distances);
-    ASSERT_FALSE(dc.error());
+    ASSERT_EQ(0, dc.quantized_dist(ids, 4, distances));
     std::vector<float> lut(quantizer->quantized_query_vector_length() /
                            sizeof(float));
     quantizer->quantize_query(query, lut.data());
@@ -232,56 +232,45 @@ TEST(DiskAnnPagedMetadataTest, LazyReadsCloneLifetimeAndIoErrors) {
     EXPECT_EQ(pq_segment->lease.use_count(),
               1);  // No page pin retained between hops.
 
-    for (auto mode : {VisitFilter::BitMap, VisitFilter::ByteMap,
-                      VisitFilter::EpochBitMap}) {
-      SCOPED_TRACE(mode);
-      VisitFilter visited;
-      ASSERT_EQ(visited.init(mode, 3, 3, 0.01f), 0);
-      visited.set_visited(0);
-      std::vector<diskann_id_t> unvisited;
-      std::vector<float> selected_distances;
-      const size_t before = pq_segment->reads;
-      dc.quantized_dist_unvisited(ids, 4, visited, unvisited,
-                                  selected_distances);
-      ASSERT_FALSE(dc.error());
-      ASSERT_EQ(unvisited, (std::vector<diskann_id_t>{2, 1}));
-      ASSERT_EQ(selected_distances.size(), 2u);
-      EXPECT_FLOAT_EQ(selected_distances[0], distances[0]);
-      EXPECT_FLOAT_EQ(selected_distances[1], distances[3]);
-      EXPECT_EQ(pq_segment->reads - before, paged ? 2u : 0u);
-      EXPECT_EQ(pq_segment->lease.use_count(), 1);
+    DiskAnnSearchVisitFilter visited;
+    visited.init(3);
+    visited.set_visited(0);
+    DiskAnnReadVector<diskann_id_t> unvisited;
+    DiskAnnReadVector<float> selected_distances;
+    const size_t before = pq_segment->reads;
+    ASSERT_EQ(0, dc.quantized_dist_unvisited(ids, 4, visited, unvisited,
+                                             selected_distances));
+    ASSERT_EQ(unvisited, (DiskAnnReadVector<diskann_id_t>{2, 1}));
+    ASSERT_EQ(selected_distances.size(), 2u);
+    EXPECT_FLOAT_EQ(selected_distances[0], distances[0]);
+    EXPECT_FLOAT_EQ(selected_distances[1], distances[3]);
+    EXPECT_EQ(pq_segment->reads - before, paged ? 2u : 0u);
+    EXPECT_EQ(pq_segment->lease.use_count(), 1);
 
-      // No read (or quantizer invocation) when every neighbor was visited.
-      pq_segment->fail = true;
-      dc.quantized_dist_unvisited(ids, 4, visited, unvisited,
-                                  selected_distances);
-      EXPECT_FALSE(dc.error());
-      EXPECT_TRUE(unvisited.empty());
-      EXPECT_TRUE(selected_distances.empty());
-      EXPECT_EQ(pq_segment->reads - before, paged ? 2u : 0u);
+    pq_segment->fail = true;
+    EXPECT_EQ(0, dc.quantized_dist_unvisited(ids, 4, visited, unvisited,
+                                             selected_distances));
+    EXPECT_TRUE(unvisited.empty());
+    EXPECT_TRUE(selected_distances.empty());
+    EXPECT_EQ(pq_segment->reads - before, paged ? 2u : 0u);
 
-      if (paged) {
-        // A fresh query still surfaces read failures and releases every pin.
-        visited.clear();
-        dc.quantized_dist_unvisited(ids, 4, visited, unvisited,
-                                    selected_distances);
-        EXPECT_EQ(dc.error_code(), IndexError_ReadData);
-        EXPECT_EQ(pq_segment->lease.use_count(), 1);
-        dc.clear();
-      }
-      pq_segment->fail = false;
+    if (paged) {
       visited.clear();
-      const diskann_id_t invalid = 3;
-      dc.quantized_dist_unvisited(&invalid, 1, visited, unvisited,
-                                  selected_distances);
-      EXPECT_EQ(dc.error_code(), IndexError_InvalidFormat);
-      dc.clear();
+      EXPECT_EQ(IndexError_ReadData,
+                dc.quantized_dist_unvisited(ids, 4, visited, unvisited,
+                                            selected_distances));
+      EXPECT_EQ(pq_segment->lease.use_count(), 1);
     }
+    pq_segment->fail = false;
+    visited.clear();
+    const diskann_id_t invalid = 3;
+    EXPECT_EQ(IndexError_InvalidFormat,
+              dc.quantized_dist_unvisited(&invalid, 1, visited, unvisited,
+                                          selected_distances));
 
     if (paged) {
       pq_segment->fail = true;
-      dc.quantized_dist(ids, 4, distances);
-      EXPECT_EQ(dc.error_code(), IndexError_ReadData);
+      EXPECT_EQ(IndexError_ReadData, dc.quantized_dist(ids, 4, distances));
       EXPECT_EQ(pq_segment->lease.use_count(), 1);
       key_segment->fail = true;
       diskann_key_t key;

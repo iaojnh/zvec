@@ -245,7 +245,7 @@ int IVFSearcher::search_batch(const void *query, const IndexQueryMeta &qmeta,
     int ret = entity->transform(input, qmeta, n, &converted, &iv_qmeta);
     ivf_check_error_code(ret);
     if (n > 1 && !p_keys && !single_keys && !filter.is_valid() &&
-        !entity->buffered_storage()) {
+        !entity->buffered_storage() && !ctx->group_by().is_valid()) {
       bool handled = false;
       ret = search_many(converted, iv_qmeta, n, ctx, brute, base, &handled);
       ivf_check_error_code(ret);
@@ -259,15 +259,18 @@ int IVFSearcher::search_batch(const void *query, const IndexQueryMeta &qmeta,
       auto &stats = ctx->mutable_stats(base + q);
       auto &heap = ctx->mutable_result_heap();
       heap.clear();
+      const auto visitor = ctx->candidate_visitor();
       const auto *keys = single_keys ? single_keys
                          : p_keys    ? &(*p_keys)[base + q]
                                      : nullptr;
       if (keys) {
-        ret = entity->search_by_p_keys(one, *keys, filter, &heap, &stats);
+        ret = entity->search_by_p_keys(one, *keys, filter, &heap, &stats,
+                                       visitor);
         ivf_check_error_code(ret);
       } else if (brute) {
-        ret = !filter.is_valid() ? entity->search(one, &heap, &stats)
-                                 : entity->search(one, filter, &heap, &stats);
+        ret = !filter.is_valid()
+                  ? entity->search(one, &heap, &stats, visitor)
+                  : entity->search(one, filter, &heap, &stats, visitor);
         ivf_check_error_code(ret);
       } else {
         auto release_prefetch =
@@ -293,10 +296,11 @@ int IVFSearcher::search_batch(const void *query, const IndexQueryMeta &qmeta,
           }
           const auto &centroid = centroids[i];
           uint32_t scanned = 0;
-          ret = !filter.is_valid() ? entity->search(centroid.key(), one,
-                                                    &scanned, &heap, &stats)
-                                   : entity->search(centroid.key(), one, filter,
-                                                    &scanned, &heap, &stats);
+          ret = !filter.is_valid()
+                    ? entity->search(centroid.key(), one, &scanned, &heap,
+                                     &stats, visitor)
+                    : entity->search(centroid.key(), one, filter, &scanned,
+                                     &heap, &stats, visitor);
           ivf_check_error_code(ret);
           scans += scanned;
         }
@@ -423,8 +427,8 @@ int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,
       ret = entity->retrieve_keys(&heaps[q]);
       ivf_check_error_code(ret);
       entity->normalize(result_offset + base + q, &heaps[q]);
-      ret = ctx->topk_to_result(
-          static_cast<uint32_t>(result_offset + base + q), heaps[q]);
+      ret = ctx->topk_to_result(static_cast<uint32_t>(result_offset + base + q),
+                                heaps[q]);
       ivf_check_error_code(ret);
     }
   }

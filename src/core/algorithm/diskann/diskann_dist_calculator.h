@@ -14,6 +14,7 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
@@ -265,96 +266,80 @@ class DistCalculator {
     return dist(vec);
   }
 
-  inline void bind_quantizer(
-      const turbo::Quantizer *quantizer, const uint8_t *codes,
-      uint32_t code_size, IndexStorage::Segment::Pointer paged_codes = nullptr,
-      ailego::VecBufferPool *pool = nullptr) {
+  void bind_quantizer(const turbo::Quantizer *quantizer, const uint8_t *codes,
+                      uint32_t code_size,
+                      IndexStorage::Segment::Pointer paged_codes = nullptr,
+                      ailego::VecBufferPool *pool = nullptr) {
     quantizer_ = quantizer;
     quant_codes_ = codes;
     quant_code_size_ = code_size;
-    paged_quant_codes_ = std::move(paged_codes);
-    // Batch the current neighbors even when the entire PQ segment cannot fit.
-    // The pool keeps admission, eviction and RSS control; insufficient batch
-    // capacity still falls back after releasing all acquired page pins.
-    paged_pq_pool_ = pool && !pool->writable() ? pool : nullptr;
+    paged_codes_ = std::move(paged_codes);
+    pq_pool_ = pool;
   }
 
   int quantize_query(const void *query_rotated) try {
-    error_code_ =
-        quantizer_->prepare_distance(query_rotated, &quant_dist_impl_);
-    return error_code_;
+    if (!quantizer_ || !query_rotated) return IndexError_InvalidArgument;
+    const size_t bytes = quantizer_->quantized_query_vector_length();
+    if (!bytes) return IndexError_Unsupported;
+    quant_query_scratch_.resize(bytes);
+    quantizer_->quantize_query(query_rotated, quant_query_scratch_.data());
+    return 0;
   } catch (const std::bad_alloc &) {
-    return error_code_ = IndexError_NoMemory;
-  } catch (const std::exception &) {
-    return error_code_ = IndexError_Runtime;
+    return IndexError_NoMemory;
   }
 
-  void quantized_dist(const diskann_id_t *ids, uint32_t n, float *dists) try {
-    auto release = ailego::ScopeGuard::Make([&]() {
-      resident_pq_batch_.release();
-      quant_code_blocks_.clear();
-    });
+  int quantized_dist(const diskann_id_t *ids, uint32_t n, float *dists) try {
+    if (n == 0) return 0;
+    if (n > static_cast<uint32_t>((std::numeric_limits<int>::max)()))
+      return IndexError_InvalidLength;
+    auto release =
+        ailego::ScopeGuard::Make([&] { resident_pq_batch_.release(); });
     quant_dp_list_.resize(n);
     for (uint32_t i = 0; i < n; ++i) {
-      if (ids[i] >= entity_->doc_cnt()) {
-        error_code_ = IndexError_InvalidFormat;
-        return;
-      }
-      if (!paged_quant_codes_) {
-        if (!quant_codes_) {
-          error_code_ = IndexError_NoReady;
-          return;
-        }
+      if (entity_ && ids[i] >= entity_->doc_cnt())
+        return IndexError_InvalidFormat;
+      if (!paged_codes_) {
+        if (!quant_codes_) return IndexError_NoReady;
         quant_dp_list_[i] =
             quant_codes_ + static_cast<size_t>(ids[i]) * quant_code_size_;
       }
     }
-    if (paged_quant_codes_ &&
-        !(paged_pq_pool_ &&
-          resident_pq_batch_.read(*paged_pq_pool_, *paged_quant_codes_, ids, n,
-                                  quant_code_size_, quant_dp_list_,
-                                  /*load_misses=*/true))) {
-      const int ret =
-          ReadPagedQuantizedCodes(*paged_quant_codes_, ids, n, quant_code_size_,
-                                  quant_code_blocks_, quant_dp_list_);
-      if (ret) {
-        error_code_ = ret;
-        return;
-      }
+    if (paged_codes_ &&
+        !(pq_pool_ && pq_pool_->cache_enabled() &&
+          resident_pq_batch_.read(*pq_pool_, *paged_codes_, ids, n,
+                                  quant_code_size_, quant_dp_list_, true))) {
+      const int status =
+          ReadPagedQuantizedCodes(*paged_codes_, ids, n, quant_code_size_,
+                                  quant_code_scratch_, quant_dp_list_.data());
+      if (status != 0) return status;
     }
-    quant_dist_impl_.batch(quant_dp_list_.data(), n, dists);
+    // The LUT is already owned by this RSS-accounted context. Use it
+    // directly so a second copy does not consume the page-cache budget.
+    quantizer_->calc_distance_dp_query_batch(
+        quant_dp_list_.data(), static_cast<int>(n), quant_query_scratch_.data(),
+        dists);
+    return 0;
   } catch (const std::bad_alloc &) {
-    error_code_ = IndexError_NoMemory;
-  } catch (const std::exception &) {
-    error_code_ = IndexError_ReadData;
+    return IndexError_NoMemory;
   }
 
-  // Keep first-visit order, but avoid reading PQ pages for neighbors that
-  // cannot enter the candidate queue. Scratch is bounded by one graph row;
-  // quantized_dist releases all page pins before returning.
-  template <typename IdBuffer, typename DistanceBuffer>
-  void quantized_dist_unvisited(const diskann_id_t *ids, uint32_t n,
-                                VisitFilter &visited, IdBuffer &unvisited,
-                                DistanceBuffer &distances) try {
+  int quantized_dist_unvisited(const diskann_id_t *ids, uint32_t n,
+                               DiskAnnSearchVisitFilter &visited,
+                               DiskAnnReadVector<diskann_id_t> &unvisited,
+                               DiskAnnReadVector<float> &distances) try {
     unvisited.clear();
-    distances.clear();
     for (uint32_t i = 0; i < n; ++i) {
-      // Validate before indexing the visit bitmap, including skipped IDs.
-      if (ids[i] >= entity_->doc_cnt()) {
-        error_code_ = IndexError_InvalidFormat;
-        return;
-      }
+      if (entity_ && ids[i] >= entity_->doc_cnt())
+        return IndexError_InvalidFormat;
       if (!visited.visited(ids[i])) {
         visited.set_visited(ids[i]);
         unvisited.push_back(ids[i]);
       }
     }
-    if (unvisited.empty()) return;
     distances.resize(unvisited.size());
-    quantized_dist(unvisited.data(), static_cast<uint32_t>(unvisited.size()),
-                   distances.data());
+    return quantized_dist(unvisited.data(), unvisited.size(), distances.data());
   } catch (const std::bad_alloc &) {
-    error_code_ = IndexError_NoMemory;
+    return IndexError_NoMemory;
   }
 
   inline void clear() {
@@ -463,15 +448,15 @@ class DistCalculator {
 
   const turbo::Quantizer *quantizer_{nullptr};
   const uint8_t *quant_codes_{nullptr};
-  IndexStorage::Segment::Pointer paged_quant_codes_;
   uint32_t quant_code_size_{0};
-  ailego::VecBufferPool *paged_pq_pool_{nullptr};
+
+
+  DiskAnnReadVector<const void *> quant_dp_list_;
+  DiskAnnReadVector<uint8_t> quant_query_scratch_;
+  DiskAnnReadVector<uint8_t> quant_code_scratch_;
+  IndexStorage::Segment::Pointer paged_codes_;
+  ailego::VecBufferPool *pq_pool_{nullptr};
   ResidentPqBatch resident_pq_batch_;
-
-  turbo::DistanceImpl quant_dist_impl_{};
-
-  ailego::BudgetedVector<const void *> quant_dp_list_;
-  ailego::BudgetedVector<IndexStorage::MemoryBlock> quant_code_blocks_;
 };
 
 }  // namespace core

@@ -149,6 +149,20 @@ int PqInt8Quantizer::init(const IndexMeta &meta,
   }
 
   num_chunk_ = nsq;
+
+  // Immutable DiskANN read models have their own RSS quota. Training
+  // and other PQ callers keep sharing the native Buffer Pool budget.
+  process_rss_workspace_ = false;
+  params.get("process_rss_workspace", &process_rss_workspace_);
+  chunk_offsets_ = ModelVector<uint32_t>(
+      ailego::WorkspaceAllocator<uint32_t>(process_rss_workspace_));
+  centroids_ = ModelVector<uint8_t>(
+      ailego::WorkspaceAllocator<uint8_t>(process_rss_workspace_));
+  centroid_ = ModelVector<float>(
+      ailego::WorkspaceAllocator<float>(process_rss_workspace_));
+  centroid_ptrs_cache_ = ModelVector<ModelVector<const void *>>(
+      ailego::WorkspaceAllocator<ModelVector<const void *>>(
+          process_rss_workspace_));
   setup_chunk_offsets();
 
   // Pre-allocate centroids as raw bytes in the original data type.
@@ -280,11 +294,17 @@ template <class T>
 int PqInt8Quantizer::train_buffered(const IndexHolder::Pointer &holder,
                                     size_t num) {
   const PqBufferedTrainingOptions options{
-      "PqInt8Quantizer", original_dim_,
-      chunk_offsets_,    kNumCentroids,
-      kMaxTrainVectors,  kMaxKmeansIters,
-      thread_count_,     markov_chain_length_,
-      epsilon_,          meta_.metric_name() == "Cosine",
+      "PqInt8Quantizer",
+      original_dim_,
+      ailego::BudgetedVector<uint32_t>(chunk_offsets_.begin(),
+                                       chunk_offsets_.end()),
+      kNumCentroids,
+      kMaxTrainVectors,
+      kMaxKmeansIters,
+      thread_count_,
+      markov_chain_length_,
+      epsilon_,
+      meta_.metric_name() == "Cosine",
       use_zero_mean_};
   return TrainPqBuffered<T>(
       holder, num, options, centroids_, centroid_, opq_,
@@ -488,7 +508,10 @@ void PqInt8Quantizer::build_centroid_ptrs_cache() {
   const size_t type_size = element_size();
   const uint8_t *base = centroids_.data();
 
-  centroid_ptrs_cache_.resize(num_chunk_);
+  centroid_ptrs_cache_.resize(
+      num_chunk_,
+      ModelVector<const void *>(
+          ailego::WorkspaceAllocator<const void *>(process_rss_workspace_)));
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const size_t d = chunk_dim(m);
     const size_t offset = chunk_offsets_[m];
@@ -614,7 +637,7 @@ void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
   }
 
   // OPQ: rotate last, mirroring train().
-  ModelVector<float> rotated_vec_storage;
+  ailego::BudgetedVector<float> rotated_vec_storage;
   vec = opq_.apply(vec, &rotated_vec_storage);
 
   // Encode with L2-only batch distance (search-metric independent),
@@ -659,7 +682,7 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
 
   // For Cosine: normalize FIRST (Cosine uses an L2 LUT on normalized data),
   // consistent with train() / quantize_data().
-  ModelVector<uint8_t> norm_query_storage;
+  ModelVector<uint8_t> norm_query_storage(centroids_.get_allocator());
   const void *query = input;
 
   if (meta_.metric_name() == "Cosine") {
@@ -680,7 +703,7 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
   }
 
   // Zero-mean centering: subtract centroid before LUT computation.
-  ModelVector<uint8_t> centered_query_storage;
+  ModelVector<uint8_t> centered_query_storage(centroids_.get_allocator());
   if (use_zero_mean_) {
     centered_query_storage.resize(original_dim_ * elem_size);
     std::memcpy(centered_query_storage.data(), query,
@@ -701,8 +724,13 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
   }
 
   // OPQ: rotate last, exactly as quantize_data() does.
-  ModelVector<float> rotated_query_storage;
-  query = opq_.apply(query, &rotated_query_storage);
+  ModelVector<float> rotated_query_storage(centroid_.get_allocator());
+  if (opq_.enabled()) {
+    rotated_query_storage.resize(original_dim_);
+    opq_.rotate(static_cast<const float *>(query),
+                rotated_query_storage.data());
+    query = rotated_query_storage.data();
+  }
 
   // LUT[m][j] = distance(q_m, c_m[j]) via the metric-aware batch_fn_.
   // L2/Cosine: ||q_m - c_m[j]||^2   IP: -dot(q_m, c_m[j]).
@@ -951,7 +979,7 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
   //! Preprocessing mirrors quantize_query() so the query lands in the same
   //! space as the codebook: Cosine normalization only (inert on the residual
   //! path, whose metric is intrinsically L2); zero-mean is gated out above.
-  ModelVector<uint8_t> norm_query_storage;
+  ModelVector<uint8_t> norm_query_storage(centroids_.get_allocator());
   const void *prep = query;
   if (meta_.metric_name() == "Cosine") {
     norm_query_storage.resize(original_dim_ * elem_size);
@@ -970,7 +998,7 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
     prep = norm_query_storage.data();
   }
 
-  ModelVector<uint8_t> centered_query_storage;
+  ModelVector<uint8_t> centered_query_storage(centroids_.get_allocator());
   if (use_zero_mean_) {
     centered_query_storage.resize(original_dim_ * elem_size);
     std::memcpy(centered_query_storage.data(), prep, original_dim_ * elem_size);
@@ -991,7 +1019,7 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
 
   //! Rotation closes the preprocessing chain here as well, keeping this path
   //! in lockstep with quantize_query().
-  ModelVector<float> rotated_query_storage;
+  ailego::BudgetedVector<float> rotated_query_storage;
   prep = opq_.apply(prep, &rotated_query_storage);
 
   //! term3 LUT: -2<q^m, c_m[j]>.  The IP kernel returns the negated inner
@@ -1113,8 +1141,9 @@ int PqInt8Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
 int PqInt8Quantizer::prepare_distance(const void *query,
                                       DistanceImpl *out) const try {
   if (!query || !out) return core::IndexError_InvalidArgument;
-  auto buffer = out->take_query_buffer();
-  if (ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
+  auto buffer = out->take_query_buffer(process_rss_workspace_);
+  if (!process_rss_workspace_ &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
       buffer->capacity() != 0 &&
       !ailego::BudgetedAllocator<uint8_t>::charged(buffer->data())) {
     // A context created before a pool was configured must not retain an
@@ -1145,7 +1174,15 @@ DistanceImpl PqInt8Quantizer::distance(const void *query,
   BatchDistanceFunc batch_func = batch_adc_fn_;
 
   // The query is already quantized (LUT) by the caller; copy it directly.
-  size_t lut_bytes = quantized_query_vector_length();
+  const size_t lut_bytes = quantized_query_vector_length();
+  if (process_rss_workspace_) {
+    const auto *bytes = static_cast<const uint8_t *>(query);
+    auto buffer = std::make_shared<DistanceImpl::QueryBuffer>(
+        bytes, bytes + lut_bytes,
+        DistanceImpl::QueryBuffer::allocator_type(true));
+    return DistanceImpl(std::move(adc_func), std::move(batch_func),
+                        std::move(buffer), static_cast<size_t>(num_chunk_));
+  }
   ailego::BudgetedString lut_storage(static_cast<const char *>(query),
                                      lut_bytes);
 

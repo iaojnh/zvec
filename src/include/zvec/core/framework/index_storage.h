@@ -888,12 +888,6 @@ class IndexStorage : public IndexModule {
     return "";
   }
 
-  //! Allow an algorithm to prepare its immutable working set at load time.
-  //! Kept at the end of the vtable; explicit no-warmup storage remains lazy.
-  virtual bool automatic_warmup_enabled() const {
-    return false;
-  }
-
  protected:
   //! Separate dispatch keeps legacy open() overrides source-compatible.
   virtual int open_with_options(const std::string &, const OpenOptions &) {
@@ -903,6 +897,11 @@ class IndexStorage : public IndexModule {
  public:
   virtual int publish_creation() {
     return 0;
+  }
+
+  //! Let a reader prepare its read-only working set when explicitly selected.
+  virtual bool automatic_warmup_enabled() const {
+    return false;
   }
 };
 

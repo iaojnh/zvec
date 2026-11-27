@@ -16,11 +16,10 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 #include <turbo/quantizer/quantizer.h>
-#include <zvec/ailego/buffer/budgeted_buffer.h>
-#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_framework.h>
 #include "diskann_entity.h"
@@ -135,34 +134,9 @@ class DiskAnnUtil {
                              : (node_id % node_per_sector) * max_nodesize);
   }
 
-  //! Resolve the quantizer implementation name from a serialized quantizer
-  //! meta buffer (see turbo::QuantizerSerHeader).  Extend the mapping here when
-  //! DiskAnn supports a new quantize type.
-  static const char *quantizer_name_from_meta_buffer(
-      const std::string &meta_buffer) {
-    if (meta_buffer.size() < sizeof(turbo::QuantizerSerHeader)) {
-      return nullptr;
-    }
-    turbo::QuantizerSerHeader hdr;
-    std::memcpy(&hdr, meta_buffer.data(), sizeof(hdr));
-    if (hdr.magic != turbo::kQuantizerMagic) {
-      return nullptr;
-    }
-    switch (static_cast<turbo::QuantizeType>(hdr.quant_type)) {
-      case turbo::QuantizeType::kPQ:
-        return "PqInt8Quantizer";
-      case turbo::QuantizeType::kFp16:
-        return "Fp16Quantizer";
-      case turbo::QuantizeType::kFp32:
-        return "Fp32Quantizer";
-      default:
-        return nullptr;
-    }
-  }
-
-  //! Derive the meta the quantizer is initialized with from the index meta,
-  //! mirroring the conversion done at build time: InnerProduct and Cosine
-  //! are trained/searched in SquaredEuclidean space.  Two Cosine layouts are
+  //! Derive the graph construction and legacy PQ meta from the index meta.
+  //! InnerProduct and Cosine use SquaredEuclidean for graph construction;
+  //! candidate quantizers may override that metric. Two Cosine layouts are
   //! supported: the legacy one folds the stored norm into an inflated
   //! dimension, while the new one keeps the raw dimension and accounts the
   //! norm with extra_meta_size.
@@ -200,174 +174,6 @@ class DiskAnnUtil {
     }
     return 0;
   }
-
-  //! Resolve the layout from the DiskAnn header, not from centroid values.
-  //! The legacy chunk count occupies bytes reserved as zero by current writers.
-  //! Preserve this result when interpreting the payload: valid legacy pivots
-  //! can start with the very same bytes as kQuantizerMagic.
-  static int normalize_pq_meta(const IndexMeta &meta, DiskAnnPqMeta *pq_meta,
-                               bool *legacy_layout) {
-    *legacy_layout = false;
-    DiskAnnLegacyPqMeta legacy;
-    std::memcpy(static_cast<void *>(&legacy), pq_meta, sizeof(legacy));
-    IndexMeta init_meta;
-    int ret = quantizer_init_meta(meta, &init_meta);
-    if (ret != 0) {
-      return ret;
-    }
-    if (legacy.chunk_num == 0) {
-      if (pq_meta->chunk_num == 0 ||
-          pq_meta->chunk_num > init_meta.dimension() ||
-          pq_meta->quantizer_meta_buffer_size <
-              sizeof(turbo::QuantizerSerHeader)) {
-        return IndexError_InvalidFormat;
-      }
-      return 0;
-    }
-
-    const uint64_t mean_bytes =
-        uint64_t{init_meta.dimension()} * init_meta.unit_size();
-    if (legacy.chunk_num > init_meta.dimension() || mean_bytes == 0 ||
-        legacy.centroid_data_size != mean_bytes ||
-        legacy.full_pivot_data_size != 256 * mean_bytes) {
-      LOG_ERROR("Invalid legacy DiskAnn PQ metadata");
-      return IndexError_InvalidFormat;
-    }
-
-    *legacy_layout = true;
-    pq_meta->clear();
-    pq_meta->chunk_num = legacy.chunk_num;
-    // Legacy writers left chunk_offsets_size unset.
-    pq_meta->quantizer_meta_buffer_size =
-        legacy.full_pivot_data_size + legacy.centroid_data_size +
-        (legacy.chunk_num + 1) * sizeof(uint32_t);
-    return 0;
-  }
-
-  //! Repack a legacy codebook into the layout the PQ quantizer keeps in memory:
-  //! on disk 256 pivot rows of `dim` components, a per-dimension mean and
-  //! chunk_num + 1 chunk offsets; in memory each chunk holds [256][its width].
-  //! Leading chunks carry any remainder dimensions, matching legacy chunking.
-  //! Both sides work in squared euclidean space, and the
-  //! writers of this layout always persisted a zero mean.
-  static int legacy_pq_codebook_to_centroids(
-      const std::string &meta_buffer, const IndexMeta &quantizer_meta,
-      uint32_t chunk_num, ailego::BudgetedMappedBuffer *centroids) try {
-    constexpr size_t kClusterNum = 256;
-
-    const size_t dim = quantizer_meta.dimension();
-    const size_t unit = quantizer_meta.unit_size();
-    if (dim == 0 || unit == 0 || chunk_num == 0 || chunk_num > dim) {
-      LOG_ERROR(
-          "Legacy DiskAnn PQ codebook with %u chunks over %zu dimensions is "
-          "not loadable, rebuild the index",
-          chunk_num, dim);
-      return IndexError_Unsupported;
-    }
-    const size_t sub_dim = dim / chunk_num;
-    const size_t remainder = dim % chunk_num;
-
-    const size_t pivot_bytes = kClusterNum * dim * unit;
-    const size_t mean_bytes = dim * unit;
-    const size_t offset_count = static_cast<size_t>(chunk_num) + 1;
-    const size_t offset_bytes = offset_count * sizeof(uint32_t);
-    if (meta_buffer.size() != pivot_bytes + mean_bytes + offset_bytes) {
-      LOG_ERROR(
-          "Legacy DiskAnn PQ codebook size mismatch, expect: %zu, actual: %zu",
-          pivot_bytes + mean_bytes + offset_bytes, meta_buffer.size());
-      return IndexError_InvalidFormat;
-    }
-
-    const char *pivots = meta_buffer.data();
-    const char *mean = pivots + pivot_bytes;
-    // Copied out instead of cast in place: the offsets are not guaranteed to be
-    // aligned inside the buffer.
-    ailego::BudgetedVector<uint32_t> offsets(offset_count, 0);
-    std::memcpy(offsets.data(), mean + mean_bytes, offset_bytes);
-    for (size_t m = 0; m <= chunk_num; ++m) {
-      if (offsets[m] != m * sub_dim + std::min(m, remainder)) {
-        LOG_ERROR(
-            "Legacy DiskAnn PQ codebook has invalid chunk offsets at chunk "
-            "%zu, rebuild the index",
-            m);
-        return IndexError_Unsupported;
-      }
-    }
-
-    // The quantizer is initialized without a mean, so a residual codebook would
-    // be decoded against the wrong origin.
-    if (std::any_of(mean, mean + mean_bytes,
-                    [](char byte) { return byte != 0; })) {
-      LOG_ERROR(
-          "Legacy DiskAnn PQ codebook carries a non-zero mean, rebuild the "
-          "index");
-      return IndexError_Unsupported;
-    }
-
-    centroids->resize_or_throw(pivot_bytes);
-    char *dest = centroids->data();
-    for (size_t m = 0; m < chunk_num; ++m) {
-      const size_t start = offsets[m];
-      const size_t width = offsets[m + 1] - start;
-      for (size_t c = 0; c < kClusterNum; ++c) {
-        std::memcpy(dest + (kClusterNum * start + c * width) * unit,
-                    pivots + (c * dim + start) * unit, width * unit);
-      }
-    }
-
-    return 0;
-  } catch (const std::bad_alloc &) {
-    return IndexError_NoMemory;
-  }
-
-  //! Construct the quantizer persisted in `meta_buffer`, picking the
-  //! implementation from the meta buffer header instead of a hardcoded type.
-  //! Contract: the quantizer is initialized with the meta derived from
-  //! `index_meta` before deserialize(), so the metric policy comes from the
-  //! meta instead of the default-constructed one. The layout comes from the
-  //! DiskAnn header; legacy codebooks are adopted after repacking.
-  static turbo::Quantizer::Pointer create_quantizer_from_meta_buffer(
-      std::string &meta_buffer, const IndexMeta &index_meta, uint32_t chunk_num,
-      bool legacy) {
-    const char *name = legacy ? "PqInt8Quantizer"
-                              : quantizer_name_from_meta_buffer(meta_buffer);
-    if (name == nullptr) {
-      LOG_ERROR("Unsupported or corrupted quantizer meta buffer");
-      return turbo::Quantizer::Pointer();
-    }
-    auto quantizer = IndexFactory::CreateQuantizer(name);
-    if (!quantizer) {
-      LOG_ERROR("Create quantizer %s failed", name);
-      return turbo::Quantizer::Pointer();
-    }
-    IndexMeta init_meta;
-    if (quantizer_init_meta(index_meta, &init_meta) != 0) {
-      return turbo::Quantizer::Pointer();
-    }
-    ailego::Params params;
-    params.set("num_chunk", chunk_num);
-    if (quantizer->init(init_meta, params) != 0) {
-      LOG_ERROR("Quantizer %s init failed", name);
-      return turbo::Quantizer::Pointer();
-    }
-    if (legacy) {
-      ailego::BudgetedMappedBuffer centroids;
-      if (legacy_pq_codebook_to_centroids(meta_buffer, init_meta, chunk_num,
-                                          &centroids) != 0) {
-        return turbo::Quantizer::Pointer();
-      }
-      if (quantizer->import_codebook(centroids.data(), centroids.size()) != 0) {
-        LOG_ERROR("Quantizer %s legacy codebook import failed", name);
-        return turbo::Quantizer::Pointer();
-      }
-      return quantizer;
-    }
-    if (quantizer->deserialize(meta_buffer) != 0) {
-      LOG_ERROR("Quantizer %s deserialize failed", name);
-      return turbo::Quantizer::Pointer();
-    }
-    return quantizer;
-  }
 };
 
 //! Neighbor
@@ -393,6 +199,7 @@ struct Neighbor {
   bool expanded;
 };
 
+//! NeighborPriorityQueue
 using PruneCandidates =
     std::vector<Neighbor, ailego::BudgetedAllocator<Neighbor>>;
 
@@ -471,7 +278,7 @@ class NeighborPriorityQueue {
       : size_(0), capacity_(capacity), cur_(0), data_(capacity + 1) {}
 
   void insert(const Neighbor &nbr) {
-    if (!capacity_) return;
+    if (capacity_ == 0) return;
     if (size_ == capacity_ && data_[size_ - 1] < nbr) {
       return;
     }
@@ -508,21 +315,17 @@ class NeighborPriorityQueue {
   }
 
   Neighbor closest_unexpanded(bool retain_expanded = true) {
-    if (!retain_expanded) {
-      auto result = data_[cur_];
-      result.expanded = true;
+    auto result = data_[cur_];
+    result.expanded = true;
+    if (retain_expanded) {
+      data_[cur_].expanded = true;
+    } else {
       std::memmove(&data_[cur_], &data_[cur_ + 1],
                    (size_ - cur_ - 1) * sizeof(Neighbor));
       --size_;
-      while (cur_ < size_ && data_[cur_].expanded) ++cur_;
-      return result;
     }
-    data_[cur_].expanded = true;
-    size_t pre = cur_;
-    while (cur_ < size_ && data_[cur_].expanded) {
-      cur_++;
-    }
-    return data_[pre];
+    while (cur_ < size_ && data_[cur_].expanded) ++cur_;
+    return result;
   }
 
   bool has_unexpanded_node() const {
@@ -537,14 +340,18 @@ class NeighborPriorityQueue {
     return capacity_;
   }
 
+  void admit_build_workspace() {
+    budget_build_workspace_ = true;
+  }
+
   void reserve(size_t capacity) {
     if (capacity == SIZE_MAX) throw std::bad_alloc();
-    if (capacity + 1 > data_.size()) data_.resize(capacity + 1);
+    if (capacity + 1 > data_.size()) {
+      if (budget_build_workspace_)
+        ailego::ReserveVectorCapacity(data_, build_memory_, capacity + 1);
+      data_.resize(capacity + 1);
+    }
     capacity_ = capacity;
-  }
-  void release() {
-    decltype(data_)().swap(data_);
-    size_ = capacity_ = cur_ = 0;
   }
 
   Neighbor &operator[](size_t i) {
@@ -562,14 +369,21 @@ class NeighborPriorityQueue {
   void clear() {
     size_ = 0;
     cur_ = 0;
-    if (data_.capacity() > 4096) release();
+  }
+
+  void release() {
+    decltype(data_)().swap(data_);
+    build_memory_.retain_at_most(0);
+    size_ = capacity_ = cur_ = 0;
   }
 
  private:
   size_t size_;
   size_t capacity_;
   size_t cur_;
-  std::vector<Neighbor, ailego::BudgetedAllocator<Neighbor>> data_;
+  bool budget_build_workspace_{false};
+  ailego::MemoryReservation build_memory_;
+  std::vector<Neighbor> data_;
 };
 
 }  // namespace core

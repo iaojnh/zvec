@@ -14,6 +14,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/buffer/budgeted_heap.h>
@@ -169,7 +170,7 @@ class IndexDocument {
                 IndexStorage::MemoryBlock vec_block)
       : key_(k), score_(v), index_(i), vec_mem_block_(std::move(vec_block)) {
     vector_ = vec_mem_block_.data();
-    has_vec_mem_block_ = true;
+    vector_backing_ = VectorBacking::kMemoryBlock;
   }
 
   //! Constructor
@@ -188,9 +189,24 @@ class IndexDocument {
         index_(i),
         vector_string_(std::move(vector_string)) {}
 
+
   IndexDocument(uint64_t k, float v, uint32_t i,
                 std::shared_ptr<const VectorPayload> payload)
-      : key_(k), score_(v), index_(i), vector_payload_(std::move(payload)) {}
+      : IndexDocument(k, v, i,
+                      std::shared_ptr<const std::string>(
+                          payload, payload ? &payload->data : nullptr)) {}
+
+  //! Construct a result with independently owned vector storage.
+  IndexDocument(uint64_t k, float v, uint32_t i,
+                std::shared_ptr<const std::string> vector_payload)
+      : key_(k),
+        score_(v),
+        index_(i),
+        vector_backing_(vector_payload ? VectorBacking::kSharedString
+                                       : VectorBacking::kNone),
+        vec_mem_block_(IndexStorage::MemoryBlock::MakeSharedView(
+            const_cast<std::string *>(vector_payload.get()),
+            std::const_pointer_cast<std::string>(vector_payload))) {}
 
   //! Constructor
   IndexDocument(uint64_t k, float v, uint32_t i, std::string vector_string,
@@ -210,7 +226,7 @@ class IndexDocument {
         index_(i),
         vec_mem_block_(std::move(vec_block)),
         sparse_doc_(std::move(sparse_doc)) {
-    has_vec_mem_block_ = true;
+    vector_backing_ = VectorBacking::kMemoryBlock;
     vector_ = vec_mem_block_.data();
   }
 
@@ -221,12 +237,12 @@ class IndexDocument {
         index_(rhs.index_),
         vector_(rhs.vector_),
         vector_string_(rhs.vector_string_),
-        vector_payload_(rhs.vector_payload_),
+        vector_backing_(rhs.vector_backing_),
         sparse_doc_{rhs.sparse_doc_} {
-    if (rhs.has_vec_mem_block_) {
+    if (vector_backing_ != VectorBacking::kNone) {
       vec_mem_block_ = rhs.vec_mem_block_;
-      has_vec_mem_block_ = true;
-      vector_ = vec_mem_block_.data();
+      if (vector_backing_ == VectorBacking::kMemoryBlock)
+        vector_ = vec_mem_block_.data();
     }
   }
 
@@ -241,10 +257,14 @@ class IndexDocument {
       index_ = rhs.index_;
       vector_ = rhs.vector_;
       vector_string_ = rhs.vector_string_;
-      vector_payload_ = rhs.vector_payload_;
-      vec_mem_block_ = rhs.vec_mem_block_;
-      has_vec_mem_block_ = rhs.has_vec_mem_block_;
-      if (has_vec_mem_block_) vector_ = vec_mem_block_.data();
+      vector_backing_ = rhs.vector_backing_;
+      if (vector_backing_ != VectorBacking::kNone) {
+        vec_mem_block_ = rhs.vec_mem_block_;
+        if (vector_backing_ == VectorBacking::kMemoryBlock)
+          vector_ = vec_mem_block_.data();
+      } else {
+        vec_mem_block_.reset();
+      }
       sparse_doc_ = rhs.sparse_doc_;
     }
     return *this;
@@ -282,7 +302,9 @@ class IndexDocument {
 
   //! Retrieve vec string
   const std::string &vector_string() const {
-    return vector_payload_ ? vector_payload_->data : vector_string_;
+    if (vector_backing_ == VectorBacking::kSharedString)
+      return *static_cast<const std::string *>(vec_mem_block_.data());
+    return vector_string_;
   }
 
   //! Retrieve vec
@@ -327,8 +349,8 @@ class IndexDocument {
   uint32_t index_{0u};
   const void *vector_{nullptr};
   std::string vector_string_{};
-  std::shared_ptr<const VectorPayload> vector_payload_{};
-  bool has_vec_mem_block_{false};
+  enum class VectorBacking : uint8_t { kNone, kMemoryBlock, kSharedString };
+  VectorBacking vector_backing_{VectorBacking::kNone};
   mutable IndexStorage::MemoryBlock vec_mem_block_{};
   IndexSparseDocument sparse_doc_{};
 };
@@ -482,11 +504,14 @@ using BudgetedIndexCandidateHeap = IndexCandidateHeap;
 
 // Capacity belongs to the container, including empty reserved slots. Keep its
 // reservation with the allocation across clear(), moves and caller handoff.
-using IndexDocumentList = ailego::BudgetedVector<IndexDocument>;
+using IndexDocumentList =
+    std::vector<IndexDocument, ailego::WorkspaceAllocator<IndexDocument>>;
 
 class GroupIndexDocument {
  public:
   GroupIndexDocument() = default;
+  explicit GroupIndexDocument(IndexDocumentList::allocator_type allocator)
+      : docs_(allocator) {}
 
   GroupIndexDocument(const std::string &group_id, IndexDocumentList docs)
       : docs_(std::move(docs)) {
@@ -535,7 +560,9 @@ class GroupIndexDocument {
 
 /*! Index Document List
  */
-using IndexGroupDocumentList = ailego::BudgetedVector<GroupIndexDocument>;
+using IndexGroupDocumentList =
+    std::vector<GroupIndexDocument,
+                ailego::WorkspaceAllocator<GroupIndexDocument>>;
 
 }  // namespace core
 }  // namespace zvec

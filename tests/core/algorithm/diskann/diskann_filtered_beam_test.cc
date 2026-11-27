@@ -5,6 +5,7 @@
 #include <fstream>
 #include <random>
 #include <tuple>
+#include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_framework.h>
@@ -129,10 +130,17 @@ TEST_P(DiskAnnFilteredBeamTest, DeletedCopiesLeaveRoomForTheLiveVector) {
         return key >= first_deleted && key != live_target;
       });
   IndexQueryMeta query_meta(IndexMeta::DT_FP32, dimension);
-  ASSERT_EQ(0, searcher->search_impl(query.data(), query_meta, context));
-  ASSERT_EQ(1u, context->result().size());
-  EXPECT_EQ(target, context->result()[0].key());
-  EXPECT_FLOAT_EQ(0, context->result()[0].score());
+  // The traversal must reset its bitmap for each query, even when both
+  // queries are submitted with the same context in one call.
+  const std::vector<float> queries(2 * dimension, 0.0f);
+  ASSERT_EQ(0, searcher->search_impl(queries.data(), query_meta, 2, context));
+  for (size_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    const auto &result = context->result(i);
+    ASSERT_EQ(1u, result.size());
+    EXPECT_EQ(target, result[0].key());
+    EXPECT_FLOAT_EQ(0, result[0].score());
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(StorageAndCache, DiskAnnFilteredBeamTest,

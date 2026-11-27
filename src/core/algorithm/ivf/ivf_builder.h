@@ -316,7 +316,7 @@ class IVFBuilder : public IndexBuilder {
   IndexHolder::Pointer label_holder(size_t centroid) const;
 
   //! Prepare the quantizer for inverted index
-  int prepare_quantizer(IndexThreads *threads);
+  int prepare_quantizer(const IndexThreads::Pointer &threads);
 
   //! Quantize the centrods list
   int quantize_centroids();

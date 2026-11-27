@@ -1,16 +1,16 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
-#include <chrono>
+#include "diskann_resident_pq_batch.h"
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <thread>
 #include <gtest/gtest.h>
-#include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_dumper.h>
-#include "diskann_pq_read_batch.h"
-#include "diskann_resident_pq_batch.h"
+#include <zvec/core/framework/index_factory.h>
 #include "utility/utility_params.h"
+#include "diskann_pq_read_batch.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 namespace zvec::core {
@@ -19,8 +19,9 @@ class ResidentPqBatchTest : public testing::Test {
  protected:
   void SetUp() override {
     ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(8UL << 20));
-    path_ = "resident-pq-" + std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count());
+    path_ = "resident-pq-" +
+            std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count());
     auto dumper = IndexFactory::CreateDumper("FileDumper");
     ASSERT_NE(nullptr, dumper);
     ASSERT_EQ(0, dumper->create(path_));
@@ -38,7 +39,8 @@ class ResidentPqBatchTest : public testing::Test {
     storage_ = IndexFactory::CreateStorage("BufferReadStorage");
     ASSERT_NE(nullptr, storage_);
     ailego::Params params;
-    params.set(BUFFER_READ_STORAGE_WARMUP_MODE, BUFFER_READ_STORAGE_WARMUP_NONE);
+    params.set(BUFFER_READ_STORAGE_WARMUP_MODE,
+               BUFFER_READ_STORAGE_WARMUP_NONE);
     ASSERT_EQ(0, storage_->init(params));
     ASSERT_EQ(0, storage_->open(path_, false));
     segment_ = storage_->get("codes");
@@ -51,9 +53,12 @@ class ResidentPqBatchTest : public testing::Test {
     std::remove(path_.c_str());
   }
   void warm(const uint32_t *ids, size_t count) {
-    ailego::BudgetedVector<IndexStorage::MemoryBlock> blocks;
-    ailego::BudgetedVector<const void *> views;
-    ASSERT_EQ(0, ReadPagedQuantizedCodes(*segment_, ids, count, 384, blocks, views));
+    IndexStorage::MemoryBlock block;
+    for (size_t i = 0; i < count; ++i) {
+      ASSERT_EQ(384u,
+                segment_->read_borrowed(size_t{ids[i]} * 384, block, 384));
+      block.reset();
+    }
   }
   void evict_page(size_t page) {
     auto pool = storage_->vec_buffer_pool();
@@ -71,15 +76,17 @@ TEST_F(ResidentPqBatchTest, ResidentCrossingsAndDuplicatesMatchOriginalBytes) {
   ids[129] = ids[0];
   warm(ids, 130);
   ResidentPqBatch batch;
-  ailego::BudgetedVector<const void *> views;
-  ASSERT_TRUE(batch.read(*storage_->vec_buffer_pool(), *segment_, ids, 130, 384, views));
+  DiskAnnReadVector<const void *> views;
+  ASSERT_TRUE(batch.read(*storage_->vec_buffer_pool(), *segment_, ids, 130, 384,
+                         views));
   for (size_t i = 0; i < 130; ++i)
     EXPECT_EQ(0, std::memcmp(views[i], codes_.data() + ids[i] * 384, 384));
   batch.release();
   // The same scratch is reused even when the crossing count changes.
   const uint32_t other[]{0, 10, 21, 32};
   warm(other, 4);
-  ASSERT_TRUE(batch.read(*storage_->vec_buffer_pool(), *segment_, other, 4, 384, views));
+  ASSERT_TRUE(batch.read(*storage_->vec_buffer_pool(), *segment_, other, 4, 384,
+                         views));
   for (size_t i = 0; i < 4; ++i)
     EXPECT_EQ(0, std::memcmp(views[i], codes_.data() + other[i] * 384, 384));
 }
@@ -91,14 +98,17 @@ TEST_F(ResidentPqBatchTest, MissRollsBackPinsBeforeOriginalPagedFallback) {
   auto pool = storage_->vec_buffer_pool();
   const auto before = ailego::MemoryLimitPool::get_instance().stats();
   ResidentPqBatch batch;
-  ailego::BudgetedVector<const void *> views;
+  DiskAnnReadVector<const void *> views;
   EXPECT_FALSE(batch.read(*pool, *segment_, ids, 2, 384, views));
-  EXPECT_EQ(before.page_used, ailego::MemoryLimitPool::get_instance().stats().page_used);
+  EXPECT_EQ(before.page_used,
+            ailego::MemoryLimitPool::get_instance().stats().page_used);
   const size_t page = segment_->data_offset() / ailego::kVectorPageSize;
   evict_page(page);
   EXPECT_FALSE(pool->is_page_resident(page));
-  ailego::BudgetedVector<IndexStorage::MemoryBlock> blocks;
-  ASSERT_EQ(0, ReadPagedQuantizedCodes(*segment_, ids, 2, 384, blocks, views));
+  DiskAnnReadVector<uint8_t> codes;
+  views.resize(2);
+  ASSERT_EQ(
+      0, ReadPagedQuantizedCodes(*segment_, ids, 2, 384, codes, views.data()));
   for (size_t i = 0; i < 2; ++i)
     EXPECT_EQ(0, std::memcmp(views[i], codes_.data() + ids[i] * 384, 384));
 }
@@ -109,7 +119,7 @@ TEST_F(ResidentPqBatchTest, ReleaseMakesDeduplicatedPagesEvictable) {
   auto pool = storage_->vec_buffer_pool();
   const size_t page = segment_->data_offset() / ailego::kVectorPageSize;
   ResidentPqBatch batch;
-  ailego::BudgetedVector<const void *> views;
+  DiskAnnReadVector<const void *> views;
   ASSERT_TRUE(batch.read(*pool, *segment_, ids, 4, 384, views));
   evict_page(page);
   EXPECT_TRUE(pool->is_page_resident(page));
@@ -122,14 +132,18 @@ TEST_F(ResidentPqBatchTest, ReleaseMakesDeduplicatedPagesEvictable) {
 TEST_F(ResidentPqBatchTest, InvalidIdsAndLargeBatchesUseFallbackWithoutPins) {
   uint32_t ids[257]{};
   ResidentPqBatch batch;
-  ailego::BudgetedVector<const void *> views;
-  EXPECT_FALSE(batch.read(*storage_->vec_buffer_pool(), *segment_, ids, 257, 384, views));
+  DiskAnnReadVector<const void *> views;
+  EXPECT_FALSE(batch.read(*storage_->vec_buffer_pool(), *segment_, ids, 257,
+                          384, views));
   ids[0] = UINT32_MAX;
-  EXPECT_FALSE(batch.read(*storage_->vec_buffer_pool(), *segment_, ids, 1, 384, views));
-  EXPECT_FALSE(batch.read(*storage_->vec_buffer_pool(), *segment_, nullptr, 1, 384, views));
+  EXPECT_FALSE(
+      batch.read(*storage_->vec_buffer_pool(), *segment_, ids, 1, 384, views));
+  EXPECT_FALSE(batch.read(*storage_->vec_buffer_pool(), *segment_, nullptr, 1,
+                          384, views));
 }
 
-TEST_F(ResidentPqBatchTest, MixedColdBatchPreservesCrossingsDuplicatesAndOrder) {
+TEST_F(ResidentPqBatchTest,
+       MixedColdBatchPreservesCrossingsDuplicatesAndOrder) {
   const uint32_t warm_ids[]{0, 10};
   warm(warm_ids, 2);
   uint32_t ids[130];
@@ -138,7 +152,7 @@ TEST_F(ResidentPqBatchTest, MixedColdBatchPreservesCrossingsDuplicatesAndOrder) 
   auto pool = storage_->vec_buffer_pool();
   const auto misses = pool->stats().miss;
   ResidentPqBatch batch;
-  ailego::BudgetedVector<const void *> views;
+  DiskAnnReadVector<const void *> views;
   ASSERT_TRUE(batch.read(*pool, *segment_, ids, 130, 384, views,
                          /*load_misses=*/true));
   EXPECT_GT(pool->stats().miss, misses);
@@ -160,13 +174,14 @@ TEST_F(ResidentPqBatchTest, InvalidColdBatchDoesNotReadOrLeavePins) {
   auto pool = storage_->vec_buffer_pool();
   const auto before = pool->stats().miss;
   ResidentPqBatch batch;
-  ailego::BudgetedVector<const void *> views;
+  DiskAnnReadVector<const void *> views;
   EXPECT_FALSE(batch.read(*pool, *segment_, ids, 2, 384, views,
                           /*load_misses=*/true));
   EXPECT_EQ(before, pool->stats().miss);
 }
 
-TEST_F(ResidentPqBatchTest, ConcurrentColdBatchesSharePagesWithoutChangingCodes) {
+TEST_F(ResidentPqBatchTest,
+       ConcurrentColdBatchesSharePagesWithoutChangingCodes) {
   std::atomic<bool> start{false};
   std::atomic<int> errors{0};
   std::vector<std::thread> threads;
@@ -174,14 +189,14 @@ TEST_F(ResidentPqBatchTest, ConcurrentColdBatchesSharePagesWithoutChangingCodes)
   for (size_t worker = 0; worker < 4; ++worker) {
     threads.emplace_back([&, worker] {
       ResidentPqBatch batch;
-      ailego::BudgetedVector<const void *> views;
+      DiskAnnReadVector<const void *> views;
       while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
       for (size_t pass = 0; pass < 8; ++pass) {
         uint32_t ids[130];
         for (size_t i = 0; i < 130; ++i)
           ids[i] = (i * 13 + pass * 7 + worker) % 2048;
         if (!batch.read(*pool, *segment_, ids, 130, 384, views,
-                         /*load_misses=*/true)) {
+                        /*load_misses=*/true)) {
           ++errors;
           continue;
         }
@@ -203,7 +218,7 @@ TEST_F(ResidentPqBatchTest, CapacityFailureReleasesPinsAndAllowsLaterReload) {
   auto pool = storage_->vec_buffer_pool();
   auto &budget = ailego::MemoryLimitPool::get_instance();
   ResidentPqBatch batch;
-  ailego::BudgetedVector<const void *> views;
+  DiskAnnReadVector<const void *> views;
   {
     // Leave room for scratch and a few pages, but not every page in this
     // batch. Optional population must release partial pins/load claims.

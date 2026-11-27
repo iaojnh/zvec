@@ -311,7 +311,11 @@ arrow::Result<TablePtr> MemForwardStore::apply_row_and_column_selection(
     for (const auto &name : columns) {
       if (name == LOCAL_ROW_ID) continue;
       const int column = table->schema()->GetFieldIndex(name);
-      if (column >= 0) column_indices.push_back(column);
+      if (column < 0) {
+        return arrow::Status::Invalid("Missing or ambiguous column '", name,
+                                      "' in forward store table");
+      }
+      column_indices.push_back(column);
     }
     ARROW_ASSIGN_OR_RAISE(filtered_table, table->SelectColumns(column_indices));
   }

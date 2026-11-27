@@ -33,7 +33,7 @@ namespace turbo {
 //! expected to already be in the same quantized layout.
 class DistanceImpl {
  public:
-  using QueryBuffer = std::vector<uint8_t, ailego::BudgetedAllocator<uint8_t>>;
+  using QueryBuffer = std::vector<uint8_t, ailego::WorkspaceAllocator<uint8_t>>;
   DistanceImpl() = default;
 
   DistanceImpl(DistanceFunc func, BatchDistanceFunc batch_func,
@@ -44,10 +44,12 @@ class DistanceImpl {
         dim_(dim) {}
 
   // Reuse a private workspace; a copied handle must keep its old query intact.
-  std::shared_ptr<QueryBuffer> take_query_buffer() {
-    if (owned_query_ && owned_query_.use_count() == 1)
+  std::shared_ptr<QueryBuffer> take_query_buffer(bool process_rss) {
+    const QueryBuffer::allocator_type allocator(process_rss);
+    if (owned_query_ && owned_query_.use_count() == 1 &&
+        owned_query_->get_allocator() == allocator)
       return std::move(owned_query_);
-    return std::make_shared<QueryBuffer>();
+    return std::make_shared<QueryBuffer>(allocator);
   }
   const void *query_data() const {
     return owned_query_ ? static_cast<const void *>(owned_query_->data())

@@ -65,6 +65,7 @@ class JiebaTokenizer : public Tokenizer {
   JiebaTokenizer &operator=(JiebaTokenizer &&other) noexcept;
 
  private:
+  friend class TokenizerFactory;
   enum class CutMode { kSearch, kMix, kFull, kHmm };
   struct Config {
     CutMode mode{CutMode::kSearch};
@@ -76,6 +77,11 @@ class JiebaTokenizer : public Tokenizer {
   };
   static Result<Config> parse_config(const ailego::JsonObject &config);
 
+  // Bind external files at configuration time. With only embedded resources,
+  // leave the segmenter uninitialized until the pipeline is first used.
+  Status configure(const ailego::JsonObject &config);
+  Status load_resources(const Config &options);
+
   // Release segmenters first (they hold raw pointers into dict_trie_ /
   // hmm_model_), then release the underlying dict/model.
   void reset();
@@ -83,7 +89,7 @@ class JiebaTokenizer : public Tokenizer {
   // Declared before segmenters: reverse-order destruction keeps the raw
   // pointers held by segmenters valid until the segmenters die.
   ailego::MemoryReservation dictionary_memory_;
-  std::unique_ptr<cppjieba::DictTrie> dict_trie_;
+  std::shared_ptr<const cppjieba::DictTrie> dict_trie_;
   std::shared_ptr<const cppjieba::HMMModel> hmm_model_;
   std::unique_ptr<cppjieba::QuerySegment> query_seg_;
   std::unique_ptr<cppjieba::MixSegment> mix_seg_;

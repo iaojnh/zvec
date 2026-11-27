@@ -107,6 +107,24 @@ int DiskAnnIndex::create_and_init_streamer(const BaseIndexParam &param) {
                             param_.list_size);
   proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM,
                             param_.pq_chunk_num);
+#if RABITQ_SUPPORTED
+  if (param_.quantizer_param &&
+      param_.quantizer_param->type == QuantizerType::kRabitq) {
+    if (param_.data_type != DataType::DT_FP32 ||
+        param_.quantizer_param->enable_rotate ||
+        (param_.metric_type != MetricType::kL2sq &&
+         param_.metric_type != MetricType::kInnerProduct &&
+         param_.metric_type != MetricType::kCosine))
+      return core::IndexError_Unsupported;
+    const auto *settings = dynamic_cast<const RabitqQuantizerParam *>(
+        param_.quantizer_param.get());
+    proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_QUANTIZER_CLASS,
+                              "RabitqQuantizer");
+    proxima_index_params_.set(
+        core::PARAM_DISKANN_BUILDER_QUANTIZER_PARAMS,
+        (settings ? *settings : RabitqQuantizerParam{}).to_params());
+  }
+#endif
   builder_ = core::IndexFactory::CreateBuilder("DiskAnnBuilder");
   streamer_ = core::IndexFactory::CreateStreamer("DiskAnnStreamer");
 
@@ -145,6 +163,12 @@ int DiskAnnIndex::open(const std::string &file_path,
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
   }
+#if !RABITQ_SUPPORTED
+  if (storage_options.create_new && param_.quantizer_param &&
+      param_.quantizer_param->type == QuantizerType::kRabitq) {
+    return core::IndexError_Unsupported;
+  }
+#endif
   if (streamer_needs_init_) {
     const int ret = storage_options.create_new ? reset_build_pipeline(param_)
                                                : reinitialize_streamer();
@@ -156,6 +180,7 @@ int DiskAnnIndex::open(const std::string &file_path,
   is_read_only_ = storage_options.read_only;
   switch (storage_options.type) {
     case StorageOptions::StorageType::kMMAP: {
+      storage_params.set(core::FILE_READ_STORAGE_PROCESS_RSS_SCRATCH, true);
       storage = core::IndexFactory::CreateStorage("FileReadStorage");
       if (storage == nullptr) {
         LOG_ERROR("Failed to create FileReadStorage");
@@ -172,6 +197,7 @@ int DiskAnnIndex::open(const std::string &file_path,
     case StorageOptions::StorageType::kBufferPool: {
       storage_params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
                          core::BUFFER_READ_STORAGE_WARMUP_AUTO);
+      storage_params.set(core::BUFFER_READ_STORAGE_PROCESS_RSS_SCRATCH, true);
       storage = core::IndexFactory::CreateStorage("BufferReadStorage");
       if (storage == nullptr) {
         LOG_ERROR("Failed to create BufferReadStorage");

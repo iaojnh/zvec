@@ -18,6 +18,7 @@
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index.h>
+#include "algorithm/diskann/diskann_read_memory.h"
 #include "algorithm/flat/flat_streamer.h"
 
 namespace zvec::core_interface {
@@ -79,9 +80,9 @@ int Index::search_internal_ids(const VectorData &vector_data,
     const int ret = train();
     if (ret != 0) return ret;
   }
-  auto &context = acquire_context(true);
-  AILEGO_DEFER([&] { release_context(); });
-  if (!context) return core::IndexError_Runtime;
+  QueryContext acquired(*this);
+  auto &context = acquired.get();
+  if (acquired.status() != 0 || !context) return acquired.status();
   AILEGO_DEFER([&] {
     context->reset();
     context->reset_filter();
@@ -117,17 +118,15 @@ int Index::search_internal_ids(const VectorData &vector_data,
     const size_t count = std::min(topk, keys.size());
     if (output_scores && scores->size() != keys.size()) {
       ret = core::IndexError_Runtime;
-    } else {
+    } else if (output_scores) {
+      ret = _normalize_buffer_scores(vector_data, keys.data(), scores->data(),
+                                     count, diskann_contexts_ != nullptr);
+    }
+    if (ret == 0) {
       for (size_t i = 0; i < count; ++i) {
         output_ids[i] = static_cast<int64_t>(keys[i]);
         if (output_scores) output_scores[i] = (*scores)[i];
       }
-      if (output_scores) {
-        ret = _normalize_buffer_scores(vector_data, output_ids, output_scores,
-                                       count);
-      }
-    }
-    if (ret == 0) {
       std::fill(output_ids + count, output_ids + topk, int64_t{-1});
       if (output_scores) {
         std::fill(output_scores + count, output_scores + topk,
@@ -135,6 +134,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
       }
     }
   }
+  acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
@@ -172,9 +172,9 @@ int Index::_search_refine_internal_ids(
     const int ret = reference->train();
     if (ret != 0) return ret;
   }
-  auto &context = acquire_context(true);
-  AILEGO_DEFER([&] { release_context(); });
-  if (!context) return core::IndexError_Runtime;
+  QueryContext acquired(*this);
+  auto &context = acquired.get();
+  if (acquired.status() != 0 || !context) return acquired.status();
   AILEGO_DEFER([&] {
     context->reset();
     context->reset_filter();
@@ -225,10 +225,37 @@ int Index::_search_refine_internal_ids(
       ret = reference->_prepare_dense_query(
           vector_data, &reference_query_storage, &query, &query_meta);
       if (ret == 0) {
-        ret = flat->search_by_p_keys_fast(query, keys, output_ids,
-                                          output_scores, search_param->topk,
-                                          query_meta, reference_context);
-        if (ret == core::IndexError_NotImplemented) {
+        const size_t topk = search_param->topk;
+        int fast_status = core::IndexError_NotImplemented;
+        auto run_fast = [&](int64_t *ids, float *scores) {
+          fast_status = flat->search_by_p_keys_fast(
+              query, keys, ids, scores, topk, query_meta, reference_context);
+          if (fast_status != 0 || !scores) return fast_status;
+          return reference->_normalize_buffer_scores(
+              vector_data, ids, scores, topk, diskann_contexts_ != nullptr);
+        };
+        if (diskann_contexts_ && output_scores && reference->reformer_ &&
+            keys.size() >= topk) {
+          // A reformer can fail after the fast path has produced its scores.
+          core::DiskAnnReadVector<int64_t> ids;
+          core::DiskAnnReadVector<float> scores;
+          try {
+            ids.resize(topk);
+            scores.resize(topk);
+          } catch (const std::bad_alloc &) {
+            // The existing refiner fallback can publish its result directly.
+          }
+          if (ids.size() == topk && scores.size() == topk) {
+            ret = run_fast(ids.data(), scores.data());
+            if (ret == 0) {
+              std::copy(ids.begin(), ids.end(), output_ids);
+              std::copy(scores.begin(), scores.end(), output_scores);
+            }
+          }
+        } else {
+          ret = run_fast(output_ids, output_scores);
+        }
+        if (fast_status == core::IndexError_NotImplemented) {
           // The coarse search has already completed. Reuse its candidates
           // with the ordinary refiner instead of repeating the entire search.
           reference_context->reset();
@@ -242,9 +269,6 @@ int Index::_search_refine_internal_ids(
             CopySearchResult(result, search_param->topk, output_ids,
                              output_scores);
           }
-        } else if (ret == 0 && output_scores) {
-          ret = reference->_normalize_buffer_scores(
-              vector_data, output_ids, output_scores, search_param->topk);
         }
       }
     }
@@ -252,9 +276,10 @@ int Index::_search_refine_internal_ids(
   return ret;
 }
 
+template <typename Id>
 int Index::_normalize_buffer_scores(const VectorData &vector_data,
-                                    const int64_t *output_ids,
-                                    float *output_scores, size_t count) {
+                                    const Id *output_ids, float *output_scores,
+                                    size_t count, bool process_rss) {
   if (!output_scores || count == 0) return 0;
   if (metric_ && metric_->support_normalize()) {
     for (size_t i = 0; i < count; ++i) {
@@ -270,7 +295,8 @@ int Index::_normalize_buffer_scores(const VectorData &vector_data,
   if (!std::holds_alternative<DenseVector>(vector_data.vector)) {
     return core::IndexError_Runtime;
   }
-  core::IndexDocumentList documents;
+  core::IndexDocumentList documents{
+      core::IndexDocumentList::allocator_type(process_rss)};
   documents.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     documents.emplace_back(static_cast<uint64_t>(output_ids[i]),

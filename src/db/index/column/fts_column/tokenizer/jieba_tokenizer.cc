@@ -111,18 +111,29 @@ Status JiebaTokenizer::validate_config(const ailego::JsonObject &config) {
 }
 
 Status JiebaTokenizer::init(const ailego::JsonObject &config) {
+  auto status = configure(config);
+  return status.ok() && !initialized_ ? load_resources(Config{}) : status;
+}
+
+Status JiebaTokenizer::configure(const ailego::JsonObject &config) {
   reset();
   auto parsed = parse_config(config);
   if (!parsed) return std::move(parsed.error());
-  const auto &options = *parsed;
-  cut_mode_ = options.mode;
+  cut_mode_ = parsed->mode;
+  if (parsed->dict_dir.empty() &&
+      (cut_mode_ == CutMode::kHmm || parsed->user_dict_path.empty())) {
+    return Status::OK();
+  }
+  return load_resources(*parsed);
+}
+
+Status JiebaTokenizer::load_resources(const Config &options) {
   const bool needs_dict = cut_mode_ != CutMode::kHmm;
   const bool needs_model = cut_mode_ != CutMode::kFull;
   const auto &dict_dir = options.dict_dir;
   const auto &dict_path = options.dict_path;
   const auto &model_path = options.model_path;
   const auto &user_dict_path = options.user_dict_path;
-  const auto &mode_str = options.mode_name;
 
   try {
     // Dictionaries scale with configuration, not collection row count. Keep
@@ -142,7 +153,7 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
     if (dict_dir.empty()) {
       // Shared defaults retain their own allowance after this tokenizer dies.
       // Only trie construction/backing is per instance; the HMM is shared.
-      if (needs_dict)
+      if (needs_dict && !user_dict_path.empty())
         dictionary_memory_.add_array(embedded_jieba_dict_bytes(),
                                      kEmbeddedJiebaDictionaryMultiplier);
     } else {
@@ -165,7 +176,14 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
       }
     }
     if (needs_dict) {
-      if (dict_dir.empty()) {
+      if (dict_dir.empty() && user_dict_path.empty()) {
+        auto trie = get_embedded_jieba_trie();
+        if (!trie) {
+          reset();
+          return trie.error();
+        }
+        dict_trie_ = *trie;
+      } else if (dict_dir.empty()) {
         auto dict = get_embedded_jieba_dict();
         if (!dict) {
           reset();
@@ -228,8 +246,7 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
   }
 
   initialized_ = true;
-  LOG_INFO("JiebaTokenizer init success. dict_dir[%s] cut_mode[%s]",
-           dict_dir.c_str(), mode_str.c_str());
+  LOG_INFO("JiebaTokenizer init success. dict_dir[%s]", dict_dir.c_str());
   return Status::OK();
 }
 

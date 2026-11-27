@@ -68,7 +68,7 @@ class TopkResultBuilder {
   //! Construct a flat result list from the top-k heap.
   inline void topk_to_single_result(uint32_t idx) {
     topk_to_single_result(idx, [&](IndexDocumentList &docs, HeapT &heap,
-                                    uint32_t size) {
+                                   uint32_t size) {
       docs.clear();
       docs.reserve(size);
       for (uint32_t i = 0; i < size; ++i) {
@@ -110,7 +110,9 @@ class TopkResultBuilder {
     group_results[idx].clear();
 
     using Entry = typename std::decay_t<decltype(group_heaps)>::value_type;
-    std::vector<Entry *, ailego::BudgetedAllocator<Entry *>> group_topk_list;
+    const bool process_rss = group_results[idx].get_allocator().process_rss();
+    std::vector<Entry *, ailego::WorkspaceAllocator<Entry *>> group_topk_list{
+        ailego::WorkspaceAllocator<Entry *>(process_rss)};
     for (auto &entry : group_heaps) {
       entry.second.sort();
       if (!entry.second.empty()) group_topk_list.push_back(&entry);
@@ -122,7 +124,9 @@ class TopkResultBuilder {
               });
     if (group_topk_list.size() > derived().group_num())
       group_topk_list.resize(derived().group_num());
-    group_results[idx].resize(group_topk_list.size());
+    group_results[idx].resize(
+        group_topk_list.size(),
+        GroupIndexDocument(IndexDocumentList::allocator_type(process_rss)));
     for (uint32_t i = 0; i < group_topk_list.size(); ++i) {
       const std::string &group_id = group_topk_list[i]->first;
       group_results[idx][i].set_group_id(group_id);

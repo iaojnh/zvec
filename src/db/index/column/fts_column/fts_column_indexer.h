@@ -135,6 +135,8 @@ class FtsColumnIndexer {
   // Write
   // -----------------------------------------------------------------
 
+  Result<TokenizerPipelinePtr> write_pipeline() const;
+
   /*! Insert FTS field content for a document
    *  \param seg_doc_id  Segment-local document ID
    *  \param text        UTF-8 encoded text content
@@ -209,7 +211,7 @@ class FtsColumnIndexer {
 
   // --- Tokenizer (write path only) ---
   FieldSchema::Ptr field_meta_{};
-  TokenizerPipelinePtr tokenizer_pipeline_{nullptr};
+  PreparedTokenizerPipeline tokenizer_pipeline_;
   std::shared_ptr<zvec::FtsIndexParams> fts_params_;
 
   // --- Reader state ---

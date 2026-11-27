@@ -17,7 +17,6 @@
 
 #include <fcntl.h>
 #include <array>
-#include <memory>
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <ailego/io/iouring_loader.h>  // raw-syscall io_uring wrapper (IoUringRing)
@@ -51,6 +50,7 @@
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/io/io_backend.h>
 #include <zvec/core/framework/index_context.h>
+#include "diskann_read_memory.h"
 #include "diskann_util.h"
 
 namespace zvec {
@@ -75,7 +75,7 @@ struct PendingBatch;
 struct BufferReadBatch;
 
 struct IoBackend {
-  ailego::MemoryReservation memory;
+  DiskAnnReadReservation memory;
   ailego::IOBackendType type{ailego::IOBackendType::kPread};
 
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -134,10 +134,11 @@ struct AlignedRead {
 struct PendingBatch {
   std::shared_ptr<BufferReadBatch> buffer;
 #if defined(__linux__) && !defined(__ANDROID__)
-  ailego::BudgetedVector<struct iocb> cbs;
-  ailego::BudgetedVector<struct iocb *> cb_ptrs;
-  ailego::BudgetedVector<struct io_event> events;
-  ailego::BudgetedVector<void *> destinations;
+  DiskAnnReadVector<AlignedRead> ring_reads;
+  ailego::OptionalBudgetedVector<struct iocb> cbs;
+  ailego::OptionalBudgetedVector<struct iocb *> cb_ptrs;
+  ailego::OptionalBudgetedVector<struct io_event> events;
+  ailego::OptionalBudgetedVector<void *> destinations;
 #elif defined(_WIN32) || defined(_WIN64)
   std::array<uint64_t, MAX_IO_DEPTH> expected_lengths;
   std::array<uint8_t, MAX_IO_DEPTH> completed;

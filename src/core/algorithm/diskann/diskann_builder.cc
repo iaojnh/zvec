@@ -28,7 +28,6 @@
 #include <zvec/core/interface/index_factory.h>
 #include "algorithm/cluster/vector_mean.h"
 #include "utility/owned_vector_holder.h"
-#include "utility/prefix_index_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "diskann_context.h"
 #include "diskann_params.h"
@@ -60,18 +59,6 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
     LOG_WARN("Build thread count [%s] greater than cpu cores %u",
              PARAM_DISKANN_BUILDER_THREAD_COUNT.c_str(),
              std::thread::hardware_concurrency());
-  }
-
-  uint32_t max_pq_chunk_num{0};
-  if (params.get(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, &max_pq_chunk_num)) {
-    if (max_pq_chunk_num > meta.dimension()) {
-      LOG_ERROR(
-          "PQ Chunk Num larger than dimension, PQ Chunk Num: %d, Dimension: %d",
-          max_pq_chunk_num, meta.dimension());
-      return IndexError_InvalidArgument;
-    }
-
-    max_pq_chunk_num_ = max_pq_chunk_num;
   }
 
   if (params.has(PARAM_DISKANN_BUILDER_MEMORY_LIMIT)) {
@@ -107,6 +94,9 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
   if (ret != 0) {
     return ret;
   }
+
+  ret = candidate_quantizer_.init(&raw_meta_, params);
+  if (ret != 0) return ret;
 
   metric_ = IndexFactory::CreateMetric(build_meta_.metric_name());
   if (!metric_) {
@@ -165,7 +155,7 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params,
 int DiskAnnBuilder::cleanup() {
   holder_.reset();
   algo_.reset();
-  quantizer_.reset();
+  candidate_quantizer_ = DiskAnnQuantizer{};
   data_quantizer_.reset();
   metric_.reset();
   entity_.clear();
@@ -177,8 +167,7 @@ int DiskAnnBuilder::cleanup() {
   list_size_ = kDefaultListSize;
   memory_limit_ = 0.0;
   memory_limit_set_ = false;
-  max_pq_chunk_num_ = kDefaultPqChunkNum;
-  pq_chunk_num_ = kDefaultPqChunkNum;
+  code_size_ = 0;
   build_thread_count_ = 0;
   max_train_sample_count_ = kDefaultMaxTrainSampleCount;
   train_sample_ratio_ = kDefaultTrainSampleRatio;
@@ -284,50 +273,6 @@ int DiskAnnBuilder::calculate_entry_point() {
   return 0;
 }
 
-int DiskAnnBuilder::calculate_pq_chunk_num() {
-  size_t doc_cnt = holder_->count();
-  if (doc_cnt == 0) {
-    LOG_ERROR("Invalid Input. Empty Vecs.");
-
-    return IndexError_InvalidLength;
-  }
-
-  uint32_t requested_chunk_num = max_pq_chunk_num_;
-  if (requested_chunk_num == 0 || requested_chunk_num == kDefaultPqChunkNum) {
-    requested_chunk_num =
-        std::max(1U, static_cast<uint32_t>(build_meta_.dimension() / 2));
-    LOG_INFO(
-        "No Chunk Num input. Quantizing %u dimension data into %u dimension.",
-        build_meta_.dimension(), requested_chunk_num);
-  }
-
-  pq_chunk_num_ = requested_chunk_num;
-  if (memory_limit_set_) {
-    size_t memory_limit_bytes =
-        static_cast<size_t>(get_memory_in_bytes(memory_limit_));
-    size_t budget_chunk_num = memory_limit_bytes / doc_cnt;
-    if (budget_chunk_num == 0) {
-      LOG_ERROR("Insufficient memory limit for vec, memory: %zu, vec num: %zu",
-                memory_limit_bytes, doc_cnt);
-      return IndexError_InvalidArgument;
-    }
-    pq_chunk_num_ = std::min(pq_chunk_num_,
-                             static_cast<uint32_t>(std::min<size_t>(
-                                 budget_chunk_num, build_meta_.dimension())));
-  }
-
-  if (pq_chunk_num_ == 0 || pq_chunk_num_ > build_meta_.dimension()) {
-    LOG_ERROR("PQ Chunk Num is more than dimension, chunk num: %u, dim: %u",
-              pq_chunk_num_, build_meta_.dimension());
-    return IndexError_InvalidArgument;
-  }
-
-  LOG_INFO("Quantizing %u dimension data into %u bytes.",
-           build_meta_.dimension(), pq_chunk_num_);
-
-  return 0;
-}
-
 int DiskAnnBuilder::build_internal(IndexThreads::Pointer threads) {
   auto task_group = threads->make_group();
   if (!task_group) {
@@ -336,6 +281,7 @@ int DiskAnnBuilder::build_internal(IndexThreads::Pointer threads) {
   }
 
   std::atomic<uint64_t> finished{0};
+  AILEGO_DEFER([&] { task_group->wait_finish(); });
   for (size_t i = 0; i < threads->count(); ++i) {
     task_group->submit(ailego::Closure ::New(this, &DiskAnnBuilder::do_build, i,
                                              threads->count(), &finished));
@@ -375,6 +321,7 @@ int DiskAnnBuilder::prune_internal(IndexThreads::Pointer threads) {
   }
 
   std::atomic<uint64_t> finished{0};
+  AILEGO_DEFER([&] { task_group->wait_finish(); });
   for (size_t i = 0; i < threads->count(); ++i) {
     task_group->submit(ailego::Closure ::New(this, &DiskAnnBuilder::do_prune, i,
                                              threads->count(), &finished));
@@ -405,70 +352,45 @@ int DiskAnnBuilder::prune_internal(IndexThreads::Pointer threads) {
 }
 
 int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
-  LOG_INFO("Starting Train: Chunk Num: %u", pq_chunk_num_);
+  LOG_INFO("Starting Train: Code Bytes: %u", code_size_);
 
   ailego::ElapsedTime timer;
 
-  quantizer_ = IndexFactory::CreateQuantizer("PqInt8Quantizer");
-  if (!quantizer_) {
-    LOG_ERROR("Create PqInt8Quantizer failed");
-    return IndexError_NoExist;
-  }
-
-  ailego::Params qp;
-  qp.set("num_chunk", pq_chunk_num_);
-  // The quantizer creates its own pool, so bound it by the caller's pool.
-  const auto pq_thread_count = static_cast<uint32_t>(std::max<size_t>(
-      1, std::min<size_t>(build_thread_count_, threads->count())));
-  qp.set("thread_count", pq_thread_count);
-  qp.set("use_zero_mean", false);
-  qp.set("buffered_training", entity_.buffered_build());
-  // Graph construction uses raw vectors; encoding and ADC search do not need
-  // the num_chunk * 256 * 256 SDC table.
-  qp.set("precompute_sdc", false);
-  int ret = quantizer_->init(build_meta_, qp);
+  int ret = candidate_quantizer_.train(holder_, max_train_sample_count_,
+                                       std::move(threads));
   if (ret != 0) {
-    LOG_ERROR("PqInt8Quantizer init failed, ret=%d", ret);
+    LOG_ERROR("Candidate quantizer train failed, ret=%d", ret);
     return ret;
   }
 
-  // Keep the legacy prefix and sample order without materializing a second
-  // training holder. The quantizer copies only its selected training rows.
-  IndexHolder::Pointer training_holder = std::make_shared<PrefixIndexHolder>(
-      holder_, max_train_sample_count_, build_meta_);
-  ret = quantizer_->train(std::move(training_holder));
-  if (ret != 0) {
-    LOG_ERROR("PqInt8Quantizer train failed, ret=%d", ret);
-    return ret;
-  }
-
-  entity_.set_pq_quantizer(quantizer_);
+  ret = entity_.set_pq_quantizer(candidate_quantizer_.get());
+  if (ret != 0) return ret;
 
   size_t pq_time = timer.milli_seconds();
   LOG_INFO("Train Quantized Data Done, time: %zu ms", pq_time);
 
-  (*entity_.mutable_pq_meta()).chunk_num = pq_chunk_num_;
+  (*entity_.mutable_pq_meta()).chunk_num = code_size_;
 
   return 0;
 }
 
 int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
   LOG_INFO("Starting PQ Generate: Query Memory Limit: %lf, Chunk Num: %u",
-           memory_limit_, pq_chunk_num_);
+           memory_limit_, code_size_);
 
   ailego::ElapsedTime timer;
 
-  if (!quantizer_) {
+  if (!candidate_quantizer_.get()) {
     LOG_ERROR("Quantizer not exist");
     return IndexError_NoReady;
   }
 
   size_t num_vecs = holder_->count();
-  if (pq_chunk_num_ == 0 ||
-      num_vecs > std::numeric_limits<size_t>::max() / pq_chunk_num_) {
+  if (code_size_ == 0 ||
+      num_vecs > std::numeric_limits<size_t>::max() / code_size_) {
     return IndexError_InvalidArgument;
   }
-  int ret = entity_.prepare_codes(num_vecs * pq_chunk_num_);
+  int ret = entity_.prepare_codes(num_vecs * code_size_);
   if (ret != 0) return ret;
 
   auto iter = holder_->create_iterator();
@@ -482,7 +404,7 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
   const size_t thread_count =
       threads ? std::max<size_t>(1, threads->count()) : 1;
   DiskAnnEncodeBuffer buffer;
-  ret = buffer.init(num_vecs, elem_size, pq_chunk_num_);
+  ret = buffer.init(num_vecs, elem_size, code_size_);
   if (ret != 0) return ret;
   const size_t batch_size = buffer.rows();
 
@@ -493,8 +415,12 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
          iter->next(), ++cur) {
       // The quantizer widens FP16 input internally — pass raw data directly.
       const void *data = iter->data();
+      if (iter->status() != 0) return iter->status();
       if (!data || !iter->is_valid()) return IndexError_ReadData;
-      if (iter->key() != entity_.get_key(id + cur)) return IndexError_Mismatch;
+      diskann_key_t key = 0;
+      ret = entity_.read_key(id + cur, &key);
+      if (ret != 0) return ret;
+      if (iter->key() != key) return IndexError_Mismatch;
       std::memcpy(buffer.input() + cur * elem_size, data, elem_size);
     }
     if (cur == 0) {
@@ -507,6 +433,8 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
         LOG_ERROR("Failed to create task group");
         return IndexError_Runtime;
       }
+      std::atomic<bool> no_memory{false};
+      AILEGO_DEFER([&] { task_group->wait_finish(); });
       size_t stripe = DiskAnnUtil::div_round_up(cur, thread_count);
       for (size_t t = 0; t < thread_count; ++t) {
         uint64_t begin = t * stripe;
@@ -514,22 +442,27 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
         if (begin >= end) {
           break;
         }
-        task_group->submit(
-            ailego::Closure::New(this, &DiskAnnBuilder::encode_pq_batch,
-                                 static_cast<const uint8_t *>(buffer.input()),
-                                 buffer.codes(), begin, end));
+        task_group->submit(ailego::Closure::New([&, begin, end] {
+          try {
+            encode_pq_batch(buffer.input(), buffer.codes(), begin, end);
+          } catch (const std::bad_alloc &) {
+            no_memory.store(true, std::memory_order_relaxed);
+          }
+        }));
       }
       task_group->wait_finish();
+      if (no_memory.load(std::memory_order_relaxed)) return IndexError_NoMemory;
     } else {
       encode_pq_batch(buffer.input(), buffer.codes(), 0, cur);
     }
 
-    ret = entity_.append_codes(buffer.codes(), cur * pq_chunk_num_);
+    ret = entity_.append_codes(buffer.codes(), cur * code_size_);
     if (ret != 0) return ret;
 
     id += cur;
   }
 
+  if (iter->status() != 0) return iter->status();
   if (id != num_vecs || iter->is_valid()) {
     LOG_ERROR("PQ generate: iterated %zu vectors, expected %zu", id, num_vecs);
     return IndexError_Runtime;
@@ -546,13 +479,13 @@ void DiskAnnBuilder::encode_pq_batch(const uint8_t *block_data,
                                      uint64_t end) {
   const size_t elem_size = build_meta_.element_size();
   for (uint64_t i = begin; i < end; ++i) {
-    quantizer_->quantize_data(block_data + i * elem_size,
-                              block_codes + i * pq_chunk_num_);
+    candidate_quantizer_.get()->quantize_data(block_data + i * elem_size,
+                                              block_codes + i * code_size_);
   }
 }
 
 void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
-                              std::atomic<uint64_t> *finished) {
+                              std::atomic<uint64_t> *finished) try {
   AILEGO_DEFER([&]() {
     std::lock_guard<std::mutex> latch(mutex_);
     cond_.notify_one();
@@ -572,8 +505,8 @@ void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
   }
 
   DiskAnnContext::Pointer auto_ptr(ctx);
-  int ret = ctx->init(DiskAnnContext::kBuilderContext, max_degree_,
-                      pq_chunk_num_, build_meta_.element_size());
+  int ret = ctx->init(DiskAnnContext::kBuilderContext, max_degree_, code_size_,
+                      build_meta_.element_size());
   if (ailego_unlikely(ret != 0)) {
     if (!error_.exchange(true)) {
       LOG_ERROR("Failed to initialize build context");
@@ -596,10 +529,14 @@ void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
     ctx->clear();
     (*finished)++;
   }
+} catch (const std::bad_alloc &) {
+  std::lock_guard<std::mutex> latch(mutex_);
+  if (!error_.exchange(true)) errcode_ = IndexError_NoMemory;
+  cond_.notify_one();
 }
 
 void DiskAnnBuilder::do_prune(uint64_t idx, size_t step_size,
-                              std::atomic<uint64_t> *finished) {
+                              std::atomic<uint64_t> *finished) try {
   AILEGO_DEFER([&]() {
     std::lock_guard<std::mutex> latch(mutex_);
     cond_.notify_one();
@@ -619,8 +556,8 @@ void DiskAnnBuilder::do_prune(uint64_t idx, size_t step_size,
   }
 
   DiskAnnContext::Pointer auto_ptr(ctx);
-  int ret = ctx->init(DiskAnnContext::kBuilderContext, max_degree_,
-                      pq_chunk_num_, build_meta_.element_size());
+  int ret = ctx->init(DiskAnnContext::kBuilderContext, max_degree_, code_size_,
+                      build_meta_.element_size());
   if (ailego_unlikely(ret != 0)) {
     if (!error_.exchange(true)) {
       LOG_ERROR("Failed to initialize prune context");
@@ -643,6 +580,10 @@ void DiskAnnBuilder::do_prune(uint64_t idx, size_t step_size,
     ctx->clear();
     (*finished)++;
   }
+} catch (const std::bad_alloc &) {
+  std::lock_guard<std::mutex> latch(mutex_);
+  if (!error_.exchange(true)) errcode_ = IndexError_NoMemory;
+  cond_.notify_one();
 }
 
 int DiskAnnBuilder::train(const IndexTrainer::Pointer & /*trainer*/) {
@@ -680,12 +621,6 @@ int DiskAnnBuilder::train(IndexThreads::Pointer threads,
 
   holder_ = std::move(holder);
 
-  LOG_INFO("Start to calculate chunk num");
-  int ret = calculate_pq_chunk_num();
-  if (ailego_unlikely(ret != 0)) {
-    return ret;
-  }
-
   if (!threads) {
     threads =
         std::make_shared<SingleQueueIndexThreads>(build_thread_count_, false);
@@ -694,7 +629,16 @@ int DiskAnnBuilder::train(IndexThreads::Pointer threads,
     }
   }
 
-  ret = train_quantized_data(threads);
+  const auto quantizer_threads = static_cast<uint32_t>(std::max<size_t>(
+      1, std::min<size_t>(build_thread_count_, threads->count())));
+  int ret = candidate_quantizer_.prepare(
+      holder_->count(), memory_limit_set_,
+      static_cast<size_t>(get_memory_in_bytes(memory_limit_)),
+      quantizer_threads, entity_.buffered_build());
+  if (ret != 0) return ret;
+  code_size_ = candidate_quantizer_.code_size();
+
+  ret = train_quantized_data(std::move(threads));
   if (ailego_unlikely(ret != 0)) {
     return ret;
   }

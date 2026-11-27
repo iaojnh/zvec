@@ -83,6 +83,15 @@ static void log_diskann_io_backend(ailego::IOBackendType type) {
 typedef struct io_event io_event_t;
 typedef struct iocb iocb_t;
 
+// A cleanup diagnostic must not interrupt retirement or escape a destructor.
+static void log_aio_cleanup_failure(int level, const char *message,
+                                    int status) noexcept {
+  try {
+    ailego::LoggerBroker::Log(level, __FILE__, __LINE__, "%s: %d", message,
+                              status);
+  } catch (...) {
+  }
+}
 #endif
 
 void log_diskann_io_backend() {
@@ -128,6 +137,15 @@ static uint64_t next_windows_file_identity() {
   return 0;
 }
 
+// Diagnostics must not interrupt completion accounting or teardown.
+template <typename Log>
+static void log_windows_io_failure(Log log) noexcept {
+  try {
+    log();
+  } catch (...) {
+  }
+}
+
 // Cancel and reap every request that may still reference caller-owned buffers.
 // Closing the file or completion port before the cancellation packets have
 // arrived would allow the kernel to keep writing into buffers already returned
@@ -157,8 +175,10 @@ static void close_windows_io_handles(IOContext ctx) {
     if (!::CancelIoEx(ctx->file_handle, nullptr)) {
       DWORD error = ::GetLastError();
       if (error != ERROR_NOT_FOUND) {
-        LOG_WARN("CancelIoEx failed while draining DiskAnn I/O (error=%lu)",
-                 error);
+        log_windows_io_failure([&] {
+          LOG_WARN("CancelIoEx failed while draining DiskAnn I/O (error=%lu)",
+                   error);
+        });
       }
     }
 
@@ -232,16 +252,20 @@ static void close_windows_io_handles(IOContext ctx) {
 }
 #endif
 
-int setup_io_ctx(IOContext &ctx) {
-  auto selected = ailego::IOBackend::Instance().available();
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  ailego::MemoryReservation memory;
+static int setup_io_ctx(IOContext &ctx, bool report_failure) {
+  const auto selected = ailego::IOBackend::Instance().available();
+  DiskAnnReadReservation memory;
   try {
-    memory.add_for_allocation(pool.process_rss_limit() ? sizeof(IoBackend) : 0,
-                              [&] { ctx = new IoBackend(); });
+    ctx = memory.create<IoBackend>();
   } catch (const std::bad_alloc &) {
     ctx = nullptr;
-    LOG_ERROR("Failed to allocate DiskAnn I/O context");
+    if (report_failure) {
+      try {
+        LOG_ERROR("Failed to allocate DiskAnn I/O context");
+      } catch (...) {
+        // Diagnostics must preserve the allocation status.
+      }
+    }
     return IndexError_NoMemory;
   }
   ctx->memory = std::move(memory);
@@ -289,6 +313,21 @@ int setup_io_ctx(IOContext &ctx) {
   return 0;
 }
 
+int setup_io_ctx(IOContext &ctx) {
+  return setup_io_ctx(ctx, /*report_failure=*/true);
+}
+
+static int prepare_bypass_read_context(IOContext &ctx) {
+  if (ctx) return 0;
+#if !defined(_WIN32) && !defined(_WIN64)
+  // The caller already owns the read buffers. POSIX pread needs no context.
+  const int status = setup_io_ctx(ctx, /*report_failure=*/false);
+  return status == IndexError_NoMemory ? 0 : status;
+#else
+  return setup_io_ctx(ctx);
+#endif
+}
+
 int destroy_io_ctx(IOContext &ctx) {
   if (ctx == nullptr) {
     return 0;
@@ -307,7 +346,8 @@ int destroy_io_ctx(IOContext &ctx) {
       // The kernel may still own these destinations. Preserve their mapping
       // and its charge even if the context's final owner must go away.
       (void)ctx->aio_staging.release();
-      LOG_ERROR("io_destroy failed for DiskANN: %d", ret);
+      log_aio_cleanup_failure(ailego::Logger::LEVEL_ERROR,
+                              "io_destroy failed for DiskANN", ret);
       status = IndexError_Runtime;
     }
   }
@@ -325,11 +365,23 @@ static int execute_one_pread(int fd, const AlignedRead &req) {
   auto *buf = static_cast<uint8_t *>(req.buf);
   uint64_t offset = req.offset;
   uint64_t remaining = req.len;
+#if defined(__linux__) && !defined(__ANDROID__)
+  const auto expected = req.expected_len;
+  if (expected > req.len) return IndexError_InvalidArgument;
+#endif
 
   while (remaining > 0) {
     ssize_t bytes_read =
         ::pread(fd, buf, static_cast<size_t>(remaining), offset);
     if (bytes_read > 0) {
+#if defined(__linux__) && !defined(__ANDROID__)
+      if (expected && expected < req.len) {
+        if (static_cast<uint64_t>(bytes_read) != expected)
+          return IndexError_ReadData;
+        std::memset(buf + expected, 0, req.len - expected);
+        return 0;
+      }
+#endif
       buf += bytes_read;
       offset += static_cast<uint64_t>(bytes_read);
       remaining -= static_cast<uint64_t>(bytes_read);
@@ -372,21 +424,28 @@ static void finish_libaio_reads(IoBackend &ctx) {
   if (!ctx.aio_quarantined) ctx.aio_staging.reset();
 }
 
-static bool reset_aio_context(IoBackend &ctx) {
-  auto &loader = LibAioLoader::Instance();
-  int ret = loader.destroy_budgeted(ctx.aio_ctx, ctx.aio_memory);
+static int retire_aio_context(IoBackend &ctx) {
+  const int ret =
+      LibAioLoader::Instance().destroy_budgeted(ctx.aio_ctx, ctx.aio_memory);
   ctx.aio_quarantined = ret != 0;
   finish_libaio_reads(ctx);
   if (ret != 0) {
-    LOG_ERROR("io_destroy failed while draining AIO; returned: %d, %s", ret,
-              ::strerror(-ret));
-    return false;
+    log_aio_cleanup_failure(ailego::Logger::LEVEL_ERROR,
+                            "io_destroy failed while draining DiskANN AIO",
+                            ret);
   }
+  return ret;
+}
 
-  ret = loader.setup_budgeted(MAX_EVENTS, ctx.aio_ctx, ctx.aio_memory);
+static bool reset_aio_context(IoBackend &ctx) {
+  if (retire_aio_context(ctx) != 0) return false;
+  const int ret = LibAioLoader::Instance().setup_budgeted(
+      MAX_EVENTS, ctx.aio_ctx, ctx.aio_memory);
   if (ret != 0) {
     ctx.aio_quarantined = ctx.aio_ctx != nullptr;
-    LOG_WARN("Cannot recreate DiskANN AIO context (%d); using pread", ret);
+    log_aio_cleanup_failure(ailego::Logger::LEVEL_WARN,
+                            "Cannot recreate DiskANN AIO context; using pread",
+                            ret);
   }
   return true;
 }
@@ -410,8 +469,7 @@ static bool prepare_libaio_staging(IoBackend &ctx, const AlignedRead *reads,
     bytes += slot;
   }
   if (!ctx.aio_staging) ctx.aio_staging = std::make_unique<Buffer>();
-  if (ctx.aio_staging->size() < bytes) ctx.aio_staging->resize_or_throw(bytes);
-  return true;
+  return ctx.aio_staging->size() >= bytes || ctx.aio_staging->try_resize(bytes);
 } catch (const std::bad_alloc &) {
   return false;
 }
@@ -428,13 +486,17 @@ int execute_io_libaio(IoBackend &ctx, int fd,
   if (ctx.aio_active) return IndexError_InvalidArgument;
   if (!ctx.aio_ctx || ctx.aio_quarantined)
     return execute_io_pread(fd, read_reqs);
-  const auto finish =
-      ailego::ScopeGuard::Make([&] { finish_libaio_reads(ctx); });
   const size_t batch_size = std::min<size_t>(read_reqs.size(), MAX_EVENTS);
-  ailego::BudgetedVector<iocb_t *> cbs;
-  ailego::BudgetedVector<io_event_t> evts;
-  ailego::BudgetedVector<struct iocb> cb;
-  ailego::BudgetedVector<uint8_t> seen;
+  ailego::OptionalBudgetedVector<iocb_t *> cbs;
+  ailego::OptionalBudgetedVector<io_event_t> evts;
+  ailego::OptionalBudgetedVector<struct iocb> cb;
+  ailego::OptionalBudgetedVector<uint8_t> seen;
+  const auto finish = ailego::ScopeGuard::Make([&] {
+    if (ctx.aio_active)
+      retire_aio_context(ctx);
+    else
+      finish_libaio_reads(ctx);
+  });
   try {
     cbs.resize(batch_size);
     evts.resize(batch_size);
@@ -547,6 +609,7 @@ int execute_io_libaio(IoBackend &ctx, int fd,
       seen[request_index] = true;
     }
 
+    ctx.aio_active = false;
     if (!submission_ok || !all_ok) {
       finish_libaio_reads(ctx);
       return execute_io_pread(fd, read_reqs);
@@ -947,10 +1010,8 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     // one page exceeds its budget. Keep batched direct I/O in this case and
     // never enter page-cache operations that require initialized entries.
     if (!pool_->cache_enabled()) {
-      if (ctx == nullptr) {
-        const int status = setup_io_ctx(ctx);
-        if (status != 0) return status;
-      }
+      const int status = prepare_bypass_read_context(ctx);
+      if (status != 0) return status;
       const int ret = bypass_reader_.read(read_reqs, ctx);
       if (ret == 0) {
         for (const AlignedRead &req : read_reqs) {
@@ -1015,23 +1076,20 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     }
 #endif
 
-    // At most one page entry, occurrence, admission slot and bypass request
-    // per page occurrence. Admit the whole plan before allocating or pinning.
-    ailego::MemoryReservation plan_memory;
-    if (ailego::MemoryLimitPool::get_instance().process_rss_limit()) {
-      constexpr size_t kBytesPerPage =
-          sizeof(UniquePage) + sizeof(PageOccurrence) +
-          sizeof(ailego::block_id_t) + sizeof(size_t) + sizeof(char *) +
-          sizeof(AlignedRead);
-      if (total_pages > std::numeric_limits<size_t>::max() / kBytesPerPage)
-        return IndexError_NoMemory;
-      const size_t bytes = total_pages * kBytesPerPage;
-      plan_memory.add(bytes, bytes);
-    }
+    // Reserve required read workspace against RSS before acquiring cache pins.
+    DiskAnnReadReservation split_memory;
     std::vector<UniquePage> unique_pages;
     std::vector<PageOccurrence> occurrences;
-    unique_pages.reserve(total_pages);
-    occurrences.reserve(total_pages);
+    constexpr size_t kSplitBytes = sizeof(UniquePage) + sizeof(PageOccurrence);
+    if (total_pages > (std::numeric_limits<size_t>::max)() / kSplitBytes)
+      return IndexError_NoMemory;
+    split_memory.allocate(total_pages * kSplitBytes, [&] {
+      unique_pages.reserve(total_pages);
+      occurrences.reserve(total_pages);
+      return unique_pages.capacity() * sizeof(UniquePage) +
+             occurrences.capacity() * sizeof(PageOccurrence);
+    });
+    size_t unique_slices = 0;
     for (const AlignedRead &req : read_reqs) {
       size_t source_offset = static_cast<size_t>(req.offset);
       size_t remaining = static_cast<size_t>(req.len);
@@ -1060,6 +1118,7 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
             break;
           }
         }
+        if (canonical_index == occurrences.size()) ++unique_slices;
         occurrences.push_back(PageOccurrence{unique_index, destination,
                                              offset_in_page, copy_length,
                                              canonical_index});
@@ -1069,13 +1128,30 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
       }
     }
 
+    DiskAnnReadReservation lookup_memory;
     std::vector<ailego::block_id_t> admitted_ids;
     std::vector<size_t> admitted_indices;
-    std::vector<char *> admitted_pages(unique_pages.size(), nullptr);
+    std::vector<char *> admitted_pages;
     std::vector<AlignedRead> bypass_requests;
-    admitted_ids.reserve(unique_pages.size());
-    admitted_indices.reserve(unique_pages.size());
-    bypass_requests.reserve(unique_pages.size());
+    const size_t page_count = unique_pages.size();
+    constexpr size_t kLookupBytes =
+        sizeof(ailego::block_id_t) + sizeof(size_t) + sizeof(char *);
+    if (total_pages > (std::numeric_limits<size_t>::max)() /
+                          (kLookupBytes + sizeof(AlignedRead)))
+      return IndexError_NoMemory;
+    // Distinct slices of one page can become separate bypass requests.
+    const size_t lookup_bytes =
+        page_count * kLookupBytes + unique_slices * sizeof(AlignedRead);
+    lookup_memory.allocate(lookup_bytes, [&] {
+      admitted_ids.reserve(page_count);
+      admitted_indices.reserve(page_count);
+      admitted_pages.resize(page_count);
+      bypass_requests.reserve(unique_slices);
+      return admitted_ids.capacity() * sizeof(ailego::block_id_t) +
+             admitted_indices.capacity() * sizeof(size_t) +
+             admitted_pages.capacity() * sizeof(char *) +
+             bypass_requests.capacity() * sizeof(AlignedRead);
+    });
 
     auto release_cached_pages = [&]() {
       for (UniquePage &page : unique_pages) {
@@ -1183,10 +1259,8 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     flush_bypass_run();
 
     if (!bypass_requests.empty()) {
-      if (ctx == nullptr) {
-        const int status = setup_io_ctx(ctx);
-        if (status != 0) return status;
-      }
+      const int status = prepare_bypass_read_context(ctx);
+      if (status != 0) return status;
       const int read_ret = bypass_reader_.read(bypass_requests, ctx);
       if (read_ret != 0) {
         return read_ret;
@@ -1216,7 +1290,6 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
 // Per-operation state owns cache-load claims, not the caller's output buffers.
 // Kernel destinations belong to the native reader's charged I/O context.
 struct BufferReadBatch {
-  ailego::MemoryReservation memory;
   std::shared_ptr<ailego::VecBufferPool> pool;
   const BufferPoolAlignedFileReader *owner{nullptr};
   PendingBatch native;
@@ -1230,10 +1303,10 @@ struct BufferReadBatch {
     size_t page, request;
     char *destination;
   };
-  ailego::BudgetedVector<Page> pages;
-  ailego::BudgetedVector<Piece> pieces;
-  ailego::BudgetedVector<size_t> remaining, order, ends;
-  ailego::BudgetedVector<uint32_t> ready;
+  ailego::OptionalBudgetedVector<Page> pages;
+  ailego::OptionalBudgetedVector<Piece> pieces;
+  ailego::OptionalBudgetedVector<size_t> remaining, order, ends;
+  ailego::OptionalBudgetedVector<uint32_t> ready;
   ailego::MemoryReservation io_memory;
   std::vector<AlignedRead> reads;
   std::vector<uint32_t> completed;
@@ -1245,8 +1318,8 @@ struct BufferReadBatch {
   void finish(size_t index) {
     auto &page = pages[index];
     if (page.claimed) {
-      pool->complete_read_page(page.id, page.claimed, page.destination);
-      page.claimed = nullptr;
+      pool->complete_read_page(page.id, std::exchange(page.claimed, nullptr),
+                               page.destination);
     }
     page.done = true;
     for (const auto &piece : pieces) {
@@ -1403,7 +1476,8 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
     }
     return ret;
   };
-  if (!full_pages || occurrences > MAX_IO_DEPTH) return synchronous();
+  if (!pool_->cache_enabled() || !full_pages || occurrences > MAX_IO_DEPTH)
+    return synchronous();
   if (pool_->cache_enabled()) {
     // The all-resident path needs neither a heap plan nor I/O staging. Pin
     // the bounded set before copying, including duplicate page requests.
@@ -1456,10 +1530,10 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
 #endif
   std::shared_ptr<BufferReadBatch> plan;
   try {
-    ailego::MemoryReservation memory;
-    memory.add(sizeof(BufferReadBatch) + 64);
-    plan = std::make_shared<BufferReadBatch>();
-    plan->memory.swap(memory);
+    // Overlap is optional. Do not wait for cache capacity that a
+    // synchronous read can bypass.
+    plan = std::allocate_shared<BufferReadBatch>(
+        ailego::OptionalBudgetedAllocator<BufferReadBatch>{});
     plan->pool = pool_;
     plan->owner = this;
     plan->pages.reserve(occurrences);
@@ -1468,9 +1542,12 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
     plan->ends.reserve(occurrences);
     plan->ready.reserve(requests.size());
     plan->remaining.resize(requests.size());
-    ailego::ReserveVectorCapacity(plan->reads, plan->io_memory, occurrences);
-    ailego::ReserveVectorCapacity(plan->completed, plan->io_memory,
-                                  occurrences);
+    plan->io_memory.add_for_allocation<false>(
+        occurrences * sizeof(AlignedRead),
+        [&] { plan->reads.reserve(occurrences); });
+    plan->io_memory.add_for_allocation<false>(
+        occurrences * sizeof(uint32_t),
+        [&] { plan->completed.reserve(occurrences); });
     for (size_t r = 0; r < requests.size(); ++r) {
       const auto &request = requests[r];
       plan->remaining[r] = request.len / page_size;
@@ -1534,10 +1611,24 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
     return synchronous();
   }
   if (!plan->reads.empty()) {
-    if (!ctx) {
-      const int ret = setup_io_ctx(ctx);
-      if (ret) return ret;
+    if (!ctx && setup_io_ctx(ctx, /*report_failure=*/false) != 0) {
+      plan.reset();
+      return synchronous();
     }
+    // Another query may have started loading a bypassed page while this
+    // plan was being prepared. Drop our claims before joining its load.
+    size_t rechecked = 0;
+    for (const size_t index : plan->order) {
+      const auto &page = plan->pages[index];
+      if (page.claimed) continue;
+      ++rechecked;
+      if (pool_->should_join_cache_path(page.id)) {
+        pool_->record_bypass_recheck(rechecked, 0);
+        plan.reset();
+        return synchronous();
+      }
+    }
+    pool_->record_bypass_recheck(rechecked, 0);
     const int ret = bypass_reader_.submit(plan->native, plan->reads, ctx);
     if (ret) return ret;
   } else {
@@ -1590,12 +1681,13 @@ int BufferPoolAlignedFileReader::get_completed(
     }
     for (const uint32_t index : plan->completed) {
       const size_t begin = index ? plan->ends[index - 1] : 0;
+      size_t bypass_bytes = 0;
       for (size_t i = begin; i < plan->ends[index]; ++i) {
-        auto &page = plan->pages[plan->order[i]];
-        if (!page.claimed)
-          plan->pool->record_bypass_read(ailego::kVectorPageSize);
+        const auto &page = plan->pages[plan->order[i]];
+        if (!page.claimed) bypass_bytes += ailego::kVectorPageSize;
         plan->finish(plan->order[i]);
       }
+      if (bypass_bytes) plan->pool->record_bypass_read(bypass_bytes);
     }
     if (minimum <= 0 || count == 0) break;
   }
@@ -1650,9 +1742,16 @@ int LinuxAlignedFileReader::submit(PendingBatch &batch,
     return read_synchronously();
 
   if (ctx->type == ailego::IOBackendType::kIoUring) {
-    int ring_ret = ctx->ring.submit_reads(this->file_desc, read_reqs.data(),
-                                          read_reqs.size());
-    if (ring_ret != 0) {
+    if (n_ops > ailego::kIoUringMaxBatch) return read_synchronously();
+    try {
+      batch.ring_reads.assign(read_reqs.begin(), read_reqs.end());
+    } catch (const std::bad_alloc &) {
+      return read_synchronously();
+    }
+    const int ret =
+        ctx->ring.submit_reads(file_desc, read_reqs.data(), read_reqs.size());
+    if (ret != 0) {
+      batch.ring_reads.clear();
       LOG_WARN("submit: io_uring submission failed; falling back to pread");
       return read_synchronously();
     }
@@ -1692,6 +1791,10 @@ int LinuxAlignedFileReader::submit(PendingBatch &batch,
   }
   ctx->aio_active = true;
   ctx->aio_batch = &batch;
+  const auto abort_submission = ailego::ScopeGuard::Make([&] {
+    if (ctx->aio_active && !batch.has_async_requests())
+      retire_aio_context(*ctx);
+  });
 
   int ret = LibAioLoader::Instance().io_submit(ctx->aio_ctx, (int64_t)n_ops,
                                                batch.cb_ptrs.data());
@@ -1764,18 +1867,6 @@ int LinuxAlignedFileReader::submit(PendingBatch &batch,
   return read_synchronously();
 }
 
-// Drain or quarantine any remaining requests before returning the error.
-static void quiesce_batch(PendingBatch &batch, IOContext &ctx) {
-  // Only the libaio path leaves requests in flight: pread and io_uring
-  // batches are complete before submit() returns (used_pread == true).
-  if (batch.n_reaped < batch.n_submitted && !batch.used_pread) {
-    reset_aio_context(*ctx);
-    batch.n_reaped = batch.n_submitted;
-  } else {
-    finish_libaio_reads(*ctx);
-  }
-}
-
 int LinuxAlignedFileReader::get_completed(
     PendingBatch &batch, IOContext &ctx, int min_completed,
     std::vector<uint32_t> &completed_indices) {
@@ -1809,13 +1900,32 @@ int LinuxAlignedFileReader::get_completed(
     const int count = ctx->ring.get_completed_reads(
         std::max(0, min_completed), indices.data(), indices.size());
     if (count < 0) {
+      // The ring has drained or quarantined its staging. Retry only requests
+      // that were not delivered by an earlier call to get_completed().
       ctx->ring_batch = nullptr;
       batch.n_reaped = batch.n_submitted;
-      return IndexError_ReadData;
+      for (uint32_t index = 0; index < batch.ring_reads.size(); ++index) {
+        const auto &request = batch.ring_reads[index];
+        if (!request.buf) continue;
+        const int status = execute_one_pread(file_desc, request);
+        if (status != 0) {
+          completed_indices.clear();
+          batch.ring_reads.clear();
+          return status;
+        }
+        completed_indices.push_back(index);
+      }
+      batch.ring_reads.clear();
+      return static_cast<int>(completed_indices.size());
     }
     completed_indices.assign(indices.begin(), indices.begin() + count);
+    for (const auto index : completed_indices)
+      batch.ring_reads[index].buf = nullptr;
     batch.n_reaped += count;
-    if (batch.n_reaped == batch.n_submitted) ctx->ring_batch = nullptr;
+    if (batch.n_reaped == batch.n_submitted) {
+      ctx->ring_batch = nullptr;
+      batch.ring_reads.clear();
+    }
     return count;
   }
 
@@ -1825,12 +1935,43 @@ int LinuxAlignedFileReader::get_completed(
   int min_req = std::min((int)n_remaining, min_completed);
   if (min_req < 1) min_req = 1;
 
+  bool keep_pending = false;
+  const auto abort_completion = ailego::ScopeGuard::Make([&] {
+    if (!keep_pending && ctx->aio_active) {
+      retire_aio_context(*ctx);
+      batch.n_reaped = batch.n_submitted;
+      completed_indices.clear();
+    }
+  });
+
   try {
     completed_indices.reserve(n_remaining);
   } catch (const std::bad_alloc &) {
-    quiesce_batch(batch, ctx);
     return IndexError_NoMemory;
   }
+
+  const auto read_undelivered = [&]() -> int {
+    batch.n_reaped = batch.n_submitted;
+    if (!reset_aio_context(*ctx)) {
+      completed_indices.clear();
+      return IndexError_Runtime;
+    }
+    for (uint32_t i = 0; i < batch.n_submitted; ++i) {
+      if (!batch.destinations[i]) continue;
+      const auto &read = batch.cbs[i].u.c;
+      const int status = execute_one_pread(
+          file_desc,
+          AlignedRead(read.offset, read.nbytes, batch.destinations[i]));
+      if (status != 0) {
+        completed_indices.clear();
+        return status;
+      }
+      batch.destinations[i] = nullptr;
+      completed_indices.push_back(i);
+    }
+    return static_cast<int>(completed_indices.size());
+  };
+
   int ret;
   do {
     // Retry interrupted waits while the kernel still owns the staging.
@@ -1840,8 +1981,7 @@ int LinuxAlignedFileReader::get_completed(
   } while (ret == -EINTR);
   if (ret < 0 || static_cast<uint32_t>(ret) > n_remaining) {
     LOG_ERROR("get_completed: unexpected io_getevents result: %d", ret);
-    quiesce_batch(batch, ctx);
-    return IndexError_Runtime;
+    return read_undelivered();
   }
 
   for (int i = 0; i < ret; i++) {
@@ -1849,9 +1989,7 @@ int LinuxAlignedFileReader::get_completed(
     if (event_index >= batch.n_submitted || !batch.destinations[event_index] ||
         batch.events[i].obj != &batch.cbs[event_index]) {
       LOG_ERROR("get_completed: completion did not identify a new request");
-      reset_aio_context(*ctx);
-      batch.n_reaped = batch.n_submitted;
-      return IndexError_Runtime;
+      return read_undelivered();
     }
     const auto idx = static_cast<uint32_t>(event_index);
     int64_t res = (int64_t)batch.events[i].res;
@@ -1870,8 +2008,6 @@ int LinuxAlignedFileReader::get_completed(
                              batch.destinations[idx]);
       if (execute_one_pread(this->file_desc, retry_read) != 0) {
         LOG_ERROR("get_completed: pread retry for read %u failed", idx);
-        batch.n_reaped += (uint32_t)ret;
-        quiesce_batch(batch, ctx);
         return IndexError_Runtime;
       }
     } else {
@@ -1882,8 +2018,9 @@ int LinuxAlignedFileReader::get_completed(
     completed_indices.push_back(idx);
   }
 
-  batch.n_reaped += (uint32_t)ret;
+  batch.n_reaped += static_cast<uint32_t>(ret);
   if (batch.n_reaped == batch.n_submitted) finish_libaio_reads(*ctx);
+  keep_pending = true;
   return ret;
 }
 #else
@@ -2135,16 +2272,13 @@ int WindowsAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     return ret;
   }
 
-  ailego::MemoryReservation memory;
   const size_t batch_size = std::min<size_t>(read_reqs.size(), MAX_IO_DEPTH);
-  if (ailego::MemoryLimitPool::get_instance().process_rss_limit()) {
-    const size_t bytes = batch_size * (sizeof(AlignedRead) + sizeof(uint32_t));
-    memory.add(bytes, bytes);
-  }
+  DiskAnnReadReservation completion_memory;
+  DiskAnnReadReservation request_memory;
   std::vector<uint32_t> completed;
   std::vector<AlignedRead> requests;
-  completed.reserve(batch_size);
-  requests.reserve(batch_size);
+  completion_memory.reserve(completed, batch_size);
+  request_memory.reserve(requests, batch_size);
 
   for (size_t start = 0; start < read_reqs.size(); start += MAX_IO_DEPTH) {
     const size_t count =
@@ -2219,11 +2353,13 @@ int WindowsAlignedFileReader::submit(PendingBatch &batch,
 
     BOOL queued = ::ReadFile(ctx->file_handle, req.buf,
                              static_cast<DWORD>(req.len), nullptr, &request);
-    if (!queued && ::GetLastError() != ERROR_IO_PENDING) {
-      LOG_ERROR("Error queuing IOCP read %zu (error=%lu)", i, ::GetLastError());
-      ctx->outstanding_count = issued_count;
+    const DWORD error = queued ? ERROR_SUCCESS : ::GetLastError();
+    if (!queued && error != ERROR_IO_PENDING) {
       reset_io_ctx(ctx);
       batch.generation = 0;
+      log_windows_io_failure([&] {
+        LOG_ERROR("Error queuing IOCP read %zu (error=%lu)", i, error);
+      });
       return IndexError_Runtime;
     }
 
@@ -2249,7 +2385,8 @@ int WindowsAlignedFileReader::get_completed(
   if (ctx->completion_port == nullptr || batch.generation == 0 ||
       batch.generation != ctx->generation || batch.n_submitted > MAX_IO_DEPTH ||
       ctx->outstanding_count != batch.n_submitted - batch.n_reaped) {
-    LOG_ERROR("Invalid or stale Windows IOCP batch");
+    log_windows_io_failure(
+        [&] { LOG_ERROR("Invalid or stale Windows IOCP batch"); });
     reset_io_ctx(ctx);
     batch.n_reaped = batch.n_submitted;
     return IndexError_Runtime;
@@ -2259,7 +2396,9 @@ int WindowsAlignedFileReader::get_completed(
     try {
       completed_indices.reserve(ctx->outstanding_count);
     } catch (const std::bad_alloc &) {
-      LOG_ERROR("Failed to allocate Windows IOCP completion metadata");
+      log_windows_io_failure([&] {
+        LOG_ERROR("Failed to allocate Windows IOCP completion metadata");
+      });
       reset_io_ctx(ctx);
       batch.n_reaped = batch.n_submitted;
       return IndexError_NoMemory;
@@ -2278,18 +2417,22 @@ int WindowsAlignedFileReader::get_completed(
     BOOL dequeued = ::GetQueuedCompletionStatusEx(
         ctx->completion_port, entries, max_entries, &removed, INFINITE, FALSE);
     if (!dequeued || removed == 0) {
-      LOG_ERROR("GetQueuedCompletionStatusEx failed (error=%lu)",
-                ::GetLastError());
+      const DWORD error = ::GetLastError();
       reset_io_ctx(ctx);
       batch.n_reaped = batch.n_submitted;
       completed_indices.clear();
+      log_windows_io_failure([&] {
+        LOG_ERROR("GetQueuedCompletionStatusEx failed (error=%lu)", error);
+      });
       return IndexError_Runtime;
     }
 
     bool completion_error = false;
     for (ULONG i = 0; i < removed; ++i) {
       if (entries[i].lpCompletionKey != reinterpret_cast<ULONG_PTR>(ctx)) {
-        LOG_ERROR("IOCP returned a completion for a different context");
+        log_windows_io_failure([&] {
+          LOG_ERROR("IOCP returned a completion for a different context");
+        });
         completion_error = true;
         continue;
       }
@@ -2301,7 +2444,8 @@ int WindowsAlignedFileReader::get_completed(
           static_cast<uintptr_t>(batch.n_submitted) * sizeof(OVERLAPPED);
       if (address < begin || address >= begin + span ||
           (address - begin) % sizeof(OVERLAPPED) != 0) {
-        LOG_ERROR("IOCP returned an unknown OVERLAPPED request");
+        log_windows_io_failure(
+            [&] { LOG_ERROR("IOCP returned an unknown OVERLAPPED request"); });
         completion_error = true;
         continue;
       }
@@ -2309,39 +2453,46 @@ int WindowsAlignedFileReader::get_completed(
       const uint32_t index =
           static_cast<uint32_t>((address - begin) / sizeof(OVERLAPPED));
       if (batch.completed[index] != 0) {
-        LOG_ERROR("IOCP returned duplicate completion for request %u", index);
+        log_windows_io_failure([&] {
+          LOG_ERROR("IOCP returned duplicate completion for request %u", index);
+        });
         completion_error = true;
         continue;
       }
 
       if (ctx->active_requests[index] == 0 || ctx->outstanding_count == 0) {
-        LOG_ERROR("IOCP returned an inactive or excess completion");
+        log_windows_io_failure([&] {
+          LOG_ERROR("IOCP returned an inactive or excess completion");
+        });
         completion_error = true;
         continue;
       }
 
       DWORD bytes_transferred = 0;
-      bool terminal = true;
-      if (!::GetOverlappedResult(ctx->file_handle, &ctx->reqs[index],
-                                 &bytes_transferred, FALSE)) {
-        DWORD error = ::GetLastError();
-        terminal = error != ERROR_IO_INCOMPLETE;
-        LOG_ERROR("IOCP read %u failed (error=%lu)", index, error);
-        completion_error = true;
-      } else if (static_cast<uint64_t>(bytes_transferred) !=
-                 batch.expected_lengths[index]) {
-        LOG_ERROR(
-            "IOCP read %u completed with %lu bytes, expected %llu", index,
-            static_cast<unsigned long>(bytes_transferred),
-            static_cast<unsigned long long>(batch.expected_lengths[index]));
-        completion_error = true;
-      }
-
-      if (terminal) {
+      const bool read_ok = ::GetOverlappedResult(
+          ctx->file_handle, &ctx->reqs[index], &bytes_transferred, FALSE);
+      const DWORD error = read_ok ? ERROR_SUCCESS : ::GetLastError();
+      if (read_ok || error != ERROR_IO_INCOMPLETE) {
         ctx->active_requests[index] = 0;
         --ctx->outstanding_count;
         batch.completed[index] = 1;
         ++batch.n_reaped;
+      }
+
+      if (!read_ok) {
+        completion_error = true;
+        log_windows_io_failure([&] {
+          LOG_ERROR("IOCP read %u failed (error=%lu)", index, error);
+        });
+      } else if (static_cast<uint64_t>(bytes_transferred) !=
+                 batch.expected_lengths[index]) {
+        completion_error = true;
+        log_windows_io_failure([&] {
+          LOG_ERROR(
+              "IOCP read %u completed with %lu bytes, expected %llu", index,
+              static_cast<unsigned long>(bytes_transferred),
+              static_cast<unsigned long long>(batch.expected_lengths[index]));
+        });
       }
       if (!completion_error) {
         completed_indices.push_back(index);

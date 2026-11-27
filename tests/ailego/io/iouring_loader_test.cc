@@ -167,6 +167,41 @@ TEST(IoUringStagingTest, CompletedReadsReleaseRingOwnedStaging) {
   EXPECT_EQ(before, pool.external_used());
 }
 
+TEST(IoUringStagingTest, CancellationAfterPartialReapReleasesAsyncReadBacking) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const size_t old_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(4 * 1024 * 1024));
+  const auto reset =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(old_capacity)); });
+  const size_t before = pool.external_used();
+  TemporaryFile file;
+  ASSERT_GE(file.fd(), 0);
+  alignas(kBlockSize) std::array<char, 2 * kBlockSize> output{};
+  IoUringStagingTestPeer fake(file.fd(), /*duplicate=*/false);
+  fake.destinations = {output.data(), output.data() + kBlockSize};
+  const std::array<IoUringRead, 2> reads{{
+      {0, kBlockSize, fake.destinations[0]},
+      {kBlockSize, kBlockSize, fake.destinations[1]},
+  }};
+
+  ASSERT_EQ(0, fake.ring.submit_reads(file.fd(), reads.data(), reads.size()));
+  EXPECT_TRUE(fake.ring.has_pending_reads());
+  EXPECT_GT(pool.external_used(), before);
+  EXPECT_TRUE(std::all_of(output.begin(), output.end(),
+                          [](char value) { return value == 0; }));
+  uint32_t completed = 2;
+  ASSERT_EQ(1, fake.ring.get_completed_reads(1, &completed, 1));
+  EXPECT_EQ(0u, completed);
+  EXPECT_TRUE(fake.ring.has_pending_reads());
+  EXPECT_TRUE(std::all_of(output.begin(), output.begin() + kBlockSize,
+                          [](char value) { return value == 0x51; }));
+  fake.ring.cancel_reads();
+  EXPECT_FALSE(fake.ring.has_pending_reads());
+  EXPECT_TRUE(std::all_of(output.begin() + kBlockSize, output.end(),
+                          [](char value) { return value == 0; }));
+  EXPECT_EQ(before, pool.external_used());
+}
+
 TEST(IoUringStagingTest, AmbiguousWriteCompletionKeepsStagingCharged) {
   auto &pool = PoolPayloadBudget::get_instance();
   ASSERT_EQ(0, pool.init(4 * 1024 * 1024));

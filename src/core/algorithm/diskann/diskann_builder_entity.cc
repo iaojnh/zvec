@@ -22,6 +22,7 @@
 #include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_factory.h>
 #include "utility/immutable_segment_view.h"
@@ -163,6 +164,7 @@ void DiskAnnBuilderEntity::clear() {
   entrypoints_.clear();
   meta_.clear();
   pq_quantizer_.reset();
+  std::string().swap(serialized_quantizer_);
   std::vector<uint8_t>().swap(block_compressed_data_);
   meta_header_.clear();
   pq_meta_.clear();
@@ -353,6 +355,8 @@ int DiskAnnBuilderEntity::add_vector(diskann_key_t key, const void *vec) try {
   (*mutable_doc_cnt())++;
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 } catch (const std::exception &error) {
   LOG_ERROR("Failed to stage DiskANN vector: %s", error.what());
   return IndexError_Runtime;
@@ -378,9 +382,13 @@ int DiskAnnBuilderEntity::read_vector(diskann_id_t id,
           block, size) != size ||
       !block.data()) {
     block.reset();
-    return IndexError_ReadData;
+    const int ret = segment ? segment->read_error() : IndexError_ReadData;
+    return ret != 0 ? ret : IndexError_ReadData;
   }
   return 0;
+} catch (const std::bad_alloc &) {
+  block.reset();
+  return IndexError_NoMemory;
 } catch (const std::exception &error) {
   block.reset();
   LOG_ERROR("Failed to read DiskANN build vector: %s", error.what());
@@ -761,11 +769,19 @@ int64_t DiskAnnBuilderEntity::dump_segment(const IndexDumper::Pointer &dumper,
   return 0;
 }
 
-void DiskAnnBuilderEntity::set_pq_quantizer(
+int DiskAnnBuilderEntity::set_pq_quantizer(
     std::shared_ptr<const turbo::Quantizer> quantizer) {
+  if (!quantizer) return IndexError_InvalidArgument;
+  auto size = quantizer->serialized_size();
+  serialized_quantizer_.clear();
+  if (size == 0) {
+    const int ret = quantizer->serialize(&serialized_quantizer_);
+    if (ret != 0) return ret;
+    size = serialized_quantizer_.size();
+  }
   pq_quantizer_ = std::move(quantizer);
-  pq_meta_.quantizer_meta_buffer_size =
-      pq_quantizer_ ? pq_quantizer_->serialized_size() : 0;
+  pq_meta_.quantizer_meta_buffer_size = size;
+  return 0;
 }
 
 int DiskAnnBuilderEntity::dump_pq_meta_segment(
@@ -787,16 +803,19 @@ int DiskAnnBuilderEntity::dump_pq_meta_segment(
 
   // Write bounded chunks directly from the retained trained quantizer.
   size_t size_meta_buffer = 0;
-  int ret =
-      pq_quantizer_->serialize_to([&](const void *data, size_t bytes) -> int {
-        if (bytes > pq_meta_.quantizer_meta_buffer_size - size_meta_buffer ||
-            dumper->write(data, bytes) != bytes) {
-          return IndexError_WriteData;
-        }
-        crc = ailego::Crc32c::Hash(data, bytes, crc);
-        size_meta_buffer += bytes;
-        return 0;
-      });
+  auto write_meta = [&](const void *data, size_t bytes) -> int {
+    if (bytes > pq_meta_.quantizer_meta_buffer_size - size_meta_buffer ||
+        dumper->write(data, bytes) != bytes) {
+      return IndexError_WriteData;
+    }
+    crc = ailego::Crc32c::Hash(data, bytes, crc);
+    size_meta_buffer += bytes;
+    return 0;
+  };
+  int ret = serialized_quantizer_.empty()
+                ? pq_quantizer_->serialize_to(write_meta)
+                : write_meta(serialized_quantizer_.data(),
+                             serialized_quantizer_.size());
   if (ret != 0) return ret;
   if (size_meta_buffer != pq_meta_.quantizer_meta_buffer_size) {
     return IndexError_WriteData;

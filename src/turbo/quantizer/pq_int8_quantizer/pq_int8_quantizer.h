@@ -131,6 +131,19 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   DistanceImpl sym_distance(const void *query,
                             const IndexQueryMeta &qmeta) const;
 
+  // IP kernels return a negated dot product for nearest-distance search.
+  void normalize_score(float *score) const override {
+    *score = -(*score);
+  }
+
+  void denormalize_score(float *score) const override {
+    *score = -(*score);
+  }
+
+  bool support_score_normalization() const override {
+    return meta_.metric_name() == "InnerProduct";
+  }
+
   int serialize(std::string *out) const override;
   using Quantizer::serialize;
   size_t serialized_size() const override;
@@ -259,14 +272,15 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   IndexMeta meta_{};
   uint32_t original_dim_{0};
   uint32_t num_chunk_{0};
-  ailego::BudgetedVector<uint32_t> chunk_offsets_;
+  bool process_rss_workspace_{false};
 
   //! Centroids stored as raw bytes in the original data type:
   //! consecutive [kNumCentroids][chunk_dim(m)] blocks, totaling
   //! kNumCentroids * original_dim_ * sizeof(T) bytes.
   //! T = float for kFp32, ailego::Float16 for kFp16.
   template <typename T>
-  using ModelVector = std::vector<T, ailego::BudgetedAllocator<T>>;
+  using ModelVector = std::vector<T, ailego::WorkspaceAllocator<T>>;
+  ModelVector<uint32_t> chunk_offsets_;
   ModelVector<uint8_t> centroids_;
 
   //! Global centroid (per-dimension mean) for zero-mean centering.

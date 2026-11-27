@@ -14,8 +14,8 @@
 #pragma once
 
 #include <utility>
-#include <zvec/ailego/buffer/budgeted_heap.h>
 #include <zvec/core/framework/index_framework.h>
+#include "diskann_read_memory.h"
 
 namespace zvec {
 namespace core {
@@ -28,19 +28,15 @@ constexpr diskann_id_t kInvalidId = static_cast<diskann_id_t>(-1);
 constexpr diskann_key_t kInvalidKey = static_cast<diskann_key_t>(-1);
 
 struct VectorInfo {
-  using Payload = IndexDocument::VectorPayload;
   float dist_;
   diskann_id_t vector_slot_{kInvalidId};
-  std::shared_ptr<Payload> vec_;
+  std::string vec_;
 
   VectorInfo() = default;
-  VectorInfo(float dist) : dist_{dist} {}
   VectorInfo(float dist, diskann_id_t slot) : dist_{dist}, vector_slot_{slot} {}
-  VectorInfo(float dist, const void *src, size_t size) : dist_{dist} {
-    if (src)
-      vec_ = std::allocate_shared<Payload>(ailego::BudgetedAllocator<Payload>{},
-                                         src, size);
-  }
+  VectorInfo(float dist, const std::string &vec) : dist_{dist}, vec_{vec} {}
+  VectorInfo(float dist, std::string &&vec)
+      : dist_{dist}, vec_{std::move(vec)} {}
 };
 
 /*! Key Value Vecotr Heap Comparer
@@ -58,12 +54,10 @@ struct KeyValueVectorHeapComparer {
 
 /*! Key Value Vector Heap
  */
-using TopkHeap = ailego::BudgetedHeap<std::pair<diskann_id_t, VectorInfo>,
-                                      KeyValueVectorHeapComparer>;
-
-inline bool AcceptsCandidate(const TopkHeap &heap, float distance) {
-  return !heap.full() || distance < heap.front().second.dist_;
-}
+using TopkHeap =
+    ailego::Heap<std::pair<diskann_id_t, VectorInfo>,
+                 KeyValueVectorHeapComparer,
+                 DiskAnnReadVector<std::pair<diskann_id_t, VectorInfo>>>;
 
 struct DiskAnnMetaHeader {
  public:
@@ -256,11 +250,13 @@ class DiskAnnEntity {
     *key = get_key(id);
     return 0;
   }
+
   virtual int find_id(diskann_key_t key, diskann_id_t *id) const {
     if (!id) return IndexError_InvalidArgument;
     *id = get_id(key);
     return 0;
   }
+
 
  public:
   uint64_t max_node_size() const {
