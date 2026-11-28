@@ -303,7 +303,7 @@ class FlatStreamerEntity {
 
   virtual int add_vector_with_id(const uint32_t id, const void *query,
                                  const uint32_t element_size);
-  int prepare_add_vector_with_id(
+  virtual int prepare_add_vector_with_id(
       uint32_t id, const void *query, uint32_t size,
       std::unique_ptr<IndexStreamer::PreparedAdd> *out);
 
@@ -704,6 +704,9 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
   int add(uint64_t key, const void *vec, size_t size) override;
   int add_vector_with_id(uint32_t id, const void *query,
                          uint32_t element_size) override;
+  int prepare_add_vector_with_id(
+      uint32_t id, const void *query, uint32_t size,
+      std::unique_ptr<IndexStreamer::PreparedAdd> *out) override;
 
   int search(const void *query, const IndexFilter &filter, uint32_t *scan_count,
              IndexCandidateHeap *heap, IndexContext::Stats *context_stats,
