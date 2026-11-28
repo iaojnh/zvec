@@ -60,6 +60,84 @@ void HnswRabitqStreamerTest::TearDown() {
   ailego::FileHelper::RemovePath(dir_.c_str());
 }
 
+TEST_F(HnswRabitqStreamerTest, TestBudgetedProviderBatchFailure) {
+  class FailingProvider final : public IndexProvider {
+   public:
+    using IndexProvider::get_vector;
+    using IndexProvider::get_vectors;
+    Iterator::Pointer create_iterator() override {
+      return nullptr;
+    }
+    size_t count() const override {
+      return 2;
+    }
+    size_t dimension() const override {
+      return dim;
+    }
+    size_t element_size() const override {
+      return dim * sizeof(float);
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DT_FP32;
+    }
+    const void *get_vector(uint64_t) const override {
+      return nullptr;
+    }
+    const std::string &owner_class() const override {
+      static const std::string name("FailingProvider");
+      return name;
+    }
+    int get_vectors(const uint64_t *, uint32_t,
+                    IndexProvider::VectorBlocks &) const override {
+      used_budgeted_batch = true;
+      if (throw_bad_alloc) throw std::bad_alloc();
+      return status;
+    }
+    mutable bool used_budgeted_batch{false};
+    int status{IndexError_NoMemory};
+    bool throw_bad_alloc{false};
+  };
+
+  IndexStreamer::Stats stats;
+  HnswRabitqStreamerEntity entity(stats);
+  entity.set_use_key_info_map(false);
+  auto metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(*index_meta_ptr_, ailego::Params()));
+  HnswRabitqAddDistCalculator calculator(&entity, metric, dim);
+  auto provider = std::make_shared<FailingProvider>();
+  calculator.set_provider(provider);
+  node_id_t ids[] = {0, 1};
+  IndexProvider::VectorBlocks blocks;
+  EXPECT_EQ(IndexError_NoMemory, calculator.get_vectors(ids, 2, blocks));
+  EXPECT_TRUE(provider->used_budgeted_batch);
+  EXPECT_TRUE(calculator.error());
+  EXPECT_EQ(IndexError_NoMemory, calculator.error_code());
+  provider->status = IndexError_ReadData;
+  EXPECT_EQ(IndexError_ReadData, calculator.get_vectors(ids, 2, blocks));
+  EXPECT_EQ(IndexError_NoMemory, calculator.error_code());
+  calculator.clear();
+  EXPECT_FALSE(calculator.error());
+  EXPECT_EQ(0, calculator.error_code());
+  provider->throw_bad_alloc = true;
+  EXPECT_EQ(IndexError_NoMemory, calculator.get_vectors(ids, 2, blocks));
+  EXPECT_TRUE(calculator.error());
+  EXPECT_EQ(IndexError_NoMemory, calculator.error_code());
+
+  calculator.clear();
+  provider->throw_bad_alloc = false;
+  provider->used_budgeted_batch = false;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t old_capacity = pool.capacity();
+  AILEGO_DEFER([&] { EXPECT_EQ(0, pool.init(old_capacity)); });
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  ASSERT_EQ(0, pool.init(pool.queue_allocated() + 1));
+  EXPECT_EQ(IndexError_NoMemory, calculator.get_vectors(ids, 2, blocks));
+  EXPECT_FALSE(provider->used_budgeted_batch);
+  EXPECT_TRUE(calculator.error());
+  EXPECT_EQ(IndexError_NoMemory, calculator.error_code());
+}
+
 TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {
   IndexStreamer::Stats stats;
   HnswRabitqStreamerEntity entity(stats);
