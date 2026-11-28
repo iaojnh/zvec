@@ -619,7 +619,7 @@ int HnswRabitqStreamer::add_with_id_impl(
 
   if (ailego_unlikely(ctx->error())) {
     (*stats_.mutable_discarded_count())++;
-    return IndexError_Runtime;
+    return ctx->error_code();
   }
   (*stats_.mutable_added_count())++;
 
@@ -716,7 +716,7 @@ int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
 
   if (ailego_unlikely(ctx->error())) {
     (*stats_.mutable_discarded_count())++;
-    return IndexError_Runtime;
+    return ctx->error_code();
   }
   (*stats_.mutable_added_count())++;
 
