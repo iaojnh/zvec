@@ -728,6 +728,86 @@ TEST_F(FlatStreamerTest, TestContiguousCandidateSearchAndInsertFallback) {
   ASSERT_EQ(0, storage->close());
 }
 
+TEST_F(FlatStreamerTest, TestContiguousPreparedInsertPublication) {
+  for (bool use_id_map : {false, true}) {
+    SCOPED_TRACE(use_id_map);
+    const std::string path =
+        dir_ + "Test/ContiguousPrepared" + std::to_string(use_id_map);
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, use_id_map);
+    params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, true);
+    IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+    std::array<float, dim> first{};
+    std::array<float, dim> second;
+    second.fill(1.0F);
+
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(path, true));
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_NE(nullptr, streamer);
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    ASSERT_EQ(0, streamer->add_with_id_impl(0, first.data(), qmeta, context));
+    ASSERT_EQ(0, streamer->flush(0));
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, streamer->open(storage));
+    auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+    ASSERT_NE(nullptr, flat);
+    auto *entity =
+        dynamic_cast<const FlatContiguousStreamerEntity *>(&flat->entity());
+    ASSERT_NE(nullptr, entity);
+    ASSERT_TRUE(entity->is_contiguous());
+    context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_topk(1);
+    IndexStorage::MemoryBlock old_generation;
+    ASSERT_EQ(0, streamer->get_vector_by_id(0, old_generation));
+
+    std::unique_ptr<IndexStreamer::PreparedAdd> pending;
+    ASSERT_EQ(0, streamer->prepare_add_with_id(1, second.data(), qmeta, context,
+                                               &pending));
+    ASSERT_NE(nullptr, pending);
+    pending.reset();
+    EXPECT_EQ(1, entity->vector_count());
+    ASSERT_EQ(0, streamer->search_bf_impl(second.data(), qmeta, 1, context));
+    ASSERT_EQ(1, context->result().size());
+    EXPECT_EQ(0, context->result()[0].key());
+
+    ASSERT_EQ(0, streamer->prepare_add_with_id(1, second.data(), qmeta, context,
+                                               &pending));
+    ASSERT_NE(nullptr, pending);
+    pending->commit();
+    pending.reset();
+    EXPECT_FALSE(entity->is_contiguous());
+    EXPECT_EQ(2, entity->vector_count());
+    ASSERT_NE(nullptr, old_generation.data());
+    EXPECT_FLOAT_EQ(0.0F, static_cast<const float *>(old_generation.data())[0]);
+    ASSERT_EQ(0, streamer->search_bf_impl(second.data(), qmeta, 1, context));
+    ASSERT_EQ(1, context->result().size());
+    EXPECT_EQ(1, context->result()[0].key());
+    EXPECT_FLOAT_EQ(0.0F, context->result()[0].score());
+    const std::vector<uint64_t> keys{1};
+    ASSERT_EQ(0, streamer->search_bf_by_keys_impl(second.data(), keys, qmeta,
+                                                  context));
+    ASSERT_EQ(1, context->result().size());
+    EXPECT_EQ(1, context->result()[0].key());
+    EXPECT_FLOAT_EQ(0.0F, context->result()[0].score());
+    IndexStorage::MemoryBlock added;
+    ASSERT_EQ(0, streamer->get_vector_by_id(1, added));
+    ASSERT_NE(nullptr, added.data());
+    EXPECT_EQ(0, std::memcmp(second.data(), added.data(), sizeof(second)));
+    added.reset();
+    old_generation.reset();
+    context.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
 TEST_F(FlatStreamerTest, TestContiguousUniformUint8ExtraValues) {
   constexpr size_t kOriginalDimension = 128;
   constexpr size_t kEncodedDimension = kOriginalDimension + sizeof(uint32_t);

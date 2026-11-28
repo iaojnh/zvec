@@ -1003,6 +1003,18 @@ int FlatContiguousStreamerEntity::add_vector_with_id(uint32_t id,
   return FlatStreamerEntity::add_vector_with_id(id, query, element_size);
 }
 
+int FlatContiguousStreamerEntity::prepare_add_vector_with_id(
+    uint32_t id, const void *query, uint32_t size,
+    std::unique_ptr<IndexStreamer::PreparedAdd> *out) try {
+  // Readers retain their immutable generation. New queries must use storage
+  // before a prepared insert can publish another row; cancellation still
+  // leaves the target vector unpublished.
+  degrade_to_mmap();
+  return FlatStreamerEntity::prepare_add_vector_with_id(id, query, size, out);
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
 const void *FlatContiguousStreamerEntity::get_vector_ptr_by_key(
     const ContiguousStorage &storage, uint64_t key) const {
   if (storage.position_to_key.empty()) {
