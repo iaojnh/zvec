@@ -224,7 +224,19 @@ class HnswRabitqAddDistCalculator {
 
   int get_vectors(const node_id_t *ids, uint32_t count,
                   IndexProvider::VectorBlocks &vec_blocks) try {
-    ailego::BudgetedVector<key_t> keys(count);
+    ailego::BudgetedVector<key_t> keys;
+    return get_vectors(ids, count, vec_blocks, keys);
+  } catch (const std::bad_alloc &) {
+    set_error(IndexError_NoMemory);
+    return IndexError_NoMemory;
+  }
+
+  // Search-local capacity is reused across graph expansions and released at
+  // the end of the search, rather than retained by an idle cached context.
+  int get_vectors(const node_id_t *ids, uint32_t count,
+                  IndexProvider::VectorBlocks &vec_blocks,
+                  ailego::BudgetedVector<key_t> &keys) try {
+    keys.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
       keys[i] = entity_->get_key(ids[i]);
       if (keys[i] == kInvalidKey) {
@@ -240,9 +252,13 @@ class HnswRabitqAddDistCalculator {
     }
     return ret;
   } catch (const std::bad_alloc &) {
-    error_ = true;
-    if (error_code_ == 0) error_code_ = IndexError_NoMemory;
+    set_error(IndexError_NoMemory);
     return IndexError_NoMemory;
+  }
+
+  void set_error(int code) {
+    error_ = true;
+    if (error_code_ == 0) error_code_ = code;
   }
 
   int get_vector(node_id_t id, IndexStorage::MemoryBlock &vec_block) const {
