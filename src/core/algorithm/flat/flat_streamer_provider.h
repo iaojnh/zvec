@@ -93,12 +93,33 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
       blocks.clear();
       return ret;
     }
+    size_t snapshots = 0;
+    for (const auto &block : blocks) {
+      snapshots += block.type_ == IndexStorage::MemoryBlock::MBT_MMAP;
+    }
+    if (!snapshots) return 0;
+
+    // Mapped/scratch views need independent snapshots, but admitting and
+    // freeing each vector separately serializes parallel graph builders on
+    // the process budget. One charged, aligned arena owns this entire batch.
+    // Copies of individual results still deep-copy their complete record.
+    constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
+    const size_t bytes = element_size();
+    if (bytes > SIZE_MAX - (alignment - 1)) throw std::bad_alloc();
+    const size_t stride = (bytes + alignment - 1) & ~(alignment - 1);
+    if (stride && snapshots > SIZE_MAX / stride) throw std::bad_alloc();
+    auto arena = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
+        ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{},
+        snapshots * stride, alignment);
+    auto *next = static_cast<char *>(arena->data());
     for (auto &block : blocks) {
       if (block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {
-        auto owned = IndexStorage::MemoryBlock::AllocateOwned(element_size());
-        std::memcpy(const_cast<void *>(owned.data()), block.data(),
-                    element_size());
-        block = std::move(owned);
+        std::memcpy(next, block.data(), bytes);
+        auto snapshot =
+            IndexStorage::MemoryBlock::MakeSharedView(next, arena, true);
+        snapshot.scratch_size_ = bytes;
+        block = std::move(snapshot);
+        next += stride;
       }
     }
     return 0;
