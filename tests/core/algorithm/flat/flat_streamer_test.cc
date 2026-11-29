@@ -209,6 +209,79 @@ TEST_F(FlatStreamerTest, TestAddVector) {
   streamer.reset();
 }
 
+TEST_F(FlatStreamerTest, BatchProviderSnapshotsSurviveReadsAndClose) {
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL << 20);
+  // An odd record size exercises padding between adjacent arena slices.
+  constexpr size_t dimensions = 17;
+  IndexMeta meta(IndexMeta::DT_FP32, dimensions);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, streamer->init(meta, Params()));
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(dir_ + backend, true));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto ctx = streamer->create_context();
+    IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimensions);
+    for (uint64_t id = 0; id < 8; ++id) {
+      std::array<float, dimensions> row;
+      for (size_t d = 0; d < dimensions; ++d) row[d] = id * 100 + d;
+      ASSERT_EQ(0, streamer->add_impl(id, row.data(), qmeta, ctx));
+    }
+    auto provider = streamer->create_provider();
+    uint64_t keys[] = {7, 0, 3, 7};
+    IndexProvider::VectorBlocks blocks;
+    ASSERT_EQ(0, provider->get_vectors(keys, 4, blocks));
+    auto retained = blocks[0];
+    // Copying a snapshot must isolate writable copies, including the final
+    // float, rather than sharing a partial record or an adjacent slice.
+    const bool copied_snapshot = std::string(backend) == "MMapFileStorage";
+    if (copied_snapshot) {
+      static_cast<float *>(
+          const_cast<void *>(retained.data()))[dimensions - 1] = -1.0f;
+    }
+    EXPECT_FLOAT_EQ(
+        716.0f, static_cast<const float *>(blocks[0].data())[dimensions - 1]);
+    IndexProvider::VectorBlocks next;
+    ASSERT_EQ(0, provider->get_vectors(keys + 1, 2, next));
+    next.clear();
+    next.reserve(4);
+    if (std::string(backend) == "MMapFileStorage") {
+      auto &pool = MemoryLimitPool::get_instance();
+      {
+        MemoryReservation pressure;
+        ASSERT_GT(pool.available(), 256U);
+        pressure.add(pool.available() - 256);
+        EXPECT_EQ(IndexError_NoMemory, provider->get_vectors(keys, 4, next));
+        EXPECT_TRUE(next.empty());
+      }
+      ASSERT_EQ(0, provider->get_vectors(keys, 4, next));
+      next.clear();
+    }
+    auto moved = std::move(blocks.back());
+    blocks.pop_back();
+    provider.reset();
+    ctx.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+    streamer.reset();
+    storage.reset();
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      for (size_t d = 0; d < dimensions; ++d) {
+        EXPECT_FLOAT_EQ(keys[i] * 100 + d,
+                        static_cast<const float *>(blocks[i].data())[d]);
+      }
+    }
+    EXPECT_FLOAT_EQ(
+        copied_snapshot ? -1.0f : 716.0f,
+        static_cast<const float *>(retained.data())[dimensions - 1]);
+    EXPECT_FLOAT_EQ(716.0f,
+                    static_cast<const float *>(moved.data())[dimensions - 1]);
+  }
+}
+
 // The entity creates its own metric during open(). Its distance callbacks
 // must remain valid after open() returns, including after a storage reopen.
 TEST_F(FlatStreamerTest, MipsDistanceCallbacksSurviveOpen) {
@@ -864,6 +937,18 @@ TEST_F(FlatStreamerTest, TestContiguousUniformUint8ExtraValues) {
 
   constexpr uint32_t kProbe = 37;
   const auto query = EncodeUniformUint8Record(kOriginalDimension, kProbe);
+  auto provider = streamer->create_provider();
+  const uint64_t batch_keys[] = {0, kProbe, kCount - 1};
+  IndexProvider::VectorBlocks batch_blocks;
+  ASSERT_EQ(0, provider->get_vectors(batch_keys, 3, batch_blocks));
+  for (size_t i = 0; i < batch_blocks.size(); ++i) {
+    const auto record =
+        EncodeUniformUint8Record(kOriginalDimension, batch_keys[i]);
+    auto copied = batch_blocks[i];
+    EXPECT_EQ(
+        0, std::memcmp(record.data(), batch_blocks[i].data(), record.size()));
+    EXPECT_EQ(0, std::memcmp(record.data(), copied.data(), record.size()));
+  }
   auto context = streamer->create_context();
   context->set_topk(1);
   ASSERT_EQ(0, streamer->search_bf_impl(query.data(), query_meta, 1, context));
