@@ -421,8 +421,13 @@ class FlatStreamerEntity {
   //! Retrive storage segment by index
   IndexStorage::Segment::Pointer get_segment(size_t index) const {
     // Copy the shared_ptr before unlocking: append may reallocate the cache.
-    // Readers can also mutate the cache through the lazy fill below.
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    {
+      std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
+      if (index < segments_.size()) return segments_[index];
+    }
+    // Lazy fill mutates the append-only directory. Release the read lock
+    // before taking the write lock, and recheck after another writer ran.
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     for (size_t i = segments_.size(); i <= index; ++i) {
       auto segment_id =
           ailego::StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, i);
@@ -624,9 +629,11 @@ class FlatStreamerEntity {
 
   //! Members
   std::mutex mutex_{};
-  // Protects the segment cache, independently of the serialized add path.
+  // Protects the append-only segment directory and positional prefixes.
+  // Loaded reads share the lock; reserve, publication and lazy fill exclude
+  // other readers, independently of the serialized add path.
   // Open/close and initial loading require external lifecycle exclusion.
-  mutable std::mutex segments_mutex_{};
+  mutable ailego::SharedMutex segments_mutex_{};
   // Distance loops repeatedly read this metadata. Keep it off the cache line
   // written by segment-cache locking in concurrent queries.
   alignas(AILEGO_CACHE_LINE_SIZE) IndexMeta index_meta_{};

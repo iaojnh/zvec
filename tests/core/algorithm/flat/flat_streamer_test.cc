@@ -25,6 +25,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <ailego/utility/math_helper.h>
 #include <ailego/utility/memory_helper.h>
@@ -1762,16 +1763,25 @@ TEST_F(FlatStreamerTest, BatchPositionsAcrossSegmentsAndReopen) {
   constexpr uint64_t count = 2049;
   IndexMeta meta(IndexMeta::DT_FP32, dimensions);
   meta.set_metric("SquaredEuclidean", 0, Params());
-  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+  for (const auto &config : {std::make_pair("MMapFileStorage", false),
+                             std::make_pair("MMapFileStorage", true),
+                             std::make_pair("BufferStorage", false),
+                             std::make_pair("BufferStorage", true)}) {
+    const char *backend = config.first;
+    const bool use_key_map = config.second;
     SCOPED_TRACE(backend);
+    SCOPED_TRACE(use_key_map);
     auto storage = IndexFactory::CreateStorage(backend);
     ASSERT_NE(nullptr, storage);
     ASSERT_EQ(0, storage->init(Params()));
-    ASSERT_EQ(0, storage->open(dir_ + backend + "position_batch", true));
+    ASSERT_EQ(
+        0, storage->open(
+               dir_ + backend + (use_key_map ? "key_batch" : "position_batch"),
+               true));
     IndexStreamer::Stats stats;
     FlatStreamerEntity entity(stats);
     *entity.mutable_meta() = meta;
-    entity.set_use_key_info_map(false);
+    entity.set_use_key_info_map(use_key_map);
     entity.set_block_vector_count(32);
     entity.set_linear_list_count(1);
     entity.set_segment_size(MemoryHelper::PageSize());

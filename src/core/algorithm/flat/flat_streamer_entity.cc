@@ -687,7 +687,7 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
   ailego::BudgetedVector<IndexStorage::Segment::Pointer> segments;
   ailego::BudgetedVector<uint64_t> first_ids;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
     segments = segments_;
     first_ids = segment_first_id_;
   }
@@ -1139,7 +1139,9 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
   uint32_t cached = 0;
   uint32_t owner_count = 0;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> read_lock(segments_mutex_);
+    std::unique_lock<ailego::SharedMutex> write_lock(segments_mutex_,
+                                                     std::defer_lock);
     for (uint32_t i = 0; i < count; ++i) {
       // Positional batches use only the segment directory. Resolve every
       // location and retain its segment under one lock, without entering the
@@ -1147,6 +1149,13 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
       if (!use_key_info_map_ && !locate_position_locked(keys[i], &locations[i]))
         return -1;
       const size_t segment_index = locations[i].segment_id;
+      if (segment_index >= segments_.size() && !write_lock.owns_lock()) {
+        // No lock upgrade: append can run between unlock and lock. Retained
+        // owners and existing locations stay valid in this append-only
+        // directory; the fill loop rechecks its size under the write lock.
+        read_lock.unlock();
+        write_lock.lock();
+      }
       for (size_t j = segments_.size(); j <= segment_index; ++j) {
         auto segment_id =
             ailego::StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, j);
@@ -1498,7 +1507,7 @@ int FlatStreamerEntity::load_segment_keys_to_map(BlockLocation block) {
 
 bool FlatStreamerEntity::locate_position(uint64_t id, VectorLocation *loc,
                                          size_t *key_offset) const {
-  std::lock_guard<std::mutex> lock(segments_mutex_);
+  std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
   return locate_position_locked(id, loc, key_offset);
 }
 
@@ -1610,7 +1619,7 @@ int FlatStreamerEntity::alloc_segment() {
   // cache lock out of storage allocation, which may wait for reader pins.
   size_t index;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     index = segments_.size();
     if (index == segments_.capacity())
       segments_.reserve(std::max(size_t{8}, index * 2));
@@ -1662,7 +1671,7 @@ int FlatStreamerEntity::alloc_segment() {
   // All allocations precede the persisted publication; reserved insertions
   // cannot reject the new directory after the metadata has been written.
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     if (segment_first_id_.empty()) segment_first_id_.push_back(0);
     const uint64_t first_id =
         index == 1 ? 0
@@ -1683,7 +1692,7 @@ int FlatStreamerEntity::alloc_block(const BlockLocation &next,
   IndexStorage::Segment::Pointer segment;
   size_t segment_id;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
     segment_id = segments_.size() - 1;
     segment = segments_.back();
   }
@@ -1692,7 +1701,7 @@ int FlatStreamerEntity::alloc_block(const BlockLocation &next,
     if (ailego_unlikely(ret != 0)) {
       return ret;
     }
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
     segment_id = segments_.size() - 1;
     segment = segments_.back();
   }
