@@ -30,7 +30,6 @@
 #include "pq_quantizer/pq_opq.h"
 #include "turbo/training_workspace.h"
 #include "pq_training_samples.h"
-#include "serial_training_pool.h"
 
 namespace zvec::turbo {
 
@@ -177,7 +176,7 @@ int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
       const size_t width = chunk_dim(m);
       const size_t offset = offsets[m] * num * sizeof(T);
       const size_t bytes = num * width * sizeof(T);
-      using Algorithm = NumericalKmeans<T, SerialTrainingPool>;
+      using Algorithm = NumericalKmeans<T, core::SingleQueueIndexThreads>;
       Algorithm algorithm(options.centroid_count, width);
       auto matrix_status = [&] {
         const int status = algorithm.matrix_status();
@@ -205,8 +204,8 @@ int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
       // the import tile before centroid scratch overlaps the OPQ tiles; two
       // retained 64 KiB tiles can otherwise consume the last I/O pages.
       Workspace().swap(rows);
-      SerialTrainingPool local_threads;
-      Kmc2CentroidsGenerator<Algorithm, SerialTrainingPool> gen;
+      core::SingleQueueIndexThreads local_threads(1, false);
+      Kmc2CentroidsGenerator<Algorithm, core::SingleQueueIndexThreads> gen;
       gen.set_chain_length(options.chain_length);
       gen.set_assumption_free(false);
       algorithm.init_centroids(local_threads, gen);

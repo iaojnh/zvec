@@ -191,7 +191,7 @@ void PqInt4Quantizer::train_subquantizer(const T *data, size_t num,
 
   // Non-spherical L2 KMeans: the PQ codebook must minimize L2 reconstruction
   // error, so centroids are the true (magnitude-preserving) means.
-  turbo::NumericalKmeans<T, SerialTrainingPool> algorithm(k, d);
+  turbo::NumericalKmeans<T, SingleQueueIndexThreads> algorithm(k, d);
 
   // Append sub-vectors (NumericalKmeans handles transpose internally)
   for (size_t i = 0; i < num; ++i) {
@@ -203,21 +203,22 @@ void PqInt4Quantizer::train_subquantizer(const T *data, size_t num,
   }
 
   // Single-threaded pool — parallelism is at the chunk level.
-  SerialTrainingPool local_threads;
+  auto local_threads = std::make_shared<SingleQueueIndexThreads>(1, false);
 
   // KMC2 centroid initialization.
-  turbo::Kmc2CentroidsGenerator<turbo::NumericalKmeans<T, SerialTrainingPool>,
-                                SerialTrainingPool>
+  turbo::Kmc2CentroidsGenerator<
+      turbo::NumericalKmeans<T, SingleQueueIndexThreads>,
+      SingleQueueIndexThreads>
       gen;
   gen.set_chain_length(markov_chain_length_);
   gen.set_assumption_free(false);
-  algorithm.init_centroids(local_threads, gen);
+  algorithm.init_centroids(*local_threads, gen);
 
   // Lloyd iterations
   double cost = 0.0;
   for (uint32_t iter = 0; iter < max_iters; ++iter) {
     double old_cost = cost;
-    bool result = algorithm.cluster_once(local_threads, &cost);
+    bool result = algorithm.cluster_once(*local_threads, &cost);
     if (!result) {
       break;
     }
