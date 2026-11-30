@@ -266,11 +266,25 @@ TEST_F(FlatStreamerTest, BatchProviderSnapshotsSurviveReadsAndClose) {
     next.reserve(4);
     if (std::string(backend) == "MMapFileStorage") {
       auto &pool = MemoryLimitPool::get_instance();
+      std::vector<uint64_t> oversized_keys(513, 7);
+      ASSERT_EQ(0, provider->get_vectors(keys, 4, next));
+      next.clear();
       {
         MemoryReservation pressure;
         ASSERT_GT(pool.available(), 256U);
         pressure.add(pool.available() - 256);
-        EXPECT_EQ(IndexError_NoMemory, provider->get_vectors(keys, 4, next));
+        // An idle arena already owns its budget; a same-size batch can reuse
+        // it even when a fresh arena would be refused.
+        ASSERT_EQ(0, provider->get_vectors(keys, 4, next));
+        for (size_t i = 0; i < next.size(); ++i)
+          EXPECT_FLOAT_EQ(
+              keys[i] * 100 + dimensions - 1,
+              static_cast<const float *>(next[i].data())[dimensions - 1]);
+        next.clear();
+        // Oversized batches retain allocation failure and retry semantics.
+        EXPECT_EQ(IndexError_NoMemory,
+                  provider->get_vectors(oversized_keys.data(),
+                                        oversized_keys.size(), next));
         EXPECT_TRUE(next.empty());
       }
       ASSERT_EQ(0, provider->get_vectors(keys, 4, next));
