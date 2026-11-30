@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "utility/reusable_read_scratch.h"
 #include "utility/stable_vector_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
@@ -108,18 +109,26 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
     if (bytes > SIZE_MAX - (alignment - 1)) throw std::bad_alloc();
     const size_t stride = (bytes + alignment - 1) & ~(alignment - 1);
     if (stride && snapshots > SIZE_MAX / stride) throw std::bad_alloc();
-    auto arena = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
-        ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{},
-        snapshots * stride, alignment);
-    auto *next = static_cast<char *>(arena->data());
+    const size_t arena_bytes = snapshots * stride;
+    auto allocate = [&] {
+      auto backing = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
+          ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{},
+          arena_bytes, alignment);
+      return IndexStorage::MemoryBlock::MakeSharedView(backing->data(),
+                                                       backing);
+    };
+    auto arena =
+        ailego::MemoryLimitPool::get_instance().capacity()
+            ? snapshots_.acquire(arena_bytes, alignment, true, allocate)
+            : allocate();
+    arena.scratch_size_ = arena_bytes;
+    size_t offset = 0;
     for (auto &block : blocks) {
       if (block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {
-        std::memcpy(next, block.data(), bytes);
-        auto snapshot =
-            IndexStorage::MemoryBlock::MakeSharedView(next, arena, true);
-        snapshot.scratch_size_ = bytes;
+        auto snapshot = arena.share_scratch_slice(offset, bytes);
+        std::memcpy(snapshot.data_, block.data(), bytes);
         block = std::move(snapshot);
-        next += stride;
+        offset += stride;
       }
     }
     return 0;
@@ -149,6 +158,7 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   uint32_t total_vector_count_{0};
+  mutable ReusableReadScratch snapshots_;
 };
 
 }  // namespace core
