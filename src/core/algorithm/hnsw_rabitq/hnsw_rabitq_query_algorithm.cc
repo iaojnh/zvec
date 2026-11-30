@@ -13,7 +13,9 @@
 // limitations under the License.
 #include "hnsw_rabitq_query_algorithm.h"
 #include <chrono>
+#include <cstddef>
 #include <iostream>
+#include <type_traits>
 #include <ailego/internal/cpu_features.h>
 #include <rabitqlib/core/estimator.hpp>
 #include "utility/resident_read_scope.h"
@@ -69,7 +71,14 @@ int HnswRabitqQueryAlgorithm::search(HnswRabitqQueryEntity *entity,
 
   auto &topk_heap = ctx->topk_heap();
   topk_heap.clear();
-  search_neighbors(0, &entry_point, &curest, topk_heap, ctx, entity);
+  // A user-supplied filter may perform additional storage reads or budget
+  // admission. Keep its original scalar lifetime, with no batch pins held
+  // across the callback.
+  if (!ctx->filter().is_valid() && ctx->get_entity().supports_vector_views()) {
+    search_neighbors<true>(0, &entry_point, &curest, topk_heap, ctx, entity);
+  } else {
+    search_neighbors<false>(0, &entry_point, &curest, topk_heap, ctx, entity);
+  }
 
   if (ctx->group_by_search()) {
     expand_neighbors_by_group(topk_heap, ctx, entity);
@@ -115,6 +124,7 @@ void HnswRabitqQueryAlgorithm::select_entry_point(
   return;
 }
 
+template <bool UseViews>
 void HnswRabitqQueryAlgorithm::search_neighbors(
     level_t level, node_id_t *entry_point, EstimateRecord *dist, TopkHeap &topk,
     HnswRabitqContext *ctx, HnswRabitqQueryEntity *query_entity) const {
@@ -135,12 +145,9 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
 
   candidates.emplace(*entry_point, ResultRecord(*dist));
   std::vector<node_id_t> neighbor_ids;
-  ResidentReadScope vector_views;
-  // The entry vector has just been read. Probe once, so mmap and other
-  // unsupported storage do not repeat capability checks on every expansion.
-  const bool use_views =
-      entity.try_get_vector_views(entry_point, 1, vector_views);
-  vector_views.reset();
+  // Unsupported backends retain the scalar loop and its small stack frame.
+  [[maybe_unused]] std::conditional_t<UseViews, ResidentReadScope,
+                                      std::nullptr_t> vector_views;
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     auto top = candidates.begin();
     node_id_t main_node = top->first;
@@ -174,14 +181,20 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
       continue;
     }
 
-    const bool has_views =
-        use_views &&
-        entity.try_get_vector_views(neighbor_ids.data(), size, vector_views);
+    [[maybe_unused]] bool has_views = false;
+    if constexpr (UseViews) {
+      has_views =
+          entity.try_get_vector_views(neighbor_ids.data(), size, vector_views);
+    }
     for (uint32_t i = 0; i < size; ++i) {
       node_id_t node = neighbor_ids[i];
       EstimateRecord candest;
-      auto *cand_vector =
-          has_views ? vector_views.data(i) : entity_.get_vector(node);
+      const auto *cand_vector = [&]() -> const void * {
+        if constexpr (UseViews) {
+          if (has_views) return vector_views.data(i);
+        }
+        return entity_.get_vector(node);
+      }();
       ailego_prefetch(cand_vector);
       get_bin_est(cand_vector, candest, *query_entity);
 
@@ -212,7 +225,7 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
         topk.emplace(node, ResultRecord(candest));
       }
     }  // end for
-    vector_views.reset();
+    if constexpr (UseViews) vector_views.reset();
   }  // while
 
   return;

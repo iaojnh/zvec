@@ -250,6 +250,8 @@ TEST_F(HnswRabitqStreamerTest, ResidentVectorViewsReleasePinsAndKeepOrder) {
     entity->update_ep_and_level(0, 0);
     auto clone = entity->clone();
     ASSERT_NE(nullptr, clone);
+    EXPECT_EQ(std::string(backend) == "BufferStorage",
+              clone->supports_vector_views());
     ResidentReadScope scope;
     const node_id_t ids[] = {299, 0, 42, 299, 128, 3};
     const bool supported = clone->try_get_vector_views(ids, 6, scope);

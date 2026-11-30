@@ -230,6 +230,10 @@ struct HnswNeighborMeta {
 
 class HnswRabitqEntity {
  public:
+  virtual bool supports_vector_views() const {
+    return false;
+  }
+
   // Optional, non-escaping views for one graph expansion. Unsupported or cold
   // storage keeps the ordinary owning read path.
   virtual bool try_get_vector_views(const node_id_t *, uint32_t,
