@@ -144,6 +144,37 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
     ailego::MemoryReservation graph_memory;
     const bool buffer_pool =
         storage_options_.type == StorageOptions::StorageType::kBufferPool;
+    core::HnswBulkBuilder builder(proxima_index_meta_, proxima_index_params_,
+                                  turbo_quantizer_, streamer_vector_meta_);
+    for (const auto &index : indexes) {
+      if (!index || index.get() == this)
+        return core::IndexError_InvalidArgument;
+      const auto &meta = index->index_searcher()->meta();
+      // Borrow encoded records only when they mean exactly the same thing to
+      // both indexes, including cosine's normalized values and norm tail.
+      if (meta.quantizer_name() != "Fp32Quantizer" ||
+          meta.quantizer_revision() !=
+              proxima_index_meta_.quantizer_revision() ||
+          meta.data_type() != proxima_index_meta_.data_type() ||
+          meta.dimension() != proxima_index_meta_.dimension() ||
+          meta.element_size() != proxima_index_meta_.element_size() ||
+          meta.metric_name() != proxima_index_meta_.metric_name() ||
+          meta.meta_type() != core::IndexMeta::MT_DENSE) {
+        return unsupported();
+      }
+      int ret;
+      try {
+        ret = builder.add_source(index->create_index_provider());
+      } catch (const std::bad_alloc &) {
+        if (buffer_pool) return unsupported();
+        throw;
+      }
+      if (ret == core::IndexError_NotImplemented) {
+        return unsupported();
+      }
+      if (ret != 0) return ret;
+    }
+
     if (buffer_pool && ailego::MemoryLimitPool::get_instance().capacity()) {
       // Charge a conservative upper bound for the graph-only mapping. Small
       // budgets keep the original paged build; never admit an unbounded mmap
@@ -193,37 +224,6 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
         return unsupported();
       }
     }
-    core::HnswBulkBuilder builder(proxima_index_meta_, proxima_index_params_,
-                                  turbo_quantizer_, streamer_vector_meta_);
-    for (const auto &index : indexes) {
-      if (!index || index.get() == this)
-        return core::IndexError_InvalidArgument;
-      const auto &meta = index->index_searcher()->meta();
-      // Borrow encoded records only when they mean exactly the same thing to
-      // both indexes, including cosine's normalized values and norm tail.
-      if (meta.quantizer_name() != "Fp32Quantizer" ||
-          meta.quantizer_revision() !=
-              proxima_index_meta_.quantizer_revision() ||
-          meta.data_type() != proxima_index_meta_.data_type() ||
-          meta.dimension() != proxima_index_meta_.dimension() ||
-          meta.element_size() != proxima_index_meta_.element_size() ||
-          meta.metric_name() != proxima_index_meta_.metric_name() ||
-          meta.meta_type() != core::IndexMeta::MT_DENSE) {
-        return unsupported();
-      }
-      int ret;
-      try {
-        ret = builder.add_source(index->create_index_provider());
-      } catch (const std::bad_alloc &) {
-        if (buffer_pool) return unsupported();
-        throw;
-      }
-      if (ret == core::IndexError_NotImplemented) {
-        return unsupported();
-      }
-      if (ret != 0) return ret;
-    }
-
     int ret = builder.prepare(filter);
     if (ret != 0) return ret;
     if (builder.empty()) {

@@ -1727,7 +1727,10 @@ TEST(HnswBulkMergeTest, BufferPoolBudgetAdmissionPrecedesFilterAndFallsBack) {
   const size_t previous = memory.capacity();
   auto restore = zvec::ailego::ScopeGuard::Make(
       [&] { EXPECT_EQ(0, memory.init(previous)); });
-  for (size_t capacity : {size_t{16UL << 20}, size_t{2UL << 30}}) {
+  for (const auto &[capacity, buffer_source] :
+       {std::pair<size_t, bool>{16UL << 20, false},
+        std::pair<size_t, bool>{2UL << 30, false},
+        std::pair<size_t, bool>{2UL << 30, true}}) {
     ASSERT_EQ(0, memory.init(capacity));
     const std::string source_path = "bulk_bp_budget_source.index";
     const std::string target_path = "bulk_bp_budget_target.index";
@@ -1767,8 +1770,9 @@ TEST(HnswBulkMergeTest, BufferPoolBudgetAdmissionPrecedesFilterAndFallsBack) {
     }
     EXPECT_EQ(vectors.size(), filter_calls);
     EXPECT_EQ(vectors.size(), target->get_doc_count());
-    EXPECT_EQ(capacity == (16UL << 20) ? 0U : 2U, state.context_calls.load());
-    EXPECT_EQ(capacity == (16UL << 20) ? 0U : vectors.size(),
+    EXPECT_EQ(capacity == (16UL << 20) || buffer_source ? 0U : 2U,
+              state.context_calls.load());
+    EXPECT_EQ(capacity == (16UL << 20) || buffer_source ? 0U : vectors.size(),
               state.adds.load());
     VectorDataBuffer fetched;
     ASSERT_EQ(0, target->fetch(511, &fetched));
