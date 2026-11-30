@@ -17,6 +17,7 @@
 #include <numeric>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/reusable_read_scratch.h"
 #include "flat_utility.h"
 
 namespace zvec {
@@ -1097,10 +1098,26 @@ int FlatStreamerEntity::get_vectors_by_key(
   return get_vectors_by_key_impl(keys, count, blocks);
 }
 
+int FlatStreamerEntity::get_vector_snapshots(
+    const uint64_t *keys, uint32_t count,
+    std::vector<IndexStorage::MemoryBlock> &blocks,
+    ReusableReadScratch &scratch) const {
+  if (ailego::MemoryLimitPool::get_instance().capacity() &&
+      count > blocks.capacity())
+    return IndexError_NoMemory;
+  return get_vectors_by_key_impl(keys, count, blocks, &scratch);
+}
+
+int FlatStreamerEntity::get_vector_snapshots(
+    const uint64_t *keys, uint32_t count, IndexProvider::VectorBlocks &blocks,
+    ReusableReadScratch &scratch) const {
+  return get_vectors_by_key_impl(keys, count, blocks, &scratch);
+}
+
 template <typename Blocks>
-int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
-                                                uint32_t count,
-                                                Blocks &blocks) const try {
+int FlatStreamerEntity::get_vectors_by_key_impl(
+    const uint64_t *keys, uint32_t count, Blocks &blocks,
+    ReusableReadScratch *scratch) const try {
   if (use_external_vector_) return IndexError_Unsupported;
   // Most graph expansions contain at most the configured degree (100 by
   // default). A bounded inline workspace avoids process-budget admission on
@@ -1181,12 +1198,46 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
   }
 
   blocks.resize(count);
+  IndexStorage::MemoryBlock arena;
+  const size_t bytes = index_meta_.element_size();
+  size_t stride = 0;
+  if (scratch && count) {
+    constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
+    if (!bytes || bytes > SIZE_MAX - (alignment - 1))
+      return IndexError_NotImplemented;
+    stride = ailego_align(bytes, alignment);
+    if (count > SIZE_MAX / stride) return IndexError_NotImplemented;
+    const size_t arena_bytes = count * stride;
+    // An aligned arena may cost more than the old per-record representation
+    // for odd lengths. Optional admission never prevents the old path trying.
+    try {
+      auto allocate = [&] {
+        auto backing = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
+            ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{},
+            arena_bytes, alignment);
+        return IndexStorage::MemoryBlock::MakeSharedView(backing->data(),
+                                                         backing);
+      };
+      arena = ailego::MemoryLimitPool::get_instance().capacity()
+                  ? scratch->acquire(arena_bytes, alignment, true, allocate)
+                  : allocate();
+      arena.scratch_size_ = arena_bytes;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NotImplemented;
+    }
+  }
   for (uint32_t i = 0; i < count; ++i) {
     const VectorLocation &loc = locations[i];
     const auto &segment = segments[loc.segment_id];
-    if (!segment ||
-        segment->read(loc.offset, blocks[i], index_meta_.element_size()) !=
-            index_meta_.element_size()) {
+    size_t read = 0;
+    if (segment && scratch) {
+      auto snapshot = arena.share_scratch_slice(i * stride, bytes);
+      read = segment->fetch(loc.offset, snapshot.data_, bytes);
+      if (read == bytes) blocks[i] = std::move(snapshot);
+    } else if (segment) {
+      read = segment->read(loc.offset, blocks[i], bytes);
+    }
+    if (!segment || read != bytes) {
       LOG_ERROR("Failed to read segment, size=%u", index_meta_.element_size());
       return segment ? segment->read_error() : IndexError_ReadData;
     }

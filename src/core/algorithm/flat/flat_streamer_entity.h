@@ -167,10 +167,25 @@ class FlatStreamerEntity {
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
                          IndexProvider::VectorBlocks &blocks) const;
 
+  bool supports_direct_snapshots() const {
+    return storage_ && (storage_->name() == "MMapFileStorage" ||
+                        storage_->name() == "MMapFileReadStorage");
+  }
+
+  // Provider snapshots can read directly into their final, budgeted arena.
+  // NotImplemented requests the existing path when optional admission fails.
+  int get_vector_snapshots(const uint64_t *keys, uint32_t count,
+                           std::vector<IndexStorage::MemoryBlock> &blocks,
+                           class ReusableReadScratch &scratch) const;
+  int get_vector_snapshots(const uint64_t *keys, uint32_t count,
+                           IndexProvider::VectorBlocks &blocks,
+                           class ReusableReadScratch &scratch) const;
+
  private:
   template <typename Blocks>
-  int get_vectors_by_key_impl(const uint64_t *keys, uint32_t count,
-                              Blocks &blocks) const;
+  int get_vectors_by_key_impl(
+      const uint64_t *keys, uint32_t count, Blocks &blocks,
+      class ReusableReadScratch *scratch = nullptr) const;
 
  public:
   //! Create a new iterator
