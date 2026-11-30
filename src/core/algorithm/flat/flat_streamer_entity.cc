@@ -1113,25 +1113,16 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
     overflow_locations.resize(count);
     locations = overflow_locations.data();
   }
-  key_info_map_lock_->lock_shared();
   if (use_key_info_map_) {
+    std::shared_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
     for (uint32_t i = 0; i < count; ++i) {
       auto iterator = key_info_map_.find(keys[i]);
       if (iterator == key_info_map_.end()) {
-        key_info_map_lock_->unlock_shared();
         return -1;
       }
       locations[i] = iterator->second;
     }
-  } else {
-    for (uint32_t i = 0; i < count; ++i) {
-      if (!locate_position(keys[i], &locations[i])) {
-        key_info_map_lock_->unlock_shared();
-        return -1;
-      }
-    }
   }
-  key_info_map_lock_->unlock_shared();
 
   std::array<IndexStorage::Segment::Pointer, kInlineBatch> inline_segments;
   ailego::BudgetedVector<IndexStorage::Segment::Pointer> overflow_segments;
@@ -1143,6 +1134,11 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
   {
     std::lock_guard<std::mutex> lock(segments_mutex_);
     for (uint32_t i = 0; i < count; ++i) {
+      // Positional batches use only the segment directory. Resolve every
+      // location and retain its segment under one lock, without entering the
+      // key map or repeatedly locking locate_position() for each row.
+      if (!use_key_info_map_ && !locate_position_locked(keys[i], &locations[i]))
+        return -1;
       const size_t segment_index = locations[i].segment_id;
       for (size_t j = segments_.size(); j <= segment_index; ++j) {
         auto segment_id =
@@ -1485,8 +1481,14 @@ int FlatStreamerEntity::load_segment_keys_to_map(BlockLocation block) {
 
 bool FlatStreamerEntity::locate_position(uint64_t id, VectorLocation *loc,
                                          size_t *key_offset) const {
-  if (id >= vector_count()) return false;
   std::lock_guard<std::mutex> lock(segments_mutex_);
+  return locate_position_locked(id, loc, key_offset);
+}
+
+bool FlatStreamerEntity::locate_position_locked(uint64_t id,
+                                                VectorLocation *loc,
+                                                size_t *key_offset) const {
+  if (id >= vector_count()) return false;
   if (segment_first_id_.size() < 2) return false;
   auto upper = std::upper_bound(segment_first_id_.begin() + 1,
                                 segment_first_id_.end(), id);

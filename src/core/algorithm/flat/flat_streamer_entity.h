@@ -458,6 +458,9 @@ class FlatStreamerEntity {
   // Positions are derived from block layout; only one prefix per segment.
   bool locate_position(uint64_t id, VectorLocation *loc,
                        size_t *key_offset = nullptr) const;
+  // Requires segments_mutex_; does not access the key map.
+  bool locate_position_locked(uint64_t id, VectorLocation *loc,
+                              size_t *key_offset = nullptr) const;
 
   Pointer clone_impl(bool copy_key_map, bool propagate_oom = false) const;
 
