@@ -1748,8 +1748,11 @@ TEST(HnswBulkMergeTest, BufferPoolBudgetAdmissionPrecedesFilterAndFallsBack) {
     auto source = IndexFactory::CreateAndInitIndex(*flat);
     auto target = IndexFactory::CreateAndInitIndex(
         *MakeParam(MetricType::kL2sq, QuantizerType::kNone));
-    ASSERT_EQ(0, source->open(source_path,
-                              {StorageOptions::StorageType::kMMAP, true}));
+    ASSERT_EQ(0, source->open(
+                     source_path,
+                     {buffer_source ? StorageOptions::StorageType::kBufferPool
+                                    : StorageOptions::StorageType::kMMAP,
+                      true}));
     auto vectors = RandomVectors(512);
     for (size_t i = 0; i < vectors.size(); ++i)
       ASSERT_EQ(0, source->add({DenseVector{vectors[i].data()}}, i));
