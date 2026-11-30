@@ -17,6 +17,7 @@
 #include <string>
 #include <gtest/gtest.h>
 #include <rabitqlib/utils/cpu_features.hpp>
+#include "utility/resident_read_scope.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/ailego/utility/file_helper.h"
 #include "zvec/core/framework/index_holder.h"
@@ -24,6 +25,7 @@
 #include "hnsw_rabitq_streamer.h"
 #include "rabitq_converter.h"
 #include "rabitq_reformer.h"
+#include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace std;
 using namespace zvec::ailego;
@@ -216,6 +218,98 @@ TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {
   ASSERT_EQ(0, entity.add_vector(1, 0, vector.data(), &id));
   ASSERT_EQ(0U, id);
   ASSERT_EQ(0, entity.close());
+}
+
+TEST_F(HnswRabitqStreamerTest, ResidentVectorViewsReleasePinsAndKeepOrder) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, pool.init(64UL * 1024 * 1024));
+  const auto initial_pages = pool.stats().page_used;
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init(ailego::Params()));
+    ASSERT_EQ(0, storage->open(dir_ + "/Views" + backend, true));
+    IndexStreamer::Stats stats;
+    auto entity = std::make_shared<HnswRabitqStreamerEntity>(stats);
+    entity->set_scaling_factor(5);
+    entity->set_l0_neighbor_cnt(16);
+    entity->set_upper_neighbor_cnt(8);
+    entity->set_ex_bits(6);
+    entity->set_chunk_size(16 * 1024);
+    entity->update_rabitq_params_and_vector_size(768);
+    ASSERT_EQ(0, entity->init(300));
+    ASSERT_EQ(0, entity->open(storage, 8UL * 1024 * 1024, false));
+    std::vector<char> bytes(entity->vector_size());
+    for (node_id_t id = 0; id < 300; ++id) {
+      std::fill(bytes.begin(), bytes.end(), static_cast<char>(id % 127));
+      node_id_t inserted = kInvalidNodeId;
+      ASSERT_EQ(0, entity->add_vector(0, id + 1000, bytes.data(), &inserted));
+      ASSERT_EQ(id, inserted);
+    }
+    entity->update_ep_and_level(0, 0);
+    auto clone = entity->clone();
+    ASSERT_NE(nullptr, clone);
+    ResidentReadScope scope;
+    const node_id_t ids[] = {299, 0, 42, 299, 128, 3};
+    const bool supported = clone->try_get_vector_views(ids, 6, scope);
+    if (std::string(backend) == "BufferStorage") {
+      ASSERT_TRUE(supported);
+      EXPECT_GT(scope.pinned_count, 0U);
+      EXPECT_LE(scope.pinned_count, 12U);
+      for (size_t i = 0; i < 6; ++i) {
+        const auto *data = static_cast<const char *>(scope.data(i));
+        ASSERT_NE(nullptr, data);
+        for (size_t d = 0; d < bytes.size(); ++d)
+          ASSERT_EQ(static_cast<char>(ids[i] % 127), data[d]);
+      }
+    } else {
+      EXPECT_FALSE(supported);
+    }
+    // Refusing an oversized or empty batch must release every prior pin.
+    EXPECT_FALSE(clone->try_get_vector_views(
+        ids, ResidentReadScope::kMaxReads + 1, scope));
+    EXPECT_EQ(0U, scope.pinned_count);
+    EXPECT_FALSE(scope.owner);
+    EXPECT_FALSE(clone->try_get_vector_views(ids, 0, scope));
+    clone.reset();
+    ASSERT_EQ(0, entity->close());
+    entity.reset();
+    ASSERT_EQ(0, storage->close());
+    storage.reset();
+    EXPECT_EQ(initial_pages, pool.stats().page_used);
+    if (std::string(backend) == "BufferStorage") {
+      ASSERT_EQ(0, scope.pinned_count);
+      storage = IndexFactory::CreateStorage(backend);
+      ASSERT_EQ(0, storage->init(ailego::Params()));
+      ASSERT_EQ(0, storage->open(dir_ + "/Views" + backend, false));
+      entity = std::make_shared<HnswRabitqStreamerEntity>(stats);
+      entity->set_scaling_factor(5);
+      entity->set_l0_neighbor_cnt(16);
+      entity->set_upper_neighbor_cnt(8);
+      entity->set_ex_bits(6);
+      entity->set_chunk_size(16 * 1024);
+      entity->update_rabitq_params_and_vector_size(768);
+      ASSERT_EQ(0, entity->init(300));
+      ASSERT_EQ(0, entity->open(storage, 8UL * 1024 * 1024, false));
+      // Node pages are cold after reopening. Refusal leaves no pins and the
+      // original scalar reads must remain able to bring them into the pool.
+      EXPECT_FALSE(entity->try_get_vector_views(ids, 6, scope));
+      EXPECT_EQ(0U, scope.pinned_count);
+      EXPECT_FALSE(scope.owner);
+      for (auto id : ids) ASSERT_NE(nullptr, entity->get_vector(id));
+      ASSERT_TRUE(entity->try_get_vector_views(ids, 6, scope));
+      for (size_t i = 0; i < 6; ++i)
+        EXPECT_EQ(static_cast<char>(ids[i] % 127),
+                  *static_cast<const char *>(scope.data(i)));
+      scope.reset();
+      ASSERT_EQ(0, entity->close());
+      entity.reset();
+      ASSERT_EQ(0, storage->close());
+      storage.reset();
+      EXPECT_EQ(initial_pages, pool.stats().page_used);
+    }
+  }
 }
 
 TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {

@@ -16,6 +16,7 @@
 #include <iostream>
 #include <ailego/internal/cpu_features.h>
 #include <rabitqlib/core/estimator.hpp>
+#include "utility/resident_read_scope.h"
 #include "zvec/ailego/internal/platform.h"
 #include "hnsw_rabitq_entity.h"
 #include "hnsw_rabitq_query_entity.h"
@@ -133,6 +134,8 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
   }
 
   candidates.emplace(*entry_point, ResultRecord(*dist));
+  std::vector<node_id_t> neighbor_ids;
+  ResidentReadScope vector_views;
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     auto top = candidates.begin();
     node_id_t main_node = top->first;
@@ -149,7 +152,7 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
       (*ctx->mutable_stats_get_neighbors())++;
     }
 
-    std::vector<node_id_t> neighbor_ids(neighbors.size());
+    neighbor_ids.resize(neighbors.size());
     uint32_t size = 0;
     for (uint32_t i = 0; i < neighbors.size(); ++i) {
       node_id_t node = neighbors[i];
@@ -166,10 +169,13 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
       continue;
     }
 
+    const bool has_views =
+        entity.try_get_vector_views(neighbor_ids.data(), size, vector_views);
     for (uint32_t i = 0; i < size; ++i) {
       node_id_t node = neighbor_ids[i];
       EstimateRecord candest;
-      auto *cand_vector = entity_.get_vector(node);
+      auto *cand_vector =
+          has_views ? vector_views.data(i) : entity_.get_vector(node);
       ailego_prefetch(cand_vector);
       get_bin_est(cand_vector, candest, *query_entity);
 
@@ -200,6 +206,7 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
         topk.emplace(node, ResultRecord(candest));
       }
     }  // end for
+    vector_views.reset();
   }  // while
 
   return;
