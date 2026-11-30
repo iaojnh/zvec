@@ -35,6 +35,8 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
     total_vector_count_ = owner->entity().vector_count();
     owner_ = owner;
     fuse_snapshots_ = owner->entity().supports_direct_snapshots();
+    directory_ =
+        owner->entity().prepare_provider_directory(total_vector_count_);
   }
 
   //! Create a new iterator
@@ -90,8 +92,19 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   template <typename Blocks>
   int get_vectors_impl(const uint64_t *keys, uint32_t count,
                        Blocks &blocks) const try {
-    int ret;
-    if (fuse_snapshots_) {
+    int ret = IndexError_NotImplemented;
+    if (directory_) {
+      ret = owner_->entity().get_directory_vectors(
+          keys, count, blocks, *directory_,
+          fuse_snapshots_ ? &snapshots_ : nullptr);
+      if (ret != 0 && ret != IndexError_NotImplemented) {
+        blocks.clear();
+        return ret;
+      }
+      if (ret == 0 && fuse_snapshots_) return 0;
+      if (ret == IndexError_NotImplemented) blocks.clear();
+    }
+    if (ret == IndexError_NotImplemented && fuse_snapshots_) {
       ret = owner_->entity().get_vector_snapshots(keys, count, blocks,
                                                   snapshots_);
       if (ret != IndexError_NotImplemented) {
@@ -99,7 +112,8 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
         return ret;
       }
     }
-    ret = owner_->entity().get_vectors_by_key(keys, count, blocks);
+    if (ret == IndexError_NotImplemented)
+      ret = owner_->entity().get_vectors_by_key(keys, count, blocks);
     if (ret != 0) {
       blocks.clear();
       return ret;
@@ -168,6 +182,7 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   bool fuse_snapshots_{false};
+  std::unique_ptr<FlatStreamerEntity::ProviderDirectory> directory_;
   uint32_t total_vector_count_{0};
   mutable ReusableReadScratch snapshots_;
 };

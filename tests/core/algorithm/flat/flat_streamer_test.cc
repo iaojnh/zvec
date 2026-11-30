@@ -39,6 +39,7 @@
 #include "algorithm/flat/flat_streamer_context.h"
 #include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
+#include "utility/reusable_read_scratch.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -208,6 +209,83 @@ TEST_F(FlatStreamerTest, TestAddVector) {
 
   streamer->flush(0UL);
   streamer.reset();
+}
+
+TEST_F(FlatStreamerTest, ProviderDirectoryKeepsAppendPrefixAndRejectsReopen) {
+  ASSERT_EQ(0,
+            ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+  constexpr size_t dimensions = 257;
+  IndexMeta meta(IndexMeta::DT_FP32, dimensions);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(dir_ + backend + "directory", true));
+    IndexStreamer::Stats stats;
+    FlatStreamerEntity entity(stats);
+    *entity.mutable_meta() = meta;
+    entity.set_use_key_info_map(false);
+    entity.set_block_vector_count(32);
+    entity.set_linear_list_count(1);
+    entity.set_segment_size(MemoryHelper::PageSize());
+    ASSERT_EQ(0, entity.open(storage, meta));
+    auto add = [&](uint64_t first, uint64_t end, float base) {
+      for (uint64_t id = first; id < end; ++id) {
+        std::array<float, dimensions> row;
+        for (size_t d = 0; d < dimensions; ++d) row[d] = base + id * 100 + d;
+        EXPECT_EQ(0, entity.add(id, row.data(), sizeof(row)));
+      }
+    };
+    add(0, 65, 0);
+    auto directory = entity.prepare_provider_directory(65);
+    ASSERT_TRUE(directory);
+    EXPECT_LE(directory->segments.size(), 512U);
+    ReusableReadScratch scratch;
+    auto *arena = entity.supports_direct_snapshots() ? &scratch : nullptr;
+    const uint64_t keys[] = {64, 0, 32, 64};
+    IndexProvider::VectorBlocks blocks;
+    ASSERT_EQ(0,
+              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+    for (size_t i = 0; i < blocks.size(); ++i)
+      EXPECT_FLOAT_EQ(keys[i] * 100 + 256,
+                      static_cast<const float *>(blocks[i].data())[256]);
+    add(65, 97, 0);
+    ASSERT_EQ(0,
+              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+    const uint64_t appended[] = {96};
+    EXPECT_EQ(
+        IndexError_NotImplemented,
+        entity.get_directory_vectors(appended, 1, blocks, *directory, arena));
+    ASSERT_EQ(0, entity.get_vectors_by_key(appended, 1, blocks));
+    EXPECT_FLOAT_EQ(9856.0f, static_cast<const float *>(blocks[0].data())[256]);
+    {
+      auto &memory = MemoryLimitPool::get_instance();
+      ASSERT_TRUE(memory.configure_process_rss_limit(1));
+      auto restore_budget = zvec::ailego::ScopeGuard::Make(
+          [&] { EXPECT_TRUE(memory.configure_process_rss_limit(0)); });
+      EXPECT_FALSE(entity.prepare_provider_directory(65));
+    }
+    entity.set_use_key_info_map(true);
+    EXPECT_EQ(IndexError_NotImplemented,
+              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+    entity.set_use_key_info_map(false);
+    blocks.clear();
+    ASSERT_EQ(0, entity.close());
+    ASSERT_EQ(0, storage->close());
+    ASSERT_EQ(0, storage->open(dir_ + backend + "directory_reopened", true));
+    ASSERT_EQ(0, entity.open(storage, meta));
+    add(0, 65, 100000);
+    EXPECT_EQ(IndexError_NotImplemented,
+              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+    ASSERT_EQ(0, entity.get_vectors_by_key(keys, 4, blocks));
+    EXPECT_FLOAT_EQ(106656.0f,
+                    static_cast<const float *>(blocks[0].data())[256]);
+    blocks.clear();
+    directory.reset();
+    ASSERT_EQ(0, entity.close());
+    ASSERT_EQ(0, storage->close());
+  }
 }
 
 TEST_F(FlatStreamerTest, BatchProviderSnapshotsSurviveReadsAndClose) {

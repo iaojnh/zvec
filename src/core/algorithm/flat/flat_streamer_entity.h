@@ -56,6 +56,25 @@ class FlatStreamerEntity {
  public:
   typedef std::shared_ptr<FlatStreamerEntity> Pointer;
 
+  struct ProviderDirectory {
+    ailego::MemoryReservation metadata;
+    IndexStorage::Pointer storage;
+    ailego::BudgetedVector<IndexStorage::Segment::Pointer> segments;
+    ailego::BudgetedVector<uint64_t> first_ids;
+    uint64_t generation{0}, count{0};
+    size_t block_bytes{0}, row_bytes{0}, rows_per_block{0};
+  };
+  std::unique_ptr<ProviderDirectory> prepare_provider_directory(
+      uint64_t count) const;
+  int get_directory_vectors(const uint64_t *keys, uint32_t count,
+                            std::vector<IndexStorage::MemoryBlock> &blocks,
+                            const ProviderDirectory &directory,
+                            class ReusableReadScratch *scratch) const;
+  int get_directory_vectors(const uint64_t *keys, uint32_t count,
+                            IndexProvider::VectorBlocks &blocks,
+                            const ProviderDirectory &directory,
+                            class ReusableReadScratch *scratch) const;
+
   //! Constructor
   explicit FlatStreamerEntity(IndexStreamer::Stats &stats);
 
@@ -182,6 +201,11 @@ class FlatStreamerEntity {
                            class ReusableReadScratch &scratch) const;
 
  private:
+  template <typename Blocks>
+  int get_directory_vectors_impl(const uint64_t *keys, uint32_t count,
+                                 Blocks &blocks,
+                                 const ProviderDirectory &directory,
+                                 class ReusableReadScratch *scratch) const;
   template <typename Blocks>
   int get_vectors_by_key_impl(
       const uint64_t *keys, uint32_t count, Blocks &blocks,
@@ -649,6 +673,7 @@ class FlatStreamerEntity {
   // other readers, independently of the serialized add path.
   // Open/close and initial loading require external lifecycle exclusion.
   mutable ailego::SharedMutex segments_mutex_{};
+  std::atomic<uint64_t> directory_generation_{0};
   // Distance loops repeatedly read this metadata. Keep it off the cache line
   // written by segment-cache locking in concurrent queries.
   alignas(AILEGO_CACHE_LINE_SIZE) IndexMeta index_meta_{};

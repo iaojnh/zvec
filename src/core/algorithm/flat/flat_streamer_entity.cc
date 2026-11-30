@@ -23,6 +23,27 @@
 namespace zvec {
 namespace core {
 namespace {
+IndexStorage::MemoryBlock AcquireProviderArena(ReusableReadScratch &scratch,
+                                               size_t bytes, size_t count,
+                                               size_t *stride) {
+  constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
+  if (!bytes || bytes > SIZE_MAX - (alignment - 1)) throw std::bad_alloc();
+  *stride = ailego_align(bytes, alignment);
+  if (count > SIZE_MAX / *stride) throw std::bad_alloc();
+  const size_t arena_bytes = count * *stride;
+  auto allocate = [&] {
+    auto backing = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
+        ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{}, arena_bytes,
+        alignment);
+    return IndexStorage::MemoryBlock::MakeSharedView(backing->data(), backing);
+  };
+  auto arena = ailego::MemoryLimitPool::get_instance().capacity()
+                   ? scratch.acquire(arena_bytes, alignment, true, allocate)
+                   : allocate();
+  arena.scratch_size_ = arena_bytes;
+  return arena;
+}
+
 template <typename Header>
 int FetchInsertHeader(const IndexStorage::Segment::Pointer &segment,
                       size_t offset, Header &header) {
@@ -189,6 +210,7 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
     LOG_ERROR("An storage instance is already opened");
     return IndexError_Duplicate;
   }
+  directory_generation_.fetch_add(1, std::memory_order_release);
   // segments_[0] store the meta information of the linear list
   ailego_assert_with(segments_.size() == 0, "Invalid Size");
 
@@ -267,6 +289,7 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
 }
 
 int FlatStreamerEntity::close() {
+  directory_generation_.fetch_add(1, std::memory_order_release);
   segments_.clear();
   storage_.reset();
   key_info_map_lock_.reset();
@@ -1096,6 +1119,95 @@ int FlatStreamerEntity::get_vectors_by_key(
     const uint64_t *keys, uint32_t count,
     IndexProvider::VectorBlocks &blocks) const {
   return get_vectors_by_key_impl(keys, count, blocks);
+}
+
+std::unique_ptr<FlatStreamerEntity::ProviderDirectory>
+FlatStreamerEntity::prepare_provider_directory(uint64_t count) const try {
+  if (!count || use_key_info_map_ || use_external_vector_ || !storage_)
+    return nullptr;
+  // The existing positional directory is append-only. Retain only its current
+  // prefix; new positions and changed modes/generations use the original path.
+  std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
+  if (count > vector_count() || segments_.size() < 2 ||
+      segments_.size() != segment_first_id_.size() || segments_.size() > 512)
+    return nullptr;
+  ailego::MemoryReservation metadata;
+  std::unique_ptr<ProviderDirectory> view;
+  metadata.add_for_allocation(sizeof(ProviderDirectory), [&] {
+    view = std::make_unique<ProviderDirectory>();
+  });
+  view->metadata = std::move(metadata);
+  view->storage = storage_;
+  view->segments = segments_;
+  view->first_ids = segment_first_id_;
+  view->generation = directory_generation_.load(std::memory_order_acquire);
+  view->count = count;
+  view->block_bytes = linear_block_size();
+  view->row_bytes = index_meta_.element_size();
+  view->rows_per_block = block_vector_count();
+  return view;
+} catch (const std::bad_alloc &) {
+  return nullptr;
+}
+
+int FlatStreamerEntity::get_directory_vectors(
+    const uint64_t *keys, uint32_t count,
+    std::vector<IndexStorage::MemoryBlock> &blocks,
+    const ProviderDirectory &directory, ReusableReadScratch *scratch) const {
+  if (ailego::MemoryLimitPool::get_instance().capacity() &&
+      count > blocks.capacity())
+    return IndexError_NoMemory;
+  return get_directory_vectors_impl(keys, count, blocks, directory, scratch);
+}
+int FlatStreamerEntity::get_directory_vectors(
+    const uint64_t *keys, uint32_t count, IndexProvider::VectorBlocks &blocks,
+    const ProviderDirectory &directory, ReusableReadScratch *scratch) const {
+  return get_directory_vectors_impl(keys, count, blocks, directory, scratch);
+}
+
+template <typename Blocks>
+int FlatStreamerEntity::get_directory_vectors_impl(
+    const uint64_t *keys, uint32_t count, Blocks &blocks,
+    const ProviderDirectory &view, ReusableReadScratch *scratch) const try {
+  if (use_key_info_map_ || use_external_vector_ || !storage_ ||
+      directory_generation_.load(std::memory_order_acquire) !=
+          view.generation ||
+      view.count > vector_count() ||
+      view.row_bytes != index_meta_.element_size() ||
+      view.block_bytes != linear_block_size() ||
+      view.rows_per_block != block_vector_count())
+    return IndexError_NotImplemented;
+  for (uint32_t i = 0; i < count; ++i)
+    if (keys[i] >= view.count) return IndexError_NotImplemented;
+  blocks.resize(count);
+  IndexStorage::MemoryBlock arena;
+  size_t stride = 0;
+  if (scratch && count)
+    arena = AcquireProviderArena(*scratch, view.row_bytes, count, &stride);
+  for (uint32_t i = 0; i < count; ++i) {
+    auto upper = std::upper_bound(view.first_ids.begin() + 1,
+                                  view.first_ids.end(), keys[i]);
+    const size_t segment_index = upper - view.first_ids.begin() - 1;
+    const auto &segment = view.segments[segment_index];
+    const uint64_t local = keys[i] - view.first_ids[segment_index];
+    const size_t block = local / view.rows_per_block;
+    if (!segment || block >= segment->data_size() / view.block_bytes)
+      return IndexError_NotImplemented;
+    const size_t offset = block * view.block_bytes +
+                          (local % view.rows_per_block) * view.row_bytes;
+    size_t read;
+    if (scratch) {
+      auto snapshot = arena.share_scratch_slice(i * stride, view.row_bytes);
+      read = segment->fetch(offset, snapshot.data_, view.row_bytes);
+      if (read == view.row_bytes) blocks[i] = std::move(snapshot);
+    } else {
+      read = segment->read(offset, blocks[i], view.row_bytes);
+    }
+    if (read != view.row_bytes) return segment->read_error();
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int FlatStreamerEntity::get_vector_snapshots(
