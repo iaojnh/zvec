@@ -156,5 +156,113 @@ TEST_F(ResidentReadScopeTest, MixedStorageGenerationsReleaseEarlierPins) {
   other.reset();
   ailego::File::Delete(second_path);
 }
+
+TEST_F(ResidentReadScopeTest,
+       CrossPageCopiesPreserveCompleteRecordsAtFullBudget) {
+  constexpr size_t bytes = 257;
+  const size_t boundary = 2 * ailego::kVectorPageSize -
+                          segment->data_offset() % ailego::kVectorPageSize;
+  const size_t offset = boundary - 17;
+  std::array<char, bytes> record;
+  for (size_t i = 0; i < bytes; ++i) record[i] = static_cast<char>(i * 17U);
+  ASSERT_EQ(bytes, segment->write(offset, record.data(), bytes));
+  std::array<IndexStorage::Segment::BorrowedRead, 4> reads{
+      {{segment.get(), offset, bytes, nullptr},
+       {segment.get(), boundary, 64, nullptr},
+       {segment.get(), offset, bytes, nullptr},
+       {segment.get(), offset - 8, 8, nullptr}}};
+  ResidentReadScope scope;
+  auto &memory = ailego::MemoryLimitPool::get_instance();
+  {
+    ailego::MemoryReservation pressure;
+    pressure.add(memory.available());
+    const auto before = memory.used();
+    ASSERT_TRUE(
+        capability->try_read_resident_views(reads.data(), reads.size(), scope));
+    EXPECT_EQ(before, memory.used());
+  }
+  EXPECT_EQ(2U, scope.pinned_count);
+  EXPECT_EQ(0, std::memcmp(scope.data(0), record.data(), bytes));
+  EXPECT_EQ(0, std::memcmp(scope.data(1), record.data() + 17, 64));
+  EXPECT_EQ(0, std::memcmp(scope.data(2), record.data(), bytes));
+  EXPECT_EQ(0, std::memcmp(scope.data(3), payload.data() + offset - 8, 8));
+  EXPECT_EQ(
+      0U, reinterpret_cast<uintptr_t>(scope.data(0)) % AILEGO_CACHE_LINE_SIZE);
+  ASSERT_EQ(0, storage->close());
+  EXPECT_EQ(0, std::memcmp(scope.data(0), record.data(), bytes));
+  EXPECT_EQ(0, std::memcmp(scope.data(1), record.data() + 17, 64));
+  scope.reset();
+  EXPECT_EQ(0U, scope.pinned_count);
+  EXPECT_EQ(0U, scope.copied_bytes);
+  EXPECT_FALSE(scope.owner);
+}
+
+TEST_F(ResidentReadScopeTest, CopyLimitRollsBackBeforeOwningFallbackAndRetry) {
+  constexpr size_t bytes = 1024;
+  const size_t offset = 2 * ailego::kVectorPageSize -
+                        segment->data_offset() % ailego::kVectorPageSize - 1;
+  std::array<IndexStorage::Segment::BorrowedRead,
+             ResidentReadScope::kCrossPageBytes / bytes + 1>
+      reads;
+  for (auto &read : reads) read = {segment.get(), offset, bytes, nullptr};
+  ResidentReadScope scope;
+  {
+    auto &memory = ailego::MemoryLimitPool::get_instance();
+    ailego::MemoryReservation pressure;
+    pressure.add(memory.available());
+    const auto before = memory.used();
+    EXPECT_FALSE(
+        capability->try_read_resident_views(reads.data(), reads.size(), scope));
+    EXPECT_EQ(before, memory.used());
+    EXPECT_EQ(0U, scope.pinned_count);
+    EXPECT_EQ(0U, scope.copied_bytes);
+    EXPECT_FALSE(scope.owner);
+  }
+  IndexStorage::MemoryBlock fallback;
+  ASSERT_EQ(bytes, segment->read_immutable(offset, fallback, bytes));
+  EXPECT_EQ(0, std::memcmp(fallback.data(), payload.data() + offset, bytes));
+  fallback.reset();
+  ASSERT_TRUE(capability->try_read_resident_views(reads.data(), 1, scope));
+  EXPECT_EQ(0, std::memcmp(scope.data(0), payload.data() + offset, bytes));
+}
+
+TEST_F(ResidentReadScopeTest, ColdSecondPageRollsBackCopiedAndDirectViews) {
+  ASSERT_EQ(0, storage->close());
+  segment.reset();
+  ASSERT_EQ(0, storage->open(path, IndexStorage::OpenOptions{false, true}));
+  segment = storage->get("payload");
+  capability = dynamic_cast<ResidentReadSegment *>(segment.get());
+  ASSERT_NE(nullptr, capability);
+  size_t boundary = 0;
+  for (size_t offset = ailego::kVectorPageSize; offset + 257 < payload.size();
+       offset += ailego::kVectorPageSize) {
+    const size_t page =
+        (segment->data_offset() + offset) / ailego::kVectorPageSize;
+    if (!storage->vec_buffer_pool()->is_page_resident(page)) {
+      boundary = page * ailego::kVectorPageSize - segment->data_offset();
+      break;
+    }
+  }
+  ASSERT_GE(boundary, 8U);
+  const size_t offset = boundary - 8;
+  IndexStorage::MemoryBlock warm;
+  ASSERT_EQ(8U, segment->read_immutable(offset, warm, 8));
+  warm.reset();
+  ASSERT_EQ(16U, segment->read_immutable(0, warm, 16));
+  warm.reset();
+  ASSERT_FALSE(storage->vec_buffer_pool()->is_page_resident(
+      (segment->data_offset() + boundary) / ailego::kVectorPageSize));
+  std::array<IndexStorage::Segment::BorrowedRead, 2> reads{
+      {{segment.get(), 0, 16, nullptr}, {segment.get(), offset, 257, nullptr}}};
+  ResidentReadScope scope;
+  EXPECT_FALSE(
+      capability->try_read_resident_views(reads.data(), reads.size(), scope));
+  EXPECT_FALSE(scope.owner);
+  EXPECT_EQ(0U, scope.pinned_count);
+  EXPECT_EQ(0U, scope.copied_bytes);
+  IndexStorage::MemoryBlock fallback;
+  ASSERT_EQ(257U, segment->read_immutable(offset, fallback, 257));
+  EXPECT_EQ(0, std::memcmp(fallback.data(), payload.data() + offset, 257));
+}
 }  // namespace
 }  // namespace zvec::core

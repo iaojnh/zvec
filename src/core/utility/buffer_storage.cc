@@ -297,6 +297,23 @@ class BufferStorage : public IndexStorage {
         scope.reset();
         return false;
       };
+      const auto acquire_page = [&](ailego::block_id_t id) -> char * {
+        size_t slot = (id * uint64_t{11400714819323198485ULL}) &
+                      (ResidentReadScope::kLookupSize - 1);
+        while (scope.lookup[slot] && scope.ids[scope.lookup[slot] - 1] != id)
+          slot = (slot + 1) & (ResidentReadScope::kLookupSize - 1);
+        if (!scope.lookup[slot]) {
+          if (scope.pinned_count == ResidentReadScope::kMaxReads)
+            return nullptr;
+          char *page = owner_->buffer_pool_->try_acquire_buffer(id);
+          if (!page) return nullptr;
+          const size_t index = scope.pinned_count++;
+          scope.ids[index] = id;
+          scope.pages[index] = page;
+          scope.lookup[slot] = static_cast<uint16_t>(index + 1);
+        }
+        return scope.pages[scope.lookup[slot] - 1];
+      };
       for (size_t i = 0; i < count; ++i) {
         const auto &request = reads[i];
         const auto *segment =
@@ -313,21 +330,31 @@ class BufferStorage : public IndexStorage {
         if (request.offset > SIZE_MAX - start) return fail();
         const size_t absolute = start + request.offset;
         const size_t offset = absolute % ailego::kVectorPageSize;
-        if (request.length > ailego::kVectorPageSize - offset) return fail();
         const auto id = absolute / ailego::kVectorPageSize;
-        size_t slot = (id * uint64_t{11400714819323198485ULL}) &
-                      (ResidentReadScope::kLookupSize - 1);
-        while (scope.lookup[slot] && scope.ids[scope.lookup[slot] - 1] != id)
-          slot = (slot + 1) & (ResidentReadScope::kLookupSize - 1);
-        if (!scope.lookup[slot]) {
-          char *page = owner_->buffer_pool_->try_acquire_buffer(id);
+        const size_t first_bytes = ailego::kVectorPageSize - offset;
+        if (request.length > first_bytes) {
+          // Keep both pages pinned before copying, without I/O or budget
+          // admission while earlier views are pinned. Large records/batches
+          // retain the owning fallback after fail() releases every pin.
+          const size_t copy_offset =
+              ailego_align(scope.copied_bytes, AILEGO_CACHE_LINE_SIZE);
+          if (request.length > ailego::kVectorPageSize ||
+              copy_offset > scope.copies.size() ||
+              request.length > scope.copies.size() - copy_offset)
+            return fail();
+          char *first = acquire_page(id);
+          char *second = first ? acquire_page(id + 1) : nullptr;
+          if (!first || !second) return fail();
+          char *copy = scope.copies.data() + copy_offset;
+          std::memcpy(copy, first + offset, first_bytes);
+          std::memcpy(copy + first_bytes, second, request.length - first_bytes);
+          scope.values[i] = copy;
+          scope.copied_bytes = copy_offset + request.length;
+        } else {
+          char *page = acquire_page(id);
           if (!page) return fail();
-          const size_t index = scope.pinned_count++;
-          scope.ids[index] = id;
-          scope.pages[index] = page;
-          scope.lookup[slot] = static_cast<uint16_t>(index + 1);
+          scope.values[i] = page + offset;
         }
-        scope.values[i] = scope.pages[scope.lookup[slot] - 1] + offset;
       }
       return true;
     }

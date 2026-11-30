@@ -1007,12 +1007,14 @@ void HnswAlgorithm<EntityType>::reverse_update_neighbors(
     for (auto &selected : update_heap.mutable_container()) {
       selected.first = candidate_ids[selected.first];
     }
+    // Distances are complete. Release every payload pin before the graph
+    // write can need budget or evict pages, including cross-page view pins.
+    read_scope.reset();
+    candidate_blocks.clear();
     entity_.update_neighbors(level, id, update_heap.container());
 
     node_lock.unlock();
     update_heap.clear();
-    // Release BufferStorage pins before this worker consumes its next node.
-    candidate_blocks.clear();
   } else {
     update_heap.emplace(link_id, dist);
     for (size_t i = 0; i < size; ++i) {
