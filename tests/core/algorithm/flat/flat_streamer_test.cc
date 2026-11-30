@@ -1706,6 +1706,15 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
               if (data[d] != static_cast<float>(key)) return false;
             }
           }
+          const uint64_t keys[] = {0, newest, newest / 2, newest};
+          IndexProvider::VectorBlocks batch;
+          if (entity.get_vectors_by_key(keys, 4, batch) != 0) return false;
+          for (size_t i = 0; i < batch.size(); ++i) {
+            const auto *data = static_cast<const float *>(batch[i].data());
+            if (!data) return false;
+            for (size_t d = 0; d < dim; ++d)
+              if (data[d] != static_cast<float>(keys[i])) return false;
+          }
           ++rounds;
         } while (!done.load() || rounds < 64);
         return true;
@@ -1739,6 +1748,74 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
     }
     ASSERT_EQ(0, entity.flush(0));
     ASSERT_EQ(0, entity.close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, BatchPositionsAcrossSegmentsAndReopen) {
+  ASSERT_EQ(0,
+            ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+  constexpr size_t dimensions = 17;
+  constexpr uint64_t count = 257;
+  IndexMeta meta(IndexMeta::DT_FP32, dimensions);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(dir_ + backend + "position_batch", true));
+    IndexStreamer::Stats stats;
+    FlatStreamerEntity entity(stats);
+    *entity.mutable_meta() = meta;
+    entity.set_use_key_info_map(false);
+    entity.set_block_vector_count(32);
+    entity.set_linear_list_count(1);
+    entity.set_segment_size(MemoryHelper::PageSize());
+    ASSERT_EQ(0, entity.open(storage, meta));
+    for (uint64_t id = 0; id < count; ++id) {
+      std::array<float, dimensions> row;
+      for (size_t d = 0; d < dimensions; ++d) row[d] = id * 100 + d;
+      ASSERT_EQ(0, entity.add(id, row.data(), sizeof(row)));
+    }
+    ASSERT_TRUE(
+        storage->has(StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, 2)));
+
+    for (unsigned reopen = 0; reopen < 2; ++reopen) {
+      SCOPED_TRACE(reopen);
+      std::vector<std::future<bool>> readers;
+      for (unsigned reader = 0; reader < 3; ++reader) {
+        readers.push_back(std::async(std::launch::async, [&] {
+          IndexProvider::VectorBlocks blocks;
+          blocks.reserve(513);
+          for (size_t n : {size_t{0}, size_t{1}, size_t{127}, size_t{128},
+                           size_t{129}, size_t{513}}) {
+            std::vector<uint64_t> keys(n);
+            for (size_t i = 0; i < n; ++i) keys[i] = (i * 73 + 19) % count;
+            if (entity.get_vectors_by_key(keys.data(), n, blocks) != 0 ||
+                blocks.size() != n)
+              return false;
+            for (size_t i = 0; i < n; ++i) {
+              const auto *data = static_cast<const float *>(blocks[i].data());
+              if (!data) return false;
+              for (size_t d = 0; d < dimensions; ++d)
+                if (data[d] != keys[i] * 100 + d) return false;
+            }
+          }
+          return true;
+        }));
+      }
+      for (auto &reader : readers) EXPECT_TRUE(reader.get());
+      const uint64_t invalid[] = {0, count, 1};
+      IndexProvider::VectorBlocks retry;
+      EXPECT_NE(0, entity.get_vectors_by_key(invalid, 3, retry));
+      ASSERT_EQ(0, entity.get_vectors_by_key(invalid, 1, retry));
+      EXPECT_FLOAT_EQ(16.0f, static_cast<const float *>(retry[0].data())[16]);
+      retry.clear();
+      ASSERT_EQ(0, entity.flush(0));
+      ASSERT_EQ(0, entity.close());
+      if (reopen == 0) ASSERT_EQ(0, entity.open(storage, meta));
+    }
     ASSERT_EQ(0, storage->close());
   }
 }
