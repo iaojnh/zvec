@@ -314,19 +314,25 @@ class BufferStorage : public IndexStorage {
         }
         return scope.pages[scope.lookup[slot] - 1];
       };
+      const WrappedSegment *last_segment = nullptr;
       for (size_t i = 0; i < count; ++i) {
         const auto &request = reads[i];
-        const auto *segment =
-            dynamic_cast<const WrappedSegment *>(request.segment);
-        if (!segment || segment->generation_ != generation_ ||
-            request.offset > segment->data_size() ||
-            request.length > segment->data_size() - request.offset)
+        if (request.segment != last_segment) {
+          const auto *segment =
+              dynamic_cast<const WrappedSegment *>(request.segment);
+          if (!segment || segment->generation_ != generation_) return fail();
+          last_segment = segment;
+        }
+        const size_t segment_size =
+            last_segment ? last_segment->data_size() : 0;
+        if (!last_segment || request.offset > segment_size ||
+            request.length > segment_size - request.offset)
           return fail();
         if (request.length == 0) {
           scope.values[i] = nullptr;
           continue;
         }
-        const size_t start = segment->data_offset();
+        const size_t start = last_segment->data_offset();
         if (request.offset > SIZE_MAX - start) return fail();
         const size_t absolute = start + request.offset;
         const size_t offset = absolute % ailego::kVectorPageSize;

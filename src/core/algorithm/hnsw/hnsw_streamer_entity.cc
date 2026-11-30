@@ -426,13 +426,15 @@ bool HnswBufferPoolStreamerEntity::try_get_vector_views(
   if (count == 0 || count > ResidentReadScope::kMaxReads) return false;
   std::array<IndexStorage::Segment::BorrowedRead, ResidentReadScope::kMaxReads>
       reads;
+  size_t first_chunk = 0;
   for (uint32_t i = 0; i < count; ++i) {
     const auto loc = get_vector_chunk_loc(ids[i]);
     if (loc.first >= node_chunks_.size()) return false;
+    if (i == 0) first_chunk = loc.first;
     reads[i] = {node_chunks_[loc.first].get(), loc.second, vector_size(),
                 nullptr};
   }
-  auto *segment = dynamic_cast<const ResidentReadSegment *>(reads[0].segment);
+  auto *segment = scope.resident_reader(node_chunks_[first_chunk], first_chunk);
   return segment &&
          segment->try_read_resident_views(reads.data(), count, scope);
 }

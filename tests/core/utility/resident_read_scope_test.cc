@@ -61,6 +61,28 @@ TEST_F(ResidentReadScopeTest, DuplicatePageViewsOwnOnePinWithoutHeapAdmission) {
   EXPECT_FALSE(scope.owner);
 }
 
+TEST_F(ResidentReadScopeTest, ReaderCacheOwnsSegmentsWithoutPinningPages) {
+  ResidentReadScope scope;
+  const auto owners = segment.use_count();
+  EXPECT_EQ(capability, scope.resident_reader(segment, 7));
+  EXPECT_EQ(owners + 1, segment.use_count());
+  {
+    auto &memory = ailego::MemoryLimitPool::get_instance();
+    ailego::MemoryReservation pressure;
+    pressure.add(memory.available());
+    const auto used = memory.used();
+    for (size_t i = 0; i < 128; ++i)
+      EXPECT_EQ(capability, scope.resident_reader(segment, 7));
+    EXPECT_EQ(used, memory.used());
+  }
+  scope.reset();
+  EXPECT_FALSE(scope.owner);
+  EXPECT_EQ(0U, scope.pinned_count);
+  EXPECT_EQ(owners + 1, segment.use_count());
+  EXPECT_EQ(nullptr, scope.resident_reader({}, 7));
+  EXPECT_EQ(owners, segment.use_count());
+}
+
 TEST_F(ResidentReadScopeTest,
        ViewsSurviveSourceCloseAndNewGenerationIsRejected) {
   ResidentReadScope retained;
