@@ -136,6 +136,11 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
   candidates.emplace(*entry_point, ResultRecord(*dist));
   std::vector<node_id_t> neighbor_ids;
   ResidentReadScope vector_views;
+  // The entry vector has just been read. Probe once, so mmap and other
+  // unsupported storage do not repeat capability checks on every expansion.
+  const bool use_views =
+      entity.try_get_vector_views(entry_point, 1, vector_views);
+  vector_views.reset();
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     auto top = candidates.begin();
     node_id_t main_node = top->first;
@@ -170,6 +175,7 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
     }
 
     const bool has_views =
+        use_views &&
         entity.try_get_vector_views(neighbor_ids.data(), size, vector_views);
     for (uint32_t i = 0; i < size; ++i) {
       node_id_t node = neighbor_ids[i];
