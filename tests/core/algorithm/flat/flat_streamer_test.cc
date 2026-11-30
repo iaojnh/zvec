@@ -30,11 +30,11 @@
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
-#include <zvec/ailego/encoding/json/mod_json.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
-#include "ailego/pattern/defer.h"
+#include <zvec/ailego/encoding/json/mod_json.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "ailego/pattern/defer.h"
 #include "algorithm/flat/flat_streamer_context.h"
 #include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
@@ -231,6 +231,22 @@ TEST_F(FlatStreamerTest, BatchProviderSnapshotsSurviveReadsAndClose) {
       ASSERT_EQ(0, streamer->add_impl(id, row.data(), qmeta, ctx));
     }
     auto provider = streamer->create_provider();
+    // Both sides of the inline workspace boundary, with reordered duplicates.
+    for (size_t count :
+         {size_t{0}, size_t{127}, size_t{128}, size_t{129}, size_t{513}}) {
+      SCOPED_TRACE(count);
+      std::vector<uint64_t> batch_keys(count);
+      for (size_t i = 0; i < count; ++i) batch_keys[i] = (i * 3) % 8;
+      IndexProvider::VectorBlocks batch;
+      ASSERT_EQ(0, provider->get_vectors(batch_keys.data(),
+                                         static_cast<uint32_t>(count), batch));
+      ASSERT_EQ(count, batch.size());
+      for (size_t i = 0; i < count; ++i) {
+        const auto *values = static_cast<const float *>(batch[i].data());
+        for (size_t d = 0; d < dimensions; ++d)
+          EXPECT_FLOAT_EQ(batch_keys[i] * 100 + d, values[d]);
+      }
+    }
     uint64_t keys[] = {7, 0, 3, 7};
     IndexProvider::VectorBlocks blocks;
     ASSERT_EQ(0, provider->get_vectors(keys, 4, blocks));

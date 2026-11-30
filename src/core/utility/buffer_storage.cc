@@ -38,6 +38,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_version.h>
+#include "resident_read_scope.h"
 #include "reusable_read_scratch.h"
 #include "utility_params.h"
 
@@ -139,6 +140,7 @@ class BufferStorage : public IndexStorage {
   /*! Index Storage Segment
    */
   class WrappedSegment : public IndexStorage::Segment,
+                         public ResidentReadSegment,
                          public std::enable_shared_from_this<Segment> {
    public:
     WrappedSegment(BufferStorage *owner, SegmentState *state,
@@ -280,6 +282,54 @@ class BufferStorage : public IndexStorage {
     bool read_borrowed_batch_immutable(BorrowedRead *reads,
                                        size_t count) override {
       return read_borrowed_batch_impl(reads, count, /*immutable=*/true);
+    }
+
+    bool try_read_resident_views(const BorrowedRead *reads, size_t count,
+                                 ResidentReadScope &scope) const override {
+      scope.reset();
+      if (!reads || count == 0 || count > ResidentReadScope::kMaxReads ||
+          !active() || !owner_->cache_enabled_ ||
+          !owner_->buffer_pool_handle_ || !owner_->buffer_pool_)
+        return false;
+      scope.lookup.fill(0);
+      scope.owner = owner_->buffer_pool_handle_;
+      const auto fail = [&]() {
+        scope.reset();
+        return false;
+      };
+      for (size_t i = 0; i < count; ++i) {
+        const auto &request = reads[i];
+        const auto *segment =
+            dynamic_cast<const WrappedSegment *>(request.segment);
+        if (!segment || segment->generation_ != generation_ ||
+            request.offset > segment->data_size() ||
+            request.length > segment->data_size() - request.offset)
+          return fail();
+        if (request.length == 0) {
+          scope.values[i] = nullptr;
+          continue;
+        }
+        const size_t start = segment->data_offset();
+        if (request.offset > SIZE_MAX - start) return fail();
+        const size_t absolute = start + request.offset;
+        const size_t offset = absolute % ailego::kVectorPageSize;
+        if (request.length > ailego::kVectorPageSize - offset) return fail();
+        const auto id = absolute / ailego::kVectorPageSize;
+        size_t slot = (id * uint64_t{11400714819323198485ULL}) &
+                      (ResidentReadScope::kLookupSize - 1);
+        while (scope.lookup[slot] && scope.ids[scope.lookup[slot] - 1] != id)
+          slot = (slot + 1) & (ResidentReadScope::kLookupSize - 1);
+        if (!scope.lookup[slot]) {
+          char *page = owner_->buffer_pool_->try_acquire_buffer(id);
+          if (!page) return fail();
+          const size_t index = scope.pinned_count++;
+          scope.ids[index] = id;
+          scope.pages[index] = page;
+          scope.lookup[slot] = static_cast<uint16_t>(index + 1);
+        }
+        scope.values[i] = scope.pages[scope.lookup[slot] - 1] + offset;
+      }
+      return true;
     }
 
     static constexpr size_t kResidentBatch = 32;
