@@ -39,6 +39,7 @@
 #include "algorithm/flat/flat_streamer_context.h"
 #include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
+#include "utility/immutable_build_provider.h"
 #include "utility/reusable_read_scratch.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
@@ -209,6 +210,91 @@ TEST_F(FlatStreamerTest, TestAddVector) {
 
   streamer->flush(0UL);
   streamer.reset();
+}
+
+TEST_F(FlatStreamerTest, ImmutableBuildViewBorrowsOnlyDuringBuildAndFallsBack) {
+  auto &memory = MemoryLimitPool::get_instance();
+  const size_t previous = memory.capacity();
+  ASSERT_EQ(0, memory.init(64UL << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, memory.init(previous)); });
+  constexpr size_t dims = 17;
+  IndexMeta meta(IndexMeta::DT_FP32, dims);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, streamer->init(meta, Params()));
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(dir_ + backend + "immutable", true));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    IndexQueryMeta qmeta(IndexMeta::DT_FP32, dims);
+    for (uint64_t id = 0; id < 32; ++id) {
+      std::array<float, dims> row;
+      for (size_t d = 0; d < dims; ++d) row[d] = id * 100 + d;
+      ASSERT_EQ(0, streamer->add_impl(id, row.data(), qmeta, context));
+    }
+    auto provider = streamer->create_provider();
+    std::shared_ptr<ImmutableBuildVectorProvider> view;
+    const int result = ImmutableBuildVectorProvider::TryCreate(provider, &view);
+    if (std::string(backend) == "BufferStorage") {
+      EXPECT_EQ(IndexError_NotImplemented, result);
+      EXPECT_FALSE(view);
+    } else {
+      ASSERT_EQ(0, result);
+      ASSERT_TRUE(view);
+      auto iterator = provider->create_iterator();
+      ASSERT_TRUE(iterator->is_valid());
+      EXPECT_EQ(iterator->data(), view->get_vector(0));
+      EXPECT_EQ(provider->count(), view->count());
+      const uint64_t keys[] = {31, 0, 17, 31};
+      std::vector<IndexStorage::MemoryBlock> caller_blocks;
+      EXPECT_EQ(IndexError_NoMemory, view->get_vectors(keys, 4, caller_blocks));
+      caller_blocks.reserve(4);
+      ASSERT_EQ(0, view->get_vectors(keys, 4, caller_blocks));
+      caller_blocks.clear();
+      IndexProvider::VectorBlocks blocks;
+      ASSERT_EQ(0, view->get_vectors(keys, 4, blocks));
+      ASSERT_EQ(4U, blocks.size());
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, blocks[i].type_);
+        EXPECT_FLOAT_EQ(keys[i] * 100 + 16,
+                        static_cast<const float *>(blocks[i].data())[16]);
+      }
+      blocks.clear();
+      iterator.reset();
+      // Contexts may retain the facade, while the pointer table and storage
+      // lease are explicitly discarded once all build threads have joined.
+      IndexProvider::Pointer retained_by_context = view;
+      view->deactivate();
+      ASSERT_EQ(0, retained_by_context->get_vectors(keys, 4, blocks));
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        EXPECT_NE(IndexStorage::MemoryBlock::MBT_MMAP, blocks[i].type_);
+        EXPECT_FLOAT_EQ(keys[i] * 100 + 16,
+                        static_cast<const float *>(blocks[i].data())[16]);
+      }
+      blocks.clear();
+      view.reset();
+      retained_by_context.reset();
+      {
+        ASSERT_TRUE(memory.configure_process_rss_limit(1));
+        auto restore_rss = zvec::ailego::ScopeGuard::Make(
+            [&] { EXPECT_TRUE(memory.configure_process_rss_limit(0)); });
+        EXPECT_EQ(IndexError_NotImplemented,
+                  ImmutableBuildVectorProvider::TryCreate(provider, &view));
+        EXPECT_FALSE(view);
+      }
+      ASSERT_EQ(0, provider->get_vectors(keys, 4, blocks));
+      EXPECT_FLOAT_EQ(3116, static_cast<const float *>(blocks[0].data())[16]);
+      blocks.clear();
+    }
+    provider.reset();
+    context.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
 }
 
 TEST_F(FlatStreamerTest, ProviderDirectoryKeepsAppendPrefixAndRejectsReopen) {
