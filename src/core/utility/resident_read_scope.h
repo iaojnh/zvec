@@ -10,11 +10,13 @@ namespace zvec::core {
 
 // Internal, non-escaping views. The scope owns the actual pool and one pin per
 // distinct resident page; callers must finish using its pointers before reset.
-// No heap allocation or idle worker cache is needed for these bounded reads.
+// Cross-page records can use a bounded inline copy. No heap allocation or
+// idle worker cache is needed for these reads.
 class ResidentReadScope {
  public:
   static constexpr size_t kMaxReads = 512;
   static constexpr size_t kLookupSize = kMaxReads * 2;
+  static constexpr size_t kCrossPageBytes = 16 * 1024;
 
   ResidentReadScope() = default;
   ResidentReadScope(const ResidentReadScope &) = delete;
@@ -26,6 +28,7 @@ class ResidentReadScope {
   void reset() {
     if (owner && pinned_count) owner->release_pages(ids.data(), pinned_count);
     pinned_count = 0;
+    copied_bytes = 0;
     owner.reset();
   }
 
@@ -39,7 +42,11 @@ class ResidentReadScope {
   std::array<char *, kMaxReads> pages;
   std::array<const void *, kMaxReads> values;
   std::array<uint16_t, kLookupSize> lookup;
+  // Left uninitialized: only published copied ranges are read. Avoid clearing
+  // the full workspace for each graph expansion.
+  alignas(AILEGO_CACHE_LINE_SIZE) std::array<char, kCrossPageBytes> copies;
   size_t pinned_count{0};
+  size_t copied_bytes{0};
 };
 
 // Optional resident-only capability. Unsupported, cold and oversized batches
