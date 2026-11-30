@@ -1102,7 +1102,17 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
                                                 uint32_t count,
                                                 Blocks &blocks) const try {
   if (use_external_vector_) return IndexError_Unsupported;
-  ailego::BudgetedVector<VectorLocation> locations(count);
+  // Most graph expansions contain at most the configured degree (100 by
+  // default). A bounded inline workspace avoids process-budget admission on
+  // every batch; unusually large public batches retain the charged fallback.
+  constexpr size_t kInlineBatch = 128;
+  std::array<VectorLocation, kInlineBatch> inline_locations;
+  ailego::BudgetedVector<VectorLocation> overflow_locations;
+  auto *locations = inline_locations.data();
+  if (count > kInlineBatch) {
+    overflow_locations.resize(count);
+    locations = overflow_locations.data();
+  }
   key_info_map_lock_->lock_shared();
   if (use_key_info_map_) {
     for (uint32_t i = 0; i < count; ++i) {
@@ -1123,7 +1133,13 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
   }
   key_info_map_lock_->unlock_shared();
 
-  std::vector<IndexStorage::Segment::Pointer> segments(count);
+  std::array<IndexStorage::Segment::Pointer, kInlineBatch> inline_segments;
+  ailego::BudgetedVector<IndexStorage::Segment::Pointer> overflow_segments;
+  auto *segments = inline_segments.data();
+  if (count > kInlineBatch) {
+    overflow_segments.resize(count);
+    segments = overflow_segments.data();
+  }
   {
     std::lock_guard<std::mutex> lock(segments_mutex_);
     for (uint32_t i = 0; i < count; ++i) {
