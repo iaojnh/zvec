@@ -1131,6 +1131,13 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
     overflow_segments.resize(count);
     segments = overflow_segments.data();
   }
+  // A small, direct-mapped cache avoids repeated shared_ptr increments when
+  // rows share a segment. Collisions only retain an extra owner (as before),
+  // so lookup work and scratch stay bounded even for very large batches.
+  constexpr size_t kOwnerSlots = 32;
+  std::array<uint32_t, kOwnerSlots> cached_ids, cached_owners;
+  uint32_t cached = 0;
+  uint32_t owner_count = 0;
   {
     std::lock_guard<std::mutex> lock(segments_mutex_);
     for (uint32_t i = 0; i < count; ++i) {
@@ -1150,14 +1157,24 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
         }
         segments_.emplace_back(std::move(segment));
       }
-      segments[i] = segments_[segment_index];
+      const size_t slot = segment_index & (kOwnerSlots - 1);
+      const uint32_t mask = uint32_t{1} << slot;
+      if (!(cached & mask) || cached_ids[slot] != segment_index) {
+        cached_ids[slot] = static_cast<uint32_t>(segment_index);
+        cached_owners[slot] = owner_count;
+        segments[owner_count++] = segments_[segment_index];
+        cached |= mask;
+      }
+      // Only the temporary location is remapped; persistent locations and
+      // request order are unchanged. Every slot stays owned through reading.
+      locations[i].segment_id = cached_owners[slot];
     }
   }
 
   blocks.resize(count);
   for (uint32_t i = 0; i < count; ++i) {
     const VectorLocation &loc = locations[i];
-    const auto &segment = segments[i];
+    const auto &segment = segments[loc.segment_id];
     if (!segment ||
         segment->read(loc.offset, blocks[i], index_meta_.element_size()) !=
             index_meta_.element_size()) {

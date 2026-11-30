@@ -1755,8 +1755,11 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
 TEST_F(FlatStreamerTest, BatchPositionsAcrossSegmentsAndReopen) {
   ASSERT_EQ(0,
             ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
-  constexpr size_t dimensions = 17;
-  constexpr uint64_t count = 257;
+  // Each block exceeds half of a 64-KiB page, forcing one block per segment
+  // on the supported page sizes. Segment IDs 1, 33 and 65 then exercise owner
+  // cache collisions without changing the required row order or lifetime.
+  constexpr size_t dimensions = 257;
+  constexpr uint64_t count = 2049;
   IndexMeta meta(IndexMeta::DT_FP32, dimensions);
   meta.set_metric("SquaredEuclidean", 0, Params());
   for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
@@ -1779,7 +1782,7 @@ TEST_F(FlatStreamerTest, BatchPositionsAcrossSegmentsAndReopen) {
       ASSERT_EQ(0, entity.add(id, row.data(), sizeof(row)));
     }
     ASSERT_TRUE(
-        storage->has(StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, 2)));
+        storage->has(StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, 65)));
 
     for (unsigned reopen = 0; reopen < 2; ++reopen) {
       SCOPED_TRACE(reopen);
@@ -1787,9 +1790,9 @@ TEST_F(FlatStreamerTest, BatchPositionsAcrossSegmentsAndReopen) {
       for (unsigned reader = 0; reader < 3; ++reader) {
         readers.push_back(std::async(std::launch::async, [&] {
           IndexProvider::VectorBlocks blocks;
-          blocks.reserve(513);
+          blocks.reserve(4097);
           for (size_t n : {size_t{0}, size_t{1}, size_t{127}, size_t{128},
-                           size_t{129}, size_t{513}}) {
+                           size_t{129}, size_t{513}, size_t{4097}}) {
             std::vector<uint64_t> keys(n);
             for (size_t i = 0; i < n; ++i) keys[i] = (i * 73 + 19) % count;
             if (entity.get_vectors_by_key(keys.data(), n, blocks) != 0 ||
@@ -1801,6 +1804,16 @@ TEST_F(FlatStreamerTest, BatchPositionsAcrossSegmentsAndReopen) {
               for (size_t d = 0; d < dimensions; ++d)
                 if (data[d] != keys[i] * 100 + d) return false;
             }
+          }
+          const uint64_t collisions[] = {0, 1024, 0, 2048, 1024, 0, 2048};
+          if (entity.get_vectors_by_key(collisions, 7, blocks) != 0 ||
+              blocks.size() != 7)
+            return false;
+          for (size_t i = 0; i < blocks.size(); ++i) {
+            const auto *data = static_cast<const float *>(blocks[i].data());
+            if (!data) return false;
+            for (size_t d = 0; d < dimensions; ++d)
+              if (data[d] != collisions[i] * 100 + d) return false;
           }
           return true;
         }));
