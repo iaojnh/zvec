@@ -197,6 +197,9 @@ class VamanaStreamer : public IndexStreamer {
   std::atomic<bool> build_finalized_{false};
 
   ailego::SharedMutex shared_mutex_{};
+  int insert_vector(uint64_t pkey, node_id_t requested, const void *query,
+                    const IndexQueryMeta &qmeta, Context::Pointer &context);
+  std::mutex insert_mutex_;
 };
 
 }  // namespace core

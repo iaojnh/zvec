@@ -86,6 +86,14 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   void quantize_data(const void *input, void *output) const override;
 
+  struct QuantizeWorkspace {
+    ailego::BudgetedVector<uint8_t> normalized, centered;
+    ailego::BudgetedVector<float> rotated, rotation_row;
+  };
+
+  int quantize_data(const void *input, void *output,
+                    QuantizeWorkspace &workspace) const;
+
   void quantize_query(const void *input, void *output) const override;
 
   float calc_distance_dp_query(const void *dp,

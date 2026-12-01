@@ -220,6 +220,10 @@ class HnswSparseStreamer : public IndexStreamer {
 
   //! avoid add vector while dumping index
   ailego::SharedMutex shared_mutex_{};
+  int insert_vector(uint64_t pkey, node_id_t requested, uint32_t sparse_count,
+                    const uint32_t *sparse_indices, const void *sparse_query,
+                    const IndexQueryMeta &qmeta, Context::Pointer &context);
+  std::mutex insert_mutex_;
 };
 
 }  // namespace core

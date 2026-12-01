@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include "utility/staged_graph_writes.h"
 #include "hnsw_sparse_chunk.h"
 
 namespace zvec {
@@ -69,6 +70,19 @@ class HnswSparseIndexHashMap {
         return false;
       }
       return true;
+    }
+
+    int stage(const_iterator it, const Item &value, StagedGraphWrites &staged) {
+      const size_t offset = reinterpret_cast<const uint8_t *>(it) -
+                            reinterpret_cast<const uint8_t *>(&items_[0]);
+      const IndexStorage::SegmentData write{offset, sizeof(value), &value};
+      const int ret = staged.add(*chunk_, &write, 1);
+      if (ret == 0) {
+        // Paged hash slots may keep an owning copy of the segment.
+        staged.set_directory_update(
+            [it, value] { *const_cast<iterator>(it) = value; });
+      }
+      return ret;
     }
 
    private:
@@ -139,32 +153,36 @@ class HnswSparseIndexHashMap {
   }
 
   bool insert(key_type key, val_type val) {
-    auto idx = key >> mask_bits_;
-    if (idx >= slots_.size()) {
-      if (ailego_unlikely(idx >= slots_.capacity())) {
-        LOG_ERROR("no space to insert");
-        return false;
-      }
-      for (auto i = slots_.size(); i <= idx; ++i) {
-        if (ailego_unlikely(!alloc_slot(i))) {
-          return false;
-        }
-      }
-    }
-    auto it = slots_[idx].find(key, slot_items_, slot_loc_mask_);
-    if (ailego_unlikely(it == nullptr)) {
-      LOG_ERROR("no space to insert");
-      return false;
-    }
+    Slot *slot = insert_slot(key);
+    if (!slot) return false;
+    auto it = slot->find(key, slot_items_, slot_loc_mask_);
+    if (!it) return false;
+    auto *item = const_cast<iterator>(it);
+    *item = {key, val};
+    return slot->update(it);
+  }
 
-    //! TODO: write memory is ok?
-    const_cast<iterator>(it)->first = key;
-    const_cast<iterator>(it)->second = val;
-
-    return slots_[idx].update(it);
+  int stage_insert(key_type key, val_type val, StagedGraphWrites &staged) {
+    Slot *slot = insert_slot(key);
+    if (!slot) return IndexError_IndexFull;
+    auto it = slot->find(key, slot_items_, slot_loc_mask_);
+    if (!it) return IndexError_IndexFull;
+    return slot->stage(it, {key, val}, staged);
   }
 
  private:
+  Slot *insert_slot(key_type key) {
+    const auto idx = key >> mask_bits_;
+    if (idx >= slots_.capacity()) {
+      LOG_ERROR("no space to insert");
+      return nullptr;
+    }
+    for (auto i = slots_.size(); i <= idx; ++i) {
+      if (!alloc_slot(i)) return nullptr;
+    }
+    return &slots_[idx];
+  }
+
   bool alloc_slot(size_t idx) {
     ailego_assert_with(idx == slots_.size(), "invalid idx");
 

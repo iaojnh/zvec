@@ -74,6 +74,17 @@ class PqOpq {
     return buffer->data();
   }
 
+  int apply_with_workspace(const void **input,
+                           ailego::BudgetedVector<float> &rotated,
+                           ailego::BudgetedVector<float> &row) const {
+    if (!preprocessor_) return 0;
+    rotated.resize(dim_);
+    const int ret = preprocessor_->apply(static_cast<const float *>(*input),
+                                         rotated.data(), row);
+    if (ret == 0) *input = rotated.data();
+    return ret;
+  }
+
   //! These two operations require enabled() and non-overlapping buffers.
   void rotate(const float *input, float *output) const;
   void rotate_inverse(const float *input, float *output) const;

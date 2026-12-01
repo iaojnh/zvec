@@ -66,6 +66,8 @@ class OpqRotator : public Preprocessor {
   }
 
   void apply(const float *in, float *out) const override;
+  int apply(const float *in, float *out,
+            ailego::BudgetedVector<float> &row) const;
   void apply_inverse(const float *in, float *out) const override;
 
   //! No-op: OPQ cannot be trained from data alone, see the overload below.

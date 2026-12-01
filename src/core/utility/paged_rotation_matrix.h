@@ -23,18 +23,15 @@ class PagedRotationMatrix {
 
   int load(size_t rows, size_t columns, const Reader &read) try {
     if (!valid(rows, columns)) return IndexError_InvalidArgument;
-    PagedBuildBuffer data;
-    int ret = data.init(rows * columns * sizeof(float));
-    if (ret != 0) return ret;
-    ailego::BudgetedVector<float> row(columns);
+    // Loaded models own their bytes independently of the source storage.
+    ailego::BudgetedVector<float> data(rows * columns);
+    const size_t stride = columns * sizeof(float);
     for (size_t i = 0; i < rows; ++i) {
-      const size_t offset = i * columns * sizeof(float);
-      ret = read(offset, row.data(), columns * sizeof(float));
-      if (ret != 0) return ret;
-      ret = data.write(offset, row.data(), columns * sizeof(float));
+      const int ret = read(i * stride, data.data() + i * columns, stride);
       if (ret != 0) return ret;
     }
-    data_ = std::move(data);
+    data_ = PagedBuildBuffer();
+    loaded_ = std::move(data);
     rows_ = rows;
     columns_ = columns;
     return 0;
@@ -125,6 +122,7 @@ class PagedRotationMatrix {
     ret = q.truncate(rows * stride);
     if (ret != 0) return ret;
     data_ = std::move(q);
+    ailego::BudgetedVector<float>().swap(loaded_);
     rows_ = rows;
     columns_ = columns;
     return 0;
@@ -133,7 +131,8 @@ class PagedRotationMatrix {
   }
 
   void apply(const float *in, float *out, bool inverse = false) const {
-    ailego::BudgetedVector<float> row(columns_);
+    ailego::BudgetedVector<float> row;
+    if (loaded_.empty()) row.resize(columns_);
     ailego::BudgetedVector<float> input;
     if (in == out) {
       input.assign(in, in + (inverse ? columns_ : rows_));
@@ -141,18 +140,28 @@ class PagedRotationMatrix {
     }
     std::fill(out, out + (inverse ? rows_ : columns_), 0.0f);
     for (size_t i = 0; i < rows_; ++i) {
-      check(data_.read(i * columns_ * sizeof(float), row.data(),
-                       columns_ * sizeof(float)));
+      const float *values = loaded_.data();
+      if (loaded_.empty()) {
+        check(data_.read(i * columns_ * sizeof(float), row.data(),
+                         columns_ * sizeof(float)));
+        values = row.data();
+      } else {
+        values += i * columns_;
+      }
       for (size_t j = 0; j < columns_; ++j) {
         if (inverse)
-          out[i] += in[j] * row[j];
+          out[i] += in[j] * values[j];
         else
-          out[j] += in[i] * row[j];
+          out[j] += in[i] * values[j];
       }
     }
   }
   int read(size_t offset, void *out, size_t bytes) const {
-    return data_.read(offset, out, bytes);
+    if (loaded_.empty()) return data_.read(offset, out, bytes);
+    if (offset > size() || bytes > size() - offset) return IndexError_ReadData;
+    std::memcpy(out, reinterpret_cast<const char *>(loaded_.data()) + offset,
+                bytes);
+    return 0;
   }
   size_t size() const {
     return rows_ * columns_ * sizeof(float);
@@ -174,5 +183,6 @@ class PagedRotationMatrix {
   }
   size_t rows_{0}, columns_{0};
   PagedBuildBuffer data_;
+  ailego::BudgetedVector<float> loaded_;
 };
 }  // namespace zvec::core

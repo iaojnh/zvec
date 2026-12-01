@@ -430,100 +430,32 @@ int HnswSparseStreamer::update_context(HnswSparseContext *ctx) const {
 }
 
 //! Add a vector with id  into index with sparse inputs
-int HnswSparseStreamer::add_with_id_impl(uint32_t id,
-                                         const uint32_t sparse_count,
+int HnswSparseStreamer::add_with_id_impl(uint32_t id, uint32_t sparse_count,
                                          const uint32_t *sparse_indices,
                                          const void *sparse_query,
                                          const IndexQueryMeta &qmeta,
                                          Context::Pointer &context) {
-  int ret = check_params(qmeta);
-  if (ailego_unlikely(ret != 0)) {
-    return ret;
-  }
-
-  if (ailego_unlikely(sparse_count > HnswSparseEntity::kSparseMaxDimSize)) {
-    LOG_WARN(
-        "Failed to add sparse vector: number of non-zero elements (%u) exceeds "
-        "maximum allowed (%u), id=%u",
-        sparse_count, HnswSparseEntity::kSparseMaxDimSize, id);
-    return IndexError_InvalidValue;
-  }
-
-  HnswSparseContext *ctx = dynamic_cast<HnswSparseContext *>(context.get());
-  ailego_do_if_false(ctx) {
-    LOG_ERROR("Cast context to HnswSparseContext failed");
-    return IndexError_Cast;
-  }
-  if (ctx->magic() != magic_) {
-    //! context is created by another searcher or streamer
-    ret = update_context(ctx);
-    if (ret != 0) {
-      return ret;
-    }
-  }
-
-  if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
-    if (entity_.doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed [%s]", entity_.doc_cnt(),
-                PARAM_HNSW_SPARSE_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed [%s]", entity_.doc_cnt(),
-               PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
-  }
-  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
-    LOG_ERROR("Cannot add vector while dumping index");
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Unsupported;
-  }
-  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
-
-  ctx->clear();
-  ctx->update_dist_caculator_distance(add_distance_);
-
-  std::string sparse_query_buffer;
-  ret = SparseUtility::EncodeSparseRow(sparse_count, sparse_indices,
-                                       sparse_query, entity_.sparse_unit_size(),
-                                       sparse_query_buffer);
-  if (ret != 0) return ret;
-
-  ctx->reset_query(sparse_query_buffer.data());
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
-
-  level_t level = alg_->get_random_level();
-  ret =
-      entity_.add_vector_with_id(level, id, sparse_query_buffer, sparse_count);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw streamer add vector failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  ret = alg_->add_node(id, level, ctx);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw stramer add node failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  if (ailego_unlikely(ctx->error())) {
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Runtime;
-  }
-  (*stats_.mutable_added_count())++;
-
-  return 0;
+  if (id == kInvalidNodeId) return IndexError_InvalidArgument;
+  return insert_vector(id, id, sparse_count, sparse_indices, sparse_query,
+                       qmeta, context);
 }
 
 //! Add a vector into index with sparse inputs
-int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
+int HnswSparseStreamer::add_impl(uint64_t pkey, uint32_t sparse_count,
                                  const uint32_t *sparse_indices,
                                  const void *sparse_query,
                                  const IndexQueryMeta &qmeta,
                                  Context::Pointer &context) {
+  return insert_vector(pkey, kInvalidNodeId, sparse_count, sparse_indices,
+                       sparse_query, qmeta, context);
+}
+
+int HnswSparseStreamer::insert_vector(uint64_t pkey, node_id_t requested,
+                                      uint32_t sparse_count,
+                                      const uint32_t *sparse_indices,
+                                      const void *sparse_query,
+                                      const IndexQueryMeta &qmeta,
+                                      Context::Pointer &context) try {
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -550,6 +482,15 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
     }
   }
 
+  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
+    LOG_ERROR("Cannot add vector while dumping index");
+    (*stats_.mutable_discarded_count())++;
+    return IndexError_Unsupported;
+  }
+  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
+
+  std::lock_guard<std::mutex> insert_lock(insert_mutex_);
+
   if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
     if (entity_.doc_cnt() >= docs_hard_limit_) {
       LOG_ERROR("Current docs %u exceed [%s]", entity_.doc_cnt(),
@@ -562,13 +503,6 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
                PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
     }
   }
-  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
-    LOG_ERROR("Cannot add vector while dumping index");
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Unsupported;
-  }
-  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
-
   ctx->clear();
   ctx->update_dist_caculator_distance(add_distance_);
 
@@ -583,27 +517,22 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
 
   level_t level = alg_->get_random_level();
   node_id_t id;
-  ret = entity_.add_vector(level, pkey, sparse_query_buffer, sparse_count, &id);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw streamer add vector failed");
+  ret = entity_.append_vector(
+      level, pkey, sparse_query_buffer, sparse_count, &id,
+      [&](node_id_t node, StagedGraphWrites &staged) {
+        return alg_->add_node(node, level, ctx, &staged);
+      },
+      requested);
+  if (ret != 0) {
     (*stats_.mutable_discarded_count())++;
     return ret;
-  }
-
-  ret = alg_->add_node(id, level, ctx);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw stramer add node failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  if (ailego_unlikely(ctx->error())) {
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Runtime;
   }
   (*stats_.mutable_added_count())++;
 
   return 0;
+} catch (const std::bad_alloc &) {
+  (*stats_.mutable_discarded_count())++;
+  return IndexError_NoMemory;
 }
 
 //! Similarity search with sparse inputs

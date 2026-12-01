@@ -36,7 +36,8 @@ class VamanaAlgorithmBase {
 
   // Insert a new node into the Vamana graph.
   // The node's vector must already be stored in the entity.
-  virtual int add_node(node_id_t id, VamanaContext *ctx) = 0;
+  virtual int add_node(node_id_t id, VamanaContext *ctx,
+                       StagedGraphWrites *staged = nullptr) = 0;
 
   // Greedy search: find approximate nearest neighbors.
   virtual int search(VamanaContext *ctx) const = 0;
@@ -74,7 +75,8 @@ class VamanaAlgorithm : public VamanaAlgorithmBase {
   }
 
   // Insert node `id` into the graph. Its vector must already be in the entity.
-  int add_node(node_id_t id, VamanaContext *ctx) override;
+  int add_node(node_id_t id, VamanaContext *ctx,
+               StagedGraphWrites *staged = nullptr) override;
 
   // Greedy search from entry point. Results remain in ctx->search_heap().
   int search(VamanaContext *ctx) const override;
@@ -102,12 +104,12 @@ class VamanaAlgorithm : public VamanaAlgorithmBase {
   int update_neighbors_and_reverse_links(
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &new_neighbors,
-      VamanaContext *ctx);
+      VamanaContext *ctx, StagedGraphWrites *staged = nullptr);
 
   // Check if adding `id` as a reverse neighbor of `neighbor_id` requires
   // pruning, and if so, prune neighbor_id's neighbor list.
   int reverse_update_neighbor(node_id_t id, node_id_t neighbor_id, dist_t dist,
-                              VamanaContext *ctx);
+                              VamanaContext *ctx, StagedGraphWrites *staged);
 
  public:
   VamanaAlgorithm(const VamanaAlgorithm &) = delete;

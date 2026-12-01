@@ -13,9 +13,14 @@
 // limitations under the License.
 
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <ailego/pattern/scope_guard.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_factory.h>
+#include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_trainer.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/holder_cluster.h"
@@ -312,6 +317,81 @@ TEST_F(StratifiedTrainerInputTest, InvalidRatiosDoNotConsumeInput) {
   EXPECT_EQ(0u, holder->iterator_calls);
   EXPECT_EQ(0u, calls.holder_calls);
   EXPECT_EQ(0u, calls.mount_calls);
+}
+
+TEST(StratifiedTrainerLoad, OwnsCentroidsWithoutTemporaryStorage) {
+  const std::filesystem::path root = "stratified-readonly-load";
+  std::filesystem::create_directories(root / "temp");
+  auto clean =
+      ailego::ScopeGuard::Make([&] { std::filesystem::remove_all(root); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore_budget =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  const std::string file = (root / "model").string();
+  const IndexMeta meta(IndexMeta::DT_FP32, 512);
+  std::vector<float> row(meta.dimension());
+  IndexCluster::CentroidList centroids;
+  for (size_t i = 0; i < 64; ++i) {
+    row.front() = static_cast<float>(i);
+    centroids.emplace_back(row.data(), meta.element_size());
+  }
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->init({}));
+  ASSERT_EQ(0, dumper->create(file));
+  ASSERT_EQ(0, IndexHelper::SerializeToDumper(meta, dumper.get()));
+  ASSERT_EQ(0, IndexCluster::Dump(meta, centroids, dumper));
+  ASSERT_EQ(0, dumper->close());
+
+  const std::string buffered_file = (root / "buffered-model").string();
+  {
+    auto storage = IndexFactory::CreateStorage("BufferStorage");
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(buffered_file, true));
+    ASSERT_EQ(0, IndexHelper::SerializeToStorage(meta, storage.get()));
+    IndexBundle::Pointer bundle;
+    ASSERT_EQ(0, IndexCluster::Serialize(meta, centroids, &bundle));
+    for (const auto &[name, blob] : bundle->all()) {
+      ASSERT_EQ(0, storage->append(name, blob.size()));
+      auto segment = storage->get(name);
+      ASSERT_NE(nullptr, segment);
+      ASSERT_EQ(blob.size(), segment->write(0, blob.buffer(), blob.size()));
+    }
+    ASSERT_EQ(0, storage->close());
+  }
+
+  ASSERT_TRUE(
+      ailego::FileHelper::SetTemporaryDirectory((root / "temp").string()));
+  auto restore_temp = ailego::ScopeGuard::Make(
+      [] { EXPECT_TRUE(ailego::FileHelper::SetTemporaryDirectory({})); });
+  ASSERT_TRUE(std::filesystem::remove(root / "temp"));
+  for (const char *backend : {"MMapFileReadStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(std::strcmp(backend, "BufferStorage") == 0
+                                    ? buffered_file
+                                    : file,
+                                false));
+    auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+    ASSERT_NE(nullptr, trainer);
+    ASSERT_EQ(0, trainer->load(storage));
+    ASSERT_EQ(0, storage->close());
+    auto model = trainer->indexes();
+    ASSERT_NE(nullptr, model);
+    IndexCluster::CentroidList loaded;
+    ASSERT_EQ(0, IndexCluster::Deserialize(meta, std::move(model), &loaded));
+    ASSERT_EQ(centroids.size(), loaded.size());
+    for (size_t i = 0; i < loaded.size(); ++i) {
+      ASSERT_EQ(0, loaded[i].read_feature(row.data(), meta.element_size()));
+      EXPECT_EQ(static_cast<float>(i), row.front());
+    }
+  }
 }
 
 }  // namespace

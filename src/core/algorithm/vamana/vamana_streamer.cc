@@ -569,79 +569,20 @@ int VamanaStreamer::update_context(VamanaContext *ctx) const {
 int VamanaStreamer::add_impl(uint64_t pkey, const void *query,
                              const IndexQueryMeta &qmeta,
                              Context::Pointer &context) {
-  int ret = check_params(query, qmeta);
-  if (ailego_unlikely(ret != 0)) return ret;
-
-  VamanaContext *ctx = dynamic_cast<VamanaContext *>(context.get());
-  ailego_do_if_false(ctx) {
-    LOG_ERROR("Cast context to VamanaContext failed");
-    return IndexError_Cast;
-  }
-  if (ctx->magic() != magic_) {
-    ret = update_context(ctx);
-    if (ret != 0) return ret;
-  }
-
-  if (ailego_unlikely(entity_->doc_cnt() >= docs_soft_limit_)) {
-    if (entity_->doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed hard limit", entity_->doc_cnt());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed soft limit", entity_->doc_cnt());
-    }
-  }
-
-  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
-    LOG_ERROR("Cannot add vector while dumping index");
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Unsupported;
-  }
-  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
-
-  ctx->clear();
-  ctx->update_dist_calculator_distance(add_distance_, add_batch_distance_);
-  ctx->check_need_adjuct_ctx(entity_->doc_cnt());
-
-  if (metric_->support_train()) {
-    const std::lock_guard<std::mutex> lk(mutex_);
-    ret = metric_->train(query, meta_.dimension());
-    if (ailego_unlikely(ret != 0)) {
-      LOG_ERROR("Vamana streamer metric train failed");
-      (*stats_.mutable_discarded_count())++;
-      return ret;
-    }
-  }
-
-  node_id_t id;
-  ret = entity_->add_vector(pkey, query, &id);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Vamana streamer add vector failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  ret = alg_->add_node(id, ctx);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Vamana streamer add node failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  if (ailego_unlikely(ctx->error())) {
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Runtime;
-  }
-  (*stats_.mutable_added_count())++;
-  build_finalized_.store(false);
-
-  return 0;
+  return insert_vector(pkey, kInvalidNodeId, query, qmeta, context);
 }
 
 int VamanaStreamer::add_with_id_impl(uint32_t id, const void *query,
                                      const IndexQueryMeta &qmeta,
                                      Context::Pointer &context) {
+  if (id == kInvalidNodeId) return IndexError_InvalidArgument;
+  return insert_vector(id, id, query, qmeta, context);
+}
+
+int VamanaStreamer::insert_vector(uint64_t pkey, node_id_t requested,
+                                  const void *query,
+                                  const IndexQueryMeta &qmeta,
+                                  Context::Pointer &context) try {
   int ret = check_params(query, qmeta);
   if (ailego_unlikely(ret != 0)) return ret;
 
@@ -655,6 +596,15 @@ int VamanaStreamer::add_with_id_impl(uint32_t id, const void *query,
     if (ret != 0) return ret;
   }
 
+  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
+    LOG_ERROR("Cannot add vector while dumping index");
+    (*stats_.mutable_discarded_count())++;
+    return IndexError_Unsupported;
+  }
+  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
+
+  std::lock_guard<std::mutex> insert_lock(insert_mutex_);
+
   if (ailego_unlikely(entity_->doc_cnt() >= docs_soft_limit_)) {
     if (entity_->doc_cnt() >= docs_hard_limit_) {
       LOG_ERROR("Current docs %u exceed hard limit", entity_->doc_cnt());
@@ -665,13 +615,6 @@ int VamanaStreamer::add_with_id_impl(uint32_t id, const void *query,
       LOG_WARN("Current docs %u exceed soft limit", entity_->doc_cnt());
     }
   }
-
-  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
-    LOG_ERROR("Cannot add vector while dumping index");
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Unsupported;
-  }
-  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
 
   ctx->clear();
   ctx->update_dist_calculator_distance(add_distance_, add_batch_distance_);
@@ -687,28 +630,31 @@ int VamanaStreamer::add_with_id_impl(uint32_t id, const void *query,
     }
   }
 
-  ret = entity_->add_vector_with_id(id, query);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Vamana streamer add vector failed");
+  ret = entity_->ensure_dist_storage();
+  if (ret != 0) return ret;
+  if (auto *contiguous =
+          dynamic_cast<VamanaContiguousStreamerEntity *>(entity_.get())) {
+    if (contiguous->is_contiguous()) contiguous->degrade_to_mmap();
+  }
+  node_id_t id;
+  ret = entity_->append_vector(
+      pkey, query, &id,
+      [&](node_id_t node, StagedGraphWrites &staged) {
+        return alg_->add_node(node, ctx, &staged);
+      },
+      requested);
+  if (ret != 0) {
     (*stats_.mutable_discarded_count())++;
     return ret;
   }
 
-  ret = alg_->add_node(id, ctx);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Vamana streamer add node failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  if (ailego_unlikely(ctx->error())) {
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Runtime;
-  }
   (*stats_.mutable_added_count())++;
   build_finalized_.store(false);
 
   return 0;
+} catch (const std::bad_alloc &) {
+  (*stats_.mutable_discarded_count())++;
+  return IndexError_NoMemory;
 }
 
 int VamanaStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,

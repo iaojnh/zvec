@@ -13,8 +13,14 @@
 // limitations under the License.
 
 #include "quantizer/rotator/fht_rotator.h"
+#include <cstring>
+#include <filesystem>
 #include <vector>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <ailego/pattern/scope_guard.h>
+#include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/framework/index_factory.h>
 
 namespace zvec::core {
 namespace {
@@ -110,6 +116,65 @@ TEST(CoreFhtRotator, LegacyPayloadCompatibility) {
       EXPECT_NEAR(input[i], inplace[i], 2e-6f);
     }
     EXPECT_EQ(flip, rotator.payload());
+  }
+}
+
+TEST(CoreMatrixRotator, ReopensWithoutTemporaryStorage) {
+  const std::filesystem::path root = "matrix-rotator-readonly-load";
+  std::filesystem::create_directories(root / "temp");
+  auto clean =
+      ailego::ScopeGuard::Make([&] { std::filesystem::remove_all(root); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(0));
+  auto restore_budget =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  std::shared_ptr<Rotator> model;
+  ASSERT_EQ(0, Rotator::create(&model, 32, RotatorType::Matrix));
+  const std::vector<float> input(32, 1.0f);
+  std::vector<float> expected(32);
+  model->rotate(input.data(), expected.data());
+
+  const std::string file = (root / "model").string();
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->init({}));
+  ASSERT_EQ(0, dumper->create(file));
+  ASSERT_EQ(0, model->dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const std::string buffered_file = (root / "buffered-model").string();
+  {
+    auto storage = IndexFactory::CreateStorage("BufferStorage");
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(buffered_file, true));
+    ASSERT_EQ(0, model->dump(storage));
+    ASSERT_EQ(0, storage->close());
+  }
+  model.reset();
+
+  ASSERT_TRUE(
+      ailego::FileHelper::SetTemporaryDirectory((root / "temp").string()));
+  auto restore_temp = ailego::ScopeGuard::Make(
+      [] { EXPECT_TRUE(ailego::FileHelper::SetTemporaryDirectory({})); });
+  ASSERT_TRUE(std::filesystem::remove(root / "temp"));
+  for (const char *backend : {"MMapFileReadStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(std::strcmp(backend, "BufferStorage") == 0
+                                    ? buffered_file
+                                    : file,
+                                false));
+    ASSERT_EQ(0, Rotator::open(&model, storage));
+    ASSERT_EQ(0, storage->close());
+    std::vector<float> actual(32);
+    model->rotate(input.data(), actual.data());
+    EXPECT_EQ(expected, actual);
+    model.reset();
   }
 }
 
