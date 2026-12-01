@@ -15,8 +15,10 @@
 #include "hnsw_sparse_algorithm.h"
 #include <chrono>
 #include <iostream>
+#include <optional>
 #include <vector>
 #include <ailego/internal/cpu_features.h>
+#include "utility/resident_read_scope.h"
 
 namespace zvec {
 namespace core {
@@ -117,6 +119,10 @@ void HnswSparseAlgorithm::select_entry_point(level_t level,
   auto &entity = ctx->get_entity();
   HnswSparseDistCalculator &dc = ctx->dist_calculator();
   std::vector<IndexStorage::MemoryBlock> neighbor_block_vecs;
+  const bool use_resident = entity.supports_resident_sparse_reads();
+  std::optional<ResidentReadScope> read_scope;
+  if (use_resident) read_scope.emplace();
+  std::vector<dist_t> resident_distances;
   while (true) {
     neighbor_block_vecs.clear();
     const Neighbors neighbors = entity.get_neighbors(level, *entry_point);
@@ -128,16 +134,37 @@ void HnswSparseAlgorithm::select_entry_point(level_t level,
       break;
     }
 
-    int ret = entity.get_vector_metas(&neighbors[0], size, neighbor_block_vecs);
+    bool resident = false;
+    int ret = 0;
+    if (use_resident) {
+      resident_distances.resize(size);
+      const int status =
+          entity.read_resident_sparse_vectors(&neighbors[0], size, *read_scope);
+      if (status != 0 && status != IndexError_NotImplemented) {
+        dc.set_error();
+        return;
+      }
+      resident = status == 0;
+      if (resident) {
+        for (uint32_t i = 0; i < size; ++i)
+          resident_distances[i] = dc.dist_payload(read_scope->data(i));
+        read_scope->reset();
+      }
+    }
+    if (!resident) {
+      ret = entity.get_vector_metas(&neighbors[0], size, neighbor_block_vecs);
+    }
     if (ailego_unlikely(ctx->debugging())) {
       (*ctx->mutable_stats_get_vector())++;
     }
     if (ailego_unlikely(ret != 0)) {
-      break;
+      dc.set_error();
+      return;
     }
     bool find_closer = false;
     for (uint32_t i = 0; i < size; ++i) {
-      dist_t cur_dist = dc.dist(neighbor_block_vecs[i].data());
+      dist_t cur_dist = (resident ? resident_distances[i]
+                                  : dc.dist(neighbor_block_vecs[i].data()));
       if (cur_dist < *dist) {
         *entry_point = neighbors[i];
         *dist = cur_dist;
@@ -198,6 +225,10 @@ void HnswSparseAlgorithm::search_neighbors(level_t level,
   candidates.emplace(*entry_point, *dist);
   std::vector<node_id_t> neighbor_ids;
   std::vector<IndexStorage::MemoryBlock> neighbor_block_vecs;
+  const bool use_resident = entity.supports_resident_sparse_reads();
+  std::optional<ResidentReadScope> read_scope;
+  if (use_resident) read_scope.emplace();
+  std::vector<dist_t> resident_distances;
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     neighbor_block_vecs.clear();
     auto top = candidates.begin();
@@ -232,28 +263,50 @@ void HnswSparseAlgorithm::search_neighbors(level_t level,
       continue;
     }
 
-    int ret =
-        entity.get_vector_metas(neighbor_ids.data(), size, neighbor_block_vecs);
+    bool resident = false;
+    int ret = 0;
+    if (use_resident) {
+      resident_distances.resize(size);
+      const int status = entity.read_resident_sparse_vectors(
+          neighbor_ids.data(), size, *read_scope);
+      if (status != 0 && status != IndexError_NotImplemented) {
+        dc.set_error();
+        return;
+      }
+      resident = status == 0;
+      if (resident) {
+        for (uint32_t i = 0; i < size; ++i)
+          resident_distances[i] = dc.dist_payload(read_scope->data(i));
+        read_scope->reset();
+      }
+    }
+    if (!resident) {
+      ret = entity.get_vector_metas(neighbor_ids.data(), size,
+                                    neighbor_block_vecs);
+    }
     if (ailego_unlikely(ctx->debugging())) {
       (*ctx->mutable_stats_get_vector())++;
     }
     if (ailego_unlikely(ret != 0)) {
-      break;
+      dc.set_error();
+      return;
     }
 
     static constexpr node_id_t PREFETCH_STEP = 2;
 
-    for (uint32_t i = 0; i < std::min(PREFETCH_STEP, size); ++i) {
+    for (uint32_t i = 0; i < (resident ? 0U : std::min(PREFETCH_STEP, size));
+         ++i) {
       ailego_prefetch(neighbor_block_vecs[i].data());
     }
     for (uint32_t i = 0; i < size; ++i) {
       node_id_t node = neighbor_ids[i];
       node_id_t prefetch_id = i + PREFETCH_STEP;
-      if (prefetch_id < size) {
+      if (!resident && prefetch_id < size) {
         ailego_prefetch(neighbor_block_vecs[prefetch_id].data());
       }
 
-      dist_t cur_dist = dc.dist(neighbor_block_vecs[i].data());
+      dist_t cur_dist = (resident ? resident_distances[i]
+                                  : dc.dist(neighbor_block_vecs[i].data()));
       if ((!topk.full()) || cur_dist < topk[0].second) {
         candidates.emplace(node, cur_dist);
         // update entry_point for next level scan

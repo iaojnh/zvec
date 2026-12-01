@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "vamana_streamer_entity.h"
+#include <array>
 #include <ailego/utility/memory_helper.h>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_stats.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/resident_read_scope.h"
 
 namespace zvec {
 namespace core {
@@ -103,6 +105,27 @@ int VamanaStreamerEntity::get_vector(const node_id_t *ids, uint32_t count,
     vecs[i] = buffers[i].assign(blocks[i], vector_size());
   }
   return 0;
+}
+
+bool VamanaStreamerEntity::try_read_resident_vectors(
+    const node_id_t *ids, uint32_t count, ResidentReadScope &scope) const {
+  scope.reset();
+  if (!ids || !count || count > ResidentReadScope::kMaxReads ||
+      !vector_size() || vector_size() > ailego::kVectorPageSize)
+    return false;
+  std::array<IndexStorage::Segment::BorrowedRead, ResidentReadScope::kMaxReads>
+      reads;
+  IndexStorage::Segment::Pointer first;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto loc = get_vector_chunk_loc(ids[i]);
+    if (loc.first >= node_chunks_.size()) return false;
+    const auto &segment = node_chunks_[loc.first];
+    if (!segment) return false;
+    if (i == 0) first = segment;
+    reads[i] = {segment.get(), loc.second, vector_size(), nullptr};
+  }
+  const auto *reader = scope.resident_reader(first);
+  return reader && reader->try_read_resident_views(reads.data(), count, scope);
 }
 
 int VamanaStreamerEntity::get_vector(

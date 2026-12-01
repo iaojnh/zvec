@@ -37,6 +37,20 @@ class ResidentReadScope {
     return values[index];
   }
 
+  // Optional caller-owned, already-budgeted workspace. Its storage must
+  // outlive every view; changing it first releases all existing pins.
+  void set_copy_buffer(void *data, size_t bytes) {
+    reset();
+    copy_data_ = static_cast<char *>(data);
+    copy_bytes_ = data ? bytes : 0;
+  }
+  char *copy_data() {
+    return copy_data_ ? copy_data_ : copies.data();
+  }
+  size_t copy_capacity() const {
+    return copy_data_ ? copy_bytes_ : copies.size();
+  }
+
   const ResidentReadSegment *resident_reader(
       const IndexStorage::Segment::Pointer &segment, size_t hint = 0);
 
@@ -53,6 +67,8 @@ class ResidentReadScope {
   size_t copied_bytes{0};
 
  private:
+  char *copy_data_{nullptr};
+  size_t copy_bytes_{0};
   // Search-local ownership prevents address reuse from confusing the cache.
   // No page is pinned by these four entries; reset still releases every pin.
   std::array<IndexStorage::Segment::Pointer, 4> reader_segments_;

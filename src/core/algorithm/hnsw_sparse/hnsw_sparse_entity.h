@@ -498,6 +498,14 @@ class HnswSparseEntity {
                                           IndexStorage::MemoryBlock &block,
                                           int &sparse_length) const = 0;
 
+  virtual bool supports_resident_sparse_reads() const {
+    return false;
+  }
+  virtual int read_resident_sparse_vectors(const node_id_t *, uint32_t,
+                                           class ResidentReadScope &) const {
+    return IndexError_NotImplemented;
+  }
+
   //! Get the node id's neighbors on graph level
   //! Note: the neighbors cannot be modified, using the following
   //! method to get WritableNeighbors if want to

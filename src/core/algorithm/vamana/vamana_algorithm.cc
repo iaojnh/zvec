@@ -13,10 +13,22 @@
 // limitations under the License.
 
 #include "vamana_algorithm.h"
+#include <array>
 #include <type_traits>
+#include "utility/resident_read_scope.h"
 
 namespace zvec {
 namespace core {
+
+namespace {
+struct EmptyVamanaReadScope {
+  void reset() {}
+};
+template <typename Entity>
+using VamanaReadScope =
+    std::conditional_t<std::is_same_v<Entity, VamanaBufferPoolStreamerEntity>,
+                       ResidentReadScope, EmptyVamanaReadScope>;
+}  // namespace
 
 // ============================================================================
 // add_node: Insert a new node into the Vamana graph.
@@ -427,7 +439,12 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
   }
   candidates.emplace(entry_point, entry_dist);
 
+  VamanaReadScope<EntityType> read_scope;
+  if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>)
+    ctx->bind_vector_read_workspace(read_scope);
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
+    if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>)
+      neighbor_vec_blocks.clear();
     auto top = candidates.begin();
     node_id_t current_node = top->first;
     dist_t current_dist = top->second;
@@ -465,27 +482,55 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
     }
     if (unvisited_count == 0) continue;
 
-    // Batch fetch vectors using typed access (reuse pre-allocated buffer)
-    neighbor_vec_blocks.clear();
-    int ret = entity.get_vector_typed(neighbor_ids.data(), unvisited_count,
-                                      neighbor_vec_blocks);
-    if (ailego_unlikely(ret != 0)) break;
-
-    for (uint32_t i = 0; i < std::min(prefetch_offset, unvisited_count); ++i) {
-      const void *vector = neighbor_vec_blocks[i].data();
-      ailego_prefetch_lines(vector, prefetch_lines);
-    }
-
-    // Batch distance computation (reuse pre-allocated buffers).
-    for (uint32_t i = 0; i < unvisited_count; ++i) {
-      neighbor_vecs[i] = neighbor_vec_blocks[i].data();
+    if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
+      bool resident = false;
+      if (ctx->immutable_vector_reads())
+        resident = entity.try_read_resident_vectors(
+            neighbor_ids.data(), unvisited_count, read_scope);
+      if (resident) {
+        for (uint32_t i = 0; i < unvisited_count; ++i)
+          neighbor_vecs[i] = read_scope.data(i);
+      }
+      if (!resident) {
+        const int ret = entity.get_vector_typed(
+            neighbor_ids.data(), unvisited_count, neighbor_vec_blocks);
+        if (ailego_unlikely(ret != 0)) {
+          dc.set_error();
+          break;
+        }
+        for (uint32_t i = 0; i < unvisited_count; ++i)
+          neighbor_vecs[i] = neighbor_vec_blocks[i].data();
+      }
+      for (uint32_t i = 0; i < std::min(prefetch_offset, unvisited_count); ++i)
+        ailego_prefetch_lines(neighbor_vecs[i], prefetch_lines);
       if (has_extra_values) {
-        extra_values[i] =
-            entity.get_extra_values_ptr(neighbor_ids[i], neighbor_vecs[i]);
+        for (uint32_t i = 0; i < unvisited_count; ++i)
+          extra_values[i] =
+              entity.get_extra_values_ptr(neighbor_ids[i], neighbor_vecs[i]);
+      }
+    } else {
+      neighbor_vec_blocks.clear();
+      const int ret = entity.get_vector_typed(
+          neighbor_ids.data(), unvisited_count, neighbor_vec_blocks);
+      if (ailego_unlikely(ret != 0)) {
+        dc.set_error();
+        break;
+      }
+      for (uint32_t i = 0; i < std::min(prefetch_offset, unvisited_count); ++i)
+        ailego_prefetch_lines(neighbor_vec_blocks[i].data(), prefetch_lines);
+      for (uint32_t i = 0; i < unvisited_count; ++i) {
+        neighbor_vecs[i] = neighbor_vec_blocks[i].data();
+        if (has_extra_values)
+          extra_values[i] =
+              entity.get_extra_values_ptr(neighbor_ids[i], neighbor_vecs[i]);
       }
     }
     dc.batch_dist(neighbor_vecs.data(), unvisited_count, dists.data(),
                   has_extra_values ? extra_values.data() : nullptr);
+    if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
+      read_scope.reset();
+      neighbor_vec_blocks.clear();
+    }
 
     for (uint32_t i = 0; i < unvisited_count; ++i) {
       node_id_t node = neighbor_ids[i];
@@ -701,15 +746,17 @@ void VamanaAlgorithm<EntityType>::robust_prune(node_id_t id,
     n = maxc;
   }
 
-  // Pre-cache all candidate vectors at once
   auto &vec_cache = ctx->prune_vec_cache();
   vec_cache.resize(n);
-  std::vector<IndexStorage::MemoryBlock> vector_blocks(n);
-  for (size_t i = 0; i < n; ++i) {
-    vec_cache[i] =
-        entity_.get_vector(candidates[i].first, vector_blocks[i]) == 0
-            ? vector_blocks[i].data()
-            : nullptr;
+  std::vector<IndexStorage::MemoryBlock> vector_blocks;
+  if constexpr (!std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
+    vector_blocks.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      vec_cache[i] =
+          entity_.get_vector(candidates[i].first, vector_blocks[i]) == 0
+              ? vector_blocks[i].data()
+              : nullptr;
+    }
   }
 
   // occlude_factor: tracks the maximum occlusion ratio for each candidate
@@ -725,6 +772,33 @@ void VamanaAlgorithm<EntityType>::robust_prune(node_id_t id,
   batch_vecs.resize(n);
   batch_dists.resize(n);
   batch_indices.resize(n);
+
+  VamanaReadScope<EntityType> read_scope;
+  if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>)
+    ctx->bind_vector_read_workspace(read_scope);
+  bool resident = false;
+  if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
+    if (ctx->immutable_vector_reads() && n <= ResidentReadScope::kMaxReads) {
+      result.reserve(std::min<size_t>(n, max_degree));
+      std::array<node_id_t, ResidentReadScope::kMaxReads> ids;
+      for (size_t i = 0; i < n; ++i) ids[i] = candidates[i].first;
+      resident = entity_.try_read_resident_vectors(ids.data(), n, read_scope);
+      if (resident) {
+        for (size_t i = 0; i < n; ++i) vec_cache[i] = read_scope.data(i);
+      }
+    }
+  }
+  if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
+    if (!resident) {
+      vector_blocks.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        vec_cache[i] =
+            entity_.get_vector(candidates[i].first, vector_blocks[i]) == 0
+                ? vector_blocks[i].data()
+                : nullptr;
+      }
+    }
+  }
 
   // Multi-round alpha sweep (DiskANN: cur_alpha starts at 1, increments *1.2)
   float cur_alpha = 1.0f;

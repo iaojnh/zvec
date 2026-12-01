@@ -14,6 +14,7 @@
 #pragma once
 
 #include <utility>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/interface/constants.h>
 #include "utility/search_heap.h"
@@ -108,6 +109,18 @@ class VamanaContext : public IndexContext {
   int update_context(ContextType type, const IndexMeta &meta,
                      const IndexMetric::Pointer &metric,
                      const VamanaEntity::Pointer &entity, uint32_t magic_num);
+
+  // Enabled only by the dedicated second-pass context while the streamer
+  // holds its exclusive build lock. Ordinary queries and incremental inserts
+  // must preserve snapshots because add-with-id may replace vector bytes.
+  void set_immutable_vector_reads(bool enabled) {
+    immutable_vector_reads_ = enabled;
+  }
+  bool immutable_vector_reads() const {
+    return immutable_vector_reads_;
+  }
+  void prepare_vector_read_workspace();
+  void bind_vector_read_workspace(class ResidentReadScope &scope) const;
 
   inline const VamanaEntity &get_entity() const {
     return *entity_;
@@ -412,6 +425,8 @@ class VamanaContext : public IndexContext {
 
   VisitFilter::Mode filter_mode_{VisitFilter::BitMap};
   float filter_negative_prob_{VamanaEntity::kDefaultBFNegativeProbability};
+  bool immutable_vector_reads_{false};
+  ailego::BudgetedAlignedBuffer vector_read_workspace_;
 };
 
 }  // namespace core

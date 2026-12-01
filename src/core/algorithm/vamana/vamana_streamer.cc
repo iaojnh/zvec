@@ -483,6 +483,11 @@ int VamanaStreamer::finalize_build_locked() {
   ctx->check_need_adjuct_ctx(entity_->doc_cnt());
   ctx->update_dist_calculator_distance(add_distance_, add_batch_distance_);
 
+  // finalize_build_locked() excludes concurrent vector replacement. The
+  // private context dies before the streamer's exclusive lock is released.
+  ctx->set_immutable_vector_reads(true);
+  if (entity_->storage_mode() == VamanaStorageMode::kBufferPool)
+    ctx->prepare_vector_read_workspace();
   LOG_INFO("Vamana two-pass second graph pass: alpha=%.2f", alpha_);
   ret = alg_->refine_graph(ctx.get(), alpha_);
   if (ret != 0) return ret;

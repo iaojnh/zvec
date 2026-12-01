@@ -248,6 +248,38 @@ TEST_F(ResidentReadScopeTest, CopyLimitRollsBackBeforeOwningFallbackAndRetry) {
   EXPECT_EQ(0, std::memcmp(scope.data(0), payload.data() + offset, bytes));
 }
 
+TEST_F(ResidentReadScopeTest, CallerWorkspaceSupportsLargerBoundedCopies) {
+  constexpr size_t bytes = 1024;
+  const size_t offset = 2 * ailego::kVectorPageSize -
+                        segment->data_offset() % ailego::kVectorPageSize - 1;
+  std::array<IndexStorage::Segment::BorrowedRead, 17> reads;
+  for (auto &read : reads) read = {segment.get(), offset, bytes, nullptr};
+  ailego::BudgetedAlignedBuffer workspace(reads.size() * bytes,
+                                          AILEGO_CACHE_LINE_SIZE);
+  ResidentReadScope scope;
+  scope.set_copy_buffer(workspace.data(), workspace.size());
+  {
+    auto &memory = ailego::MemoryLimitPool::get_instance();
+    ailego::MemoryReservation pressure;
+    pressure.add(memory.available());
+    const auto used = memory.used();
+    ASSERT_TRUE(
+        capability->try_read_resident_views(reads.data(), reads.size(), scope));
+    EXPECT_EQ(used, memory.used());
+    EXPECT_EQ(reads.size() * bytes, scope.copied_bytes);
+    for (size_t i = 0; i < reads.size(); ++i)
+      EXPECT_EQ(0, std::memcmp(scope.data(i), payload.data() + offset, bytes));
+    scope.reset();
+  }
+  scope.set_copy_buffer(workspace.data(), workspace.size() - 1);
+  EXPECT_FALSE(
+      capability->try_read_resident_views(reads.data(), reads.size(), scope));
+  EXPECT_EQ(0U, scope.pinned_count);
+  EXPECT_FALSE(scope.owner);
+  scope.set_copy_buffer(nullptr, 0);
+  EXPECT_EQ(ResidentReadScope::kCrossPageBytes, scope.copy_capacity());
+}
+
 TEST_F(ResidentReadScopeTest, ColdSecondPageRollsBackCopiedAndDirectViews) {
   ASSERT_EQ(0, storage->close());
   segment.reset();

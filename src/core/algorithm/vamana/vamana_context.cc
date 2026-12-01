@@ -14,6 +14,7 @@
 #include "vamana_context.h"
 #include <algorithm>
 #include <random>
+#include "utility/resident_read_scope.h"
 #include "vamana_params.h"
 
 namespace zvec {
@@ -55,6 +56,31 @@ VamanaContext::VamanaContext(const IndexMetric::Pointer &metric,
 
 VamanaContext::~VamanaContext() {
   visit_filter_.destroy();
+}
+
+void VamanaContext::prepare_vector_read_workspace() {
+  const size_t bytes = entity_->vector_size();
+  constexpr size_t kMaxBytes = 2UL << 20;
+  if (!immutable_vector_reads_ || !bytes || bytes > ailego::kVectorPageSize)
+    return;
+  const size_t stride = ailego_align(bytes, AILEGO_CACHE_LINE_SIZE);
+  if (stride > kMaxBytes / ResidentReadScope::kMaxReads) return;
+  const size_t total = stride * ResidentReadScope::kMaxReads;
+  if (total <= ResidentReadScope::kCrossPageBytes) return;
+  auto &memory = ailego::MemoryLimitPool::get_instance();
+  if (memory.capacity() && total > memory.available()) return;
+  try {
+    vector_read_workspace_.resize(total, AILEGO_CACHE_LINE_SIZE);
+  } catch (const std::bad_alloc &) {
+    // This optimization is optional; the inline scope and owning reads work
+    // without it. No page is pinned during budget admission or allocation.
+  }
+}
+
+void VamanaContext::bind_vector_read_workspace(ResidentReadScope &scope) const {
+  if (vector_read_workspace_.data())
+    scope.set_copy_buffer(vector_read_workspace_.data(),
+                          vector_read_workspace_.size());
 }
 
 int VamanaContext::init(ContextType type) {
