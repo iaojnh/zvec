@@ -362,30 +362,25 @@ TEST_F(HnswRabitqStreamerTest, ResidentVectorViewsReleasePinsAndKeepOrder) {
     entity->update_ep_and_level(0, 0);
     auto clone = entity->clone();
     ASSERT_NE(nullptr, clone);
-    EXPECT_EQ(std::string(backend) == "BufferStorage",
-              clone->supports_vector_views());
+    EXPECT_FALSE(clone->supports_vector_views());
     ResidentReadScope scope;
     const node_id_t ids[] = {299, 0, 42, 299, 128, 3};
-    const bool supported = clone->try_get_vector_views(ids, 6, scope);
-    if (std::string(backend) == "BufferStorage") {
-      ASSERT_TRUE(supported);
-      EXPECT_GT(scope.pinned_count, 0U);
-      EXPECT_LE(scope.pinned_count, 12U);
-      for (size_t i = 0; i < 6; ++i) {
-        const auto *data = static_cast<const char *>(scope.data(i));
-        ASSERT_NE(nullptr, data);
-        for (size_t d = 0; d < bytes.size(); ++d)
-          ASSERT_EQ(static_cast<char>(ids[i] % 127), data[d]);
-      }
-    } else {
-      EXPECT_FALSE(supported);
-    }
-    // Refusing an oversized or empty batch must release every prior pin.
-    EXPECT_FALSE(clone->try_get_vector_views(
-        ids, ResidentReadScope::kMaxReads + 1, scope));
+    EXPECT_FALSE(clone->try_get_vector_views(ids, 6, scope));
     EXPECT_EQ(0U, scope.pinned_count);
     EXPECT_FALSE(scope.owner);
-    EXPECT_FALSE(clone->try_get_vector_views(ids, 0, scope));
+    // Writable BufferStorage must return a stable scalar copy for an ID that
+    // can be overwritten while a query is comparing its stored code.
+    if (std::string(backend) == "BufferStorage") {
+      IndexStorage::MemoryBlock snapshot;
+      ASSERT_EQ(0, clone->get_vector(42, snapshot));
+      std::fill(bytes.begin(), bytes.end(), 123);
+      ASSERT_EQ(0, entity->add_vector_with_id(0, 42, bytes.data()));
+      for (size_t i = 0; i < bytes.size(); ++i) {
+        ASSERT_EQ(42, static_cast<const char *>(snapshot.data())[i]);
+      }
+      std::fill(bytes.begin(), bytes.end(), 42);
+      ASSERT_EQ(0, entity->add_vector_with_id(0, 42, bytes.data()));
+    }
     clone.reset();
     ASSERT_EQ(0, entity->close());
     entity.reset();
@@ -406,17 +401,29 @@ TEST_F(HnswRabitqStreamerTest, ResidentVectorViewsReleasePinsAndKeepOrder) {
       entity->update_rabitq_params_and_vector_size(768);
       ASSERT_EQ(0, entity->init(300));
       ASSERT_EQ(0, entity->open(storage, 8UL * 1024 * 1024, false));
-      // Node pages are cold after reopening. Refusal leaves no pins and the
-      // original scalar reads must remain able to bring them into the pool.
+      ASSERT_TRUE(entity->supports_vector_views());
+      // Node pages are cold after reopening. Refusal leaves no pins, and
+      // the original scalar reads can bring the requested pages into the pool.
       EXPECT_FALSE(entity->try_get_vector_views(ids, 6, scope));
       EXPECT_EQ(0U, scope.pinned_count);
       EXPECT_FALSE(scope.owner);
       for (auto id : ids) ASSERT_NE(nullptr, entity->get_vector(id));
       ASSERT_TRUE(entity->try_get_vector_views(ids, 6, scope));
-      for (size_t i = 0; i < 6; ++i)
-        EXPECT_EQ(static_cast<char>(ids[i] % 127),
-                  *static_cast<const char *>(scope.data(i)));
-      scope.reset();
+      EXPECT_GT(scope.pinned_count, 0U);
+      EXPECT_LE(scope.pinned_count, 12U);
+      for (size_t i = 0; i < 6; ++i) {
+        const auto *data = static_cast<const char *>(scope.data(i));
+        ASSERT_NE(nullptr, data);
+        for (size_t d = 0; d < bytes.size(); ++d) {
+          ASSERT_EQ(static_cast<char>(ids[i] % 127), data[d]);
+        }
+      }
+      // A refused batch must release every prior pin.
+      EXPECT_FALSE(entity->try_get_vector_views(
+          ids, ResidentReadScope::kMaxReads + 1, scope));
+      EXPECT_EQ(0U, scope.pinned_count);
+      EXPECT_FALSE(scope.owner);
+      EXPECT_FALSE(entity->try_get_vector_views(ids, 0, scope));
       ASSERT_EQ(0, entity->close());
       entity.reset();
       ASSERT_EQ(0, storage->close());

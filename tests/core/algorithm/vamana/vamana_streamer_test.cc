@@ -114,6 +114,51 @@ TEST(VamanaGraphInsert, DistanceWriteFailureDoesNotPublish) {
   }
 }
 
+TEST(VamanaGraphInsert, LegacyStorageAdapterCanInsertAndReopen) {
+  const std::string path = "vamana-legacy-storage.index";
+  test_util::RemoveTestFiles(path);
+  auto remove =
+      ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+  auto storage = std::make_shared<test::GraphWriteFault>(
+      IndexFactory::CreateStorage("MMapFileStorage"), "HnswT3S", 1,
+      sizeof(key_t));
+  storage->prepared_writes = false;
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, true));
+  auto streamer = IndexFactory::CreateStreamer("VamanaStreamer");
+  IndexMeta meta(IndexMeta::DT_FP32, 16);
+  meta.set_metric("SquaredEuclidean", 0, Params{});
+  Params params;
+  params.set(PARAM_VAMANA_STREAMER_GET_VECTOR_ENABLE, true);
+  params.set(PARAM_VAMANA_STREAMER_TWO_PASS_BUILD_ENABLE, false);
+  ASSERT_EQ(0, streamer->init(meta, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  IndexQueryMeta query(IndexMeta::DT_FP32, 16);
+  std::array<float, 16> first{}, second{};
+  second.fill(2.0f);
+  ASSERT_EQ(0, streamer->add_with_id_impl(0, first.data(), query, context));
+  ASSERT_EQ(0, streamer->add_impl(101, second.data(), query, context));
+  context.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+
+  ASSERT_EQ(0, storage->open(path, false));
+  streamer = IndexFactory::CreateStreamer("VamanaStreamer");
+  ASSERT_EQ(0, streamer->init(meta, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+  ASSERT_EQ(0, streamer->search_impl(second.data(), query, context));
+  ASSERT_EQ(1u, context->result().size());
+  EXPECT_EQ(101u, context->result()[0].key());
+  context.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 constexpr size_t kDim = 16;
 constexpr uint32_t kPrefetchBudgetLines = 6 * 1024 / AILEGO_CACHE_LINE_SIZE;
 

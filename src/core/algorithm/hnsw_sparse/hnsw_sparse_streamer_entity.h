@@ -97,6 +97,10 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
   int add_vector(level_t level, key_t key, const std::string &sparse_vec_buffer,
                  uint32_t sparse_count, node_id_t *id) override;
 
+  bool supports_prepared_writes() const {
+    return broker_->storage()->supports_prepared_writes();
+  }
+
   int append_vector(level_t level, key_t key, const std::string &sparse_vec,
                     uint32_t sparse_count, node_id_t *id,
                     const StagedGraphWrites::Build &build,

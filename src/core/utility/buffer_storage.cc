@@ -1406,6 +1406,10 @@ class BufferStorage : public IndexStorage {
     return buffer_pool_;
   }
 
+  bool supports_prepared_writes() const override {
+    return true;
+  }
+
   std::string file_path() const override {
     return file_name_;
   }

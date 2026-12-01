@@ -197,6 +197,10 @@ class MMapFileStorage : public IndexStorage {
     this->cleanup();
   }
 
+  bool supports_prepared_writes() const override {
+    return true;
+  }
+
   //! Initialize storage
   int init(const ailego::Params &params) override {
     uint32_t val = params.get_as_uint32(MMAPFILE_STORAGE_SEGMENT_META_CAPACITY);

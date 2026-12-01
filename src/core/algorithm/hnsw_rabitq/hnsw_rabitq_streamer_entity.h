@@ -204,6 +204,8 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
 
 
  private:
+  bool has_read_only_pool() const;
+
   union UpperNeighborIndexMeta {
     struct {
       uint32_t level : 4;

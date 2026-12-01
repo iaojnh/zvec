@@ -58,7 +58,13 @@ class GraphWriteFault final : public IndexStorage {
     return segment;
   }
 
+  bool supports_prepared_writes() const override {
+    return prepared_writes;
+  }
+
+  bool prepared_writes{true};
   bool armed{false};
+  int failure{IndexError_WriteData};
   size_t hits{0};
 
  private:
@@ -98,10 +104,13 @@ class GraphWriteFault final : public IndexStorage {
     }
     int prepare_write_batch(const SegmentData *writes, size_t count,
                             std::unique_ptr<PreparedWrite> *out) override {
-      if (owner_.armed && count == owner_.write_count_ &&
+      if (!owner_.prepared_writes) {
+        return Segment::prepare_write_batch(writes, count, out);
+      }
+      if (owner_.armed && count != 0 && count == owner_.write_count_ &&
           writes[0].length == owner_.write_size_) {
         ++owner_.hits;
-        return IndexError_WriteData;
+        return owner_.failure;
       }
       return segment_->prepare_write_batch(writes, count, out);
     }

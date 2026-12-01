@@ -873,6 +873,11 @@ class IndexStorage : public IndexModule {
     return nullptr;
   }
 
+  //! Whether writable segments implement prepare_write_batch().
+  virtual bool supports_prepared_writes() const {
+    return false;
+  }
+
   //! Test if the storage has unflushed data
   virtual bool is_dirty() const {
     return false;

@@ -24,6 +24,7 @@
 #include <memory>
 #include <gtest/gtest.h>
 #include <turbo/norm/norm_matrix.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/container/vector.h>
 #include <ailego/pattern/scope_guard.h>
 #include "tests/test_util.h"
@@ -104,6 +105,125 @@ TEST(SparseGraphInsert, ReverseEdgeWriteFailureDoesNotPublish) {
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
   }
+}
+
+TEST(SparseGraphInsert, FailedInsertLeavesReopenableNodeChunks) {
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  const auto original_capacity = budget.capacity();
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(original_capacity)); });
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    for (const uint32_t existing_count : {0U, 1U}) {
+      for (const uint32_t failed_id : {existing_count, 1024U}) {
+        SCOPED_TRACE(backend);
+        SCOPED_TRACE(existing_count);
+        SCOPED_TRACE(failed_id);
+        const std::string path = "sparse-failed-insert-reopen.index";
+        test_util::RemoveTestFiles(path);
+        auto remove = ailego::ScopeGuard::Make(
+            [&] { test_util::RemoveTestFiles(path); });
+
+        auto backing = IndexFactory::CreateStorage(backend);
+        ASSERT_NE(nullptr, backing);
+        auto storage = std::make_shared<test::GraphWriteFault>(
+            backing, "HnswT3S", 1, sizeof(key_t));
+        ASSERT_EQ(0, storage->init({}));
+        ASSERT_EQ(0, storage->open(path, true));
+        IndexMeta meta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+        meta.set_metric("InnerProductSparse", 0, Params{});
+        Params params;
+        params.set(PARAM_HNSW_SPARSE_STREAMER_GET_VECTOR_ENABLE, true);
+        params.set(PARAM_HNSW_SPARSE_STREAMER_CHUNK_SIZE, 16U << 10);
+        auto streamer = IndexFactory::CreateStreamer("HnswSparseStreamer");
+        ASSERT_EQ(0, streamer->init(meta, params));
+        ASSERT_EQ(0, streamer->open(storage));
+        auto context = streamer->create_context();
+        ASSERT_NE(nullptr, context);
+        IndexQueryMeta query(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+        const uint32_t dimensions[] = {1, 3};
+        const float vector[] = {1, 2};
+        if (existing_count) {
+          ASSERT_EQ(0, streamer->add_with_id_impl(0, 2, dimensions, vector,
+                                                  query, context));
+        }
+        storage->armed = true;
+        storage->failure = IndexError_NoMemory;
+        ASSERT_EQ(IndexError_NoMemory,
+                  streamer->add_with_id_impl(failed_id, 2, dimensions, vector,
+                                             query, context));
+        EXPECT_EQ(1u, storage->hits);
+        context.reset();
+        ASSERT_EQ(0, streamer->close());
+        ASSERT_EQ(0, storage->close());
+
+        if (backing->memory_block_type() ==
+            IndexStorage::MemoryBlock::MBT_BUFFERPOOL) {
+          const IndexStorage::OpenOptions writable{false, false};
+          ASSERT_EQ(0, backing->open(path, writable));
+        } else {
+          ASSERT_EQ(0, backing->open(path, false));
+        }
+        streamer = IndexFactory::CreateStreamer("HnswSparseStreamer");
+        ASSERT_EQ(0, streamer->init(meta, params));
+        ASSERT_EQ(0, streamer->open(backing));
+        EXPECT_EQ(existing_count, streamer->create_sparse_provider()->count());
+        context = streamer->create_context();
+        ASSERT_NE(nullptr, context);
+        ASSERT_EQ(0, streamer->add_with_id_impl(failed_id, 2, dimensions,
+                                                vector, query, context));
+        EXPECT_EQ(failed_id + 1, streamer->create_sparse_provider()->count());
+        context.reset();
+        ASSERT_EQ(0, streamer->close());
+        ASSERT_EQ(0, backing->close());
+      }
+    }
+  }
+}
+
+TEST(SparseGraphInsert, LegacyStorageAdapterCanInsertAndReopen) {
+  const std::string path = "sparse-legacy-storage.index";
+  test_util::RemoveTestFiles(path);
+  auto remove =
+      ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+  auto storage = std::make_shared<test::GraphWriteFault>(
+      IndexFactory::CreateStorage("MMapFileStorage"), "HnswT3S", 1,
+      sizeof(key_t));
+  storage->prepared_writes = false;
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, true));
+  auto streamer = IndexFactory::CreateStreamer("HnswSparseStreamer");
+  IndexMeta meta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+  meta.set_metric("InnerProductSparse", 0, Params{});
+  Params params;
+  params.set(PARAM_HNSW_SPARSE_STREAMER_GET_VECTOR_ENABLE, true);
+  ASSERT_EQ(0, streamer->init(meta, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  IndexQueryMeta query(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+  const uint32_t dimensions[] = {1, 3};
+  const float first[] = {1, 2}, second[] = {2, 3};
+  ASSERT_EQ(0, streamer->add_with_id_impl(0, 2, dimensions, first, query,
+                                         context));
+  ASSERT_EQ(0, streamer->add_impl(101, 2, dimensions, second, query, context));
+  context.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+
+  ASSERT_EQ(0, storage->open(path, false));
+  streamer = IndexFactory::CreateStreamer("HnswSparseStreamer");
+  ASSERT_EQ(0, streamer->init(meta, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+  ASSERT_EQ(0, streamer->search_impl(2, dimensions, second, query, context));
+  ASSERT_EQ(1u, context->result().size());
+  EXPECT_EQ(101u, context->result()[0].key());
+  context.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
 }
 
 constexpr size_t static sparse_dim_count = 16;

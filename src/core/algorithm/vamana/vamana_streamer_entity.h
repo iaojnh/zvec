@@ -59,6 +59,10 @@ class VamanaStreamerEntity : public VamanaEntity {
   const Neighbors get_neighbors(node_id_t id) const override;
 
   int add_vector(key_t key, const void *vec, node_id_t *id) override;
+  bool supports_prepared_writes() const {
+    return broker_->storage()->supports_prepared_writes();
+  }
+
   int append_vector(key_t key, const void *vec, node_id_t *id,
                     const StagedGraphWrites::Build &build,
                     node_id_t requested = kInvalidNodeId);

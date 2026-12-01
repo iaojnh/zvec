@@ -517,12 +517,18 @@ int HnswSparseStreamer::insert_vector(uint64_t pkey, node_id_t requested,
 
   level_t level = alg_->get_random_level();
   node_id_t id;
-  ret = entity_.append_vector(
-      level, pkey, sparse_query_buffer, sparse_count, &id,
-      [&](node_id_t node, StagedGraphWrites &staged) {
-        return alg_->add_node(node, level, ctx, &staged);
-      },
-      requested);
+  if (entity_.supports_prepared_writes()) {
+    ret = entity_.append_vector(
+        level, pkey, sparse_query_buffer, sparse_count, &id,
+        [&](node_id_t node, StagedGraphWrites &staged) {
+          return alg_->add_node(node, level, ctx, &staged);
+        },
+        requested);
+  } else {
+    ret = entity_.append_vector(level, pkey, sparse_query_buffer, sparse_count,
+                                &id, {}, requested);
+    if (ret == 0) ret = alg_->add_node(id, level, ctx);
+  }
   if (ret != 0) {
     (*stats_.mutable_discarded_count())++;
     return ret;

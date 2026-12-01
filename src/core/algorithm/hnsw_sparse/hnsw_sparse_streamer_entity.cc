@@ -521,17 +521,26 @@ int HnswSparseStreamerEntity::open(IndexStorage::Pointer stg, bool check_crc) {
     return ret;
   }
 
-  //! total docs including features wrote in index but neighbors may not ready
+  // Failed inserts can leave allocated chunks with zero published bytes.
+  // Retain them for reuse, but exclude the empty tail from the recovered count.
+  size_t used_chunks = node_chunks_.size();
+  while (used_chunks && node_chunks_[used_chunks - 1]->data_size() == 0) {
+    --used_chunks;
+  }
   node_id_t total_vecs = 0;
-  if (node_chunks_.size() > 0) {
-    size_t last_idx = node_chunks_.size() - 1;
-    auto last_chunk = node_chunks_[last_idx];
-    if (last_chunk->data_size() % node_size()) {
-      LOG_WARN("The index may broken");
+  if (used_chunks) {
+    const size_t last_idx = used_chunks - 1;
+    const size_t last_size = node_chunks_[last_idx]->data_size();
+    if (last_size % node_size()) {
+      LOG_WARN("Invalid node data in sparse HNSW index");
       return IndexError_InvalidFormat;
     }
-    total_vecs = last_idx * node_cnt_per_chunk_ +
-                 node_chunks_[last_idx]->data_size() / node_size();
+    total_vecs = last_idx * node_cnt_per_chunk_ + last_size / node_size();
+  }
+  if ((total_vecs == 0 && entry_point() != kInvalidNodeId) ||
+      (total_vecs != 0 && entry_point() >= total_vecs)) {
+    LOG_WARN("Invalid entry point for recovered sparse HNSW node count");
+    return IndexError_InvalidFormat;
   }
 
   LOG_INFO(
@@ -640,11 +649,6 @@ int HnswSparseStreamerEntity::check_hnsw_index(
       (hd->entry_point() == kInvalidNodeId && hd->doc_cnt() > 0U)) {
     LOG_WARN("Invalid entryPoint %u, docCnt %u", hd->entry_point(),
              hd->doc_cnt());
-    return IndexError_InvalidFormat;
-  }
-  if (hd->entry_point() == kInvalidNodeId &&
-      broker_->get_chunk_cnt(SparseChunkBroker::CHUNK_TYPE_NODE) > 0) {
-    LOG_WARN("The index is broken, maybe it haven't flush");
     return IndexError_InvalidFormat;
   }
 
