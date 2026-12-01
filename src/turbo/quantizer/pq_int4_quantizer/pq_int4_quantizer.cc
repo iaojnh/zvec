@@ -28,6 +28,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_threads.h>
 #include "quantizer/common/pq_buffered_training.h"
+#include "turbo/quantization_error.h"
 
 namespace zvec {
 namespace turbo {
@@ -681,7 +682,8 @@ float PqInt4Quantizer::calc_distance_dp_dp(const void *dp1,
 }
 
 int PqInt4Quantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
-                              std::string *out, IndexQueryMeta *ometa) const {
+                              std::string *out, IndexQueryMeta *ometa) const
+    try {
   // Validate unit_size against the input data type.
   size_t expected_unit = 0;
   switch (input_data_type_) {
@@ -706,6 +708,10 @@ int PqInt4Quantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
   ometa->set_meta(IndexMeta::DataType::DT_FP32, original_dim_,
                   static_cast<uint32_t>(type_), 0);
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int PqInt4Quantizer::build_centroid_distance_table(const void *centroids,
@@ -794,6 +800,8 @@ int PqInt4Quantizer::build_centroid_distance_table(const void *centroids,
       return kErrUnsupported;
   }
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -902,6 +910,8 @@ int PqInt4Quantizer::quantize_precomputed_query(const void *query,
   ometa->set_meta(IndexMeta::DataType::DT_FP32, original_dim_,
                   static_cast<uint32_t>(type_), 0);
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -989,6 +999,8 @@ int PqInt4Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
     }
   }
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }

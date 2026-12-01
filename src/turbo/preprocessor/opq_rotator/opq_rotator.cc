@@ -18,8 +18,8 @@
 #include <cstring>
 #include <limits>
 #include <random>
-#include <stdexcept>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
+#include "turbo/quantization_error.h"
 #include "paged_opq_workspace.h"
 // Eigen stays inside this translation unit (baseline ISA flags) to avoid the
 // ODR hazard described in src/core/quantizer/rotator/matrix_rotator.cc.
@@ -191,9 +191,7 @@ void OpqRotator::train(const void * /*data*/, size_t /*num*/,
 
 void OpqRotator::apply(const float *in, float *out) const {
   ailego::BudgetedVector<float> row;
-  const int ret = apply(in, out, row);
-  if (ret == core::IndexError_NoMemory) throw std::bad_alloc();
-  if (ret != 0) throw std::runtime_error("Failed to read OPQ rotation");
+  CheckQuantizationStatus(apply(in, out, row));
 }
 
 int OpqRotator::apply(const float *in, float *out,
@@ -222,9 +220,9 @@ void OpqRotator::apply_inverse(const float *in, float *out) const {
     ailego::BudgetedVector<float> row(dim_);
     std::fill(out, out + dim_, 0);
     for (int i = 0; i < dim_; ++i) {
-      if (paged_matrix_->read(static_cast<size_t>(i) * dim_ * sizeof(float),
-                              row.data(), row.size() * sizeof(float)) != 0)
-        throw std::runtime_error("Failed to read OPQ rotation");
+      CheckQuantizationStatus(
+          paged_matrix_->read(static_cast<size_t>(i) * dim_ * sizeof(float),
+                              row.data(), row.size() * sizeof(float)));
       for (int j = 0; j < dim_; ++j) out[j] += row[j] * in[i];
     }
     return;

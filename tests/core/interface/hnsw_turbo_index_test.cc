@@ -32,7 +32,9 @@
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
+#include <turbo/quantization_error.h>
 #include <turbo/quantizer/fp32_quantizer/fp32_quantizer.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/parallel/thread_pool.h>
@@ -3002,6 +3004,71 @@ TEST(HnswPqIndexTest, ReopenAndAddUsesDataCodes) {
   EXPECT_EQ(32U, rows.front().first);
   ASSERT_EQ(0, index->close());
   test_util::RemoveTestFiles(path);
+}
+
+TEST(HnswPqIndexTest, EncodingReadFailureReturnsStatusAndAllowsRetry) {
+  using namespace zvec;
+  class FailingPqQuantizer : public turbo::PqInt8Quantizer {
+   public:
+    explicit FailingPqQuantizer(const bool *fail) : fail_(fail) {}
+
+    void quantize_data(const void *input, void *output) const override {
+      if (*fail_) turbo::CheckQuantizationStatus(core::IndexError_ReadData);
+      PqInt8Quantizer::quantize_data(input, output);
+    }
+
+   private:
+    const bool *fail_;
+  };
+
+  const std::string source_path = "hnsw_pq_encode_source.index";
+  const std::string target_path = "hnsw_pq_encode_target.index";
+  auto remove_files = [&] {
+    test_util::RemoveTestFiles(source_path);
+    test_util::RemoveTestFiles(target_path);
+  };
+  remove_files();
+  auto cleanup = ailego::ScopeGuard::Make(remove_files);
+  const auto vectors = RandomVectors(256);
+  auto source_param = FlatIndexParamBuilder()
+                          .with_dimension(kDimension)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kL2sq)
+                          .build();
+  auto source = IndexFactory::CreateAndInitIndex(*source_param);
+  ASSERT_TRUE(source);
+  const StorageOptions create{StorageOptions::StorageType::kMMAP, true};
+  ASSERT_EQ(0, source->open(source_path, create));
+  AddVectors(source.get(), vectors);
+
+  bool fail = true;
+  ailego::Factory<turbo::Quantizer>::Register<FailingPqQuantizer> replace(
+      "PqInt8Quantizer", &fail);
+  auto restore = ailego::ScopeGuard::Make([] {
+    ailego::Factory<turbo::Quantizer>::Register<turbo::PqInt8Quantizer>
+        original("PqInt8Quantizer");
+  });
+  auto target_param = MakeDefaultParam(MetricType::kL2sq);
+  PqQuantizerParam pq(4, 8, true);
+  pq.opq_iter = 1;
+  pq.opq_pq_iter = 1;
+  target_param->quantizer_param = pq.clone();
+  auto target = IndexFactory::CreateAndInitIndex(*target_param);
+  ASSERT_TRUE(target);
+  ASSERT_EQ(0, target->open(target_path, create));
+  EXPECT_EQ(core::IndexError_ReadData,
+            target->merge({source}, IndexFilter(), {2, nullptr}));
+  EXPECT_EQ(0U, target->get_doc_count());
+
+  fail = false;
+  ASSERT_EQ(0, target->merge({source}, IndexFilter(), {2, nullptr}));
+  EXPECT_EQ(vectors.size(), target->get_doc_count());
+  fail = true;
+  EXPECT_EQ(core::IndexError_ReadData,
+            target->add({DenseVector{vectors[0].data()}}, vectors.size()));
+  EXPECT_EQ(vectors.size(), target->get_doc_count());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, source->close());
 }
 
 class HnswPqLifecycleTest

@@ -30,6 +30,7 @@
 #include <zvec/core/framework/index_threads.h>
 #include "common/fast_scan_common.h"
 #include "quantizer/common/pq_buffered_training.h"
+#include "turbo/quantization_error.h"
 
 namespace zvec {
 namespace turbo {
@@ -766,6 +767,8 @@ int PqFastQuantizer::build_centroid_distance_table(const void *centroids,
     }
   }
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -869,6 +872,8 @@ int PqFastQuantizer::preprocess_query(const void *input, float *out) const try {
                 static_cast<size_t>(original_dim_) * sizeof(float));
   }
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -953,7 +958,8 @@ float PqFastQuantizer::calc_distance_dp_dp(const void * /*dp1*/,
 }
 
 int PqFastQuantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
-                              std::string *out, IndexQueryMeta *ometa) const {
+                              std::string *out, IndexQueryMeta *ometa) const
+    try {
   // Validate unit_size against the input data type.
   size_t expected_unit = 0;
   switch (input_data_type_) {
@@ -978,6 +984,10 @@ int PqFastQuantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
   ometa->set_meta(IndexMeta::DataType::DT_INT4, num_chunk_,
                   static_cast<uint32_t>(type_), 0);
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int PqFastQuantizer::dequantize(const void * /*in*/,

@@ -17,6 +17,7 @@
 #include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/logger/logger.h>
 #include "core/utility/paged_build_buffer.h"
+#include "turbo/quantization_error.h"
 #include "turbo/training_workspace.h"
 
 namespace zvec {
@@ -108,6 +109,8 @@ int PqOpq::train(void *data, size_t num, const char *name,
   return 0;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
+} catch (const QuantizationError &error) {
+  return error.status();
 } catch (const std::exception &) {
   return core::IndexError_Runtime;
 }
@@ -187,6 +190,8 @@ int PqOpq::train_rows(size_t num, const char *name,
   return publish_rotation();
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
+} catch (const QuantizationError &error) {
+  return error.status();
 } catch (const std::exception &) {
   return core::IndexError_Runtime;
 }

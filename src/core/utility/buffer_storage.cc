@@ -1606,8 +1606,10 @@ class BufferStorage : public IndexStorage {
 
     try {
       const auto &io_path = staged_file_ ? staged_file_->path() : path;
+      // Both staging paths publish the file while its pool is still open.
       auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
-          io_path, writable, staged_file_ != nullptr);
+          io_path, writable,
+          staged_file_ != nullptr || options.published_path != nullptr);
       // Admission and parsing may release this pool before it is published.
       if (temporary_) candidate_pool->discard_on_close();
       if (created_file->valid &&

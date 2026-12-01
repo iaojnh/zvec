@@ -32,6 +32,7 @@
 #include <zvec/core/framework/index_threads.h>
 #include "quantizer/common/pq_buffered_training.h"
 #include "quantizer/common/pq_training_samples.h"
+#include "turbo/quantization_error.h"
 
 namespace zvec {
 namespace turbo {
@@ -584,9 +585,7 @@ void PqInt8Quantizer::compute_sub_centroid_norms(float *norms) const {
 
 void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
   QuantizeWorkspace workspace;
-  const int ret = quantize_data(input, output, workspace);
-  if (ret == core::IndexError_NoMemory) throw std::bad_alloc();
-  if (ret != 0) throw std::runtime_error("Failed to read OPQ rotation");
+  CheckQuantizationStatus(quantize_data(input, output, workspace));
 }
 
 int PqInt8Quantizer::quantize_data(const void *input, void *output,
@@ -825,7 +824,8 @@ float PqInt8Quantizer::calc_distance_dp_dp(const void *dp1,
 }
 
 int PqInt8Quantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
-                              std::string *out, IndexQueryMeta *ometa) const {
+                              std::string *out, IndexQueryMeta *ometa) const
+    try {
   // Validate unit_size against the input data type.
   size_t expected_unit = 0;
   switch (input_data_type_) {
@@ -850,6 +850,10 @@ int PqInt8Quantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
   ometa->set_meta(IndexMeta::DataType::DT_FP32, original_dim_,
                   static_cast<uint32_t>(type_), 0);
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int PqInt8Quantizer::build_centroid_distance_table(const void *centroids,
@@ -939,6 +943,8 @@ int PqInt8Quantizer::build_centroid_distance_table(const void *centroids,
       return kErrUnsupported;
   }
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -1047,6 +1053,8 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
   ometa->set_meta(IndexMeta::DataType::DT_FP32, original_dim_,
                   static_cast<uint32_t>(type_), 0);
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -1134,6 +1142,8 @@ int PqInt8Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
     }
   }
   return 0;
+} catch (const QuantizationError &error) {
+  return error.status();
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }

@@ -323,6 +323,12 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) try {
   if (std::find(add_results.begin(), add_results.end(), IndexError_Canceled) !=
       add_results.end())
     return IndexError_Canceled;
+
+  // An encoding failure stops the queue and can also make produce() fail.
+  if (std::find(add_results.begin(), add_results.end(), IndexError_ReadData) !=
+      add_results.end()) {
+    return IndexError_ReadData;
+  }
   const auto read_error = std::find_if(read_results.begin(), read_results.end(),
                                        [](int item) { return item != 0; });
   if (read_error != read_results.end()) {
@@ -578,8 +584,12 @@ void MixedStreamerReducer::add_vec(int *result) try {
               target_streamer_quantizer_->quantized_datapoint_vector_length();
           new_vector.reserve(bytes);
           new_vector.value.resize(bytes);
-          target_streamer_quantizer_->quantize_data(vector,
-                                                    new_vector.value.data());
+          const int ret = target_streamer_quantizer_->quantize_data_checked(
+              vector, new_vector.value.data());
+          if (ret != 0) {
+            *result = ret;
+            return;
+          }
           quantized_meta.set_meta(
               target_streamer_query_meta.data_type(),
               target_streamer_query_meta.dimension(),

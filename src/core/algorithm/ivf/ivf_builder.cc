@@ -914,12 +914,9 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
         const void *data = nullptr;
         ret = read_vector(id, &key, &data);
         ivf_check_error_code(ret);
-        if (pq) {
-          ret = pq->quantize_data(data, code.data(), workspace);
-          if (ret != 0) return ret;
-        } else {
-          turbo_quantizer_->quantize_data(data, code.data());
-        }
+        ret = pq ? pq->quantize_data(data, code.data(), workspace)
+                 : turbo_quantizer_->quantize_data_checked(data, code.data());
+        if (ret != 0) return ret;
         record_dumped_id(id);
         ret = ivf_dumper->dump_inverted_vector(i, key, code.data());
         ivf_check_error_code(ret);

@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <turbo/quantization_error.h>
 #include <turbo/serialization.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_holder.h>
@@ -214,6 +215,16 @@ class Quantizer {
 
   //! Quantize a datapoint vector
   virtual void quantize_data(const void *input, void *output) const = 0;
+
+  //! Quantize a datapoint and return failures from pageable model state.
+  int quantize_data_checked(const void *input, void *output) const try {
+    quantize_data(input, output);
+    return 0;
+  } catch (const QuantizationError &error) {
+    return error.status();
+  } catch (const std::bad_alloc &) {
+    return core::IndexError_NoMemory;
+  }
 
   //! Quantize a query vector
   virtual void quantize_query(const void *input, void *output) const = 0;
