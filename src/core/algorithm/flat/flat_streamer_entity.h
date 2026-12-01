@@ -56,6 +56,25 @@ class FlatStreamerEntity {
  public:
   typedef std::shared_ptr<FlatStreamerEntity> Pointer;
 
+  struct ProviderDirectory {
+    ailego::MemoryReservation metadata;
+    IndexStorage::Pointer storage;
+    ailego::BudgetedVector<IndexStorage::Segment::Pointer> segments;
+    ailego::BudgetedVector<uint64_t> first_ids;
+    uint64_t generation{0}, count{0};
+    size_t block_bytes{0}, row_bytes{0}, rows_per_block{0};
+  };
+  std::unique_ptr<ProviderDirectory> prepare_provider_directory(
+      uint64_t count) const;
+  int get_directory_vectors(const uint64_t *keys, uint32_t count,
+                            std::vector<IndexStorage::MemoryBlock> &blocks,
+                            const ProviderDirectory &directory,
+                            class ReusableReadScratch *scratch) const;
+  int get_directory_vectors(const uint64_t *keys, uint32_t count,
+                            IndexProvider::VectorBlocks &blocks,
+                            const ProviderDirectory &directory,
+                            class ReusableReadScratch *scratch) const;
+
   //! Constructor
   explicit FlatStreamerEntity(IndexStreamer::Stats &stats);
 
@@ -167,10 +186,30 @@ class FlatStreamerEntity {
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
                          IndexProvider::VectorBlocks &blocks) const;
 
+  bool supports_direct_snapshots() const {
+    return storage_ && (storage_->name() == "MMapFileStorage" ||
+                        storage_->name() == "MMapFileReadStorage");
+  }
+
+  // Provider snapshots can read directly into their final, budgeted arena.
+  // NotImplemented requests the existing path when optional admission fails.
+  int get_vector_snapshots(const uint64_t *keys, uint32_t count,
+                           std::vector<IndexStorage::MemoryBlock> &blocks,
+                           class ReusableReadScratch &scratch) const;
+  int get_vector_snapshots(const uint64_t *keys, uint32_t count,
+                           IndexProvider::VectorBlocks &blocks,
+                           class ReusableReadScratch &scratch) const;
+
  private:
   template <typename Blocks>
-  int get_vectors_by_key_impl(const uint64_t *keys, uint32_t count,
-                              Blocks &blocks) const;
+  int get_directory_vectors_impl(const uint64_t *keys, uint32_t count,
+                                 Blocks &blocks,
+                                 const ProviderDirectory &directory,
+                                 class ReusableReadScratch *scratch) const;
+  template <typename Blocks>
+  int get_vectors_by_key_impl(
+      const uint64_t *keys, uint32_t count, Blocks &blocks,
+      class ReusableReadScratch *scratch = nullptr) const;
 
  public:
   //! Create a new iterator
@@ -421,8 +460,13 @@ class FlatStreamerEntity {
   //! Retrive storage segment by index
   IndexStorage::Segment::Pointer get_segment(size_t index) const {
     // Copy the shared_ptr before unlocking: append may reallocate the cache.
-    // Readers can also mutate the cache through the lazy fill below.
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    {
+      std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
+      if (index < segments_.size()) return segments_[index];
+    }
+    // Lazy fill mutates the append-only directory. Release the read lock
+    // before taking the write lock, and recheck after another writer ran.
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     for (size_t i = segments_.size(); i <= index; ++i) {
       auto segment_id =
           ailego::StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, i);
@@ -458,6 +502,9 @@ class FlatStreamerEntity {
   // Positions are derived from block layout; only one prefix per segment.
   bool locate_position(uint64_t id, VectorLocation *loc,
                        size_t *key_offset = nullptr) const;
+  // Requires segments_mutex_; does not access the key map.
+  bool locate_position_locked(uint64_t id, VectorLocation *loc,
+                              size_t *key_offset = nullptr) const;
 
   Pointer clone_impl(bool copy_key_map, bool propagate_oom = false) const;
 
@@ -621,9 +668,12 @@ class FlatStreamerEntity {
 
   //! Members
   std::mutex mutex_{};
-  // Protects the segment cache, independently of the serialized add path.
+  // Protects the append-only segment directory and positional prefixes.
+  // Loaded reads share the lock; reserve, publication and lazy fill exclude
+  // other readers, independently of the serialized add path.
   // Open/close and initial loading require external lifecycle exclusion.
-  mutable std::mutex segments_mutex_{};
+  mutable ailego::SharedMutex segments_mutex_{};
+  std::atomic<uint64_t> directory_generation_{0};
   // Distance loops repeatedly read this metadata. Keep it off the cache line
   // written by segment-cache locking in concurrent queries.
   alignas(AILEGO_CACHE_LINE_SIZE) IndexMeta index_meta_{};

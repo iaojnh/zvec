@@ -65,7 +65,7 @@ class HnswBulkBuilder final {
   IndexQueryMeta vector_meta_;
   std::vector<std::shared_ptr<const void>> lifetimes_;
   std::vector<IndexProvider::Pointer> providers_;
-  std::vector<const void *> vectors_;
+  ailego::BudgetedVector<const void *> vectors_;
   std::string packed_path_;
 };
 

@@ -46,6 +46,15 @@ int HnswBulkBuilder::add_source(IndexProvider::Pointer provider) {
   int ret = stable->retain_stable_data(&lifetime);
   if (ret != 0) return ret;
   if (!lifetime) return IndexError_Runtime;
+  size_t total = provider->count();
+  for (const auto &source : providers_) {
+    if (source->count() > SIZE_MAX - total) return IndexError_Overflow;
+    total += source->count();
+  }
+  if (total > std::numeric_limits<uint32_t>::max()) return IndexError_Overflow;
+  // Admit all pointer metadata before evaluating filters, so an optional
+  // bulk path can fall back without evaluating a caller's filter twice.
+  vectors_.reserve(total);
   lifetimes_.emplace_back(std::move(lifetime));
   providers_.emplace_back(std::move(provider));
   return 0;

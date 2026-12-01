@@ -1556,13 +1556,21 @@ TEST(HnswBulkMergeTest, FailedQueueAllocationLeavesPoolReusable) {
 }
 
 class HnswBulkMergeTest
-    : public testing::TestWithParam<std::tuple<MetricType, bool, bool>> {};
+    : public testing::TestWithParam<std::tuple<MetricType, bool, bool, bool>> {
+};
 
 TEST_P(HnswBulkMergeTest, FilteredMixedSourcesReopenAndAppend) {
-  const auto &[metric, graph_source, read_only_source] = GetParam();
+  auto &memory = zvec::ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = memory.capacity();
+  ASSERT_EQ(0, memory.init(2UL << 30));
+  auto restore_capacity = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, memory.init(previous_capacity)); });
+  const auto &[metric, graph_source, read_only_source, buffer_target] =
+      GetParam();
   const std::string prefix =
       "hnsw_bulk_" + std::to_string(static_cast<int>(metric)) + "_" +
-      std::to_string(graph_source) + "_" + std::to_string(read_only_source);
+      std::to_string(graph_source) + "_" + std::to_string(read_only_source) +
+      "_" + std::to_string(buffer_target);
   const std::string source_path = prefix + "_source.index";
   const std::string tail_path = prefix + "_tail.index";
   const std::string target_path = prefix + "_target.index";
@@ -1626,9 +1634,11 @@ TEST_P(HnswBulkMergeTest, FilteredMixedSourcesReopenAndAppend) {
   provider.reset();
   EXPECT_TRUE(std::equal(saved.begin(), saved.end(), first));
 
+  const auto target_storage = buffer_target
+                                  ? StorageOptions::StorageType::kBufferPool
+                                  : StorageOptions::StorageType::kMMAP;
   auto target = IndexFactory::CreateAndInitIndex(*graph_param);
-  ASSERT_EQ(
-      0, target->open(target_path, {StorageOptions::StorageType::kMMAP, true}));
+  ASSERT_EQ(0, target->open(target_path, {target_storage, true}));
   std::vector<uint32_t> calls(vectors.size(), 0);
   IndexFilter filter;
   filter.set([&](uint64_t key) {
@@ -1673,8 +1683,7 @@ TEST_P(HnswBulkMergeTest, FilteredMixedSourcesReopenAndAppend) {
   ASSERT_NO_FATAL_FAILURE(check(false));
   ASSERT_EQ(0, target->close());
   target = IndexFactory::CreateAndInitIndex(*graph_param);
-  ASSERT_EQ(0, target->open(target_path,
-                            {StorageOptions::StorageType::kMMAP, false}));
+  ASSERT_EQ(0, target->open(target_path, {target_storage, false}));
   ASSERT_NO_FATAL_FAILURE(check(true));
   const uint32_t appended_id = kept.size();
   ASSERT_EQ(0, target->add({DenseVector{vectors[1].data()}}, appended_id));
@@ -1711,7 +1720,72 @@ INSTANTIATE_TEST_SUITE_P(
     StableSources, HnswBulkMergeTest,
     testing::Combine(testing::Values(MetricType::kL2sq, MetricType::kCosine,
                                      MetricType::kInnerProduct),
-                     testing::Bool(), testing::Bool()));
+                     testing::Bool(), testing::Bool(), testing::Bool()));
+
+TEST(HnswBulkMergeTest, BufferPoolBudgetAdmissionPrecedesFilterAndFallsBack) {
+  auto &memory = zvec::ailego::MemoryLimitPool::get_instance();
+  const size_t previous = memory.capacity();
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, memory.init(previous)); });
+  for (const auto &[capacity, buffer_source] :
+       {std::pair<size_t, bool>{16UL << 20, false},
+        std::pair<size_t, bool>{2UL << 30, false},
+        std::pair<size_t, bool>{2UL << 30, true}}) {
+    ASSERT_EQ(0, memory.init(capacity));
+    const std::string source_path = "bulk_bp_budget_source.index";
+    const std::string target_path = "bulk_bp_budget_target.index";
+    zvec::test_util::RemoveTestFiles(source_path + "*");
+    zvec::test_util::RemoveTestFiles(target_path + "*");
+    auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
+      zvec::test_util::RemoveTestFiles(source_path + "*");
+      zvec::test_util::RemoveTestFiles(target_path + "*");
+    });
+    auto flat = FlatIndexParamBuilder()
+                    .with_data_type(DataType::DT_FP32)
+                    .with_dimension(kDimension)
+                    .with_metric_type(MetricType::kL2sq)
+                    .build();
+    auto source = IndexFactory::CreateAndInitIndex(*flat);
+    auto target = IndexFactory::CreateAndInitIndex(
+        *MakeParam(MetricType::kL2sq, QuantizerType::kNone));
+    ASSERT_EQ(0, source->open(
+                     source_path,
+                     {buffer_source ? StorageOptions::StorageType::kBufferPool
+                                    : StorageOptions::StorageType::kMMAP,
+                      true}));
+    auto vectors = RandomVectors(512);
+    for (size_t i = 0; i < vectors.size(); ++i)
+      ASSERT_EQ(0, source->add({DenseVector{vectors[i].data()}}, i));
+    ASSERT_EQ(0, source->flush());
+    ASSERT_EQ(0,
+              target->open(target_path,
+                           {StorageOptions::StorageType::kBufferPool, true}));
+    BulkContextState state{2, false};
+    size_t filter_calls = 0;
+    IndexFilter filter;
+    filter.set([&](uint64_t) {
+      ++filter_calls;
+      return false;
+    });
+    {
+      ScopedBulkStreamerFactory factory(state);
+      ASSERT_EQ(0, target->merge({source}, filter, {2, nullptr}));
+    }
+    EXPECT_EQ(vectors.size(), filter_calls);
+    EXPECT_EQ(vectors.size(), target->get_doc_count());
+    EXPECT_EQ(capacity == (16UL << 20) || buffer_source ? 0U : 2U,
+              state.context_calls.load());
+    EXPECT_EQ(capacity == (16UL << 20) || buffer_source ? 0U : vectors.size(),
+              state.adds.load());
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(511, &fetched));
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(kDimension * sizeof(float), bytes.size());
+    EXPECT_EQ(0, std::memcmp(bytes.data(), vectors[511].data(), bytes.size()));
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+  }
+}
 
 TEST(HnswBulkMergeTest, EmptyFilterAndCrashResidueKeepTargetUsable) {
   const std::string source_path = "hnsw_bulk_empty_source.index";

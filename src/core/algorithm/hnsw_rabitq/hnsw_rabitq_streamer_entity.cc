@@ -15,6 +15,7 @@
 #include "hnsw_rabitq_streamer_entity.h"
 #include <ailego/utility/memory_helper.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/resident_read_scope.h"
 
 // #define DEBUG_PRINT
 
@@ -131,6 +132,30 @@ const Neighbors HnswRabitqStreamerEntity::get_neighbors(level_t level,
     return Neighbors();
   }
   return Neighbors(std::move(neighbor_block));
+}
+
+bool HnswRabitqStreamerEntity::supports_vector_views() const {
+  return !node_chunks_.empty() &&
+         dynamic_cast<const ResidentReadSegment *>(node_chunks_[0].get());
+}
+
+bool HnswRabitqStreamerEntity::try_get_vector_views(
+    const node_id_t *ids, uint32_t count, ResidentReadScope &scope) const {
+  scope.reset();
+  if (count == 0 || count > ResidentReadScope::kMaxReads) return false;
+  const auto first = get_vector_chunk_loc(ids[0]);
+  if (first.first >= node_chunks_.size()) return false;
+  auto *reader = scope.resident_reader(node_chunks_[first.first], first.first);
+  if (!reader) return false;
+  std::array<IndexStorage::Segment::BorrowedRead, ResidentReadScope::kMaxReads>
+      reads;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto loc = get_vector_chunk_loc(ids[i]);
+    if (loc.first >= node_chunks_.size()) return false;
+    reads[i] = {node_chunks_[loc.first].get(), loc.second, vector_size(),
+                nullptr};
+  }
+  return reader->try_read_resident_views(reads.data(), count, scope);
 }
 
 //! Get vector data by key

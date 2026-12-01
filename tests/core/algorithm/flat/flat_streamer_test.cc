@@ -25,19 +25,22 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <ailego/utility/math_helper.h>
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
-#include <zvec/ailego/encoding/json/mod_json.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
-#include "ailego/pattern/defer.h"
+#include <zvec/ailego/encoding/json/mod_json.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "ailego/pattern/defer.h"
 #include "algorithm/flat/flat_streamer_context.h"
 #include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
+#include "utility/immutable_build_provider.h"
+#include "utility/reusable_read_scratch.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -207,6 +210,271 @@ TEST_F(FlatStreamerTest, TestAddVector) {
 
   streamer->flush(0UL);
   streamer.reset();
+}
+
+TEST_F(FlatStreamerTest, ImmutableBuildViewBorrowsOnlyDuringBuildAndFallsBack) {
+  auto &memory = MemoryLimitPool::get_instance();
+  const size_t previous = memory.capacity();
+  ASSERT_EQ(0, memory.init(64UL << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, memory.init(previous)); });
+  constexpr size_t dims = 17;
+  IndexMeta meta(IndexMeta::DT_FP32, dims);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, streamer->init(meta, Params()));
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(dir_ + backend + "immutable", true));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    IndexQueryMeta qmeta(IndexMeta::DT_FP32, dims);
+    for (uint64_t id = 0; id < 32; ++id) {
+      std::array<float, dims> row;
+      for (size_t d = 0; d < dims; ++d) row[d] = id * 100 + d;
+      ASSERT_EQ(0, streamer->add_impl(id, row.data(), qmeta, context));
+    }
+    auto provider = streamer->create_provider();
+    std::shared_ptr<ImmutableBuildVectorProvider> view;
+    const int result = ImmutableBuildVectorProvider::TryCreate(provider, &view);
+    if (std::string(backend) == "BufferStorage") {
+      EXPECT_EQ(IndexError_NotImplemented, result);
+      EXPECT_FALSE(view);
+    } else {
+      ASSERT_EQ(0, result);
+      ASSERT_TRUE(view);
+      auto iterator = provider->create_iterator();
+      ASSERT_TRUE(iterator->is_valid());
+      EXPECT_EQ(iterator->data(), view->get_vector(0));
+      EXPECT_EQ(provider->count(), view->count());
+      const uint64_t keys[] = {31, 0, 17, 31};
+      std::vector<IndexStorage::MemoryBlock> caller_blocks;
+      EXPECT_EQ(IndexError_NoMemory, view->get_vectors(keys, 4, caller_blocks));
+      caller_blocks.reserve(4);
+      ASSERT_EQ(0, view->get_vectors(keys, 4, caller_blocks));
+      caller_blocks.clear();
+      IndexProvider::VectorBlocks blocks;
+      ASSERT_EQ(0, view->get_vectors(keys, 4, blocks));
+      ASSERT_EQ(4U, blocks.size());
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, blocks[i].type_);
+        EXPECT_FLOAT_EQ(keys[i] * 100 + 16,
+                        static_cast<const float *>(blocks[i].data())[16]);
+      }
+      blocks.clear();
+      iterator.reset();
+      // Contexts may retain the facade, while the pointer table and storage
+      // lease are explicitly discarded once all build threads have joined.
+      IndexProvider::Pointer retained_by_context = view;
+      view->deactivate();
+      ASSERT_EQ(0, retained_by_context->get_vectors(keys, 4, blocks));
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        EXPECT_NE(IndexStorage::MemoryBlock::MBT_MMAP, blocks[i].type_);
+        EXPECT_FLOAT_EQ(keys[i] * 100 + 16,
+                        static_cast<const float *>(blocks[i].data())[16]);
+      }
+      blocks.clear();
+      view.reset();
+      retained_by_context.reset();
+      {
+        ASSERT_TRUE(memory.configure_process_rss_limit(1));
+        auto restore_rss = zvec::ailego::ScopeGuard::Make(
+            [&] { EXPECT_TRUE(memory.configure_process_rss_limit(0)); });
+        EXPECT_EQ(IndexError_NotImplemented,
+                  ImmutableBuildVectorProvider::TryCreate(provider, &view));
+        EXPECT_FALSE(view);
+      }
+      ASSERT_EQ(0, provider->get_vectors(keys, 4, blocks));
+      EXPECT_FLOAT_EQ(3116, static_cast<const float *>(blocks[0].data())[16]);
+      blocks.clear();
+    }
+    provider.reset();
+    context.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, ProviderDirectoryKeepsAppendPrefixAndRejectsReopen) {
+  ASSERT_EQ(0,
+            ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+  constexpr size_t dimensions = 257;
+  IndexMeta meta(IndexMeta::DT_FP32, dimensions);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(dir_ + backend + "directory", true));
+    IndexStreamer::Stats stats;
+    FlatStreamerEntity entity(stats);
+    *entity.mutable_meta() = meta;
+    entity.set_use_key_info_map(false);
+    entity.set_block_vector_count(32);
+    entity.set_linear_list_count(1);
+    entity.set_segment_size(MemoryHelper::PageSize());
+    ASSERT_EQ(0, entity.open(storage, meta));
+    auto add = [&](uint64_t first, uint64_t end, float base) {
+      for (uint64_t id = first; id < end; ++id) {
+        std::array<float, dimensions> row;
+        for (size_t d = 0; d < dimensions; ++d) row[d] = base + id * 100 + d;
+        EXPECT_EQ(0, entity.add(id, row.data(), sizeof(row)));
+      }
+    };
+    add(0, 65, 0);
+    auto directory = entity.prepare_provider_directory(65);
+    ASSERT_TRUE(directory);
+    EXPECT_LE(directory->segments.size(), 512U);
+    ReusableReadScratch scratch;
+    auto *arena = entity.supports_direct_snapshots() ? &scratch : nullptr;
+    const uint64_t keys[] = {64, 0, 32, 64};
+    IndexProvider::VectorBlocks blocks;
+    ASSERT_EQ(0,
+              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+    for (size_t i = 0; i < blocks.size(); ++i)
+      EXPECT_FLOAT_EQ(keys[i] * 100 + 256,
+                      static_cast<const float *>(blocks[i].data())[256]);
+    add(65, 97, 0);
+    ASSERT_EQ(0,
+              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+    const uint64_t appended[] = {96};
+    EXPECT_EQ(
+        IndexError_NotImplemented,
+        entity.get_directory_vectors(appended, 1, blocks, *directory, arena));
+    ASSERT_EQ(0, entity.get_vectors_by_key(appended, 1, blocks));
+    EXPECT_FLOAT_EQ(9856.0f, static_cast<const float *>(blocks[0].data())[256]);
+    {
+      auto &memory = MemoryLimitPool::get_instance();
+      ASSERT_TRUE(memory.configure_process_rss_limit(1));
+      auto restore_budget = zvec::ailego::ScopeGuard::Make(
+          [&] { EXPECT_TRUE(memory.configure_process_rss_limit(0)); });
+      EXPECT_FALSE(entity.prepare_provider_directory(65));
+    }
+    entity.set_use_key_info_map(true);
+    EXPECT_EQ(IndexError_NotImplemented,
+              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+    entity.set_use_key_info_map(false);
+    blocks.clear();
+    ASSERT_EQ(0, entity.close());
+    ASSERT_EQ(0, storage->close());
+    ASSERT_EQ(0, storage->open(dir_ + backend + "directory_reopened", true));
+    ASSERT_EQ(0, entity.open(storage, meta));
+    add(0, 65, 100000);
+    EXPECT_EQ(IndexError_NotImplemented,
+              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+    ASSERT_EQ(0, entity.get_vectors_by_key(keys, 4, blocks));
+    EXPECT_FLOAT_EQ(106656.0f,
+                    static_cast<const float *>(blocks[0].data())[256]);
+    blocks.clear();
+    directory.reset();
+    ASSERT_EQ(0, entity.close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, BatchProviderSnapshotsSurviveReadsAndClose) {
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL << 20);
+  // An odd record size exercises padding between adjacent arena slices.
+  constexpr size_t dimensions = 17;
+  IndexMeta meta(IndexMeta::DT_FP32, dimensions);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, streamer->init(meta, Params()));
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(dir_ + backend, true));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto ctx = streamer->create_context();
+    IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimensions);
+    for (uint64_t id = 0; id < 8; ++id) {
+      std::array<float, dimensions> row;
+      for (size_t d = 0; d < dimensions; ++d) row[d] = id * 100 + d;
+      ASSERT_EQ(0, streamer->add_impl(id, row.data(), qmeta, ctx));
+    }
+    auto provider = streamer->create_provider();
+    // Both sides of the inline workspace boundary, with reordered duplicates.
+    for (size_t count :
+         {size_t{0}, size_t{127}, size_t{128}, size_t{129}, size_t{513}}) {
+      SCOPED_TRACE(count);
+      std::vector<uint64_t> batch_keys(count);
+      for (size_t i = 0; i < count; ++i) batch_keys[i] = (i * 3) % 8;
+      IndexProvider::VectorBlocks batch;
+      ASSERT_EQ(0, provider->get_vectors(batch_keys.data(),
+                                         static_cast<uint32_t>(count), batch));
+      ASSERT_EQ(count, batch.size());
+      for (size_t i = 0; i < count; ++i) {
+        const auto *values = static_cast<const float *>(batch[i].data());
+        for (size_t d = 0; d < dimensions; ++d)
+          EXPECT_FLOAT_EQ(batch_keys[i] * 100 + d, values[d]);
+      }
+    }
+    uint64_t keys[] = {7, 0, 3, 7};
+    IndexProvider::VectorBlocks blocks;
+    ASSERT_EQ(0, provider->get_vectors(keys, 4, blocks));
+    auto retained = blocks[0];
+    // Copying a snapshot must isolate writable copies, including the final
+    // float, rather than sharing a partial record or an adjacent slice.
+    const bool copied_snapshot = std::string(backend) == "MMapFileStorage";
+    if (copied_snapshot) {
+      static_cast<float *>(
+          const_cast<void *>(retained.data()))[dimensions - 1] = -1.0f;
+    }
+    EXPECT_FLOAT_EQ(
+        716.0f, static_cast<const float *>(blocks[0].data())[dimensions - 1]);
+    IndexProvider::VectorBlocks next;
+    ASSERT_EQ(0, provider->get_vectors(keys + 1, 2, next));
+    next.clear();
+    next.reserve(4);
+    if (std::string(backend) == "MMapFileStorage") {
+      auto &pool = MemoryLimitPool::get_instance();
+      std::vector<uint64_t> oversized_keys(513, 7);
+      ASSERT_EQ(0, provider->get_vectors(keys, 4, next));
+      next.clear();
+      {
+        MemoryReservation pressure;
+        ASSERT_GT(pool.available(), 256U);
+        pressure.add(pool.available() - 256);
+        // An idle arena already owns its budget; a same-size batch can reuse
+        // it even when a fresh arena would be refused.
+        ASSERT_EQ(0, provider->get_vectors(keys, 4, next));
+        for (size_t i = 0; i < next.size(); ++i)
+          EXPECT_FLOAT_EQ(
+              keys[i] * 100 + dimensions - 1,
+              static_cast<const float *>(next[i].data())[dimensions - 1]);
+        next.clear();
+        // Oversized batches retain allocation failure and retry semantics.
+        EXPECT_EQ(IndexError_NoMemory,
+                  provider->get_vectors(oversized_keys.data(),
+                                        oversized_keys.size(), next));
+        EXPECT_TRUE(next.empty());
+      }
+      ASSERT_EQ(0, provider->get_vectors(keys, 4, next));
+      next.clear();
+    }
+    auto moved = std::move(blocks.back());
+    blocks.pop_back();
+    provider.reset();
+    ctx.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+    streamer.reset();
+    storage.reset();
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      for (size_t d = 0; d < dimensions; ++d) {
+        EXPECT_FLOAT_EQ(keys[i] * 100 + d,
+                        static_cast<const float *>(blocks[i].data())[d]);
+      }
+    }
+    EXPECT_FLOAT_EQ(
+        copied_snapshot ? -1.0f : 716.0f,
+        static_cast<const float *>(retained.data())[dimensions - 1]);
+    EXPECT_FLOAT_EQ(716.0f,
+                    static_cast<const float *>(moved.data())[dimensions - 1]);
+  }
 }
 
 // The entity creates its own metric during open(). Its distance callbacks
@@ -864,6 +1132,18 @@ TEST_F(FlatStreamerTest, TestContiguousUniformUint8ExtraValues) {
 
   constexpr uint32_t kProbe = 37;
   const auto query = EncodeUniformUint8Record(kOriginalDimension, kProbe);
+  auto provider = streamer->create_provider();
+  const uint64_t batch_keys[] = {0, kProbe, kCount - 1};
+  IndexProvider::VectorBlocks batch_blocks;
+  ASSERT_EQ(0, provider->get_vectors(batch_keys, 3, batch_blocks));
+  for (size_t i = 0; i < batch_blocks.size(); ++i) {
+    const auto record =
+        EncodeUniformUint8Record(kOriginalDimension, batch_keys[i]);
+    auto copied = batch_blocks[i];
+    EXPECT_EQ(
+        0, std::memcmp(record.data(), batch_blocks[i].data(), record.size()));
+    EXPECT_EQ(0, std::memcmp(record.data(), copied.data(), record.size()));
+  }
   auto context = streamer->create_context();
   context->set_topk(1);
   ASSERT_EQ(0, streamer->search_bf_impl(query.data(), query_meta, 1, context));
@@ -1591,6 +1871,15 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
               if (data[d] != static_cast<float>(key)) return false;
             }
           }
+          const uint64_t keys[] = {0, newest, newest / 2, newest};
+          IndexProvider::VectorBlocks batch;
+          if (entity.get_vectors_by_key(keys, 4, batch) != 0) return false;
+          for (size_t i = 0; i < batch.size(); ++i) {
+            const auto *data = static_cast<const float *>(batch[i].data());
+            if (!data) return false;
+            for (size_t d = 0; d < dim; ++d)
+              if (data[d] != static_cast<float>(keys[i])) return false;
+          }
           ++rounds;
         } while (!done.load() || rounds < 64);
         return true;
@@ -1624,6 +1913,96 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
     }
     ASSERT_EQ(0, entity.flush(0));
     ASSERT_EQ(0, entity.close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, BatchPositionsAcrossSegmentsAndReopen) {
+  ASSERT_EQ(0,
+            ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+  // Each block exceeds half of a 64-KiB page, forcing one block per segment
+  // on the supported page sizes. Segment IDs 1, 33 and 65 then exercise owner
+  // cache collisions without changing the required row order or lifetime.
+  constexpr size_t dimensions = 257;
+  constexpr uint64_t count = 2049;
+  IndexMeta meta(IndexMeta::DT_FP32, dimensions);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (const auto &config : {std::make_pair("MMapFileStorage", false),
+                             std::make_pair("MMapFileStorage", true),
+                             std::make_pair("BufferStorage", false),
+                             std::make_pair("BufferStorage", true)}) {
+    const char *backend = config.first;
+    const bool use_key_map = config.second;
+    SCOPED_TRACE(backend);
+    SCOPED_TRACE(use_key_map);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(
+        0, storage->open(
+               dir_ + backend + (use_key_map ? "key_batch" : "position_batch"),
+               true));
+    IndexStreamer::Stats stats;
+    FlatStreamerEntity entity(stats);
+    *entity.mutable_meta() = meta;
+    entity.set_use_key_info_map(use_key_map);
+    entity.set_block_vector_count(32);
+    entity.set_linear_list_count(1);
+    entity.set_segment_size(MemoryHelper::PageSize());
+    ASSERT_EQ(0, entity.open(storage, meta));
+    for (uint64_t id = 0; id < count; ++id) {
+      std::array<float, dimensions> row;
+      for (size_t d = 0; d < dimensions; ++d) row[d] = id * 100 + d;
+      ASSERT_EQ(0, entity.add(id, row.data(), sizeof(row)));
+    }
+    ASSERT_TRUE(
+        storage->has(StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, 65)));
+
+    for (unsigned reopen = 0; reopen < 2; ++reopen) {
+      SCOPED_TRACE(reopen);
+      std::vector<std::future<bool>> readers;
+      for (unsigned reader = 0; reader < 3; ++reader) {
+        readers.push_back(std::async(std::launch::async, [&] {
+          IndexProvider::VectorBlocks blocks;
+          blocks.reserve(4097);
+          for (size_t n : {size_t{0}, size_t{1}, size_t{127}, size_t{128},
+                           size_t{129}, size_t{513}, size_t{4097}}) {
+            std::vector<uint64_t> keys(n);
+            for (size_t i = 0; i < n; ++i) keys[i] = (i * 73 + 19) % count;
+            if (entity.get_vectors_by_key(keys.data(), n, blocks) != 0 ||
+                blocks.size() != n)
+              return false;
+            for (size_t i = 0; i < n; ++i) {
+              const auto *data = static_cast<const float *>(blocks[i].data());
+              if (!data) return false;
+              for (size_t d = 0; d < dimensions; ++d)
+                if (data[d] != keys[i] * 100 + d) return false;
+            }
+          }
+          const uint64_t collisions[] = {0, 1024, 0, 2048, 1024, 0, 2048};
+          if (entity.get_vectors_by_key(collisions, 7, blocks) != 0 ||
+              blocks.size() != 7)
+            return false;
+          for (size_t i = 0; i < blocks.size(); ++i) {
+            const auto *data = static_cast<const float *>(blocks[i].data());
+            if (!data) return false;
+            for (size_t d = 0; d < dimensions; ++d)
+              if (data[d] != collisions[i] * 100 + d) return false;
+          }
+          return true;
+        }));
+      }
+      for (auto &reader : readers) EXPECT_TRUE(reader.get());
+      const uint64_t invalid[] = {0, count, 1};
+      IndexProvider::VectorBlocks retry;
+      EXPECT_NE(0, entity.get_vectors_by_key(invalid, 3, retry));
+      ASSERT_EQ(0, entity.get_vectors_by_key(invalid, 1, retry));
+      EXPECT_FLOAT_EQ(16.0f, static_cast<const float *>(retry[0].data())[16]);
+      retry.clear();
+      ASSERT_EQ(0, entity.flush(0));
+      ASSERT_EQ(0, entity.close());
+      if (reopen == 0) ASSERT_EQ(0, entity.open(storage, meta));
+    }
     ASSERT_EQ(0, storage->close());
   }
 }

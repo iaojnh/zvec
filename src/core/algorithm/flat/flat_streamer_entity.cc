@@ -17,11 +17,33 @@
 #include <numeric>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/reusable_read_scratch.h"
 #include "flat_utility.h"
 
 namespace zvec {
 namespace core {
 namespace {
+IndexStorage::MemoryBlock AcquireProviderArena(ReusableReadScratch &scratch,
+                                               size_t bytes, size_t count,
+                                               size_t *stride) {
+  constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
+  if (!bytes || bytes > SIZE_MAX - (alignment - 1)) throw std::bad_alloc();
+  *stride = ailego_align(bytes, alignment);
+  if (count > SIZE_MAX / *stride) throw std::bad_alloc();
+  const size_t arena_bytes = count * *stride;
+  auto allocate = [&] {
+    auto backing = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
+        ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{}, arena_bytes,
+        alignment);
+    return IndexStorage::MemoryBlock::MakeSharedView(backing->data(), backing);
+  };
+  auto arena = ailego::MemoryLimitPool::get_instance().capacity()
+                   ? scratch.acquire(arena_bytes, alignment, true, allocate)
+                   : allocate();
+  arena.scratch_size_ = arena_bytes;
+  return arena;
+}
+
 template <typename Header>
 int FetchInsertHeader(const IndexStorage::Segment::Pointer &segment,
                       size_t offset, Header &header) {
@@ -188,6 +210,7 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
     LOG_ERROR("An storage instance is already opened");
     return IndexError_Duplicate;
   }
+  directory_generation_.fetch_add(1, std::memory_order_release);
   // segments_[0] store the meta information of the linear list
   ailego_assert_with(segments_.size() == 0, "Invalid Size");
 
@@ -266,6 +289,7 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
 }
 
 int FlatStreamerEntity::close() {
+  directory_generation_.fetch_add(1, std::memory_order_release);
   segments_.clear();
   storage_.reset();
   key_info_map_lock_.reset();
@@ -687,7 +711,7 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
   ailego::BudgetedVector<IndexStorage::Segment::Pointer> segments;
   ailego::BudgetedVector<uint64_t> first_ids;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
     segments = segments_;
     first_ids = segment_first_id_;
   }
@@ -1097,37 +1121,170 @@ int FlatStreamerEntity::get_vectors_by_key(
   return get_vectors_by_key_impl(keys, count, blocks);
 }
 
+std::unique_ptr<FlatStreamerEntity::ProviderDirectory>
+FlatStreamerEntity::prepare_provider_directory(uint64_t count) const try {
+  if (!count || use_key_info_map_ || use_external_vector_ || !storage_)
+    return nullptr;
+  // The existing positional directory is append-only. Retain only its current
+  // prefix; new positions and changed modes/generations use the original path.
+  std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
+  if (count > vector_count() || segments_.size() < 2 ||
+      segments_.size() != segment_first_id_.size() || segments_.size() > 512)
+    return nullptr;
+  ailego::MemoryReservation metadata;
+  std::unique_ptr<ProviderDirectory> view;
+  metadata.add_for_allocation(sizeof(ProviderDirectory), [&] {
+    view = std::make_unique<ProviderDirectory>();
+  });
+  view->metadata = std::move(metadata);
+  view->storage = storage_;
+  view->segments = segments_;
+  view->first_ids = segment_first_id_;
+  view->generation = directory_generation_.load(std::memory_order_acquire);
+  view->count = count;
+  view->block_bytes = linear_block_size();
+  view->row_bytes = index_meta_.element_size();
+  view->rows_per_block = block_vector_count();
+  return view;
+} catch (const std::bad_alloc &) {
+  return nullptr;
+}
+
+int FlatStreamerEntity::get_directory_vectors(
+    const uint64_t *keys, uint32_t count,
+    std::vector<IndexStorage::MemoryBlock> &blocks,
+    const ProviderDirectory &directory, ReusableReadScratch *scratch) const {
+  if (ailego::MemoryLimitPool::get_instance().capacity() &&
+      count > blocks.capacity())
+    return IndexError_NoMemory;
+  return get_directory_vectors_impl(keys, count, blocks, directory, scratch);
+}
+int FlatStreamerEntity::get_directory_vectors(
+    const uint64_t *keys, uint32_t count, IndexProvider::VectorBlocks &blocks,
+    const ProviderDirectory &directory, ReusableReadScratch *scratch) const {
+  return get_directory_vectors_impl(keys, count, blocks, directory, scratch);
+}
+
 template <typename Blocks>
-int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
-                                                uint32_t count,
-                                                Blocks &blocks) const try {
+int FlatStreamerEntity::get_directory_vectors_impl(
+    const uint64_t *keys, uint32_t count, Blocks &blocks,
+    const ProviderDirectory &view, ReusableReadScratch *scratch) const try {
+  if (use_key_info_map_ || use_external_vector_ || !storage_ ||
+      directory_generation_.load(std::memory_order_acquire) !=
+          view.generation ||
+      view.count > vector_count() ||
+      view.row_bytes != index_meta_.element_size() ||
+      view.block_bytes != linear_block_size() ||
+      view.rows_per_block != block_vector_count())
+    return IndexError_NotImplemented;
+  for (uint32_t i = 0; i < count; ++i)
+    if (keys[i] >= view.count) return IndexError_NotImplemented;
+  blocks.resize(count);
+  IndexStorage::MemoryBlock arena;
+  size_t stride = 0;
+  if (scratch && count)
+    arena = AcquireProviderArena(*scratch, view.row_bytes, count, &stride);
+  for (uint32_t i = 0; i < count; ++i) {
+    auto upper = std::upper_bound(view.first_ids.begin() + 1,
+                                  view.first_ids.end(), keys[i]);
+    const size_t segment_index = upper - view.first_ids.begin() - 1;
+    const auto &segment = view.segments[segment_index];
+    const uint64_t local = keys[i] - view.first_ids[segment_index];
+    const size_t block = local / view.rows_per_block;
+    if (!segment || block >= segment->data_size() / view.block_bytes)
+      return IndexError_NotImplemented;
+    const size_t offset = block * view.block_bytes +
+                          (local % view.rows_per_block) * view.row_bytes;
+    size_t read;
+    if (scratch) {
+      auto snapshot = arena.share_scratch_slice(i * stride, view.row_bytes);
+      read = segment->fetch(offset, snapshot.data_, view.row_bytes);
+      if (read == view.row_bytes) blocks[i] = std::move(snapshot);
+    } else {
+      read = segment->read(offset, blocks[i], view.row_bytes);
+    }
+    if (read != view.row_bytes) return segment->read_error();
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+int FlatStreamerEntity::get_vector_snapshots(
+    const uint64_t *keys, uint32_t count,
+    std::vector<IndexStorage::MemoryBlock> &blocks,
+    ReusableReadScratch &scratch) const {
+  if (ailego::MemoryLimitPool::get_instance().capacity() &&
+      count > blocks.capacity())
+    return IndexError_NoMemory;
+  return get_vectors_by_key_impl(keys, count, blocks, &scratch);
+}
+
+int FlatStreamerEntity::get_vector_snapshots(
+    const uint64_t *keys, uint32_t count, IndexProvider::VectorBlocks &blocks,
+    ReusableReadScratch &scratch) const {
+  return get_vectors_by_key_impl(keys, count, blocks, &scratch);
+}
+
+template <typename Blocks>
+int FlatStreamerEntity::get_vectors_by_key_impl(
+    const uint64_t *keys, uint32_t count, Blocks &blocks,
+    ReusableReadScratch *scratch) const try {
   if (use_external_vector_) return IndexError_Unsupported;
-  ailego::BudgetedVector<VectorLocation> locations(count);
-  key_info_map_lock_->lock_shared();
+  // Most graph expansions contain at most the configured degree (100 by
+  // default). A bounded inline workspace avoids process-budget admission on
+  // every batch; unusually large public batches retain the charged fallback.
+  constexpr size_t kInlineBatch = 128;
+  std::array<VectorLocation, kInlineBatch> inline_locations;
+  ailego::BudgetedVector<VectorLocation> overflow_locations;
+  auto *locations = inline_locations.data();
+  if (count > kInlineBatch) {
+    overflow_locations.resize(count);
+    locations = overflow_locations.data();
+  }
   if (use_key_info_map_) {
+    std::shared_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
     for (uint32_t i = 0; i < count; ++i) {
       auto iterator = key_info_map_.find(keys[i]);
       if (iterator == key_info_map_.end()) {
-        key_info_map_lock_->unlock_shared();
         return -1;
       }
       locations[i] = iterator->second;
     }
-  } else {
-    for (uint32_t i = 0; i < count; ++i) {
-      if (!locate_position(keys[i], &locations[i])) {
-        key_info_map_lock_->unlock_shared();
-        return -1;
-      }
-    }
   }
-  key_info_map_lock_->unlock_shared();
 
-  std::vector<IndexStorage::Segment::Pointer> segments(count);
+  std::array<IndexStorage::Segment::Pointer, kInlineBatch> inline_segments;
+  ailego::BudgetedVector<IndexStorage::Segment::Pointer> overflow_segments;
+  auto *segments = inline_segments.data();
+  if (count > kInlineBatch) {
+    overflow_segments.resize(count);
+    segments = overflow_segments.data();
+  }
+  // A small, direct-mapped cache avoids repeated shared_ptr increments when
+  // rows share a segment. Collisions only retain an extra owner (as before),
+  // so lookup work and scratch stay bounded even for very large batches.
+  constexpr size_t kOwnerSlots = 32;
+  std::array<uint32_t, kOwnerSlots> cached_ids, cached_owners;
+  uint32_t cached = 0;
+  uint32_t owner_count = 0;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> read_lock(segments_mutex_);
+    std::unique_lock<ailego::SharedMutex> write_lock(segments_mutex_,
+                                                     std::defer_lock);
     for (uint32_t i = 0; i < count; ++i) {
+      // Positional batches use only the segment directory. Resolve every
+      // location and retain its segment under one lock, without entering the
+      // key map or repeatedly locking locate_position() for each row.
+      if (!use_key_info_map_ && !locate_position_locked(keys[i], &locations[i]))
+        return -1;
       const size_t segment_index = locations[i].segment_id;
+      if (segment_index >= segments_.size() && !write_lock.owns_lock()) {
+        // No lock upgrade: append can run between unlock and lock. Retained
+        // owners and existing locations stay valid in this append-only
+        // directory; the fill loop rechecks its size under the write lock.
+        read_lock.unlock();
+        write_lock.lock();
+      }
       for (size_t j = segments_.size(); j <= segment_index; ++j) {
         auto segment_id =
             ailego::StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, j);
@@ -1138,17 +1295,61 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
         }
         segments_.emplace_back(std::move(segment));
       }
-      segments[i] = segments_[segment_index];
+      const size_t slot = segment_index & (kOwnerSlots - 1);
+      const uint32_t mask = uint32_t{1} << slot;
+      if (!(cached & mask) || cached_ids[slot] != segment_index) {
+        cached_ids[slot] = static_cast<uint32_t>(segment_index);
+        cached_owners[slot] = owner_count;
+        segments[owner_count++] = segments_[segment_index];
+        cached |= mask;
+      }
+      // Only the temporary location is remapped; persistent locations and
+      // request order are unchanged. Every slot stays owned through reading.
+      locations[i].segment_id = cached_owners[slot];
     }
   }
 
   blocks.resize(count);
+  IndexStorage::MemoryBlock arena;
+  const size_t bytes = index_meta_.element_size();
+  size_t stride = 0;
+  if (scratch && count) {
+    constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
+    if (!bytes || bytes > SIZE_MAX - (alignment - 1))
+      return IndexError_NotImplemented;
+    stride = ailego_align(bytes, alignment);
+    if (count > SIZE_MAX / stride) return IndexError_NotImplemented;
+    const size_t arena_bytes = count * stride;
+    // An aligned arena may cost more than the old per-record representation
+    // for odd lengths. Optional admission never prevents the old path trying.
+    try {
+      auto allocate = [&] {
+        auto backing = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
+            ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{},
+            arena_bytes, alignment);
+        return IndexStorage::MemoryBlock::MakeSharedView(backing->data(),
+                                                         backing);
+      };
+      arena = ailego::MemoryLimitPool::get_instance().capacity()
+                  ? scratch->acquire(arena_bytes, alignment, true, allocate)
+                  : allocate();
+      arena.scratch_size_ = arena_bytes;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NotImplemented;
+    }
+  }
   for (uint32_t i = 0; i < count; ++i) {
     const VectorLocation &loc = locations[i];
-    const auto &segment = segments[i];
-    if (!segment ||
-        segment->read(loc.offset, blocks[i], index_meta_.element_size()) !=
-            index_meta_.element_size()) {
+    const auto &segment = segments[loc.segment_id];
+    size_t read = 0;
+    if (segment && scratch) {
+      auto snapshot = arena.share_scratch_slice(i * stride, bytes);
+      read = segment->fetch(loc.offset, snapshot.data_, bytes);
+      if (read == bytes) blocks[i] = std::move(snapshot);
+    } else if (segment) {
+      read = segment->read(loc.offset, blocks[i], bytes);
+    }
+    if (!segment || read != bytes) {
       LOG_ERROR("Failed to read segment, size=%u", index_meta_.element_size());
       return segment ? segment->read_error() : IndexError_ReadData;
     }
@@ -1469,8 +1670,14 @@ int FlatStreamerEntity::load_segment_keys_to_map(BlockLocation block) {
 
 bool FlatStreamerEntity::locate_position(uint64_t id, VectorLocation *loc,
                                          size_t *key_offset) const {
+  std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
+  return locate_position_locked(id, loc, key_offset);
+}
+
+bool FlatStreamerEntity::locate_position_locked(uint64_t id,
+                                                VectorLocation *loc,
+                                                size_t *key_offset) const {
   if (id >= vector_count()) return false;
-  std::lock_guard<std::mutex> lock(segments_mutex_);
   if (segment_first_id_.size() < 2) return false;
   auto upper = std::upper_bound(segment_first_id_.begin() + 1,
                                 segment_first_id_.end(), id);
@@ -1575,7 +1782,7 @@ int FlatStreamerEntity::alloc_segment() {
   // cache lock out of storage allocation, which may wait for reader pins.
   size_t index;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     index = segments_.size();
     if (index == segments_.capacity())
       segments_.reserve(std::max(size_t{8}, index * 2));
@@ -1627,7 +1834,7 @@ int FlatStreamerEntity::alloc_segment() {
   // All allocations precede the persisted publication; reserved insertions
   // cannot reject the new directory after the metadata has been written.
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     if (segment_first_id_.empty()) segment_first_id_.push_back(0);
     const uint64_t first_id =
         index == 1 ? 0
@@ -1648,7 +1855,7 @@ int FlatStreamerEntity::alloc_block(const BlockLocation &next,
   IndexStorage::Segment::Pointer segment;
   size_t segment_id;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
     segment_id = segments_.size() - 1;
     segment = segments_.back();
   }
@@ -1657,7 +1864,7 @@ int FlatStreamerEntity::alloc_block(const BlockLocation &next,
     if (ailego_unlikely(ret != 0)) {
       return ret;
     }
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
     segment_id = segments_.size() - 1;
     segment = segments_.back();
   }
