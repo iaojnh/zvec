@@ -233,101 +233,83 @@ class IntegerQuantizerConverter : public IndexConverter {
     ailego::ElapsedTime timer;
     AILEGO_DEFER([&]() { stats_.set_trained_costtime(timer.milli_seconds()); });
 
-    if (holder->multipass()) {
-      {
-        //! step1: compute max/min value
-        auto iter = holder->create_iterator();
-        if (!iter) {
-          LOG_ERROR("Failed to create iterator of holder");
-          return IndexError_Runtime;
-        }
-        float max = -std::numeric_limits<float>::max();
-        float min = std::numeric_limits<float>::max();
-        for (; iter->is_valid(); iter->next()) {
-          const float *vec = reinterpret_cast<const float *>(iter->data());
-          for (size_t i = 0; i < meta_.dimension(); ++i) {
-            max = std::max(max, vec[i]);
-            min = std::min(min, vec[i]);
-          }
-        }
-        quantizer_->set_max(max);
-        quantizer_->set_min(min);
-
-        //! step2: feed quantizer with training data
-        iter = holder->create_iterator();
-        if (!iter) {
-          LOG_ERROR("Failed to create iterator of holder");
-          return IndexError_Runtime;
-        }
-        for (; iter->is_valid(); iter->next()) {
-          (*stats_.mutable_trained_count())++;
-          quantizer_->feed(reinterpret_cast<const float *>(iter->data()),
-                           meta_.dimension());
-        }
+    const bool multipass = holder->multipass();
+    const size_t dimension = meta_.dimension();
+    auto iter = holder->create_iterator();
+    if (!iter) return IndexError_Runtime;
+    float max = -std::numeric_limits<float>::max();
+    float min = std::numeric_limits<float>::max();
+    AppendableBuildBuffer features;
+    const size_t row_bytes = dimension * sizeof(float);
+    for (; iter->is_valid(); iter->next()) {
+      const auto *row = static_cast<const float *>(iter->data());
+      if (int ret = iter->status()) return ret;
+      if (!row) return IndexError_ReadData;
+      for (size_t i = 0; i < dimension; ++i) {
+        max = std::max(max, row[i]);
+        min = std::min(min, row[i]);
       }
-    } else {
-      //! step1: compute max/min value
-      auto iter = holder->create_iterator();
-      if (!iter) {
-        LOG_ERROR("Failed to create iterator of holder");
-        return IndexError_Runtime;
-      }
-      AppendableBuildBuffer features;
-      const size_t row_bytes =
-          static_cast<size_t>(meta_.dimension()) * sizeof(float);
-      float max = -std::numeric_limits<float>::max();
-      float min = std::numeric_limits<float>::max();
-      for (; iter->is_valid(); iter->next()) {
-        const float *vec = reinterpret_cast<const float *>(iter->data());
-        if (!vec) return IndexError_ReadData;
-        for (size_t i = 0; i < meta_.dimension(); ++i) {
-          max = std::max(max, vec[i]);
-          min = std::min(min, vec[i]);
-        }
+      if (!multipass) {
         const size_t offset = features.size();
         if (offset > std::numeric_limits<size_t>::max() - row_bytes)
           return IndexError_IndexFull;
         int ret = features.resize(offset + row_bytes);
         if (ret != 0) return ret;
-        ret = features.write(offset, vec, row_bytes);
+        ret = features.write(offset, row, row_bytes);
         if (ret != 0) return ret;
       }
-      if (iter->status() != 0) return iter->status();
-      quantizer_->set_max(max);
-      quantizer_->set_min(min);
+    }
+    if (int ret = iter->status()) return ret;
 
-      //! step2: feed quantizer with training data
-      // Replay in bounded, float-aligned batches. Never retain the entire
-      // single-pass input on the heap when a pool is configured.
+    // A failed second pass must not leave a partly populated histogram for
+    // the next training attempt or modify a previously transformed holder.
+    auto trained = std::make_shared<Quantizer>();
+    trained->set_histogram_bins(quantizer_->histogram_bins());
+    trained->set_non_bias(quantizer_->non_bias());
+    trained->set_scale(quantizer_->scale());
+    trained->set_bias(quantizer_->bias());
+    trained->set_max(max);
+    trained->set_min(min);
+    size_t trained_count = 0;
+    if (multipass) {
+      iter = holder->create_iterator();
+      if (!iter) return IndexError_Runtime;
+      for (; iter->is_valid(); iter->next()) {
+        const auto *row = static_cast<const float *>(iter->data());
+        if (int ret = iter->status()) return ret;
+        if (!row) return IndexError_ReadData;
+        trained->feed(row, dimension);
+        ++trained_count;
+      }
+      if (int ret = iter->status()) return ret;
+    } else {
+      // Replay in bounded, float-aligned batches while keeping the new
+      // histogram private until every row has been consumed successfully.
       const size_t rows_per_batch =
           std::max(size_t{1}, (64 * 1024) / row_bytes);
       ailego::BudgetedVector<float> batch(
-          std::min(rows_per_batch, features.size() / row_bytes) *
-          meta_.dimension());
+          std::min(rows_per_batch, features.size() / row_bytes) * dimension);
       for (size_t offset = 0; offset < features.size();) {
         const size_t rows =
             std::min(rows_per_batch, (features.size() - offset) / row_bytes);
         int ret = features.read(offset, batch.data(), rows * row_bytes);
         if (ret != 0) return ret;
         for (size_t i = 0; i < rows; ++i) {
-          quantizer_->feed(batch.data() + i * meta_.dimension(),
-                           meta_.dimension());
-          (*stats_.mutable_trained_count())++;
+          trained->feed(batch.data() + i * dimension, dimension);
+          ++trained_count;
         }
         offset += rows * row_bytes;
       }
     }
-
-    //! step3: feed quantizer with training data
-    if (!quantizer_->train()) {
+    if (!trained->train()) {
       LOG_ERROR("Quantizer train failed");
       return IndexError_Runtime;
     }
 
     //! Setting of Integer Reformer
     ailego::Params reformer_params;
-    float scale = quantizer_->scale();
-    float bias = quantizer_->bias();
+    float scale = trained->scale();
+    float bias = trained->bias();
     float inf = std::numeric_limits<float>::infinity();
     if (scale == inf || bias == inf) {
       reformer_params.set(P_NAME(REFORMER_SCALE), std::to_string(scale));
@@ -351,6 +333,9 @@ class IntegerQuantizerConverter : public IndexConverter {
       params.set(P_NAME(CONVERTER_BIAS), bias);
     }
     meta_.set_converter(meta_.converter_name(), 0, params);
+
+    quantizer_ = std::move(trained);
+    *stats_.mutable_trained_count() += trained_count;
 
     LOG_DEBUG(
         "IntegerQuantizerConverter train done, costtime %zums, scale %f, bias "

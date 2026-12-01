@@ -216,22 +216,23 @@ thread_local static std::array<core::IndexContext::Pointer,
     context_list;
 
 
+size_t Index::context_index() const {
+  return (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
+         static_cast<size_t>(is_sparse_);
+}
+
 bool Index::init_context() {
-  context_index_ = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
-                   static_cast<size_t>(is_sparse_);
-  if (context_list[context_index_] == nullptr) {
-    if ((context_list[context_index_] = streamer_->create_context()) ==
-        nullptr) {
-      LOG_ERROR("Failed to create context");
-      return false;
-    }
+  auto &slot = context_list[context_index()];
+  if (!slot && !(slot = streamer_->create_context())) {
+    LOG_ERROR("Failed to create context");
+    return false;
   }
   return true;
 }
 
 core::IndexContext::Pointer &Index::acquire_context() {
   init_context();
-  return context_list[context_index_];
+  return context_list[context_index()];
 }
 
 // An idle DiskANN context belongs to its index and thread. Active contexts
@@ -318,7 +319,8 @@ uint32_t Index::get_doc_count() const {
     return -1;
   }
   if (is_sparse_) {
-    return streamer_->create_sparse_provider()->count();
+    uint32_t count;
+    return streamer_->get_sparse_doc_count(&count) == 0 ? count : UINT32_MAX;
   }
   return streamer_->create_provider()->count();
 }
@@ -800,9 +802,8 @@ int Index::close() {
   // own cloned storage segments, so leaving the current thread's context in
   // the cache after Close would keep the buffer pool (and its metadata/pages)
   // alive until another IVF search or thread exit.
-  if (context_index_ < context_list.size()) {
-    context_list[context_index_].reset();
-    context_index_ = std::numeric_limits<size_t>::max();
+  if (context_index() < context_list.size()) {
+    context_list[context_index()].reset();
   }
   if (diskann_contexts_) {
     std::lock_guard<std::mutex> lock(diskann_contexts_->mutex);
@@ -1026,7 +1027,16 @@ int Index::search(const VectorData &vector_data,
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
-  if (!diskann_contexts_) throw;
+  return handle_search_allocation_failure();
+}
+
+int Index::handle_search_allocation_failure() {
+  if (!diskann_contexts_) {
+    if (param_.index_type != IndexType::kFlat && !is_sparse_) throw;
+    // Drop any partially prepared query scratch and release its budget.
+    if (context_index() < context_list.size())
+      context_list[context_index()].reset();
+  }
   return core::IndexError_NoMemory;
 }
 
@@ -1549,26 +1559,22 @@ int Index::_sparse_search(const VectorData &vector_data,
     values = converted_sparse_values_buffer.data();
   }
 
+  int ret;
   if (search_param->bf_pks != nullptr) {
-    const int ret = streamer_->search_bf_by_keys_impl(
-        sparse_vector.count, indices, values, *search_param->bf_pks, new_meta,
-        context);
-    if (ret != 0) {
-      LOG_ERROR("Failed to search_bf_by_p_keys_impl vector");
-      return ret;
-    }
+    ret = streamer_->search_bf_by_keys_impl(sparse_vector.count, indices,
+                                            values, *search_param->bf_pks,
+                                            new_meta, context);
   } else if (search_param->is_linear) {
-    if (streamer_->search_bf_impl(sparse_vector.count, indices, values,
-                                  new_meta, context) != 0) {
-      LOG_ERROR("Failed to search vector");
-      return core::IndexError_Runtime;
-    }
+    ret = streamer_->search_bf_impl(sparse_vector.count, indices, values,
+                                    new_meta, context);
   } else {
-    if (streamer_->search_impl(sparse_vector.count, indices, values, new_meta,
-                               context) != 0) {
-      LOG_ERROR("Failed to search vector");
-      return core::IndexError_Runtime;
-    }
+    ret = streamer_->search_impl(sparse_vector.count, indices, values, new_meta,
+                                 context);
+  }
+  if (ret != 0) {
+    LOG_ERROR("Failed to search sparse vector: %s",
+              core::IndexError::What(ret));
+    return ret;
   }
   // Retrieve group_by results if applicable
   const bool has_group_by = has_group_by_search(search_param);
@@ -1580,7 +1586,12 @@ int Index::_sparse_search(const VectorData &vector_data,
     }
     result->group_doc_list_ = std::move(*group_result);
   } else {
-    result->doc_list_ = std::move(context->result());
+    auto *documents = context->mutable_result(0);
+    if (documents) {
+      result->doc_list_.swap(*documents);
+    } else {
+      result->doc_list_ = context->result();
+    }
   }
 
   if (metric_ != nullptr && metric_->support_normalize()) {

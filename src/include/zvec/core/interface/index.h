@@ -286,7 +286,9 @@ class ZVEC_CORE_API Index {
   int finish_streamer_open(const StorageOptions &options);
 
  protected:
+  size_t context_index() const;
   bool init_context();
+  int handle_search_allocation_failure();
   core::IndexContext::Pointer &acquire_context();
 
   class QueryContext {
@@ -340,7 +342,6 @@ class ZVEC_CORE_API Index {
   // kernels. When set, converter_/reformer_/metric_ stay null.
   std::shared_ptr<turbo::Quantizer> turbo_quantizer_{};
 
-  size_t context_index_{std::numeric_limits<size_t>::max()};
   core::IndexStorage::Pointer storage_{};
   std::shared_ptr<BufferedInput> buffered_input_;
 

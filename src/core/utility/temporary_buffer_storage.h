@@ -14,6 +14,7 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +25,11 @@
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_storage.h>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace zvec::core {
 
@@ -48,38 +54,17 @@ class TemporaryBufferStorage {
   }
 
   static int Create(const std::string &prefix, size_t bytes, Pointer *out) {
-    if (!out || prefix.empty() || bytes == 0 ||
+    if (bytes == 0 ||
         bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
       return IndexError_InvalidArgument;
     }
-    try {
-      Pointer candidate(new TemporaryBufferStorage());
-      int ret = candidate->init(prefix, bytes);
-      if (ret != 0) return ret;
-      *out = std::move(candidate);
-      return 0;
-    } catch (const std::bad_alloc &) {
-      return IndexError_NoMemory;
-    } catch (const std::exception &) {
-      return IndexError_Runtime;
-    }
+    return CreateImpl(prefix, bytes, out);
   }
 
   // An exclusively owned writable file for callers that append segments as
   // input arrives. It uses the same cleanup and pool as fixed-size scratch.
   static int CreateEmpty(const std::string &prefix, Pointer *out) {
-    if (!out || prefix.empty()) return IndexError_InvalidArgument;
-    try {
-      Pointer candidate(new TemporaryBufferStorage());
-      int ret = candidate->init(prefix, 0);
-      if (ret != 0) return ret;
-      *out = std::move(candidate);
-      return 0;
-    } catch (const std::bad_alloc &) {
-      return IndexError_NoMemory;
-    } catch (const std::exception &) {
-      return IndexError_Runtime;
-    }
+    return CreateImpl(prefix, 0, out);
   }
 
   const IndexStorage::Pointer &storage() const {
@@ -92,13 +77,15 @@ class TemporaryBufferStorage {
     storage_.reset();
     // Only remove the file we created and our empty, exclusively owned
     // directory. Never recursively remove a caller-supplied path.
+#if defined(_WIN32)
     std::error_code error;
-    if (!native_path_.empty()) {
-      std::filesystem::remove(native_path_, error);
-    }
-    if (!directory_.empty()) {
-      std::filesystem::remove(directory_, error);
-    }
+    if (!native_path_.empty()) std::filesystem::remove(native_path_, error);
+    if (!directory_.empty()) std::filesystem::remove(directory_, error);
+#else
+    // Native paths are prepared before mkdir. Cleanup also runs during OOM.
+    if (!native_path_.empty()) ::unlink(native_path_.c_str());
+    if (!directory_.empty()) ::rmdir(directory_.c_str());
+#endif
   }
 
   int read(size_t offset, void *out, size_t bytes) const {
@@ -148,6 +135,21 @@ class TemporaryBufferStorage {
  private:
   TemporaryBufferStorage() = default;
 
+  static int CreateImpl(const std::string &prefix, size_t bytes, Pointer *out) {
+    if (!out || prefix.empty()) return IndexError_InvalidArgument;
+    try {
+      Pointer candidate(new TemporaryBufferStorage());
+      int ret = candidate->init(prefix, bytes);
+      if (ret != 0) return ret;
+      *out = std::move(candidate);
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    } catch (const std::exception &) {
+      return IndexError_Runtime;
+    }
+  }
+
   bool in_range(size_t offset, size_t bytes) const {
     return segment_ && offset <= size_ && bytes <= size_ - offset;
   }
@@ -171,14 +173,21 @@ class TemporaryBufferStorage {
           std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
       auto native_path = directory / "data";
       std::string path = ailego::FileHelper::PathToUtf8(native_path);
+#if defined(_WIN32)
       std::error_code error;
-      if (std::filesystem::create_directory(directory, error)) {
+      const bool created = std::filesystem::create_directory(directory, error);
+      if (!created && error && error != std::errc::file_exists)
+        return IndexError_OpenFile;
+#else
+      const bool created = ::mkdir(directory.c_str(), S_IRWXU) == 0;
+      if (!created && errno != EEXIST) return IndexError_OpenFile;
+#endif
+      if (created) {
         directory_ = std::move(directory);
         native_path_ = std::move(native_path);
         path_ = std::move(path);
         break;
       }
-      if (error && error != std::errc::file_exists) return IndexError_OpenFile;
     }
     if (directory_.empty()) return IndexError_OpenFile;
 
@@ -186,7 +195,7 @@ class TemporaryBufferStorage {
     if (!storage_) return IndexError_NoExist;
     int ret = storage_->init(ailego::Params{});
     if (ret != 0) return ret;
-    ret = storage_->open(path_, true);
+    ret = storage_->open_temporary(path_);
     if (ret != 0) return ret;
     if (bytes == 0) return 0;
     ret = storage_->append("data", bytes);

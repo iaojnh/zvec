@@ -147,6 +147,10 @@ TEST_F(HnswRabitqStreamerTest, TestBuildRejectsFailedNeighborReads) {
     const Neighbors get_neighbors(level_t, node_id_t) const override {
       return fail ? Neighbors() : Neighbors(0, &empty);
     }
+    int add_vector_with_id(level_t, node_id_t, const void *) override {
+      ++published;
+      return 0;
+    }
     int update_neighbors(
         level_t, node_id_t,
         const std::vector<std::pair<node_id_t, ResultRecord>> &) override {
@@ -157,6 +161,7 @@ TEST_F(HnswRabitqStreamerTest, TestBuildRejectsFailedNeighborReads) {
       HnswRabitqEntity::update_ep_and_level(ep, level);
     }
     bool fail{true};
+    size_t published{0};
     node_id_t empty{0};
   };
   IndexStreamer::Stats stats;
@@ -187,13 +192,17 @@ TEST_F(HnswRabitqStreamerTest, TestBuildRejectsFailedNeighborReads) {
     ctx.clear();
     ctx.reset_query(row.data());
     entity->fail = true;
-    ASSERT_EQ(0, algorithm.add_node(1, 0, &ctx));
+    entity->published = 0;
+    ASSERT_EQ(IndexError_ReadData,
+              algorithm.add_node(1, true, 0, nullptr, &ctx));
     EXPECT_EQ(IndexError_ReadData, ctx.error_code());
+    EXPECT_EQ(0u, entity->published);
     ctx.clear();
     ctx.reset_query(row.data());
     entity->fail = false;
-    ASSERT_EQ(0, algorithm.add_node(1, 0, &ctx));
+    ASSERT_EQ(0, algorithm.add_node(1, true, 0, nullptr, &ctx));
     EXPECT_EQ(0, ctx.error_code());
+    EXPECT_EQ(1u, entity->published);
   }
 }
 
@@ -315,8 +324,20 @@ TEST_F(HnswRabitqStreamerTest, ResidentVectorViewsReleasePinsAndKeepOrder) {
 }
 
 TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
-  auto holder =
-      make_shared<MultiPassIndexProvider<IndexMeta::DataType::DT_FP32>>(dim);
+  class Provider final : public MultiPassIndexProvider<IndexMeta::DT_FP32> {
+   public:
+    Provider() : MultiPassIndexProvider(dim) {}
+    int get_vectors(
+        const uint64_t *keys, uint32_t count,
+        std::vector<IndexStorage::MemoryBlock> &blocks) const override {
+      ++batch_reads;
+      if (fail_batch) return IndexError_ReadData;
+      return IndexProvider::get_vectors(keys, count, blocks);
+    }
+    bool fail_batch{false};
+    mutable size_t batch_reads{0};
+  };
+  auto holder = std::make_shared<Provider>();
   size_t doc_cnt = 1000UL;
   for (size_t i = 0; i < doc_cnt; i++) {
     NumericalVector<float> vec(dim);
@@ -339,6 +360,7 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
   params.set("proxima.hnsw_rabitq.streamer.max_neighbor_count", 16U);
   params.set("proxima.hnsw_rabitq.streamer.upper_neighbor_count", 8U);
   params.set("proxima.hnsw_rabitq.streamer.scaling_factor", 5U);
+  params.set("proxima.hnsw_rabitq.streamer.filter_same_key", true);
   params.set("proxima.hnsw_rabitq.general.dimension", dim);
   ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
@@ -351,9 +373,26 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
   auto context = streamer->create_context();
   for (auto it = holder->create_iterator(); it->is_valid(); it->next()) {
     IndexQueryMeta query_meta(IndexMeta::DataType::DT_FP32, dim);
+    if (it->key() == 18) {
+      holder->fail_batch = true;
+      const auto batch_reads = holder->batch_reads;
+      EXPECT_EQ(IndexError_Duplicate,
+                streamer->add_impl(5, it->data(), query_meta, context));
+      EXPECT_EQ(IndexError_Duplicate,
+                streamer->add_with_id_impl(5, it->data(), query_meta, context));
+      EXPECT_EQ(batch_reads, holder->batch_reads);
+      EXPECT_EQ(IndexError_ReadData,
+                streamer->add_impl(it->key(), it->data(), query_meta, context));
+      EXPECT_EQ(IndexError_ReadData,
+                streamer->add_with_id_impl(it->key(), it->data(), query_meta,
+                                           context));
+      EXPECT_EQ(18u, streamer->create_provider()->count());
+      holder->fail_batch = false;
+    }
     ASSERT_EQ(0,
               streamer->add_impl(it->key(), it->data(), query_meta, context));
   }
+  EXPECT_GT(holder->batch_reads, 0u);
   streamer->flush(0UL);
 
   // Perform search verification
