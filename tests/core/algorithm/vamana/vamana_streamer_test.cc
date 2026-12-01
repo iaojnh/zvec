@@ -114,6 +114,95 @@ TEST(VamanaGraphInsert, DistanceWriteFailureDoesNotPublish) {
   }
 }
 
+TEST(VamanaGraphInsert, FailedInsertPreservesNodeCountAcrossReopen) {
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const size_t original_capacity = budget.capacity();
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(original_capacity)); });
+  ASSERT_EQ(0, budget.init(64UL << 20));
+
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    for (const uint32_t existing_count : {0U, 1U}) {
+      for (const uint32_t failed_id : {existing_count, 1024U}) {
+        SCOPED_TRACE(backend);
+        SCOPED_TRACE(existing_count);
+        SCOPED_TRACE(failed_id);
+        const std::string path = "vamana-failed-insert-reopen.index";
+        test_util::RemoveTestFiles(path);
+        auto remove =
+            ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+
+        auto backing = IndexFactory::CreateStorage(backend);
+        ASSERT_NE(nullptr, backing);
+        auto storage = std::make_shared<test::GraphWriteFault>(
+            backing, "HnswT3S", 1, sizeof(key_t));
+        ASSERT_EQ(0, storage->init({}));
+        ASSERT_EQ(0, storage->open(path, true));
+        IndexMeta meta(IndexMeta::DT_FP32, 16);
+        meta.set_metric("SquaredEuclidean", 0, Params{});
+        Params params;
+        params.set(PARAM_VAMANA_STREAMER_MAX_DEGREE, 8U);
+        params.set(PARAM_VAMANA_STREAMER_CHUNK_SIZE, 16U << 10);
+        params.set(PARAM_VAMANA_STREAMER_GET_VECTOR_ENABLE, true);
+        params.set(PARAM_VAMANA_STREAMER_TWO_PASS_BUILD_ENABLE, false);
+        auto streamer = IndexFactory::CreateStreamer("VamanaStreamer");
+        ASSERT_EQ(0, streamer->init(meta, params));
+        ASSERT_EQ(0, streamer->open(storage));
+        auto context = streamer->create_context();
+        ASSERT_NE(nullptr, context);
+        const IndexQueryMeta query(IndexMeta::DT_FP32, 16);
+        std::array<float, 16> first{}, second{};
+        second.fill(2.0f);
+        if (existing_count) {
+          ASSERT_EQ(0, streamer->add_impl(100, first.data(), query, context));
+        }
+
+        storage->armed = true;
+        storage->failure = IndexError_NoMemory;
+        ASSERT_EQ(IndexError_NoMemory,
+                  streamer->add_with_id_impl(failed_id, second.data(), query,
+                                             context));
+        ASSERT_EQ(1u, storage->hits);
+        EXPECT_EQ(existing_count, streamer->create_provider()->count());
+        if (failed_id == 1024U) {
+          auto tail = backing->get("HnswT3S1");
+          ASSERT_NE(nullptr, tail);
+          EXPECT_EQ(0u, tail->data_size());
+        }
+        context.reset();
+        ASSERT_EQ(0, streamer->close());
+        ASSERT_EQ(0, storage->close());
+
+        if (backing->memory_block_type() ==
+            IndexStorage::MemoryBlock::MBT_BUFFERPOOL) {
+          const IndexStorage::OpenOptions writable{false, false};
+          ASSERT_EQ(0, backing->open(path, writable));
+        } else {
+          ASSERT_EQ(0, backing->open(path, false));
+        }
+        streamer = IndexFactory::CreateStreamer("VamanaStreamer");
+        ASSERT_EQ(0, streamer->init(meta, params));
+        ASSERT_EQ(0, streamer->open(backing));
+        EXPECT_EQ(existing_count, streamer->create_provider()->count());
+        context = streamer->create_context();
+        ASSERT_NE(nullptr, context);
+        if (existing_count) {
+          context->set_topk(1);
+          ASSERT_EQ(0, streamer->search_impl(first.data(), query, context));
+          ASSERT_EQ(1u, context->result().size());
+          EXPECT_EQ(100u, context->result()[0].key());
+          EXPECT_EQ(0.0f, context->result()[0].score());
+        }
+        ASSERT_EQ(0, streamer->add_impl(101, second.data(), query, context));
+        EXPECT_EQ(existing_count + 1, streamer->create_provider()->count());
+        context.reset();
+        ASSERT_EQ(0, streamer->close());
+        ASSERT_EQ(0, backing->close());
+      }
+    }
+  }
+}
+
 TEST(VamanaGraphInsert, LegacyStorageAdapterCanInsertAndReopen) {
   const std::string path = "vamana-legacy-storage.index";
   test_util::RemoveTestFiles(path);

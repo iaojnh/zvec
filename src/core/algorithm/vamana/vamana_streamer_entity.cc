@@ -381,16 +381,21 @@ int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
   ret = init_chunks(header_chunk);
   if (ailego_unlikely(ret != 0)) return ret;
 
-  // Verify total docs
+  // Failed inserts can leave empty tail chunks. Keep them for reuse, but
+  // recover the document count from the last chunk with published data.
+  size_t used_chunks = node_chunks_.size();
+  while (used_chunks && node_chunks_[used_chunks - 1]->data_size() == 0) {
+    --used_chunks;
+  }
   node_id_t total_vecs = 0;
-  if (!node_chunks_.empty()) {
-    size_t last_idx = node_chunks_.size() - 1;
-    if (node_chunks_[last_idx]->data_size() % node_size()) {
+  if (used_chunks) {
+    const size_t last_idx = used_chunks - 1;
+    const size_t last_size = node_chunks_[last_idx]->data_size();
+    if (last_size % node_size()) {
       LOG_WARN("The index may be broken");
       return IndexError_InvalidFormat;
     }
-    total_vecs = last_idx * node_cnt_per_chunk_ +
-                 node_chunks_[last_idx]->data_size() / node_size();
+    total_vecs = last_idx * node_cnt_per_chunk_ + last_size / node_size();
   }
 
   LOG_INFO("Open Vamana index, maxDegree=%zu docCnt=%u totalVecs=%u",
