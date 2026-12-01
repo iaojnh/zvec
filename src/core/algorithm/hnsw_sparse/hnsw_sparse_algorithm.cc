@@ -19,6 +19,7 @@
 #include <vector>
 #include <ailego/internal/cpu_features.h>
 #include "utility/resident_read_scope.h"
+#include "hnsw_sparse_streamer_entity.h"
 
 namespace zvec {
 namespace core {
@@ -81,7 +82,18 @@ int HnswSparseAlgorithm::cleanup() try {
 }
 
 int HnswSparseAlgorithm::add_node(node_id_t id, level_t level,
-                                  HnswSparseContext *ctx) try {
+                                  HnswSparseContext *ctx,
+                                  StagedGraphWrites *staged) try {
+  auto update_entry = [&] {
+    if (staged) {
+      staged->set_entry_update([this, id, level] {
+        std::lock_guard<decltype(spin_lock_)> lock(spin_lock_);
+        entity_.HnswSparseEntity::update_ep_and_level(id, level);
+      });
+    } else {
+      entity_.update_ep_and_level(id, level);
+    }
+  };
   spin_lock_.lock();
 
   // std::cout << "id: " << id << ", level: " << level << std::endl;
@@ -89,8 +101,13 @@ int HnswSparseAlgorithm::add_node(node_id_t id, level_t level,
   auto cur_max_level = entity_.cur_max_level();
   auto entry_point = entity_.entry_point();
   if (ailego_unlikely(entry_point == kInvalidNodeId)) {
-    entity_.update_ep_and_level(id, level);
-    spin_lock_.unlock();
+    if (staged) {
+      spin_lock_.unlock();
+      update_entry();
+    } else {
+      update_entry();
+      spin_lock_.unlock();
+    }
     return 0;
   }
   spin_lock_.unlock();
@@ -117,19 +134,24 @@ int HnswSparseAlgorithm::add_node(node_id_t id, level_t level,
                      ctx);
   }
 
+  if (ctx->error()) return IndexError_Runtime;
+
   // add neighbors from down level to top level, to avoid upper level visible
   // to knn_search but the under layer level not ready
   for (cur_level = 0; cur_level <= level; ++cur_level) {
     const int ret =
-        add_neighbors(id, cur_level, ctx->level_topk(cur_level), ctx);
+        add_neighbors(id, cur_level, ctx->level_topk(cur_level), ctx, staged);
     ctx->level_topk(cur_level).clear();
     if (ret != 0) return ret;
   }
 
   if (ailego_unlikely(level > cur_max_level)) {
-    spin_lock_.lock();
-    entity_.update_ep_and_level(id, level);
-    spin_lock_.unlock();
+    if (staged) {
+      update_entry();
+    } else {
+      std::lock_guard<decltype(spin_lock_)> lock(spin_lock_);
+      update_entry();
+    }
   }
 
   return 0;
@@ -250,17 +272,18 @@ void HnswSparseAlgorithm::select_entry_point(level_t level,
 
 int HnswSparseAlgorithm::add_neighbors(node_id_t id, level_t level,
                                        TopkHeap &topk_heap,
-                                       HnswSparseContext *ctx) {
+                                       HnswSparseContext *ctx,
+                                       StagedGraphWrites *staged) {
   if (ailego_unlikely(topk_heap.size() == 0)) return 0;
 
   HnswSparseDistCalculator &dc = ctx->dist_calculator();
-  update_neighbors(dc, id, level, topk_heap);
-  if (ailego_unlikely(dc.error())) return IndexError_Runtime;
+  const int status = update_neighbors(dc, id, level, topk_heap, staged);
+  if (status != 0) return status;
 
   for (size_t i = 0; i < topk_heap.size(); ++i) {
-    const int ret =
-        reverse_update_neighbors(dc, topk_heap[i].first, level, id,
-                                 topk_heap[i].second, ctx->update_heap());
+    const int ret = reverse_update_neighbors(dc, topk_heap[i].first, level, id,
+                                             topk_heap[i].second,
+                                             ctx->update_heap(), staged);
     if (ret != 0) return ret;
   }
   return 0;
@@ -503,17 +526,16 @@ void HnswSparseAlgorithm::expand_neighbors_by_group(
   }  // end if
 }
 
-void HnswSparseAlgorithm::update_neighbors(HnswSparseDistCalculator &dc,
-                                           node_id_t id, level_t level,
-                                           TopkHeap &topk_heap) {
+int HnswSparseAlgorithm::update_neighbors(HnswSparseDistCalculator &dc,
+                                          node_id_t id, level_t level,
+                                          TopkHeap &topk_heap,
+                                          StagedGraphWrites *staged) {
   topk_heap.sort();
 
   uint32_t max_neighbor_cnt = entity_.neighbor_cnt(level);
   if (topk_heap.size() <= static_cast<size_t>(entity_.prune_cnt())) {
     if (topk_heap.size() <= static_cast<size_t>(max_neighbor_cnt)) {
-      CheckGraphStorage(
-          entity_.update_neighbors(level, id, topk_heap.container()));
-      return;
+      return write_neighbors(level, id, topk_heap, staged);
     }
   }
 
@@ -522,8 +544,7 @@ void HnswSparseAlgorithm::update_neighbors(HnswSparseDistCalculator &dc,
   SparsePruneVectors vectors;
   const int status = vectors.load(entity_, topk_heap);
   if (status != 0 && status != IndexError_NotImplemented) {
-    dc.set_error();
-    return;
+    return status;
   }
   const bool resident = vectors.resident();
   uint32_t cur_size = 0;
@@ -535,11 +556,11 @@ void HnswSparseAlgorithm::update_neighbors(HnswSparseDistCalculator &dc,
     selected_block.reset();
     if (!resident && cur_size != 0 &&
         !dc.read_sparse_data(cur_node, candidate_block))
-      return;
+      return IndexError_ReadData;
     for (uint32_t j = 0; j < cur_size; ++j) {
       selected_block.reset();
       if (!resident && !dc.read_sparse_data(topk_heap[j].first, selected_block))
-        return;
+        return IndexError_ReadData;
       dist_t tmp_dist = dc.dist_loaded(
           resident ? vectors.candidate(i) : candidate_block.data(),
           resident ? vectors.selected(j) : selected_block.data());
@@ -586,16 +607,23 @@ void HnswSparseAlgorithm::update_neighbors(HnswSparseDistCalculator &dc,
   selected_block.reset();
   vectors.reset();
   topk_heap.truncate(cur_size);
-  CheckGraphStorage(entity_.update_neighbors(level, id, topk_heap.container()));
+  return write_neighbors(level, id, topk_heap, staged);
+}
 
-  return;
+int HnswSparseAlgorithm::write_neighbors(level_t level, node_id_t id,
+                                         const TopkHeap &heap,
+                                         StagedGraphWrites *staged) {
+  if (!staged) return entity_.update_neighbors(level, id, heap.container());
+  return static_cast<HnswSparseStreamerEntity &>(entity_).stage_neighbors(
+      level, id, heap.container(), staged);
 }
 
 int HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
                                                   node_id_t id, level_t level,
                                                   node_id_t link_id,
                                                   dist_t dist,
-                                                  TopkHeap &update_heap) {
+                                                  TopkHeap &update_heap,
+                                                  StagedGraphWrites *staged) {
   const size_t max_neighbor_cnt = entity_.neighbor_cnt(level);
 
   uint32_t lock_idx = id & kLockMask;
@@ -604,8 +632,13 @@ int HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
   if (!neighbors.data) return IndexError_ReadData;
   size_t size = neighbors.size();
   ailego_assert_with(size <= max_neighbor_cnt, "invalid neighbor size");
+  for (size_t i = 0; i < size; ++i) {
+    if (neighbors[i] == link_id) return 0;
+  }
   if (size < max_neighbor_cnt) {
-    return entity_.add_neighbor(level, id, size, link_id);
+    if (!staged) return entity_.add_neighbor(level, id, size, link_id);
+    return static_cast<HnswSparseStreamerEntity &>(entity_).stage_neighbor(
+        level, id, size, link_id, staged);
   }
 
   update_heap.clear();
@@ -699,7 +732,7 @@ int HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
   selected_block.reset();
   vectors.reset();
   update_heap.truncate(cur_size);
-  const int ret = entity_.update_neighbors(level, id, update_heap.container());
+  const int ret = write_neighbors(level, id, update_heap, staged);
   update_heap.clear();
   return ret;
 }

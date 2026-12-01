@@ -41,18 +41,29 @@ using VamanaReadScope =
 //   5. If this is the first node, set it as entry point
 // ============================================================================
 template <typename EntityType>
-int VamanaAlgorithm<EntityType>::add_node(node_id_t id,
-                                          VamanaContext *ctx) try {
-  // Lazily initialize distance storage on first insert
-  const int storage_ret = entity_.ensure_dist_storage();
-  if (storage_ret != 0) return storage_ret;
+int VamanaAlgorithm<EntityType>::add_node(node_id_t id, VamanaContext *ctx,
+                                          StagedGraphWrites *staged) try {
+  // The staged path initializes the distance directory before locking the
+  // vector append. The direct construction path initializes it here.
+  if (!staged) {
+    const int ret = entity_.ensure_dist_storage();
+    if (ret != 0) return ret;
+  }
 
   spin_lock_.lock();
   auto entry_point = entity_.entry_point();
 
   if (ailego_unlikely(entry_point == kInvalidNodeId)) {
-    entity_.update_entry_point(id);
-    spin_lock_.unlock();
+    if (staged) {
+      spin_lock_.unlock();
+      staged->set_entry_update([this, id] {
+        std::lock_guard<decltype(spin_lock_)> lock(spin_lock_);
+        entity_.VamanaEntity::update_entry_point(id);
+      });
+    } else {
+      entity_.update_entry_point(id);
+      spin_lock_.unlock();
+    }
     return 0;
   }
   spin_lock_.unlock();
@@ -82,11 +93,20 @@ int VamanaAlgorithm<EntityType>::add_node(node_id_t id,
   auto pruned_neighbors = ctx->prune_result();
 
   // Step 3: Update the new node's neighbor list and distances
-  CheckGraphStorage(entity_.update_neighbors(id, pruned_neighbors));
-  entity_.update_neighbor_dists(id, pruned_neighbors);
+  if (staged) {
+    if (ctx->error()) return IndexError_Runtime;
+    ret = entity_.stage_neighbors(id, pruned_neighbors, staged);
+    if (ret != 0) return ret;
+    ret = entity_.stage_neighbor_dists(id, pruned_neighbors, staged);
+    if (ret != 0) return ret;
+  } else {
+    ret = entity_.update_neighbors(id, pruned_neighbors);
+    if (ret != 0) return ret;
+    entity_.update_neighbor_dists(id, pruned_neighbors);
+  }
 
   // Step 4: Reverse-link updates
-  return update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
+  return update_neighbors_and_reverse_links(id, pruned_neighbors, ctx, staged);
 } catch (const GraphStorageError &error) {
   return error.code;
 } catch (const std::bad_alloc &) {
@@ -924,9 +944,9 @@ template <typename EntityType>
 int VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
     node_id_t id,
     const std::vector<std::pair<node_id_t, dist_t>> &new_neighbors,
-    VamanaContext *ctx) {
+    VamanaContext *ctx, StagedGraphWrites *staged) {
   for (const auto &[neighbor_id, dist] : new_neighbors) {
-    const int ret = reverse_update_neighbor(id, neighbor_id, dist, ctx);
+    const int ret = reverse_update_neighbor(id, neighbor_id, dist, ctx, staged);
     if (ret != 0) return ret;
   }
   return 0;
@@ -938,10 +958,9 @@ int VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
 // + the new one into a candidate set and RobustPrune.
 // ============================================================================
 template <typename EntityType>
-int VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
-                                                         node_id_t neighbor_id,
-                                                         dist_t dist,
-                                                         VamanaContext *ctx) {
+int VamanaAlgorithm<EntityType>::reverse_update_neighbor(
+    node_id_t id, node_id_t neighbor_id, dist_t dist, VamanaContext *ctx,
+    StagedGraphWrites *staged) {
   std::lock_guard<std::mutex> lock(lock_pool_[neighbor_id & kLockMask]);
 
   const Neighbors current_neighbors = entity_.get_neighbors(neighbor_id);
@@ -956,9 +975,14 @@ int VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
 
   if (current_size < max_deg) {
     // Simply append and record distance
-    const int ret = entity_.add_neighbor(neighbor_id, current_size, id);
+    const int ret =
+        staged ? entity_.stage_neighbor_dist(neighbor_id, current_size, dist,
+                                             staged)
+               : entity_.set_neighbor_dist(neighbor_id, current_size, dist);
     if (ret != 0) return ret;
-    return entity_.set_neighbor_dist(neighbor_id, current_size, dist);
+    return staged
+               ? entity_.stage_neighbor(neighbor_id, current_size, id, staged)
+               : entity_.add_neighbor(neighbor_id, current_size, id);
   }
 
   // Need to prune: collect current neighbors + new node into candidates
@@ -999,7 +1023,15 @@ int VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
 
   // Update neighbor_id's neighbor list and distances
   const auto &prune_result = ctx->prune_result();
-  CheckGraphStorage(entity_.update_neighbors(neighbor_id, prune_result));
+  if (staged) {
+    if (ctx->error()) return IndexError_Runtime;
+    const int ret =
+        entity_.stage_neighbor_dists(neighbor_id, prune_result, staged);
+    if (ret != 0) return ret;
+    return entity_.stage_neighbors(neighbor_id, prune_result, staged);
+  }
+  const int ret = entity_.update_neighbors(neighbor_id, prune_result);
+  if (ret != 0) return ret;
   entity_.update_neighbor_dists(neighbor_id, prune_result);
   return 0;
 }

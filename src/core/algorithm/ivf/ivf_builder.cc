@@ -21,6 +21,7 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/stratified_cluster_trainer.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
+#include "turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
 #include "ivf_dumper.h"
 
@@ -1027,6 +1028,9 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
   if (turbo_quantizer_) {
     ailego::BudgetedVector<char> code(
         turbo_quantizer_->quantized_datapoint_vector_length());
+    const auto *pq =
+        dynamic_cast<const turbo::PqInt8Quantizer *>(turbo_quantizer_.get());
+    turbo::PqInt8Quantizer::QuantizeWorkspace workspace;
     for (size_t i = 0; i < labels_.size(); ++i) {
       for (size_t j = 0; j < label_count(i); ++j) {
         uint32_t id = 0;
@@ -1036,7 +1040,12 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
         const void *data = nullptr;
         ret = read_vector(id, &key, &data);
         ivf_check_error_code(ret);
-        turbo_quantizer_->quantize_data(data, &code[0]);
+        if (pq) {
+          ret = pq->quantize_data(data, code.data(), workspace);
+          if (ret != 0) return ret;
+        } else {
+          turbo_quantizer_->quantize_data(data, code.data());
+        }
         ret = ivf_dumper->dump_inverted_vector(i, key, code.data());
         ivf_check_error_code(ret);
       }

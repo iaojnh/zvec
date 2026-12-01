@@ -591,12 +591,20 @@ void PqInt8Quantizer::compute_sub_centroid_norms(float *norms) const {
 }
 
 void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
+  QuantizeWorkspace workspace;
+  const int ret = quantize_data(input, output, workspace);
+  if (ret == core::IndexError_NoMemory) throw std::bad_alloc();
+  if (ret != 0) throw std::runtime_error("Failed to read OPQ rotation");
+}
+
+int PqInt8Quantizer::quantize_data(const void *input, void *output,
+                                   QuantizeWorkspace &workspace) const try {
   uint8_t *code = reinterpret_cast<uint8_t *>(output);
   const uint32_t elem_size = element_size();
 
   // For Cosine: normalize FIRST (codebook is trained in normalized space);
   // the original norm is stored after the PQ code for dequantize().
-  ModelVector<uint8_t> norm_vec_storage;
+  auto &norm_vec_storage = workspace.normalized;
   float vec_norm = 0.0f;
   const void *vec = input;
 
@@ -619,7 +627,7 @@ void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
   }
 
   // Zero-mean centering: subtract centroid before encoding.
-  ModelVector<uint8_t> centered_vec_storage;
+  auto &centered_vec_storage = workspace.centered;
   if (use_zero_mean_) {
     centered_vec_storage.resize(original_dim_ * elem_size);
     std::memcpy(centered_vec_storage.data(), vec, original_dim_ * elem_size);
@@ -638,8 +646,9 @@ void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
   }
 
   // OPQ: rotate last, mirroring train().
-  ModelVector<float> rotated_vec_storage;
-  vec = opq_.apply(vec, &rotated_vec_storage);
+  const int ret = opq_.apply_with_workspace(&vec, workspace.rotated,
+                                            workspace.rotation_row);
+  if (ret != 0) return ret;
 
   // Encode with L2-only batch distance (search-metric independent),
   // fusing argmin into the distance loop.
@@ -675,6 +684,9 @@ void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
   if (meta_.metric_name() == "Cosine") {
     std::memcpy(code + num_chunk_, &vec_norm, sizeof(vec_norm));
   }
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 void PqInt8Quantizer::quantize_query(const void *input, void *output) const {

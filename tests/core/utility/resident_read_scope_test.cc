@@ -46,6 +46,8 @@ TEST_F(ResidentReadScopeTest, DuplicatePageViewsOwnOnePinWithoutHeapAdmission) {
   ResidentReadScope scope;
   std::array<IndexStorage::Segment::BorrowedRead, 4> reads;
   for (auto &read : reads) read = {segment.get(), 0, 16, nullptr};
+  IndexStorage::MemoryBlock warm;
+  ASSERT_EQ(16U, segment->read_immutable(0, warm, 16));
   auto &memory = ailego::MemoryLimitPool::get_instance();
   ailego::MemoryReservation pressure;
   pressure.add(memory.available());
@@ -196,6 +198,9 @@ TEST_F(ResidentReadScopeTest,
   ResidentReadScope scope;
   auto &memory = ailego::MemoryLimitPool::get_instance();
   {
+    IndexStorage::MemoryBlock first, second;
+    ASSERT_EQ(1U, segment->read_immutable(offset, first, 1));
+    ASSERT_EQ(1U, segment->read_immutable(boundary, second, 1));
     ailego::MemoryReservation pressure;
     pressure.add(memory.available());
     const auto before = memory.used();

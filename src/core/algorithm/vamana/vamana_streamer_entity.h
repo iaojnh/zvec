@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_framework.h>
 #include "algorithm/hnsw/hnsw_chunk.h"
 #include "algorithm/hnsw/hnsw_entity.h"  // MmapMemoryBlock, BufferPoolMemoryBlock, NeighborsT
+#include "utility/staged_graph_writes.h"
 #include "vamana_entity.h"
 #include "vamana_params.h"
 
@@ -72,6 +73,19 @@ class VamanaStreamerEntity : public VamanaEntity {
   const Neighbors get_neighbors(node_id_t id) const override;
 
   int add_vector(key_t key, const void *vec, node_id_t *id) override;
+  int append_vector(key_t key, const void *vec, node_id_t *id,
+                    const StagedGraphWrites::Build &build,
+                    node_id_t requested = kInvalidNodeId);
+  int stage_neighbors(
+      node_id_t id, const std::vector<std::pair<node_id_t, dist_t>> &neighbors,
+      StagedGraphWrites *staged);
+  int stage_neighbor(node_id_t id, uint32_t size, node_id_t neighbor_id,
+                     StagedGraphWrites *staged);
+  int stage_neighbor_dist(node_id_t id, uint32_t idx, dist_t dist,
+                          StagedGraphWrites *staged);
+  int stage_neighbor_dists(
+      node_id_t id, const std::vector<std::pair<node_id_t, dist_t>> &neighbors,
+      StagedGraphWrites *staged);
   int add_vector_with_id(node_id_t id, const void *vec) override;
   int update_neighbors(
       node_id_t id,

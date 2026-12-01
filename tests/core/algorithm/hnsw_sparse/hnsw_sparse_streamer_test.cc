@@ -22,13 +22,15 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/norm/norm_matrix.h>
 #include <zvec/ailego/container/vector.h>
-#include "tests/test_util.h"
 #include "algorithm/hnsw_sparse/hnsw_sparse_context.h"
 #include "algorithm/hnsw_sparse/hnsw_sparse_index_provider.h"
 #include "algorithm/hnsw_sparse/hnsw_sparse_streamer_entity.h"
+#include "tests/test_util.h"
+#include "../graph_write_fault.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
 #pragma GCC diagnostic push
@@ -41,6 +43,83 @@ using namespace zvec::ailego;
 
 namespace zvec {
 namespace core {
+
+class SparseGraphInsert : public ::testing::TestWithParam<const char *> {};
+
+TEST_P(SparseGraphInsert, ReverseEdgeWriteFailureDoesNotPublish) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore_pool =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  for (const bool explicit_id : {false, true}) {
+    SCOPED_TRACE(explicit_id);
+    const std::string path = "sparse-graph-insert-fault.index";
+    test_util::RemoveTestFiles(path);
+    auto remove =
+        ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+    auto backing = IndexFactory::CreateStorage(GetParam());
+    ASSERT_NE(nullptr, backing);
+    auto storage =
+        std::make_shared<test::GraphWriteFault>(backing, "HnswT3S", 2, 4);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, true));
+
+    auto streamer = IndexFactory::CreateStreamer("HnswSparseStreamer");
+    IndexMeta meta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+    meta.set_metric("InnerProductSparse", 0, Params{});
+    Params params;
+    params.set(PARAM_HNSW_SPARSE_STREAMER_GET_VECTOR_ENABLE, true);
+    ASSERT_EQ(0, streamer->init(meta, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    IndexQueryMeta query(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+    const uint32_t dimensions[] = {1, 3};
+    const float first[] = {1, 2}, second[] = {2, 3};
+
+    auto add = [&](uint32_t id, const float *vector) {
+      return explicit_id ? streamer->add_with_id_impl(id, 2, dimensions, vector,
+                                                      query, context)
+                         : streamer->add_impl(id + 101, 2, dimensions, vector,
+                                              query, context);
+    };
+    auto keys = [&] {
+      std::vector<uint64_t> result;
+      auto provider = streamer->create_sparse_provider();
+      auto iter = provider->create_iterator();
+      for (; iter->is_valid(); iter->next()) result.push_back(iter->key());
+      EXPECT_EQ(result.size(), provider->count());
+      return result;
+    };
+    const uint64_t first_key = explicit_id ? 0 : 101;
+    ASSERT_EQ(0, add(0, first));
+    auto node_segment = backing->get("HnswT3S0");
+    ASSERT_NE(nullptr, node_segment);
+    const auto graph_bytes = [&] {
+      std::vector<char> bytes(node_segment->data_size());
+      EXPECT_EQ(bytes.size(),
+                node_segment->fetch(0, bytes.data(), bytes.size()));
+      return bytes;
+    };
+    const auto previous_graph = graph_bytes();
+    ASSERT_FALSE(previous_graph.empty());
+    storage->armed = true;
+    EXPECT_EQ(IndexError_WriteData, add(1, second));
+    EXPECT_EQ(1u, storage->hits);
+    EXPECT_EQ(std::vector<uint64_t>({first_key}), keys());
+    EXPECT_EQ(previous_graph, graph_bytes());
+    storage->armed = false;
+    ASSERT_EQ(0, add(1, second));
+    EXPECT_EQ(std::vector<uint64_t>({first_key, first_key + 1}), keys());
+    context.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(StorageBackends, SparseGraphInsert,
+                         ::testing::Values("MMapFileStorage", "BufferStorage"));
 
 constexpr size_t static sparse_dim_count = 16;
 

@@ -111,6 +111,17 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
   int add_vector(level_t level, key_t key, const std::string &sparse_vec_buffer,
                  uint32_t sparse_count, node_id_t *id) override;
 
+  int append_vector(level_t level, key_t key, const std::string &sparse_vec,
+                    uint32_t sparse_count, node_id_t *id,
+                    const StagedGraphWrites::Build &build,
+                    node_id_t requested = kInvalidNodeId);
+
+  int stage_neighbors(level_t level, node_id_t id,
+                      const TopkHeap::Container &neighbors,
+                      StagedGraphWrites *staged);
+  int stage_neighbor(level_t level, node_id_t id, uint32_t size,
+                     node_id_t neighbor_id, StagedGraphWrites *staged);
+
   //! Add vector and id to hnsw entity
   int add_vector_with_id(level_t level, node_id_t id,
                          const std::string &sparse_vec,
@@ -389,7 +400,8 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
   }
 
   //! Add upper neighbor header and reserve space for upper neighbor
-  int add_upper_neighbor(level_t level, node_id_t id) {
+  int add_upper_neighbor(level_t level, node_id_t id,
+                         StagedGraphWrites *staged = nullptr) {
     if (level == 0) {
       return 0;
     }
@@ -432,9 +444,13 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
     meta.bits.level = level;
     meta.bits.index = (chunk_index << upper_neighbor_mask_bits_) |
                       (chunk_offset / upper_neighbor_size_);
+    const int ret = upper_neighbor_index_->insert(id, meta.data, staged);
+    if (ret != 0) return ret;
+    if (staged) {
+      staged_upper_node_ = id;
+      staged_upper_location_ = {chunk.get(), chunk_offset};
+    }
     chunk_offset += upper_neighbor_size_ * level;
-    const int status = upper_neighbor_index_->insert(id, meta.data);
-    if (status != 0) return status;
 
     if (ailego_unlikely(chunk->resize(chunk_offset) != chunk_offset)) {
       LOG_ERROR("SparseChunk resize to %zu failed", (size_t)chunk_offset);
@@ -443,6 +459,9 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
 
     return 0;
   }
+
+  node_id_t staged_upper_node_{kInvalidNodeId};
+  std::pair<SparseChunk *, size_t> staged_upper_location_{nullptr, 0};
 
   size_t estimate_doc_capacity() const {
     return node_chunks_.capacity() * node_cnt_per_chunk_;

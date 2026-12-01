@@ -24,6 +24,7 @@
 #include <vector>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_storage.h>
+#include "staged_graph_writes.h"
 
 namespace zvec::core {
 
@@ -111,7 +112,7 @@ class PagedGraphIndexHash {
     return item.second != EmptyVal ? const_iterator(item) : end();
   }
 
-  int insert(Key key, Val val) {
+  int insert(Key key, Val val, StagedGraphWrites *staged = nullptr) {
     if (!broker_ || val == EmptyVal) return IndexError_InvalidArgument;
     const size_t idx = static_cast<size_t>(key >> mask_bits_);
     if (idx >= max_slots_) return IndexError_IndexFull;
@@ -126,6 +127,10 @@ class PagedGraphIndexHash {
     item.first = key;
     item.second = val;
     const auto &chunk = slots_[idx].chunk;
+    if (staged) {
+      const IndexStorage::SegmentData write{offset, sizeof(item), &item};
+      return staged->add(*chunk, &write, 1);
+    }
     return chunk->write(offset, &item, sizeof(item)) == sizeof(item)
                ? 0
                : chunk->write_error();

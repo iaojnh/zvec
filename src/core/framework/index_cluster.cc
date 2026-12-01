@@ -17,11 +17,9 @@
 #include <limits>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
-#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/core/framework/index_bundle.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
-#include "utility/paged_build_buffer.h"
 
 namespace zvec {
 namespace core {
@@ -45,9 +43,12 @@ namespace {
 using CentroidReader = std::function<int(size_t, void *, size_t)>;
 class LoadedCentroidFeatures : public IndexCluster::FeatureStorage {
  public:
-  PagedBuildBuffer data;
+  ailego::BudgetedVector<uint8_t> data;
   int read(size_t offset, void *out, size_t bytes) const override {
-    return data.read(offset, out, bytes);
+    if (offset > data.size() || bytes > data.size() - offset)
+      return IndexError_ReadData;
+    std::memcpy(out, data.data() + offset, bytes);
+    return 0;
   }
 };
 
@@ -91,15 +92,14 @@ int ReadCentroids(const IndexMeta &meta, size_t feature_bytes,
   if (ret != 0) return ret;
 
   auto features = std::make_shared<LoadedCentroidFeatures>();
-  ret = features->data.init(feature_bytes, 64 * 1024);
-  if (ret != 0) return ret;
-  ailego::BudgetedMappedBuffer buffer(
-      std::min(size_t{64 * 1024}, feature_bytes));
-  for (size_t first = 0; first < feature_bytes; first += buffer.size()) {
-    const size_t n = std::min(buffer.size(), feature_bytes - first);
-    ret = read_features(first, buffer.data(), n);
-    if (ret == 0) ret = features->data.write(first, buffer.data(), n);
+  // A trainer can outlive its input bundle or an explicitly closed storage.
+  features->data.resize(feature_bytes);
+  constexpr size_t kReadBatchBytes = 64 * 1024;
+  for (size_t first = 0; first < feature_bytes;) {
+    const size_t n = std::min(kReadBatchBytes, feature_bytes - first);
+    ret = read_features(first, features->data.data() + first, n);
     if (ret != 0) return ret;
+    first += n;
   }
 
   std::vector<IndexCluster::Centroid *,

@@ -190,21 +190,31 @@ void OpqRotator::train(const void * /*data*/, size_t /*num*/,
 }
 
 void OpqRotator::apply(const float *in, float *out) const {
+  ailego::BudgetedVector<float> row;
+  const int ret = apply(in, out, row);
+  if (ret == core::IndexError_NoMemory) throw std::bad_alloc();
+  if (ret != 0) throw std::runtime_error("Failed to read OPQ rotation");
+}
+
+int OpqRotator::apply(const float *in, float *out,
+                      ailego::BudgetedVector<float> &row) const {
   if (paged_matrix_) {
-    ailego::BudgetedVector<float> row(dim_);
+    row.resize(dim_);
     for (int i = 0; i < dim_; ++i) {
-      if (paged_matrix_->read(static_cast<size_t>(i) * dim_ * sizeof(float),
-                              row.data(), row.size() * sizeof(float)) != 0)
-        throw std::runtime_error("Failed to read OPQ rotation");
+      const int ret =
+          paged_matrix_->read(static_cast<size_t>(i) * dim_ * sizeof(float),
+                              row.data(), row.size() * sizeof(float));
+      if (ret != 0) return ret;
       float value = 0;
       for (int j = 0; j < dim_; ++j) value += row[j] * in[j];
       out[i] = value;
     }
-    return;
+    return 0;
   }
   void *ctx = const_cast<float *>(matrix_.data());
   kernels_.rotate(in, out, static_cast<size_t>(dim_), static_cast<size_t>(dim_),
                   ctx);
+  return 0;
 }
 
 void OpqRotator::apply_inverse(const float *in, float *out) const {
