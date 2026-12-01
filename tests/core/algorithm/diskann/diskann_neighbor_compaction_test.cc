@@ -149,10 +149,20 @@ class RecordingDumper : public IndexDumper {
   std::vector<std::tuple<std::string, size_t, size_t, uint32_t>> segments;
 };
 
+class KeyReadFaultEntity : public DiskAnnBuilderEntity {
+ public:
+  int read_key(diskann_id_t id, diskann_key_t *key) const override {
+    return fail_key_read ? IndexError_ReadData
+                         : DiskAnnBuilderEntity::read_key(id, key);
+  }
+
+  bool fail_key_read{false};
+};
+
 class DiskAnnNeighborCompaction : public testing::Test {
  protected:
   IndexMeta meta{IndexMeta::DT_FP32, 16};
-  DiskAnnBuilderEntity entity;
+  KeyReadFaultEntity entity;
   std::shared_ptr<MultiPassIndexHolder<IndexMeta::DT_FP32>> holder;
 
   void prepare(size_t count, uint32_t degree = 100) {
@@ -309,6 +319,27 @@ class FailedNeighborEntity : public DiskAnnBuilderEntity {
   }
 };
 
+TEST(DiskAnnContextTest, DistanceUsesCopiedQuery) {
+  IndexMeta meta(IndexMeta::DT_FP32, 16);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(meta, ailego::Params()));
+  auto entity = std::make_shared<DiskAnnBuilderEntity>();
+  ASSERT_EQ(0, entity->init(meta, 4, 10, 0, 1));
+  DiskAnnContext ctx(meta, metric, entity);
+  ASSERT_EQ(
+      0, ctx.init(DiskAnnContext::kBuilderContext, 4, 1, meta.element_size()));
+
+  ailego::NumericalVector<float> input(16, 2.0f);
+  ctx.reset_query(input.data());
+  std::fill_n(input.data(), 16, 0.0f);
+  EXPECT_FLOAT_EQ(64.0f, ctx.dist_calculator().dist(input.data()));
+
+  ctx.reset_query(input.data());
+  EXPECT_FLOAT_EQ(0.0f, ctx.dist_calculator().dist(input.data()));
+}
+
 TEST(DiskAnnNeighborPoolErrors, AlgorithmPropagatesAllocationFailures) {
   IndexMeta meta(IndexMeta::DT_FP32, 16);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params());
@@ -365,7 +396,7 @@ TEST_F(DiskAnnNeighborCompaction, DumpIsByteIdenticalAndCanRetryAfterFailure) {
   params.set("precompute_sdc", false);
   ASSERT_EQ(0, quantizer->init(meta, params));
   ASSERT_EQ(0, quantizer->train(holder));
-  entity.set_pq_quantizer(quantizer);
+  ASSERT_EQ(0, entity.set_pq_quantizer(quantizer));
   // Historical build degree must still control sector packing after compaction.
   ASSERT_EQ(0, entity.set_neighbors(0, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
   ASSERT_EQ(0, entity.set_neighbors(0, {10, 8, 6}));
@@ -379,6 +410,20 @@ TEST_F(DiskAnnNeighborCompaction, DumpIsByteIdenticalAndCanRetryAfterFailure) {
   auto failed = std::make_shared<RecordingDumper>();
   failed->fail_write = true;
   EXPECT_EQ(IndexError_WriteData, entity.dump(holder, meta, failed));
+
+  entity.fail_key_read = true;
+  EXPECT_EQ(IndexError_ReadData,
+            entity.dump(holder, meta, std::make_shared<RecordingDumper>()));
+  entity.fail_key_read = false;
+  auto mismatched =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(16);
+  for (size_t id = 0; id < 128; ++id) {
+    ASSERT_TRUE(mismatched->emplace(id * 3 + 1,
+                                    ailego::NumericalVector<float>(16, id)));
+  }
+  EXPECT_EQ(IndexError_Mismatch,
+            entity.dump(mismatched, meta, std::make_shared<RecordingDumper>()));
+
   auto packed = std::make_shared<RecordingDumper>();
   ASSERT_EQ(0, entity.dump(holder, meta, packed));
   EXPECT_EQ(original->bytes, packed->bytes);

@@ -570,10 +570,11 @@ int DiskAnnBuilderEntity::read_key(diskann_id_t id, diskann_key_t *key) const {
   if (!key || id >= doc_cnt()) return IndexError_InvalidArgument;
   size_t offset = (size_t)id * sizeof(diskann_key_t);
   if (buffered_state_) {
-    auto segment = buffered_state_->keys;
-    return segment && segment->fetch(offset, key, sizeof(*key)) == sizeof(*key)
+    const auto &segment = buffered_state_->keys;
+    if (!segment) return IndexError_ReadData;
+    return segment->fetch(offset, key, sizeof(*key)) == sizeof(*key)
                ? 0
-               : IndexError_ReadData;
+               : segment->read_error();
   }
   std::memcpy(key, keys_buffer_.data() + offset, sizeof(*key));
   return 0;
@@ -1097,7 +1098,7 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
   AILEGO_DEFER([&]() {
     if (reader) reader->reset();
   });
-  auto read_vector = [&](size_t id, void *output) -> int {
+  auto read_vector = [&](diskann_id_t id, void *output) -> int {
     uint64_t key = 0;
     const void *data = nullptr;
     if (reader) {
@@ -1115,7 +1116,10 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
       }
     }
     if (!data) return IndexError_ReadData;
-    if (key != get_key(id)) return IndexError_Mismatch;
+    diskann_key_t stored_key = 0;
+    const int key_status = read_key(id, &stored_key);
+    if (key_status != 0) return key_status;
+    if (key != stored_key) return IndexError_Mismatch;
     memcpy(output, data, meta.element_size());
     if (iter) iter->next();
     return 0;
