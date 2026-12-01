@@ -1372,6 +1372,8 @@ int FlatStreamerEntity::get_vectors_by_key_impl(
 int FlatStreamerEntity::retain_stable_data(
     std::shared_ptr<const void> *lifetime) const {
   if (!lifetime) return IndexError_InvalidArgument;
+  // External Flat stores keys only, so its iterator cannot supply rows.
+  if (use_external_vector_) return IndexError_NotImplemented;
   // MBT_MMAP also describes caller-managed scratch, so its tag alone cannot
   // establish that iterator data remains valid across reads.
   if (!storage_ || (storage_->name() != "MMapFileStorage" &&
