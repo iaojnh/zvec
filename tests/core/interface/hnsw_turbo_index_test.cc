@@ -2978,6 +2978,7 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
                    storage, merged->index_searcher()->meta(), &quantizer));
   std::string code(quantizer->quantized_datapoint_vector_length(), '\0');
   for (uint32_t id : {0U, 11U, 299U, 300U}) {
+    SCOPED_TRACE(id);
     VectorDataBuffer source, actual;
     ASSERT_EQ(0, index->fetch(id, &source));
     const auto &decoded =
@@ -2987,7 +2988,31 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
     ASSERT_EQ(0, quantizer->dequantize(code.data(), core::IndexQueryMeta(),
                                        &expected));
     ASSERT_EQ(0, merged->fetch(id, &actual));
-    EXPECT_EQ(expected, std::get<DenseVectorBuffer>(actual.vector_buffer).data);
+    const auto &reconstructed =
+        std::get<DenseVectorBuffer>(actual.vector_buffer).data;
+    if (!rotate) {
+      EXPECT_EQ(expected, reconstructed);
+      continue;
+    }
+
+    // The live paged OPQ model and the restored resident model can use
+    // different inverse-rotation kernels. Check the code exactly and allow
+    // floating-point rounding in the reconstructed vector.
+    core::IndexStorage::MemoryBlock stored;
+    ASSERT_EQ(0, merged->index_searcher()->get_vector(id, stored));
+    ASSERT_NE(nullptr, stored.data());
+    EXPECT_EQ(0, std::memcmp(stored.data(), code.data(), code.size()));
+    std::array<float, kDimension> expected_values, actual_values;
+    ASSERT_EQ(sizeof(expected_values), expected.size());
+    ASSERT_EQ(sizeof(actual_values), reconstructed.size());
+    std::memcpy(expected_values.data(), expected.data(), expected.size());
+    std::memcpy(actual_values.data(), reconstructed.data(),
+                reconstructed.size());
+    for (size_t d = 0; d < kDimension; ++d) {
+      EXPECT_NEAR(expected_values[d], actual_values[d],
+                  1e-6f * std::max(1.0f, std::abs(expected_values[d])))
+          << "dimension=" << d;
+    }
   }
   ASSERT_EQ(0, storage->close());
   ASSERT_EQ(0, merged->close());
