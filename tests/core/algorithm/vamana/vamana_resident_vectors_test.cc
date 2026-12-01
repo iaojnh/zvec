@@ -116,6 +116,23 @@ TEST_F(VamanaResidentVectorsTest, BuildWorkspaceIsOptionalAndBudgeted) {
   }
 }
 
+TEST_F(VamanaResidentVectorsTest, AppendingEdgesPreservesRowsAndVectors) {
+  for (node_id_t id = 0; id < 32; ++id) {
+    for (uint32_t size = 0; size < 4; ++size) {
+      entity->add_neighbor(id, size, (id + size + 1) % 32);
+      const auto row = entity->get_neighbors(id);
+      ASSERT_EQ(size + 1, row.size());
+      for (uint32_t i = 0; i <= size; ++i) EXPECT_EQ((id + i + 1) % 32, row[i]);
+    }
+    entity->add_neighbor(id, 4, 99);
+    EXPECT_EQ(4U, entity->get_neighbors(id).size());
+    IndexStorage::MemoryBlock vector;
+    ASSERT_EQ(0, entity->get_vector(id, vector));
+    const std::string expected(bytes, static_cast<char>(id + 3));
+    EXPECT_EQ(0, std::memcmp(expected.data(), vector.data(), bytes));
+  }
+}
+
 TEST_F(VamanaResidentVectorsTest, ColdMissReleasesPinsAndOwningReadWarmsIt) {
   ASSERT_EQ(0, entity->flush(0));
   old_clone.reset();

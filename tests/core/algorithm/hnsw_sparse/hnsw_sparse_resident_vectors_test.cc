@@ -1,14 +1,46 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <random>
 #include <gtest/gtest.h>
 #include "utility/resident_read_scope.h"
 #include "utility/sparse_utility.h"
+#include "hnsw_sparse_algorithm.h"
 #include "hnsw_sparse_streamer_entity.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 namespace zvec::core {
 namespace {
+class ToggleSparseStreamerEntity : public HnswSparseStreamerEntity {
+ public:
+  using HnswSparseStreamerEntity::HnswSparseStreamerEntity;
+  using HnswSparseStreamerEntity::get_sparse_data_from_vector;
+  bool supports_resident_sparse_reads() const override {
+    return resident_reads &&
+           HnswSparseStreamerEntity::supports_resident_sparse_reads();
+  }
+  int read_resident_sparse_vectors(const node_id_t *ids, uint32_t count,
+                                   ResidentReadScope &scope) const override {
+    ++resident_batches;
+    if (force_miss) return IndexError_NotImplemented;
+    return HnswSparseStreamerEntity::read_resident_sparse_vectors(ids, count,
+                                                                  scope);
+  }
+  int get_sparse_data_from_vector(const void *vec,
+                                  IndexStorage::MemoryBlock &block,
+                                  int &sparse_length) const override {
+    ++owning_payload_reads;
+    return HnswSparseStreamerEntity::get_sparse_data_from_vector(
+        vec, block, sparse_length);
+  }
+  bool resident_reads{true};
+  bool force_miss{false};
+  mutable size_t owning_payload_reads{0};
+  mutable size_t resident_batches{0};
+};
+
 class SparseResidentVectorsTest : public testing::Test {
  protected:
   std::string record(size_t count, float seed) {
@@ -24,7 +56,7 @@ class SparseResidentVectorsTest : public testing::Test {
     return result;
   }
   void configure() {
-    entity = std::make_unique<HnswSparseStreamerEntity>(stats);
+    entity = std::make_unique<ToggleSparseStreamerEntity>(stats);
     entity->set_vector_size(0);
     entity->set_sparse_meta_size(HnswSparseEntity::kSparseMetaSize);
     entity->set_sparse_unit_size(sizeof(float));
@@ -64,7 +96,7 @@ class SparseResidentVectorsTest : public testing::Test {
   const std::string path = "sparse_resident_vectors.index";
   IndexStreamer::Stats stats;
   IndexStorage::Pointer storage;
-  std::unique_ptr<HnswSparseStreamerEntity> entity;
+  std::unique_ptr<ToggleSparseStreamerEntity> entity;
   HnswSparseEntity::Pointer old_clone;
   std::vector<std::string> records;
 };
@@ -89,6 +121,97 @@ TEST_F(SparseResidentVectorsTest, ReadsVariableRecordsThroughAnOldClone) {
     ASSERT_EQ(0, old_clone->read_resident_sparse_vectors(ids, 4, scope));
     EXPECT_EQ(used, memory.used());
     scope.reset();
+  }
+}
+
+TEST_F(SparseResidentVectorsTest, AppendingEdgesPreservesRowsAndPayloads) {
+  for (node_id_t id = 0; id < 32; ++id) {
+    for (uint32_t size = 0; size < 4; ++size) {
+      entity->add_neighbor(0, id, size, (id + size + 1) % 32);
+      const auto row = entity->get_neighbors(0, id);
+      ASSERT_EQ(size + 1, row.size());
+      for (uint32_t i = 0; i <= size; ++i) EXPECT_EQ((id + i + 1) % 32, row[i]);
+    }
+    IndexStorage::MemoryBlock payload;
+    ASSERT_EQ(0, entity->get_sparse_data(id, payload));
+    EXPECT_EQ(
+        0, std::memcmp(records[id].data(), payload.data(), records[id].size()));
+  }
+}
+
+TEST_F(SparseResidentVectorsTest, PruningMatchesTheOwningFallback) {
+  std::mt19937 random(20261201);
+  std::uniform_real_distribution<float> weight(0.1f, 1.0f);
+  for (node_id_t id = 0; id < 32; ++id) {
+    std::array<uint32_t, 128> features;
+    for (uint32_t i = 0; i < features.size(); ++i) features[i] = i;
+    std::shuffle(features.begin(), features.end(), random);
+    const size_t count = 8 + (id % 5) * 4;
+    std::sort(features.begin(), features.begin() + count);
+    std::vector<float> values(count);
+    float norm = 0;
+    for (float &value : values) {
+      value = weight(random);
+      norm += value * value;
+    }
+    for (float &value : values) value /= std::sqrt(norm);
+    std::string payload;
+    SparseUtility::TransSparseFormat(count, features.data(), values.data(),
+                                     sizeof(float), payload);
+    ASSERT_EQ(0, entity->add_vector_with_id(0, id, payload, count));
+  }
+  auto metric = IndexFactory::CreateMetric("InnerProductSparse");
+  ASSERT_TRUE(metric);
+  ASSERT_EQ(0, metric->init(IndexMeta(IndexMeta::MetaType::MT_SPARSE,
+                                      IndexMeta::DataType::DT_FP32),
+                            ailego::Params{}));
+  entity->set_prune_cnt(0);
+  HnswSparseEntity::Pointer ref(entity.get(), [](HnswSparseEntity *) {});
+  std::vector<std::vector<node_id_t>> expected_graph;
+  std::vector<uint32_t> expected_counts;
+  size_t expected_reads = 0;
+  // Compare owning reads, resident reuse and a failed resident attempt.
+  for (int mode : {0, 1, 2}) {
+    SCOPED_TRACE(mode);
+    entity->resident_reads = mode != 0;
+    entity->force_miss = mode == 2;
+    entity->owning_payload_reads = 0;
+    for (node_id_t id = 0; id < 32; ++id)
+      ASSERT_EQ(0, entity->update_neighbors(0, id, {}));
+    entity->update_ep_and_level(kInvalidNodeId, 0);
+    HnswSparseAlgorithm algorithm(*entity);
+    ASSERT_EQ(0, algorithm.init());
+    HnswSparseContext context(metric, ref);
+    context.set_max_scan_num(10000);
+    ASSERT_EQ(0, context.init(HnswSparseContext::kSparseBuilderContext));
+    std::vector<uint32_t> counts;
+    for (node_id_t id = 0; id < 32; ++id) {
+      IndexStorage::MemoryBlock query;
+      ASSERT_EQ(0, entity->get_sparse_data(id, query));
+      context.reset_query(query.data());
+      ASSERT_EQ(0, algorithm.add_node(id, 0, &context));
+      ASSERT_FALSE(context.error());
+      counts.push_back(context.dist_calculator().compare_cnt());
+    }
+    std::vector<std::vector<node_id_t>> graph;
+    for (node_id_t id = 0; id < 32; ++id) {
+      const auto row = entity->get_neighbors(0, id);
+      graph.emplace_back();
+      for (uint32_t i = 0; i < row.size(); ++i) graph.back().push_back(row[i]);
+    }
+    if (mode == 0) {
+      expected_graph = std::move(graph);
+      expected_counts = std::move(counts);
+      expected_reads = entity->owning_payload_reads;
+    } else {
+      EXPECT_EQ(expected_graph, graph);
+      EXPECT_EQ(expected_counts, counts);
+      EXPECT_GT(entity->resident_batches, 0U);
+      if (mode == 1)
+        EXPECT_LT(entity->owning_payload_reads, expected_reads);
+      else
+        EXPECT_EQ(expected_reads, entity->owning_payload_reads);
+    }
   }
 }
 

@@ -23,6 +23,50 @@
 namespace zvec {
 namespace core {
 
+namespace {
+// Candidate payloads are append-only. Keep them only for this pruning pass;
+// no page may remain pinned when the caller writes the resulting graph row.
+class SparsePruneVectors {
+ public:
+  int load(const HnswSparseEntity &entity, const node_id_t *ids, size_t count) {
+    if (!count || count > ResidentReadScope::kMaxReads ||
+        !entity.supports_resident_sparse_reads())
+      return IndexError_NotImplemented;
+    scope_.emplace();
+    const int ret = entity.read_resident_sparse_vectors(ids, count, *scope_);
+    if (ret != 0) scope_.reset();
+    return ret;
+  }
+  int load(const HnswSparseEntity &entity, const TopkHeap &heap) {
+    if (heap.size() > ResidentReadScope::kMaxReads ||
+        !entity.supports_resident_sparse_reads())
+      return IndexError_NotImplemented;
+    std::array<node_id_t, ResidentReadScope::kMaxReads> ids;
+    for (size_t i = 0; i < heap.size(); ++i) ids[i] = heap[i].first;
+    return load(entity, ids.data(), heap.size());
+  }
+  bool resident() const {
+    return scope_.has_value();
+  }
+  const void *candidate(size_t i) const {
+    return scope_->data(i);
+  }
+  const void *selected(size_t i) const {
+    return selected_[i];
+  }
+  void select(size_t candidate_index, size_t selected_index) {
+    if (resident()) selected_[selected_index] = candidate(candidate_index);
+  }
+  void reset() {
+    scope_.reset();
+  }
+
+ private:
+  std::optional<ResidentReadScope> scope_;
+  std::array<const void *, ResidentReadScope::kMaxReads> selected_;
+};
+}  // namespace
+
 HnswSparseAlgorithm::HnswSparseAlgorithm(HnswSparseEntity &entity)
     : entity_(entity),
       mt_(std::chrono::system_clock::now().time_since_epoch().count()),
@@ -456,6 +500,13 @@ void HnswSparseAlgorithm::update_neighbors(HnswSparseDistCalculator &dc,
 
   IndexStorage::MemoryBlock candidate_block;
   IndexStorage::MemoryBlock selected_block;
+  SparsePruneVectors vectors;
+  const int status = vectors.load(entity_, topk_heap);
+  if (status != 0 && status != IndexError_NotImplemented) {
+    dc.set_error();
+    return;
+  }
+  const bool resident = vectors.resident();
   uint32_t cur_size = 0;
   for (size_t i = 0; i < topk_heap.size(); ++i) {
     node_id_t cur_node = topk_heap[i].first;
@@ -463,13 +514,16 @@ void HnswSparseAlgorithm::update_neighbors(HnswSparseDistCalculator &dc,
     bool good = true;
     candidate_block.reset();
     selected_block.reset();
-    if (cur_size != 0 && !dc.read_sparse_data(cur_node, candidate_block))
+    if (!resident && cur_size != 0 &&
+        !dc.read_sparse_data(cur_node, candidate_block))
       return;
     for (uint32_t j = 0; j < cur_size; ++j) {
       selected_block.reset();
-      if (!dc.read_sparse_data(topk_heap[j].first, selected_block)) return;
-      dist_t tmp_dist =
-          dc.dist_loaded(candidate_block.data(), selected_block.data());
+      if (!resident && !dc.read_sparse_data(topk_heap[j].first, selected_block))
+        return;
+      dist_t tmp_dist = dc.dist_loaded(
+          resident ? vectors.candidate(i) : candidate_block.data(),
+          resident ? vectors.selected(j) : selected_block.data());
       if (tmp_dist <= cur_node_dist) {
         good = false;
         break;
@@ -477,6 +531,7 @@ void HnswSparseAlgorithm::update_neighbors(HnswSparseDistCalculator &dc,
     }
 
     if (good) {
+      vectors.select(i, cur_size);
       topk_heap.mutable_at(cur_size).first = cur_node;
       topk_heap.mutable_at(cur_size).second = cur_node_dist;
       cur_size++;
@@ -510,6 +565,7 @@ void HnswSparseAlgorithm::update_neighbors(HnswSparseDistCalculator &dc,
   // Release snapshots before graph writes can need another allocation.
   candidate_block.reset();
   selected_block.reset();
+  vectors.reset();
   topk_heap.truncate(cur_size);
   entity_.update_neighbors(level, id, topk_heap.container());
 
@@ -536,7 +592,31 @@ void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
   update_heap.clear();
   update_heap.emplace(link_id, dist);
 
-  {
+  SparsePruneVectors vectors;
+  bool resident_distances = false;
+  if (size < ResidentReadScope::kMaxReads &&
+      entity_.supports_resident_sparse_reads()) {
+    std::array<node_id_t, ResidentReadScope::kMaxReads> ids;
+    std::array<dist_t, ResidentReadScope::kMaxReads> distances;
+    ids[0] = id;
+    for (size_t i = 0; i < size; ++i) ids[i + 1] = neighbors[i];
+    const int ret = vectors.load(entity_, ids.data(), size + 1);
+    if (ret != 0 && ret != IndexError_NotImplemented) {
+      dc.set_error();
+      return;
+    }
+    resident_distances = vectors.resident();
+    if (resident_distances) {
+      for (size_t i = 0; i < size; ++i)
+        distances[i] =
+            dc.dist_loaded(vectors.candidate(0), vectors.candidate(i + 1));
+      // The heap may allocate. Retain only IDs and scores before inserting.
+      vectors.reset();
+      for (size_t i = 0; i < size; ++i)
+        update_heap.emplace(neighbors[i], distances[i]);
+    }
+  }
+  if (!resident_distances) {
     IndexStorage::MemoryBlock center_block;
     IndexStorage::MemoryBlock neighbor_block;
     if (size != 0 && !dc.read_sparse_data(id, center_block)) return;
@@ -555,6 +635,12 @@ void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
   update_heap.sort();
   IndexStorage::MemoryBlock candidate_block;
   IndexStorage::MemoryBlock selected_block;
+  const int status = vectors.load(entity_, update_heap);
+  if (status != 0 && status != IndexError_NotImplemented) {
+    dc.set_error();
+    return;
+  }
+  const bool resident = vectors.resident();
   size_t cur_size = 0;
   for (size_t i = 0; i < update_heap.size(); ++i) {
     node_id_t cur_node = update_heap[i].first;
@@ -562,13 +648,17 @@ void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
     bool good = true;
     candidate_block.reset();
     selected_block.reset();
-    if (cur_size != 0 && !dc.read_sparse_data(cur_node, candidate_block))
+    if (!resident && cur_size != 0 &&
+        !dc.read_sparse_data(cur_node, candidate_block))
       return;
     for (size_t j = 0; j < cur_size; ++j) {
       selected_block.reset();
-      if (!dc.read_sparse_data(update_heap[j].first, selected_block)) return;
-      dist_t tmp_dist =
-          dc.dist_loaded(candidate_block.data(), selected_block.data());
+      if (!resident &&
+          !dc.read_sparse_data(update_heap[j].first, selected_block))
+        return;
+      dist_t tmp_dist = dc.dist_loaded(
+          resident ? vectors.candidate(i) : candidate_block.data(),
+          resident ? vectors.selected(j) : selected_block.data());
       if (tmp_dist <= cur_node_dist) {
         good = false;
         break;
@@ -576,6 +666,7 @@ void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
     }
 
     if (good) {
+      vectors.select(i, cur_size);
       update_heap.mutable_at(cur_size).first = cur_node;
       update_heap.mutable_at(cur_size).second = cur_node_dist;
       cur_size++;
@@ -587,6 +678,7 @@ void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
 
   candidate_block.reset();
   selected_block.reset();
+  vectors.reset();
   update_heap.truncate(cur_size);
   entity_.update_neighbors(level, id, update_heap.container());
 

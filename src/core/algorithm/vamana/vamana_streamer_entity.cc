@@ -337,24 +337,15 @@ void VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
   auto loc = get_neighbor_chunk_loc(id);
   if (size >= max_degree()) return;
 
-  // Read current neighbors
-  IndexStorage::MemoryBlock mem_block;
-  size_t ret = loc.first->read(loc.second, mem_block, neighbor_size_);
-  if (ailego_unlikely(ret != neighbor_size_)) {
-    LOG_ERROR("Read neighbor header failed, ret=%zu", ret);
-    return;
-  }
-
-  // Copy to mutable buffer, update, and write back
-  std::vector<uint8_t> buffer(neighbor_size_);
-  memcpy(buffer.data(), mem_block.data(), neighbor_size_);
-  auto *hd = reinterpret_cast<NeighborsHeader *>(buffer.data());
-  hd->neighbors[size] = neighbor_id;
-  hd->neighbor_cnt = size + 1;
-
-  ret = loc.first->write(loc.second, buffer.data(), neighbor_size_);
-  if (ailego_unlikely(ret != neighbor_size_)) {
-    LOG_ERROR("Write neighbor failed, ret=%zu", ret);
+  // The caller serializes updates to this node. Preserve the other entries
+  // and publish the count only after the new edge is written.
+  const uint32_t count = size + 1;
+  const IndexStorage::SegmentData writes[] = {
+      {loc.second + sizeof(NeighborsHeader) + size * sizeof(node_id_t),
+       sizeof(neighbor_id), &neighbor_id},
+      {loc.second, sizeof(count), &count}};
+  if (ailego_unlikely(!loc.first->write_batch(writes, 2))) {
+    LOG_ERROR("Write neighbor failed");
   }
 }
 

@@ -380,16 +380,12 @@ void HnswSparseStreamerEntity::add_neighbor(level_t level, node_id_t id,
       loc.second + sizeof(NeighborsHeader) + size * sizeof(node_id_t);
   ailego_assert_with(size < neighbor_cnt(level), "invalid neighbor size");
   ailego_assert_with(offset < loc.first->data_size(), "invalid chunk offset");
-  size_t ret = loc.first->write(offset, &neighbor_id, sizeof(node_id_t));
-  if (ailego_unlikely(ret != sizeof(node_id_t))) {
-    LOG_ERROR("Write neighbor id failed, ret=%zu", ret);
-    return;
-  }
-
-  uint32_t neighbors = size + 1;
-  ret = loc.first->write(loc.second, &neighbors, sizeof(uint32_t));
-  if (ailego_unlikely(ret != sizeof(uint32_t))) {
-    LOG_ERROR("Write neighbor cnt failed, ret=%zu", ret);
+  const uint32_t neighbors = size + 1;
+  const IndexStorage::SegmentData writes[] = {
+      {offset, sizeof(neighbor_id), &neighbor_id},
+      {loc.second, sizeof(neighbors), &neighbors}};
+  if (ailego_unlikely(!loc.first->write_batch(writes, 2))) {
+    LOG_ERROR("Write neighbor failed");
   }
 
   return;
