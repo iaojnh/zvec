@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <functional>
 #include <iterator>
 #include <new>
 #include <optional>
@@ -46,6 +48,10 @@
 #include "tests/test_util.h"
 #include "utility/stable_vector_holder.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 // Fault injection is opt-in and thread-local. All other allocations use the
 // normal malloc/free path.
@@ -1179,6 +1185,8 @@ struct BulkContextState {
   std::atomic<size_t> premature_adds{0};
   bool fail_worker_allocation{false};
   bool fail_task_allocation{false};
+  bool fail_candidate_context{false};
+  std::function<void()> before_candidate_context;
   zvec::ailego::ThreadPool *pool{nullptr};
   std::array<const void *, 4> context_ptrs{};
   std::atomic<size_t> active_adds{0};
@@ -1327,7 +1335,11 @@ class CheckedBulkStreamer : public zvec::core::HnswStreamer {
   }
 
   zvec::core::IndexStreamer::Context::Pointer create_context() const override {
-    if (!borrowed_build_) return HnswStreamer::create_context();
+    if (!borrowed_build_) {
+      if (state_->before_candidate_context) state_->before_candidate_context();
+      if (state_->fail_candidate_context) return nullptr;
+      return HnswStreamer::create_context();
+    }
     const auto call = state_->context_calls.fetch_add(1);
     if (state_->fail_first && call == 0) return nullptr;
     auto context = HnswStreamer::create_context();
@@ -1823,6 +1835,129 @@ TEST(HnswBulkMergeTest, EmptyFilterAndCrashResidueKeepTargetUsable) {
   ASSERT_EQ(0, source->close());
   zvec::test_util::RemoveTestFiles(source_path);
   zvec::test_util::RemoveTestFiles(target_path);
+}
+
+TEST(HnswBulkMergeTest, BufferPoolPublicationFailureKeepsTargetOpenForRetry) {
+  namespace fs = std::filesystem;
+  namespace ailego = zvec::ailego;
+  using Storage = StorageOptions::StorageType;
+  const std::string directory = "bulk_bp_publish";
+  const auto source_path = directory + "/source.index";
+  const auto target_path = directory + "/target.index";
+  auto &memory = ailego::MemoryLimitPool::get_instance();
+  const auto capacity = memory.capacity();
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, memory.init(capacity)); });
+  ASSERT_EQ(0, memory.init(2UL << 30));
+  for (bool fail_open : {true, false}) {
+    SCOPED_TRACE(fail_open);
+    zvec::test_util::RemoveTestPath(directory);
+    AILEGO_DEFER([&] { zvec::test_util::RemoveTestPath(directory); });
+    auto param = MakeParam(MetricType::kL2sq, QuantizerType::kNone);
+    auto source = IndexFactory::CreateAndInitIndex(*param);
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_EQ(0, source->open(source_path, {Storage::kMMAP, true}));
+    ASSERT_EQ(0, target->open(target_path, {Storage::kBufferPool, true}));
+    const auto vectors = RandomVectors(16);
+    for (uint32_t id = 0; id < vectors.size(); ++id)
+      ASSERT_EQ(0, source->add({DenseVector{vectors[id].data()}}, id));
+    const auto original = ailego::File::IdentifyPath(target_path);
+    ASSERT_TRUE(original.valid);
+
+    BulkContextState state{1, false};
+    state.fail_candidate_context = fail_open;
+    bool reached_candidate = false;
+    state.before_candidate_context = [&] {
+      reached_candidate = true;
+      if (fail_open) return;
+      for (const auto &entry : fs::directory_iterator(directory)) {
+        const auto packed = entry.path() / "data";
+        if (!entry.is_directory() || !fs::is_regular_file(packed)) continue;
+        std::error_code error;
+        fs::rename(packed, entry.path() / "unavailable", error);
+        EXPECT_FALSE(error) << error.message();
+        return;
+      }
+      ADD_FAILURE() << "Expected the unpublished packed index";
+    };
+    {
+      ScopedBulkStreamerFactory factory(state);
+      EXPECT_EQ(fail_open ? zvec::core::IndexError_Runtime
+                          : zvec::core::IndexError_WriteData,
+                target->merge({source}, IndexFilter(), {1, nullptr}));
+    }
+    EXPECT_TRUE(reached_candidate);
+    EXPECT_TRUE(original == ailego::File::IdentifyPath(target_path));
+    EXPECT_FALSE(target->is_trained());
+    EXPECT_EQ(0U, target->get_doc_count());
+    EXPECT_EQ(2, std::distance(fs::directory_iterator(directory),
+                               fs::directory_iterator()));
+
+    ASSERT_EQ(0, target->merge({source}, IndexFilter(), {1, nullptr}));
+    const auto replacement = ailego::File::IdentifyPath(target_path);
+    EXPECT_TRUE(replacement.valid);
+    EXPECT_FALSE(original == replacement);
+    EXPECT_EQ(vectors.size(), target->get_doc_count());
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(15, &fetched));
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(vectors[15].size() * sizeof(float), bytes.size());
+    EXPECT_EQ(0, std::memcmp(bytes.data(), vectors[15].data(), bytes.size()));
+    EXPECT_EQ(2, std::distance(fs::directory_iterator(directory),
+                               fs::directory_iterator()));
+    EXPECT_EQ(0, target->close());
+    EXPECT_EQ(0, source->close());
+  }
+}
+
+TEST(HnswBulkMergeTest, BufferPoolMergeAcceptsMaximumLengthBasename) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Requires POSIX pathconf";
+#else
+  namespace fs = std::filesystem;
+  namespace ailego = zvec::ailego;
+  using Storage = StorageOptions::StorageType;
+  const std::string directory = "bulk_bp_long_name";
+  zvec::test_util::RemoveTestPath(directory);
+  ASSERT_TRUE(ailego::File::MakePath(directory));
+  AILEGO_DEFER([&] { zvec::test_util::RemoveTestPath(directory); });
+  const long name_max = ::pathconf(directory.c_str(), _PC_NAME_MAX);
+  if (name_max <= 0) GTEST_SKIP() << "No finite basename limit";
+  const auto target_path = directory + "/" + std::string(name_max, 'a');
+  const auto source_path = directory + "/source.index";
+  auto &memory = ailego::MemoryLimitPool::get_instance();
+  const auto capacity = memory.capacity();
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, memory.init(capacity)); });
+  ASSERT_EQ(0, memory.init(2UL << 30));
+  auto param = MakeParam(MetricType::kL2sq, QuantizerType::kNone);
+  auto source = IndexFactory::CreateAndInitIndex(*param);
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, source->open(source_path, {Storage::kMMAP, true}));
+  ASSERT_EQ(0, target->open(target_path, {Storage::kBufferPool, true}));
+  const auto vectors = RandomVectors(16);
+  for (uint32_t id = 0; id < vectors.size(); ++id)
+    ASSERT_EQ(0, source->add({DenseVector{vectors[id].data()}}, id));
+  BulkContextState state{1, false};
+  {
+    ScopedBulkStreamerFactory factory(state);
+    ASSERT_EQ(0, target->merge({source}, IndexFilter(), {1, nullptr}));
+  }
+  EXPECT_EQ(vectors.size(), state.adds.load());
+  ASSERT_EQ(0, target->close());
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {Storage::kBufferPool, false}));
+  ASSERT_EQ(vectors.size(), target->get_doc_count());
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, target->fetch(15, &fetched));
+  const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+  ASSERT_EQ(vectors[15].size() * sizeof(float), bytes.size());
+  EXPECT_EQ(0, std::memcmp(bytes.data(), vectors[15].data(), bytes.size()));
+  EXPECT_EQ(2, std::distance(fs::directory_iterator(directory),
+                             fs::directory_iterator()));
+  EXPECT_EQ(0, target->close());
+  EXPECT_EQ(0, source->close());
+#endif
 }
 
 TEST_P(HnswTurboIndexTest, MergeAcrossMetricsReencodesTurboLayout) {

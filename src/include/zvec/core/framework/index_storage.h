@@ -43,6 +43,8 @@ class IndexStorage : public IndexModule {
     ailego::File::Identity *created_file{nullptr};
     // Let an owning Index finish algorithm initialization before publishing.
     bool defer_publication{false};
+    // A fully opened staged file can be moved to this logical path.
+    const std::string *published_path{nullptr};
   };
 
   struct MemoryBlock {

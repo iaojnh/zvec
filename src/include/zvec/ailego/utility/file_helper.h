@@ -25,8 +25,7 @@
 namespace zvec {
 namespace ailego {
 
-// Owns a private sibling directory so an incomplete create never appears at
-// its requested name. Publication must fail if another owner won that name.
+// Owns a private sibling directory so unfinished files stay off the final path.
 class ZVEC_AILEGO_API StagedPath {
  public:
   StagedPath() = default;
@@ -36,7 +35,10 @@ class ZVEC_AILEGO_API StagedPath {
 
   static bool supported();
   bool prepare(const std::string &destination);
+  // Publish a new file exclusively.
   bool publish();
+  // Replace the destination while existing handles remain bound to their files.
+  bool replace();
 
   const std::string &path() const {
     return path_;

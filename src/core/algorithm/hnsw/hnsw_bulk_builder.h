@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 #include <zvec/ailego/parallel/thread_pool.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_filter.h>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
@@ -32,8 +33,6 @@ class HnswBulkBuilder final {
   HnswBulkBuilder(const IndexMeta &meta, const ailego::Params &params,
                   std::shared_ptr<turbo::Quantizer> quantizer,
                   const IndexQueryMeta &vector_meta);
-  ~HnswBulkBuilder();
-
   HnswBulkBuilder(const HnswBulkBuilder &) = delete;
   HnswBulkBuilder &operator=(const HnswBulkBuilder &) = delete;
 
@@ -44,12 +43,14 @@ class HnswBulkBuilder final {
     return vectors_.empty();
   }
 
-  // Owns scratch files, including the packed output until its caller renames
-  // it over the unpublished target. Does not open or replace the target.
+  // Build the packed output in a private sibling directory.
   int build(const std::string &target_path, const VectorSource &source,
             uint32_t write_concurrency, ailego::ThreadPool *pool);
   const std::string &packed_path() const {
-    return packed_path_;
+    return staging_.path();
+  }
+  bool publish() {
+    return staging_.replace();
   }
 
   // The caller's VectorSource adapter exposes these retained records to the
@@ -66,7 +67,7 @@ class HnswBulkBuilder final {
   std::vector<std::shared_ptr<const void>> lifetimes_;
   std::vector<IndexProvider::Pointer> providers_;
   ailego::BudgetedVector<const void *> vectors_;
-  std::string packed_path_;
+  ailego::StagedPath staging_;
 };
 
 }  // namespace zvec::core

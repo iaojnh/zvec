@@ -14,7 +14,6 @@
 
 #include "hnsw_bulk_builder.h"
 #include <atomic>
-#include <chrono>
 #include <limits>
 #include <new>
 #include <zvec/core/framework/index_framework.h>
@@ -32,10 +31,6 @@ HnswBulkBuilder::HnswBulkBuilder(const IndexMeta &meta,
       params_(params),
       quantizer_(std::move(quantizer)),
       vector_meta_(vector_meta) {}
-
-HnswBulkBuilder::~HnswBulkBuilder() {
-  if (!packed_path_.empty()) ailego::File::Delete(packed_path_);
-}
 
 int HnswBulkBuilder::add_source(IndexProvider::Pointer provider) {
   // Establish capabilities before evaluating any filters. Each lifetime keeps
@@ -94,26 +89,18 @@ int HnswBulkBuilder::build(const std::string &target_path,
                            const VectorSource &source,
                            uint32_t write_concurrency,
                            ailego::ThreadPool *pool) try {
-  // A new attempt must not be blocked by scratch left by a crashed optimize.
-  const std::string suffix = std::to_string(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  const std::string graph_path = target_path + ".hnsw-build." + suffix;
-  const std::string packed_path = target_path + ".hnsw-pack." + suffix;
-  if (ailego::File::IsExist(graph_path) || ailego::File::IsExist(packed_path)) {
-    return IndexError_Duplicate;
-  }
-  packed_path_ = packed_path;
+  if (!staging_.prepare(target_path)) return IndexError_CreateFile;
+  const auto graph_path = ailego::FileHelper::PathToUtf8(
+      ailego::FileHelper::PathFromUtf8(packed_path()).parent_path() / "graph");
   auto graph_storage = IndexFactory::CreateStorage("MMapFileStorage");
   auto graph_owner = IndexFactory::CreateStreamer("HnswStreamer");
   IndexStreamer *build = graph_owner.get();
   auto *graph = dynamic_cast<HnswStreamer *>(build);
   if (!graph_storage || !graph) return IndexError_NoMemory;
-  // Release mappings and file handles before removing scratch files, including
-  // on failed builds and writes. The packed file stays owned by this builder.
+  // Close mappings before the staging directory is removed.
   AILEGO_DEFER([&]() {
     build->cleanup();
     graph_storage->close();
-    ailego::File::Delete(graph_path);
   });
   int ret = graph_storage->init(ailego::Params{});
   if (ret != 0) return ret;
@@ -177,7 +164,7 @@ int HnswBulkBuilder::build(const std::string &target_path,
       std::make_shared<HnswBuildDumper>(graph->packed_segment_count());
   ret = dumper->init(ailego::Params{});
   if (ret != 0) return ret;
-  ret = dumper->create(packed_path_);
+  ret = dumper->create(packed_path());
   if (ret != 0) return ret;
   ret = graph->dump_with_vectors(dumper);
   return ret != 0 ? ret : dumper->close();

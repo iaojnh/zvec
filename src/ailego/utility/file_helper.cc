@@ -15,12 +15,14 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <vector>
 #include <zvec/ailego/utility/file_helper.h>
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -427,7 +429,7 @@ bool StagedPath::supported() {
 
 bool StagedPath::prepare(const std::string &destination) {
   ClearFsError();
-  if (!directory_.empty() || !supported()) return false;
+  if (!directory_.empty()) return false;
   std::error_code absolute_error;
   auto target =
       fs::absolute(FileHelper::PathFromUtf8(destination), absolute_error);
@@ -492,6 +494,40 @@ bool StagedPath::publish() {
 #else
   SetFsError(std::make_error_code(std::errc::operation_not_supported));
   return false;
+#endif
+}
+
+bool StagedPath::replace() {
+  ClearFsError();
+  if (path_.empty()) return false;
+#if defined(_WIN32) || defined(_WIN64)
+  const auto source = FileHelper::PathFromUtf8(path_);
+  const auto target = FileHelper::PathFromUtf8(destination_);
+  const auto &name = target.native();
+  const auto name_bytes = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+  // The SDK can hide FileRenameInfoEx and its flags when targeting older
+  // Windows versions. POSIX semantics allow replacing an open destination.
+  constexpr auto rename_ex = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
+  constexpr DWORD replace_existing = 0x1;
+  constexpr DWORD posix_semantics = 0x2;
+  constexpr DWORD flags = replace_existing | posix_semantics;
+  std::vector<unsigned char> request(sizeof(FILE_RENAME_INFO) + name_bytes);
+  std::memcpy(request.data(), &flags, sizeof(flags));
+  std::memcpy(request.data() + offsetof(FILE_RENAME_INFO, FileNameLength),
+              &name_bytes, sizeof(name_bytes));
+  std::memcpy(request.data() + offsetof(FILE_RENAME_INFO, FileName),
+              name.data(), name_bytes);
+  const HANDLE file =
+      ::CreateFileW(source.c_str(), DELETE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  const bool replaced = ::SetFileInformationByHandle(
+      file, rename_ex, request.data(), static_cast<DWORD>(request.size()));
+  ::CloseHandle(file);
+  return replaced;
+#else
+  return std::rename(path_.c_str(), destination_.c_str()) == 0;
 #endif
 }
 

@@ -236,22 +236,34 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
     if (ret != 0) return ret;
 
     graph_memory.retain_at_most(0);
-    ret = close();
+    ret = flush();
     if (ret != 0) return ret;
-    // The target is still unpublished and empty. Remove it before renaming so
-    // replacement also works on platforms whose rename cannot overwrite files.
-    if (!ailego::File::Delete(file_path_)) return core::IndexError_WriteData;
-    if (!ailego::File::Rename(builder.packed_path(), file_path_)) {
-      return core::IndexError_WriteData;
-    }
     auto reopen_options = storage_options_;
     reopen_options.create_new = false;
-    // Reinitialize to discard the closed streamer's entity and cached context.
-    ret = Index::init(param_);
+    HNSWIndex candidate;
+    ret = candidate.Index::init(param_);
     if (ret != 0) return ret;
-    ret = open(file_path_, reopen_options);
-    if (ret == 0) is_trained_ = true;
-    return ret;
+
+    // Opening the candidate must validate its own context while the current
+    // target (including its cached context) stays available for retry.
+    auto &slot = context_slot();
+    auto previous_context = std::move(slot);
+    bool published = false;
+    AILEGO_DEFER([&] {
+      if (!published) slot = std::move(previous_context);
+    });
+    ret = candidate.open_index(builder.packed_path(), reopen_options,
+                               &file_path_);
+    if (ret != 0) return ret;
+    if (!builder.publish()) return core::IndexError_WriteData;
+
+    storage_.swap(candidate.storage_);
+    streamer_.swap(candidate.streamer_);
+    turbo_quantizer_.swap(candidate.turbo_quantizer_);
+    storage_options_ = reopen_options;
+    is_trained_ = true;
+    published = true;
+    return 0;
   };
   const int result = try_bulk();
   // All optional graph reservations and retained sources have been released

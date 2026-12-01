@@ -1619,7 +1619,7 @@ class BufferStorage : public IndexStorage {
           std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
       auto generation = std::allocate_shared<DirectoryGeneration>(
           ailego::BudgetedAllocator<DirectoryGeneration>{});
-      file_name_ = path;
+      file_name_ = options.published_path ? *options.published_path : path;
       buffer_pool_ = std::move(candidate_pool);
       buffer_pool_handle_ = std::move(candidate_handle);
       directory_generation_ = std::move(generation);

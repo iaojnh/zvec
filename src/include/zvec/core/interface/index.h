@@ -264,6 +264,8 @@ class ZVEC_CORE_API Index {
   friend class IndexFactory;
   Index() = default;
   int init(const BaseIndexParam &param);
+  int open_index(const std::string &file_path, StorageOptions storage_options,
+                 const std::string *published_path);
 
 
  protected:
@@ -287,6 +289,7 @@ class ZVEC_CORE_API Index {
 
  protected:
   size_t context_index() const;
+  core::IndexContext::Pointer &context_slot() const;
   bool init_context();
   int handle_search_allocation_failure();
   core::IndexContext::Pointer &acquire_context();

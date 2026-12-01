@@ -221,8 +221,12 @@ size_t Index::context_index() const {
          static_cast<size_t>(is_sparse_);
 }
 
+core::IndexContext::Pointer &Index::context_slot() const {
+  return context_list[context_index()];
+}
+
 bool Index::init_context() {
-  auto &slot = context_list[context_index()];
+  auto &slot = context_slot();
   if (!slot && !(slot = streamer_->create_context())) {
     LOG_ERROR("Failed to create context");
     return false;
@@ -232,7 +236,7 @@ bool Index::init_context() {
 
 core::IndexContext::Pointer &Index::acquire_context() {
   init_context();
-  return context_list[context_index()];
+  return context_slot();
 }
 
 // An idle DiskANN context belongs to its index and thread. Active contexts
@@ -636,6 +640,12 @@ int Index::open_streamer(const StorageOptions &options) {
 }
 
 int Index::open(const std::string &file_path, StorageOptions storage_options) {
+  return open_index(file_path, storage_options, nullptr);
+}
+
+int Index::open_index(const std::string &file_path,
+                      StorageOptions storage_options,
+                      const std::string *published_path) {
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
@@ -695,8 +705,9 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
       return core::IndexError_Unsupported;
   }
 
-  const core::IndexStorage::OpenOptions open_options{storage_options.create_new,
-                                                     storage_options.read_only};
+  core::IndexStorage::OpenOptions open_options{storage_options.create_new,
+                                               storage_options.read_only};
+  open_options.published_path = published_path;
   int ret = storage_options.type == StorageOptions::StorageType::kBufferPool
                 ? storage_->open(file_path, open_options)
                 : storage_->open(file_path, storage_options.create_new);
