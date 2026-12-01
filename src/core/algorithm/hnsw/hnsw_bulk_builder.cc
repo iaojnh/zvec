@@ -70,9 +70,7 @@ int HnswBulkBuilder::prepare(const IndexFilter &filter) {
     for (; iter->is_valid(); iter->next()) {
       const uint64_t key = iter->key();
       if (iter->status() != 0) return iter->status();
-      if (key > std::numeric_limits<uint32_t>::max() - base) {
-        return IndexError_Overflow;
-      }
+      // Filter keys retain the ordinary merge's 64-bit source key and offset.
       if (filter.is_valid() && filter(base + key)) continue;
       const void *data = iter->data();
       if (iter->status() != 0) return iter->status();

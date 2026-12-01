@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <turbo/quantizer/quantizer.h>
 #include <turbo/quantizer/rabitq_quantizer/rabitq_params.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/hnsw/hnsw_bulk_builder.h"
@@ -108,13 +111,21 @@ int HNSWIndex::open(const std::string &file_path,
     return core::IndexError_Unsupported;
   }
 #endif
+  const auto path = ailego::FileHelper::PathFromUtf8(file_path);
+  if (path.empty()) return core::IndexError_OpenFile;
+  // The later packed publication must resolve the same path as this open.
+  std::error_code path_error;
+  const auto absolute_path = std::filesystem::absolute(path, path_error);
+  if (path_error) return core::IndexError_OpenFile;
+  auto opened_path = ailego::FileHelper::PathToUtf8(absolute_path);
+
   const bool buffer_pool =
       storage_options.type == StorageOptions::StorageType::kBufferPool;
   ailego::File::Identity created_file;
-  int ret = open_index(file_path, storage_options, nullptr,
-                       buffer_pool ? &created_file : nullptr);
+  const int ret = open_index(opened_path, storage_options, nullptr,
+                             buffer_pool ? &created_file : nullptr);
   if (ret == 0) {
-    file_path_ = file_path;
+    file_path_ = std::move(opened_path);
     storage_options_ = storage_options;
     // An existing BufferPool file uses the append path, even if the caller
     // allowed creation. Its handles may prevent replacement on Windows.
