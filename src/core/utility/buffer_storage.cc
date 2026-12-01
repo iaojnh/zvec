@@ -345,13 +345,13 @@ class BufferStorage : public IndexStorage {
           const size_t copy_offset =
               ailego_align(scope.copied_bytes, AILEGO_CACHE_LINE_SIZE);
           if (request.length > ailego::kVectorPageSize ||
-              copy_offset > scope.copies.size() ||
-              request.length > scope.copies.size() - copy_offset)
+              copy_offset > scope.copy_capacity() ||
+              request.length > scope.copy_capacity() - copy_offset)
             return fail();
           char *first = acquire_page(id);
           char *second = first ? acquire_page(id + 1) : nullptr;
           if (!first || !second) return fail();
-          char *copy = scope.copies.data() + copy_offset;
+          char *copy = scope.copy_data() + copy_offset;
           std::memcpy(copy, first + offset, first_bytes);
           std::memcpy(copy + first_bytes, second, request.length - first_bytes);
           scope.values[i] = copy;

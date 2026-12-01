@@ -167,6 +167,11 @@ class VamanaStreamerEntity : public VamanaEntity {
     return get_extra_values_from_vector(vector);
   }
 
+  // The caller must exclude vector replacement for the complete scope.
+  // All views are scoped; cold/oversized requests leave no pins and fall back.
+  bool try_read_resident_vectors(const node_id_t *ids, uint32_t count,
+                                 class ResidentReadScope &scope) const;
+
   template <typename MemBlock>
   inline key_t get_key_typed(node_id_t id) const;
 

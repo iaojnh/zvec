@@ -100,6 +100,15 @@ class HnswSparseDistCalculator {
     return dist(sparse_data.data(), query_);
   }
 
+  inline dist_t dist_payload(const void *payload) {
+    ++compare_cnt_;
+    if (!payload) {
+      error_ = true;
+      return 0.0f;
+    }
+    return dist(payload, query_);
+  }
+
   // Own at most two payloads while reusing the current pruning candidate.
   inline bool read_sparse_data(node_id_t id, IndexStorage::MemoryBlock &block) {
     IndexStorage::MemoryBlock meta;
@@ -154,6 +163,10 @@ class HnswSparseDistCalculator {
 
   inline void clear_compare_cnt() {
     compare_cnt_ = 0;
+  }
+
+  void set_error() {
+    error_ = true;
   }
 
   inline bool error() const {
