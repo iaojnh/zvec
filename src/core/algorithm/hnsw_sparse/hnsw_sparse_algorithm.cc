@@ -91,13 +91,14 @@ int HnswSparseAlgorithm::add_node(node_id_t id, level_t level,
   }
   spin_lock_.unlock();
 
+  std::unique_lock<std::mutex> level_lock(mutex_, std::defer_lock);
   if (ailego_unlikely(level > cur_max_level)) {
-    mutex_.lock();
+    level_lock.lock();
     // re-check max level
     cur_max_level = entity_.cur_max_level();
     entry_point = entity_.entry_point();
     if (level <= cur_max_level) {
-      mutex_.unlock();
+      level_lock.unlock();
     }
   }
 
@@ -115,15 +116,16 @@ int HnswSparseAlgorithm::add_node(node_id_t id, level_t level,
   // add neighbors from down level to top level, to avoid upper level visible
   // to knn_search but the under layer level not ready
   for (cur_level = 0; cur_level <= level; ++cur_level) {
-    add_neighbors(id, cur_level, ctx->level_topk(cur_level), ctx);
+    const int ret =
+        add_neighbors(id, cur_level, ctx->level_topk(cur_level), ctx);
     ctx->level_topk(cur_level).clear();
+    if (ret != 0) return ret;
   }
 
   if (ailego_unlikely(level > cur_max_level)) {
     spin_lock_.lock();
     entity_.update_ep_and_level(id, level);
     spin_lock_.unlock();
-    mutex_.unlock();
   }
 
   return 0;
@@ -224,26 +226,22 @@ void HnswSparseAlgorithm::select_entry_point(level_t level,
   return;
 }
 
-void HnswSparseAlgorithm::add_neighbors(node_id_t id, level_t level,
-                                        TopkHeap &topk_heap,
-                                        HnswSparseContext *ctx) {
-  if (ailego_unlikely(topk_heap.size() == 0)) {
-    return;
-  }
+int HnswSparseAlgorithm::add_neighbors(node_id_t id, level_t level,
+                                       TopkHeap &topk_heap,
+                                       HnswSparseContext *ctx) {
+  if (ailego_unlikely(topk_heap.size() == 0)) return 0;
 
   HnswSparseDistCalculator &dc = ctx->dist_calculator();
-
   update_neighbors(dc, id, level, topk_heap);
-  if (ailego_unlikely(dc.error())) return;
+  if (ailego_unlikely(dc.error())) return IndexError_Runtime;
 
-  // reverse update neighbors
   for (size_t i = 0; i < topk_heap.size(); ++i) {
-    reverse_update_neighbors(dc, topk_heap[i].first, level, id,
-                             topk_heap[i].second, ctx->update_heap());
-    if (ailego_unlikely(dc.error())) return;
+    const int ret =
+        reverse_update_neighbors(dc, topk_heap[i].first, level, id,
+                                 topk_heap[i].second, ctx->update_heap());
+    if (ret != 0) return ret;
   }
-
-  return;
+  return 0;
 }
 
 void HnswSparseAlgorithm::search_neighbors(level_t level,
@@ -572,21 +570,21 @@ void HnswSparseAlgorithm::update_neighbors(HnswSparseDistCalculator &dc,
   return;
 }
 
-void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
-                                                   node_id_t id, level_t level,
-                                                   node_id_t link_id,
-                                                   dist_t dist,
-                                                   TopkHeap &update_heap) {
+int HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
+                                                  node_id_t id, level_t level,
+                                                  node_id_t link_id,
+                                                  dist_t dist,
+                                                  TopkHeap &update_heap) {
   const size_t max_neighbor_cnt = entity_.neighbor_cnt(level);
 
   uint32_t lock_idx = id & kLockMask;
   std::lock_guard<std::mutex> node_lock(lock_pool_[lock_idx]);
   const Neighbors neighbors = entity_.get_neighbors(level, id);
+  if (!neighbors.data) return IndexError_ReadData;
   size_t size = neighbors.size();
   ailego_assert_with(size <= max_neighbor_cnt, "invalid neighbor size");
   if (size < max_neighbor_cnt) {
-    entity_.add_neighbor(level, id, size, link_id);
-    return;
+    return entity_.add_neighbor(level, id, size, link_id);
   }
 
   update_heap.clear();
@@ -602,8 +600,7 @@ void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
     for (size_t i = 0; i < size; ++i) ids[i + 1] = neighbors[i];
     const int ret = vectors.load(entity_, ids.data(), size + 1);
     if (ret != 0 && ret != IndexError_NotImplemented) {
-      dc.set_error();
-      return;
+      return ret;
     }
     resident_distances = vectors.resident();
     if (resident_distances) {
@@ -619,11 +616,13 @@ void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
   if (!resident_distances) {
     IndexStorage::MemoryBlock center_block;
     IndexStorage::MemoryBlock neighbor_block;
-    if (size != 0 && !dc.read_sparse_data(id, center_block)) return;
+    if (size != 0 && !dc.read_sparse_data(id, center_block))
+      return IndexError_ReadData;
     for (size_t i = 0; i < size; ++i) {
       node_id_t node = neighbors[i];
       neighbor_block.reset();
-      if (!dc.read_sparse_data(node, neighbor_block)) return;
+      if (!dc.read_sparse_data(node, neighbor_block))
+        return IndexError_ReadData;
       dist_t cur_dist =
           dc.dist_loaded(center_block.data(), neighbor_block.data());
       update_heap.emplace(node, cur_dist);
@@ -637,8 +636,7 @@ void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
   IndexStorage::MemoryBlock selected_block;
   const int status = vectors.load(entity_, update_heap);
   if (status != 0 && status != IndexError_NotImplemented) {
-    dc.set_error();
-    return;
+    return status;
   }
   const bool resident = vectors.resident();
   size_t cur_size = 0;
@@ -650,12 +648,12 @@ void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
     selected_block.reset();
     if (!resident && cur_size != 0 &&
         !dc.read_sparse_data(cur_node, candidate_block))
-      return;
+      return IndexError_ReadData;
     for (size_t j = 0; j < cur_size; ++j) {
       selected_block.reset();
       if (!resident &&
           !dc.read_sparse_data(update_heap[j].first, selected_block))
-        return;
+        return IndexError_ReadData;
       dist_t tmp_dist = dc.dist_loaded(
           resident ? vectors.candidate(i) : candidate_block.data(),
           resident ? vectors.selected(j) : selected_block.data());
@@ -680,11 +678,9 @@ void HnswSparseAlgorithm::reverse_update_neighbors(HnswSparseDistCalculator &dc,
   selected_block.reset();
   vectors.reset();
   update_heap.truncate(cur_size);
-  entity_.update_neighbors(level, id, update_heap.container());
-
+  const int ret = entity_.update_neighbors(level, id, update_heap.container());
   update_heap.clear();
-
-  return;
+  return ret;
 }
 
 }  // namespace core

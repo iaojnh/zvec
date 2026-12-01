@@ -80,6 +80,8 @@ int HnswRabitqAlgorithm::add_node(key_t key, bool with_id, level_t level,
   for (cur_level = 0; cur_level <= level; ++cur_level) {
     add_neighbors(id, cur_level, ctx->level_topk(cur_level), ctx);
     ctx->level_topk(cur_level).clear();
+    const int status = ctx->dist_calculator().error_code();
+    if (status != 0) return status;
   }
 
   if (ailego_unlikely(level > cur_max_level)) {
@@ -163,11 +165,13 @@ void HnswRabitqAlgorithm::add_neighbors(node_id_t id, level_t level,
   HnswRabitqAddDistCalculator &dc = ctx->dist_calculator();
 
   update_neighbors(dc, id, level, topk_heap);
+  if (dc.error()) return;
 
   // reverse update neighbors
   for (size_t i = 0; i < topk_heap.size(); ++i) {
     reverse_update_neighbors(dc, topk_heap[i].first, level, id,
                              topk_heap[i].second, ctx->update_heap());
+    if (dc.error()) return;
   }
 
   return;
@@ -299,6 +303,7 @@ void HnswRabitqAlgorithm::update_neighbors(HnswRabitqAddDistCalculator &dc,
   }
 
   uint32_t cur_size = prune_neighbors(dc, topk_heap, max_neighbor_cnt);
+  if (dc.error()) return;
 
   // when after-prune neighbor count is too seldom,
   // we use this strategy to make-up enough edges
@@ -336,9 +341,9 @@ size_t HnswRabitqAlgorithm::prune_neighbors(HnswRabitqAddDistCalculator &dc,
   }
 
   IndexProvider::VectorBlocks candidate_blocks;
-  int ret = dc.get_vectors(candidate_ids.data(),
-                           static_cast<uint32_t>(candidate_ids.size()),
-                           candidate_blocks);
+  int ret = dc.try_get_vectors(candidate_ids.data(),
+                               static_cast<uint32_t>(candidate_ids.size()),
+                               candidate_blocks);
 
   size_t cur_size = 0;
   if (ailego_likely(ret == 0)) {
@@ -374,13 +379,15 @@ size_t HnswRabitqAlgorithm::prune_neighbors(HnswRabitqAddDistCalculator &dc,
     return cur_size;
   }
 
-  // Preserve the previous error behavior for malformed providers.
+  // A failed optional batch may still succeed one vector at a time.
+  candidate_blocks.clear();
   for (size_t i = 0; i < topk_heap.size(); ++i) {
     node_id_t cur_node = topk_heap[i].first;
     ResultRecord cur_node_dist = topk_heap[i].second;
     bool good = true;
     for (size_t j = 0; j < cur_size; ++j) {
       ResultRecord tmp_dist = dc.dist(cur_node, topk_heap[j].first);
+      if (dc.error()) return 0;
       if (tmp_dist <= cur_node_dist) {
         good = false;
         break;
@@ -405,16 +412,16 @@ void HnswRabitqAlgorithm::reverse_update_neighbors(
   const size_t max_neighbor_cnt = entity_.neighbor_cnt(level);
 
   uint32_t lock_idx = id & kLockMask;
-  lock_pool_[lock_idx].lock();
+  std::lock_guard<std::mutex> lock(lock_pool_[lock_idx]);
   const Neighbors neighbors = entity_.get_neighbors(level, id);
   size_t size = neighbors.size();
   ailego_assert_with(size <= max_neighbor_cnt, "invalid neighbor size");
   if (size < max_neighbor_cnt) {
     entity_.add_neighbor(level, id, size, link_id);
-    lock_pool_[lock_idx].unlock();
     return;
   }
 
+  update_heap.clear();
   update_heap.emplace(link_id, dist);
 
   std::vector<node_id_t> neighbor_ids(size);
@@ -425,9 +432,9 @@ void HnswRabitqAlgorithm::reverse_update_neighbors(
   IndexProvider::VectorBlocks neighbor_blocks;
   int ret = dc.get_vector(id, center_block);
   if (ailego_likely(ret == 0)) {
-    ret = dc.get_vectors(neighbor_ids.data(),
-                         static_cast<uint32_t>(neighbor_ids.size()),
-                         neighbor_blocks);
+    ret = dc.try_get_vectors(neighbor_ids.data(),
+                             static_cast<uint32_t>(neighbor_ids.size()),
+                             neighbor_blocks);
   }
 
   if (ailego_likely(ret == 0)) {
@@ -437,8 +444,11 @@ void HnswRabitqAlgorithm::reverse_update_neighbors(
       update_heap.emplace(neighbor_ids[i], cur_dist);
     }
   } else {
+    center_block.reset();
+    neighbor_blocks.clear();
     for (size_t i = 0; i < size; ++i) {
       ResultRecord cur_dist = dc.dist(id, neighbor_ids[i]);
+      if (dc.error()) return;
       update_heap.emplace(neighbor_ids[i], cur_dist);
     }
   }
@@ -446,11 +456,10 @@ void HnswRabitqAlgorithm::reverse_update_neighbors(
   //! prune edges
   update_heap.sort();
   size_t cur_size = prune_neighbors(dc, update_heap, max_neighbor_cnt);
+  if (dc.error()) return;
 
   update_heap.truncate(cur_size);
   entity_.update_neighbors(level, id, update_heap.container());
-
-  lock_pool_[lock_idx].unlock();
 
   update_heap.clear();
 

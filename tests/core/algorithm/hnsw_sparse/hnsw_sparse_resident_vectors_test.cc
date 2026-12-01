@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include "utility/resident_read_scope.h"
 #include "utility/sparse_utility.h"
@@ -35,6 +36,23 @@ class ToggleSparseStreamerEntity : public HnswSparseStreamerEntity {
     return HnswSparseStreamerEntity::get_sparse_data_from_vector(
         vec, block, sparse_length);
   }
+  int add_neighbor(level_t level, node_id_t id, uint32_t size,
+                   node_id_t neighbor) override {
+    if (!limit_append) {
+      return HnswSparseStreamerEntity::add_neighbor(level, id, size, neighbor);
+    }
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const auto stats = pool.stats();
+    const size_t reserve = pool.capacity() - stats.metadata_used -
+                           stats.external_used - ailego::kVectorPageSize;
+    if (!pool.try_charge_workspace(reserve)) return IndexError_NoMemory;
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(reserve); });
+    ++limited_appends;
+    return HnswSparseStreamerEntity::add_neighbor(level, id, size, neighbor);
+  }
+  bool limit_append{false};
+  size_t limited_appends{0};
   bool resident_reads{true};
   bool force_miss{false};
   mutable size_t owning_payload_reads{0};
@@ -60,7 +78,7 @@ class SparseResidentVectorsTest : public testing::Test {
     entity->set_vector_size(0);
     entity->set_sparse_meta_size(HnswSparseEntity::kSparseMetaSize);
     entity->set_sparse_unit_size(sizeof(float));
-    entity->set_l0_neighbor_cnt(4);
+    entity->set_l0_neighbor_cnt(12);
     entity->set_upper_neighbor_cnt(4);
     entity->set_ef_construction(16);
     entity->set_scaling_factor(50);
@@ -137,6 +155,58 @@ TEST_F(SparseResidentVectorsTest, AppendingEdgesPreservesRowsAndPayloads) {
     EXPECT_EQ(
         0, std::memcmp(records[id].data(), payload.data(), records[id].size()));
   }
+}
+
+TEST_F(SparseResidentVectorsTest, ReverseAppendCrossesPageWithOnePageBudget) {
+  auto chunk = storage->get("HnswT3S0");
+  ASSERT_NE(nullptr, chunk);
+  const size_t page = ailego::kVectorPageSize;
+  uint32_t slot = 0;
+  node_id_t center = kInvalidNodeId;
+  for (node_id_t id = 32; id < 1024 && center == kInvalidNodeId; ++id) {
+    const size_t count = chunk->data_offset() + id * entity->node_size() +
+                         sizeof(key_t) + entity->sparse_meta_size();
+    for (uint32_t i = 0; i < entity->neighbor_cnt(0); ++i) {
+      if (count / page !=
+          (count + sizeof(NeighborsHeader) + i * sizeof(node_id_t)) / page) {
+        center = id;
+        slot = i;
+        break;
+      }
+    }
+    const auto row = record(1, 1.0f);
+    node_id_t added;
+    ASSERT_EQ(0, entity->add_vector(0, id, row, 1, &added));
+    ASSERT_EQ(id, added);
+  }
+  ASSERT_NE(kInvalidNodeId, center);
+  const auto row = record(1, 2.0f);
+  node_id_t id;
+  ASSERT_EQ(0, entity->add_vector(0, center + 1, row, 1, &id));
+  ASSERT_EQ(center + 1, id);
+  ASSERT_EQ(
+      0, entity->update_neighbors(
+             0, center,
+             std::vector<std::pair<node_id_t, dist_t>>(slot, {center, 0.0f})));
+  entity->update_ep_and_level(center, 0);
+
+  auto metric = IndexFactory::CreateMetric("InnerProductSparse");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(IndexMeta(IndexMeta::MetaType::MT_SPARSE,
+                                      IndexMeta::DataType::DT_FP32),
+                            ailego::Params{}));
+  HnswSparseAlgorithm algorithm(*entity);
+  ASSERT_EQ(0, algorithm.init());
+  HnswSparseContext ctx(metric, entity->clone());
+  ctx.set_max_scan_num(10000);
+  ASSERT_EQ(0, ctx.init(HnswSparseContext::kSparseBuilderContext));
+  ctx.reset_query(row.data());
+  entity->limit_append = true;
+  ASSERT_EQ(0, algorithm.add_node(id, 0, &ctx));
+  ASSERT_EQ(1u, entity->limited_appends);
+  auto neighbors = entity->get_neighbors(0, center);
+  ASSERT_EQ(slot + 1, neighbors.size());
+  EXPECT_EQ(id, neighbors[slot]);
 }
 
 TEST_F(SparseResidentVectorsTest, PruningMatchesTheOwningFallback) {

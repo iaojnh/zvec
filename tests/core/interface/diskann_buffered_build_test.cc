@@ -125,7 +125,8 @@ class DiskAnnBufferedBuildTest : public ::testing::Test {
 
   std::vector<std::filesystem::path> scratch_directories() const {
     std::vector<std::filesystem::path> result;
-    for (const auto &entry : std::filesystem::directory_iterator(directory_)) {
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(directory_)) {
       if (entry.path().filename().string().find(".diskann-build-") !=
           std::string::npos) {
         result.push_back(entry.path());
@@ -190,13 +191,15 @@ class DiskAnnBufferedBuildTest : public ::testing::Test {
   }
 
   void run_lifecycle(bool fp16, bool merge, bool pressure,
-                     bool diskann_source = false) {
+                     bool diskann_source = false, bool nested_target = false) {
     uint32_t dimension = pressure ? 768 : 32;
     // Force the non-Flat merge snapshot past its 64 KiB inline limit.
     if (diskann_source) dimension = 128;
     const uint32_t count = pressure ? 1024 : kDocCount;
     const auto values = BuildValues(count, dimension);
-    const auto path = (directory_ / "target.index").string();
+    const auto parent =
+        nested_target ? directory_ / "first" / "second" : directory_;
+    const auto path = (parent / "target.index").string();
     const auto source_path = (directory_ / "source.index").string();
     auto param = BuildParam(fp16, dimension);
     auto inspected = std::make_shared<InspectableBufferedDiskAnn>();
@@ -249,6 +252,7 @@ class DiskAnnBufferedBuildTest : public ::testing::Test {
     if (diskann_source) {
       ASSERT_EQ(0, source->train());
     }
+    if (nested_target) ASSERT_FALSE(std::filesystem::exists(parent));
     ASSERT_EQ(
         merge ? target->merge({source}, {}, {2, nullptr}) : target->train(), 0);
     if (pressure) {
@@ -304,6 +308,11 @@ TEST_F(DiskAnnBufferedBuildTest, DirectAndMergedFp16AndFp32RoundTrip) {
       ASSERT_NO_FATAL_FAILURE(run_lifecycle(fp16, merge, false));
     }
   }
+}
+
+TEST_F(DiskAnnBufferedBuildTest, MergeCreatesMissingTargetParents) {
+  run_lifecycle(/*fp16=*/false, /*merge=*/true, /*pressure=*/false,
+                /*diskann_source=*/false, /*nested_target=*/true);
 }
 
 TEST_F(DiskAnnBufferedBuildTest, MergedBuildSurvivesPagePressure) {

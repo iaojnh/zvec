@@ -55,30 +55,53 @@ void random_orthogonal_matrix(float *out, int dim, uint64_t seed) {
 
 }  // namespace
 
-OpqRotator::Pointer OpqRotator::create(int dim, uint64_t seed) try {
-  if (dim <= 0) return nullptr;
+OpqRotator::Pointer OpqRotator::create(int dim, uint64_t seed) {
+  Pointer rotator;
+  create_for_training(dim, &rotator, seed);
+  return rotator;
+}
+
+int OpqRotator::create_for_training(int dim, Pointer *out, uint64_t seed) try {
+  if (dim <= 0 || !out) return kErrInvalidArgument;
+  const size_t width = static_cast<size_t>(dim);
+  if (width > std::numeric_limits<size_t>::max() / sizeof(float) / width)
+    return kErrInvalidArgument;
 
   Pointer r(new OpqRotator());
   r->dim_ = dim;
   if (ailego::MemoryLimitPool::get_instance().capacity()) {
     r->paged_matrix_ = std::make_unique<core::PagedBuildBuffer>();
     PagedOpqWorkspace workspace(dim);
-    if (workspace.random_rotation(seed, r->paged_matrix_.get()) != 0)
-      return nullptr;
+    const int ret = workspace.random_rotation(seed, r->paged_matrix_.get());
+    if (ret != 0) return ret;
   } else {
-    r->matrix_.resize(static_cast<size_t>(dim) * static_cast<size_t>(dim));
+    r->matrix_.resize(width * width);
     random_orthogonal_matrix(r->matrix_.data(), dim, seed);
   }
   r->kernels_ = get_rotator_kernels(RotateType::kOpq);
-  return r;
+  *out = std::move(r);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 } catch (const std::exception &) {
-  return nullptr;
+  return core::IndexError_Runtime;
 }
 
 OpqRotator::Pointer OpqRotator::from_serialized(const void *data, size_t len) {
-  Pointer r(new OpqRotator());
-  if (r->deserialize(data, len) != 0) return nullptr;
-  return r;
+  Pointer rotator;
+  from_serialized(data, len, &rotator);
+  return rotator;
+}
+
+int OpqRotator::from_serialized(const void *data, size_t len,
+                                Pointer *out) try {
+  if (!out) return kErrInvalidArgument;
+  Pointer rotator(new OpqRotator());
+  const int ret = rotator->deserialize(data, len);
+  if (ret == 0) *out = std::move(rotator);
+  return ret;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 // OPQ step 1: fixed codebook -> rotation matrix.  data/ctx are packed fp32
@@ -135,7 +158,7 @@ int OpqRotator::fit_rows(size_t num, const ReadPairs &read) try {
     int ret = workspace.fit(num, read, output.get());
     if (ret != 0) return ret;
     paged_matrix_ = std::move(output);
-    std::vector<float>().swap(matrix_);
+    decltype(matrix_)().swap(matrix_);
     return 0;
   }
   const Eigen::Index dim = static_cast<Eigen::Index>(dim_);
@@ -242,7 +265,7 @@ int OpqRotator::serialize_to(const SerializationSink &sink) const {
   return 0;
 }
 
-int OpqRotator::deserialize(const void *data, size_t len) {
+int OpqRotator::deserialize(const void *data, size_t len) try {
   if (!data || len < sizeof(RotatorSerHeader)) return kErrInvalidArgument;
 
   RotatorSerHeader hdr;
@@ -264,30 +287,26 @@ int OpqRotator::deserialize(const void *data, size_t len) {
   }
 
   // apply() reads the whole matrix, so the payload must match exactly.
-  const size_t elements =
-      static_cast<size_t>(hdr.in_dim) * static_cast<size_t>(hdr.in_dim);
+  const size_t width = hdr.in_dim;
+  if (width > std::numeric_limits<size_t>::max() / sizeof(float) / width)
+    return kErrInvalidArgument;
+  const size_t elements = width * width;
   const size_t expected_bytes = elements * sizeof(float);
   if (hdr.payload_size != expected_bytes) return kErrInvalidArgument;
 
-  // Copy before committing so a malformed blob never half-updates the object.
+  // A persisted matrix is an immutable model, not a writable workspace.
+  // Charge its single resident copy without requiring temporary storage.
   const void *payload =
       reinterpret_cast<const char *>(data) + sizeof(RotatorSerHeader);
-  if (ailego::MemoryLimitPool::get_instance().capacity()) {
-    auto candidate = std::make_unique<core::PagedBuildBuffer>();
-    int ret = candidate->init(expected_bytes, 64 * 1024);
-    if (!ret) ret = candidate->write(0, payload, expected_bytes);
-    if (ret) return ret;
-    paged_matrix_ = std::move(candidate);
-    std::vector<float>().swap(matrix_);
-  } else {
-    std::vector<float> new_matrix(elements);
-    std::memcpy(new_matrix.data(), payload, expected_bytes);
-    matrix_.swap(new_matrix);
-    paged_matrix_.reset();
-  }
+  decltype(matrix_) new_matrix(elements);
+  std::memcpy(new_matrix.data(), payload, expected_bytes);
+  matrix_.swap(new_matrix);
+  paged_matrix_.reset();
   dim_ = static_cast<int>(hdr.in_dim);
   kernels_ = get_rotator_kernels(RotateType::kOpq);
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 }  // namespace turbo

@@ -53,10 +53,10 @@ class ObservedSparseEntity : public HnswSparseBuilderEntity {
     return HnswSparseBuilderEntity::update_neighbors(level, id, neighbors);
   }
 
-  void add_neighbor(level_t level, node_id_t id, uint32_t size,
-                    node_id_t neighbor) override {
+  int add_neighbor(level_t level, node_id_t id, uint32_t size,
+                   node_id_t neighbor) override {
     if (live != 0) ++writes_with_payloads;
-    HnswSparseBuilderEntity::add_neighbor(level, id, size, neighbor);
+    return HnswSparseBuilderEntity::add_neighbor(level, id, size, neighbor);
   }
 
   mutable size_t legacy_reads{0}, payload_reads{0}, live{0}, maximum_live{0};

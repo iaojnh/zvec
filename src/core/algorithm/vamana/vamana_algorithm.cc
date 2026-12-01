@@ -84,9 +84,7 @@ int VamanaAlgorithm<EntityType>::add_node(node_id_t id, VamanaContext *ctx) {
   entity_.update_neighbor_dists(id, pruned_neighbors);
 
   // Step 4: Reverse-link updates
-  update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
-
-  return 0;
+  return update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
 }
 
 // ============================================================================
@@ -695,9 +693,7 @@ int VamanaAlgorithm<EntityType>::refine_node(node_id_t id, float alpha,
 
   entity_.update_neighbors(id, pruned_neighbors);
   entity_.update_neighbor_dists(id, pruned_neighbors);
-  update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
-
-  return 0;
+  return update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
 }
 
 // ============================================================================
@@ -895,13 +891,15 @@ void VamanaAlgorithm<EntityType>::robust_prune(node_id_t id,
 // exceeds max_degree, prune it using RobustPrune.
 // ============================================================================
 template <typename EntityType>
-void VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
+int VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
     node_id_t id,
     const std::vector<std::pair<node_id_t, dist_t>> &new_neighbors,
     VamanaContext *ctx) {
   for (const auto &[neighbor_id, dist] : new_neighbors) {
-    reverse_update_neighbor(id, neighbor_id, dist, ctx);
+    const int ret = reverse_update_neighbor(id, neighbor_id, dist, ctx);
+    if (ret != 0) return ret;
   }
+  return 0;
 }
 
 // ============================================================================
@@ -910,26 +908,27 @@ void VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
 // + the new one into a candidate set and RobustPrune.
 // ============================================================================
 template <typename EntityType>
-void VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
-                                                          node_id_t neighbor_id,
-                                                          dist_t dist,
-                                                          VamanaContext *ctx) {
+int VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
+                                                         node_id_t neighbor_id,
+                                                         dist_t dist,
+                                                         VamanaContext *ctx) {
   std::lock_guard<std::mutex> lock(lock_pool_[neighbor_id & kLockMask]);
 
   const Neighbors current_neighbors = entity_.get_neighbors(neighbor_id);
+  if (!current_neighbors.data) return IndexError_ReadData;
   uint32_t current_size = current_neighbors.size();
   uint32_t max_deg = entity_.max_degree();
 
   // Check if `id` is already a neighbor
   for (uint32_t i = 0; i < current_size; ++i) {
-    if (current_neighbors[i] == id) return;
+    if (current_neighbors[i] == id) return 0;
   }
 
   if (current_size < max_deg) {
     // Simply append and record distance
-    entity_.add_neighbor(neighbor_id, current_size, id);
-    entity_.set_neighbor_dist(neighbor_id, current_size, dist);
-    return;
+    const int ret = entity_.add_neighbor(neighbor_id, current_size, id);
+    if (ret != 0) return ret;
+    return entity_.set_neighbor_dist(neighbor_id, current_size, dist);
   }
 
   // Need to prune: collect current neighbors + new node into candidates
@@ -951,7 +950,7 @@ void VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
     // Fallback: compute distances (first time or dist storage not loaded)
     IndexStorage::MemoryBlock neighbor_block;
     if (ailego_unlikely(entity_.get_vector(neighbor_id, neighbor_block) != 0))
-      return;
+      return IndexError_ReadData;
     for (uint32_t i = 0; i < current_size; ++i) {
       node_id_t nbr = current_neighbors[i];
       const void *nbr_vec = entity_.get_vector(nbr);
@@ -971,6 +970,7 @@ void VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
   const auto &prune_result = ctx->prune_result();
   entity_.update_neighbors(neighbor_id, prune_result);
   entity_.update_neighbor_dists(neighbor_id, prune_result);
+  return 0;
 }
 
 // Explicit template instantiation for all entity types

@@ -85,8 +85,8 @@ class HnswSparseBuilderEntity : public HnswSparseEntity {
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
 
   //! add a neighbor to id in graph level
-  void add_neighbor(level_t level, node_id_t id, uint32_t size,
-                    node_id_t neighbor_id) override;
+  int add_neighbor(level_t level, node_id_t id, uint32_t size,
+                   node_id_t neighbor_id) override;
 
   //! Get vector sparse feature data by chunk index and offset
   const void *get_sparse_data(uint64_t offset, uint32_t len) const override;

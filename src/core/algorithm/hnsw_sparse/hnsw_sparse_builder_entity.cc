@@ -267,14 +267,13 @@ int HnswSparseBuilderEntity::update_neighbors(
   return 0;
 }
 
-void HnswSparseBuilderEntity::add_neighbor(level_t level, node_id_t id,
-                                           uint32_t /*size*/,
-                                           node_id_t neighbor_id) {
+int HnswSparseBuilderEntity::add_neighbor(level_t level, node_id_t id,
+                                          uint32_t /*size*/,
+                                          node_id_t neighbor_id) {
   NeighborsHeader *hd =
       const_cast<NeighborsHeader *>(get_neighbor_header(level, id));
   hd->neighbors[hd->neighbor_cnt++] = neighbor_id;
-
-  return;
+  return 0;
 }
 
 int HnswSparseBuilderEntity::dump(const IndexDumper::Pointer &dumper) {

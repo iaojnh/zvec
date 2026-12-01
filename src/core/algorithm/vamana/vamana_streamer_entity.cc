@@ -332,10 +332,10 @@ int VamanaStreamerEntity::update_neighbors(
   return 0;
 }
 
-void VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
-                                        node_id_t neighbor_id) {
+int VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
+                                       node_id_t neighbor_id) {
   auto loc = get_neighbor_chunk_loc(id);
-  if (size >= max_degree()) return;
+  if (size >= max_degree()) return IndexError_InvalidArgument;
 
   // The caller serializes updates to this node. Preserve the other entries
   // and publish the count only after the new edge is written.
@@ -344,9 +344,16 @@ void VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
       {loc.second + sizeof(NeighborsHeader) + size * sizeof(node_id_t),
        sizeof(neighbor_id), &neighbor_id},
       {loc.second, sizeof(count), &count}};
-  if (ailego_unlikely(!loc.first->write_batch(writes, 2))) {
-    LOG_ERROR("Write neighbor failed");
+  if (ailego_likely(loc.first->write_batch(writes, 2))) return 0;
+
+  // A cross-page append may only have memory to pin one page at a time.
+  // The caller holds the node lock. Publish the count after the edge.
+  if (loc.first->write(writes[0].offset, &neighbor_id, sizeof(neighbor_id)) !=
+      sizeof(neighbor_id)) {
+    return loc.first->write_error();
   }
+  // Keep the count write intact even if the field itself straddles a page.
+  return loc.first->write_batch(writes + 1, 1) ? 0 : loc.first->write_error();
 }
 
 void VamanaStreamerEntity::update_entry_point(node_id_t ep) {
@@ -740,9 +747,10 @@ int VamanaContiguousStreamerEntity::update_neighbors(
   return 0;
 }
 
-void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
-                                                  node_id_t neighbor_id) {
-  VamanaMmapStreamerEntity::add_neighbor(id, size, neighbor_id);
+int VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
+                                                 node_id_t neighbor_id) {
+  const int ret = VamanaMmapStreamerEntity::add_neighbor(id, size, neighbor_id);
+  if (ret != 0) return ret;
   if (ailego_likely(graph_base_ != nullptr && id < graph_capacity_) &&
       size < max_degree()) {
     ailego_assert_with(*packed_degree(id) == size,
@@ -750,6 +758,7 @@ void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
     mutable_packed_adjacency(id)[size] = neighbor_id;
     *mutable_packed_degree(id) = size + 1;
   }
+  return 0;
 }
 
 // ============================================================================
@@ -904,15 +913,20 @@ void VamanaStreamerEntity::update_neighbor_dists(
   dist_chunks_[loc.first]->write(loc.second, dists.data(), dist_entry_size_);
 }
 
-void VamanaStreamerEntity::set_neighbor_dist(node_id_t id, uint32_t idx,
-                                             dist_t dist) {
-  if (!dist_loaded_) return;
+int VamanaStreamerEntity::set_neighbor_dist(node_id_t id, uint32_t idx,
+                                            dist_t dist) {
+  if (!dist_loaded_) return 0;
 
   auto loc = get_dist_chunk_loc(id);
-  if (ailego_unlikely(loc.first >= dist_chunks_.size())) return;
+  if (ailego_unlikely(loc.first >= dist_chunks_.size() ||
+                      !dist_chunks_[loc.first]))
+    return IndexError_WriteData;
 
-  uint32_t offset = loc.second + idx * sizeof(dist_t);
-  dist_chunks_[loc.first]->write(offset, &dist, sizeof(dist_t));
+  const uint32_t offset = loc.second + idx * sizeof(dist_t);
+  auto &chunk = dist_chunks_[loc.first];
+  if (chunk->write(offset, &dist, sizeof(dist_t)) != sizeof(dist_t))
+    return chunk->write_error();
+  return 0;
 }
 
 // calculate_medoid: Compute the medoid (entry point) following DiskANN's

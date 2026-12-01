@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "hnsw_rabitq_streamer.h"
+#include <array>
 #include <memory>
 #include <string>
 #include <gtest/gtest.h>
@@ -138,6 +139,108 @@ TEST_F(HnswRabitqStreamerTest, TestBudgetedProviderBatchFailure) {
   EXPECT_FALSE(provider->used_budgeted_batch);
   EXPECT_TRUE(calculator.error());
   EXPECT_EQ(IndexError_NoMemory, calculator.error_code());
+}
+
+TEST_F(HnswRabitqStreamerTest, PruneBatchRefusalFallsBackAfterDiscovery) {
+  class Graph final : public HnswRabitqStreamerEntity {
+   public:
+    using HnswRabitqStreamerEntity::HnswRabitqStreamerEntity;
+    const Neighbors get_neighbors(level_t, node_id_t id) const override {
+      const auto &row = edges[id];
+      return Neighbors(row.size(), row.empty() ? &empty : row.data());
+    }
+    int add_vector_with_id(level_t, node_id_t, const void *) override {
+      ++published;
+      return 0;
+    }
+    int update_neighbors(
+        level_t, node_id_t id,
+        const std::vector<std::pair<node_id_t, ResultRecord>> &row) override {
+      edges[id].clear();
+      for (const auto &neighbor : row) edges[id].push_back(neighbor.first);
+      return 0;
+    }
+    void add_neighbor(level_t, node_id_t id, uint32_t,
+                      node_id_t neighbor) override {
+      edges[id].push_back(neighbor);
+    }
+    void update_ep_and_level(node_id_t id, level_t level) override {
+      HnswRabitqEntity::update_ep_and_level(id, level);
+    }
+
+    std::array<std::vector<node_id_t>, 3> edges{{{1}, {0}, {}}};
+    size_t published{0};
+    node_id_t empty{0};
+  };
+
+  class Provider final : public MultiPassIndexProvider<IndexMeta::DT_FP32> {
+   public:
+    explicit Provider(const Graph &graph)
+        : MultiPassIndexProvider(dim), graph_(graph) {}
+    using MultiPassIndexProvider::get_vector;
+    int get_vector(uint64_t key,
+                   IndexStorage::MemoryBlock &block) const override {
+      if (graph_.published != 0) ++scalar_after_publish;
+      return MultiPassIndexProvider::get_vector(key, block);
+    }
+    int get_vectors(const uint64_t *keys, uint32_t count,
+                    IndexProvider::VectorBlocks &blocks) const override {
+      if (refuse && graph_.published != 0) {
+        ++refused_batches;
+        return IndexError_NoMemory;
+      }
+      return IndexProvider::get_vectors(keys, count, blocks);
+    }
+
+    bool refuse{false};
+    mutable size_t refused_batches{0};
+    mutable size_t scalar_after_publish{0};
+
+   private:
+    const Graph &graph_;
+  };
+
+  auto metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(*index_meta_ptr_, ailego::Params()));
+  std::array<std::vector<node_id_t>, 3> expected;
+  for (bool refuse : {false, true}) {
+    IndexStreamer::Stats stats;
+    auto graph = std::make_shared<Graph>(stats);
+    graph->set_use_key_info_map(false);
+    graph->set_l0_neighbor_cnt(2);
+    graph->set_upper_neighbor_cnt(2);
+    graph->set_ef_construction(8);
+    graph->set_prune_cnt(1);
+    graph->update_ep_and_level(0, 0);
+    *graph->mutable_doc_cnt() = 3;
+    auto provider = std::make_shared<Provider>(*graph);
+    provider->refuse = refuse;
+    NumericalVector<float> row(dim);
+    for (node_id_t id = 0; id < 3; ++id) {
+      std::fill(row.begin(), row.end(), 0.0f);
+      row[id] = 1.0f;
+      ASSERT_TRUE(provider->emplace(id, row));
+    }
+    HnswRabitqContext ctx(dim, metric, graph);
+    ctx.set_min_scan_limit(64);
+    ctx.set_max_scan_limit(64);
+    ASSERT_EQ(0, ctx.init(HnswRabitqContext::kStreamerContext));
+    ctx.set_provider(provider);
+    ctx.reset_query(row.data());
+    HnswRabitqAlgorithm algorithm(*graph);
+    ASSERT_EQ(0, algorithm.add_node(2, true, 0, nullptr, &ctx));
+    EXPECT_EQ(0, ctx.error_code());
+    EXPECT_EQ(1u, graph->published);
+    EXPECT_FALSE(graph->edges[2].empty());
+    if (refuse) {
+      EXPECT_GT(provider->refused_batches, 0u);
+      EXPECT_GT(provider->scalar_after_publish, 0u);
+      EXPECT_EQ(expected, graph->edges);
+    } else {
+      expected = graph->edges;
+    }
+  }
 }
 
 TEST_F(HnswRabitqStreamerTest, TestBuildRejectsFailedNeighborReads) {

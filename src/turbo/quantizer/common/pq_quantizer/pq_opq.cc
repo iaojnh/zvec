@@ -25,6 +25,7 @@ namespace turbo {
 int PqOpq::init(uint32_t dim, DataType data_type,
                 const ailego::Params &params) {
   preprocessor_.reset();
+  dim_ = 0;
   std::string type;
   params.get("rotate_type", &type);
   if (type.empty() || type == "none") return 0;
@@ -32,9 +33,17 @@ int PqOpq::init(uint32_t dim, DataType data_type,
 
   params.get("opq_iter", &opq_iter_);
   params.get("opq_pq_iter", &opq_pq_iter_);
-  if (opq_iter_ == 0 || opq_pq_iter_ == 0) return kErrInvalidArgument;
-  preprocessor_ = OpqRotator::create(static_cast<int>(dim));
-  return preprocessor_ ? 0 : kErrInvalidArgument;
+  if (opq_iter_ == 0 || opq_pq_iter_ == 0 || dim == 0 ||
+      dim > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+    return kErrInvalidArgument;
+  dim_ = dim;
+  return 0;
+}
+
+int PqOpq::prepare_training() {
+  return preprocessor_ ? 0
+                       : OpqRotator::create_for_training(static_cast<int>(dim_),
+                                                         &preprocessor_);
 }
 
 int PqOpq::train(void *data, size_t num, const char *name,
@@ -44,9 +53,11 @@ int PqOpq::train(void *data, size_t num, const char *name,
                  bool buffered_training) try {
   if (!enabled() || num == 0) return 0;
   if (!data) return kErrInvalidArgument;
-  const size_t dim = static_cast<size_t>(preprocessor_->in_dim());
-  if (!dim || num > std::numeric_limits<size_t>::max() / sizeof(float) / dim)
+  const size_t dim = dim_;
+  if (num > std::numeric_limits<size_t>::max() / sizeof(float) / dim)
     return kErrInvalidArgument;
+  const int status = prepare_training();
+  if (status != 0) return status;
   if (buffered_training && reconstruct_sum &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0) {
     core::PagedBuildBuffer original;
@@ -88,7 +99,8 @@ int PqOpq::train(void *data, size_t num, const char *name,
       break;
     }
     prev_mse = mse;
-    preprocessor_->train(x.data(), x_hat.data(), num, 0);
+    const int ret = preprocessor_->fit(x.data(), x_hat.data(), num);
+    if (ret != 0) return ret;
   }
 
   // The final PQ codebook must be trained using the final rotation.
@@ -108,15 +120,14 @@ int PqOpq::train_rows(size_t num, const char *name,
   if (!enabled() || num == 0) return 0;
   if (!read_original || !write_rotated || !train_codebook || !reconstruct)
     return kErrInvalidArgument;
-  auto rotator = std::dynamic_pointer_cast<OpqRotator>(preprocessor_);
-  if (!rotator) return kErrUnsupported;
-  const size_t dim = static_cast<size_t>(preprocessor_->in_dim());
-  if (dim == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / dim)
+  const size_t dim = dim_;
+  if (num > std::numeric_limits<size_t>::max() / sizeof(float) / dim)
     return kErrInvalidArgument;
+  int ret = prepare_training();
+  if (ret != 0) return ret;
   const size_t row_bytes = dim * sizeof(float);
   core::PagedBuildBuffer reconstruction;
-  int ret = reconstruction.init(num * row_bytes, 64 * 1024);
+  ret = reconstruction.init(num * row_bytes, 64 * 1024);
   if (ret != 0) return ret;
   // Reserve backing metadata first, then shrink tiles under budget pressure.
   const size_t tile =
@@ -164,7 +175,7 @@ int PqOpq::train_rows(size_t num, const char *name,
         (mse >= previous || previous - mse <= previous * kMinImprovement))
       break;
     previous = mse;
-    ret = rotator->fit_rows(
+    ret = preprocessor_->fit_rows(
         num, [&](size_t first, size_t count, float *x, float *x_hat) {
           int status = read_original(first, count, x);
           return status != 0 ? status
@@ -188,32 +199,43 @@ void PqOpq::rotate_batch(const float *input, size_t num, float *output) const {
 }
 
 void PqOpq::rotate(const float *input, float *output) const {
-  preprocessor_->apply(input, output);
+  if (preprocessor_)
+    preprocessor_->apply(input, output);
+  else
+    std::copy_n(input, dim_, output);
 }
 
 void PqOpq::rotate_inverse(const float *input, float *output) const {
-  preprocessor_->apply_inverse(input, output);
+  if (preprocessor_)
+    preprocessor_->apply_inverse(input, output);
+  else
+    std::copy_n(input, dim_, output);
 }
 
 int PqOpq::serialize(std::string *out) const {
   if (!out) return kErrInvalidArgument;
   out->clear();
-  return enabled() ? preprocessor_->serialize(out) : 0;
+  return preprocessor_ ? preprocessor_->serialize(out) : 0;
 }
 
 int PqOpq::deserialize(uint8_t type, uint32_t dim, const void *data,
                        size_t len) {
   if (type == 0) {
     preprocessor_.reset();
+    dim_ = 0;
     return 0;
   }
   if (type != static_cast<uint8_t>(RotateType::kOpq)) return kErrUnsupported;
   if (len == 0) return kErrInvalidArgument;
-  preprocessor_ = OpqRotator::from_serialized(data, len);
-  if (!preprocessor_ || preprocessor_->in_dim() != static_cast<int>(dim)) {
+  OpqRotator::Pointer candidate;
+  const int ret = OpqRotator::from_serialized(data, len, &candidate);
+  if (ret != 0 || static_cast<uint32_t>(candidate->in_dim()) != dim) {
     preprocessor_.reset();
-    return kErrInvalidArgument;
+    dim_ = 0;
+    return ret != 0 ? ret : kErrInvalidArgument;
   }
+  preprocessor_ = std::move(candidate);
+  dim_ = dim;
   return 0;
 }
 

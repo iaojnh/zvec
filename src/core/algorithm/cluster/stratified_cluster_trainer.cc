@@ -367,8 +367,13 @@ const IndexTrainer::Stats &StratifiedClusterTrainer::stats() const {
 
 IndexBundle::Pointer StratifiedClusterTrainer::indexes() const {
   IndexBundle::Pointer bundle;
-  IndexCluster::Serialize(meta_, centroids_, &bundle);
+  serialize_indexes(&bundle);
   return bundle;
+}
+
+int StratifiedClusterTrainer::serialize_indexes(
+    IndexBundle::Pointer *out) const {
+  return IndexCluster::Serialize(meta_, centroids_, out);
 }
 
 //! Register Cluster Trainer in Factory

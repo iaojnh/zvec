@@ -36,6 +36,8 @@ class StratifiedClusterTrainer : public IndexTrainer, public CentroidTrainer {
     return centroids_;
   }
 
+  int serialize_indexes(IndexBundle::Pointer *out) const;
+
  protected:
   //! Initialize Trainer
   int init(const IndexMeta &meta, const ailego::Params &params) override;

@@ -372,9 +372,9 @@ key_t HnswSparseStreamerEntity::get_key(node_id_t id) const {
   return *reinterpret_cast<const key_t *>(key_block.data());
 }
 
-void HnswSparseStreamerEntity::add_neighbor(level_t level, node_id_t id,
-                                            uint32_t size,
-                                            node_id_t neighbor_id) {
+int HnswSparseStreamerEntity::add_neighbor(level_t level, node_id_t id,
+                                           uint32_t size,
+                                           node_id_t neighbor_id) {
   auto loc = get_neighbor_chunk_loc(level, id);
   size_t offset =
       loc.second + sizeof(NeighborsHeader) + size * sizeof(node_id_t);
@@ -384,11 +384,16 @@ void HnswSparseStreamerEntity::add_neighbor(level_t level, node_id_t id,
   const IndexStorage::SegmentData writes[] = {
       {offset, sizeof(neighbor_id), &neighbor_id},
       {loc.second, sizeof(neighbors), &neighbors}};
-  if (ailego_unlikely(!loc.first->write_batch(writes, 2))) {
-    LOG_ERROR("Write neighbor failed");
-  }
+  if (ailego_likely(loc.first->write_batch(writes, 2))) return 0;
 
-  return;
+  // A cross-page append may only have memory to pin one page at a time.
+  // The caller holds the node lock. Publish the count after the edge.
+  if (loc.first->write(writes[0].offset, &neighbor_id, sizeof(neighbor_id)) !=
+      sizeof(neighbor_id)) {
+    return loc.first->write_error();
+  }
+  // Keep the count write intact even if the field itself straddles a page.
+  return loc.first->write_batch(writes + 1, 1) ? 0 : loc.first->write_error();
 }
 
 int HnswSparseStreamerEntity::init_chunks(

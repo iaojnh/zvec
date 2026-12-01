@@ -62,8 +62,7 @@ class VamanaStreamerEntity : public VamanaEntity {
   int update_neighbors(
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
-  void add_neighbor(node_id_t id, uint32_t size,
-                    node_id_t neighbor_id) override;
+  int add_neighbor(node_id_t id, uint32_t size, node_id_t neighbor_id) override;
   int dump(const IndexDumper::Pointer &dumper) override;
   void update_entry_point(node_id_t ep) override;
 
@@ -81,7 +80,7 @@ class VamanaStreamerEntity : public VamanaEntity {
   void update_neighbor_dists(
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
-  void set_neighbor_dist(node_id_t id, uint32_t idx, dist_t dist) override;
+  int set_neighbor_dist(node_id_t id, uint32_t idx, dist_t dist) override;
 
   virtual VamanaStorageMode storage_mode() const {
     return VamanaStorageMode::kMmap;
@@ -667,8 +666,7 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
 
-  void add_neighbor(node_id_t id, uint32_t size,
-                    node_id_t neighbor_id) override;
+  int add_neighbor(node_id_t id, uint32_t size, node_id_t neighbor_id) override;
 
   ailego_force_inline TypedNeighbors get_neighbors_typed(node_id_t id) const {
     if (ailego_likely(graph_base_ != nullptr && id < graph_capacity_)) {
