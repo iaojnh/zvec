@@ -38,6 +38,7 @@ class HnswBulkBuilder final {
 
   // NotImplemented permits fallback before any filters have been evaluated.
   int add_source(IndexProvider::Pointer provider);
+  int reserve_source_vectors(size_t &count);
   int prepare(const IndexFilter &filter);
   bool empty() const {
     return vectors_.empty();

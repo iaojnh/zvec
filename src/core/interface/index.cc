@@ -645,7 +645,8 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
 
 int Index::open_index(const std::string &file_path,
                       StorageOptions storage_options,
-                      const std::string *published_path) {
+                      const std::string *published_path,
+                      ailego::File::Identity *created_file) {
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
@@ -707,6 +708,7 @@ int Index::open_index(const std::string &file_path,
 
   core::IndexStorage::OpenOptions open_options{storage_options.create_new,
                                                storage_options.read_only};
+  open_options.created_file = created_file;
   open_options.published_path = published_path;
   int ret = storage_options.type == StorageOptions::StorageType::kBufferPool
                 ? storage_->open(file_path, open_options)

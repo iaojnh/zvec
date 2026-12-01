@@ -265,7 +265,8 @@ class ZVEC_CORE_API Index {
   Index() = default;
   int init(const BaseIndexParam &param);
   int open_index(const std::string &file_path, StorageOptions storage_options,
-                 const std::string *published_path);
+                 const std::string *published_path,
+                 ailego::File::Identity *created_file = nullptr);
 
 
  protected:

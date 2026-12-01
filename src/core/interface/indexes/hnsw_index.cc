@@ -108,10 +108,17 @@ int HNSWIndex::open(const std::string &file_path,
     return core::IndexError_Unsupported;
   }
 #endif
-  int ret = Index::open(file_path, storage_options);
+  const bool buffer_pool =
+      storage_options.type == StorageOptions::StorageType::kBufferPool;
+  ailego::File::Identity created_file;
+  int ret = open_index(file_path, storage_options, nullptr,
+                       buffer_pool ? &created_file : nullptr);
   if (ret == 0) {
     file_path_ = file_path;
     storage_options_ = storage_options;
+    // An existing BufferPool file uses the append path, even if the caller
+    // allowed creation. Its handles may prevent replacement on Windows.
+    if (buffer_pool && !created_file.valid) storage_options_.create_new = false;
   }
   return ret;
 }
@@ -175,18 +182,22 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
       if (ret != 0) return ret;
     }
 
+    size_t count = 0;
+    if (buffer_pool) {
+      // Admit the pointer workspace before invoking the filter, so a fallback
+      // never replays the caller's filter. mmap gathers only the selected rows.
+      try {
+        const int ret = builder.reserve_source_vectors(count);
+        if (ret != 0) return ret;
+      } catch (const std::bad_alloc &) {
+        return unsupported();
+      }
+    }
+
     if (buffer_pool && ailego::MemoryLimitPool::get_instance().capacity()) {
       // Charge a conservative upper bound for the graph-only mapping. Small
       // budgets keep the original paged build; never admit an unbounded mmap
       // build merely because its final reader will use the buffer pool.
-      uint64_t count = 0;
-      for (const auto &index : indexes) {
-        if (!index || index.get() == this)
-          return core::IndexError_InvalidArgument;
-        const auto n = index->get_doc_count();
-        if (n > UINT32_MAX - count) return core::IndexError_Overflow;
-        count += n;
-      }
       uint32_t upper = core::HnswEntity::kDefaultUpperMaxNeighborCnt;
       proxima_index_params_.get(core::PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT,
                                 &upper);

@@ -1839,6 +1839,113 @@ TEST(HnswBulkMergeTest, EmptyFilterAndCrashResidueKeepTargetUsable) {
   zvec::test_util::RemoveTestFiles(target_path);
 }
 
+TEST(HnswBulkMergeTest, MmapFilterDoesNotReserveRejectedRows) {
+  namespace ailego = zvec::ailego;
+  const auto storage = StorageOptions::StorageType::kMMAP;
+  const std::string directory = "bulk_mmap_filter_budget";
+  const auto source_path = directory + "/source.index";
+  const auto target_path = directory + "/target.index";
+  zvec::test_util::RemoveTestPath(directory);
+  AILEGO_DEFER([&] { zvec::test_util::RemoveTestPath(directory); });
+
+  auto &memory = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = memory.capacity();
+  AILEGO_DEFER([&] { EXPECT_EQ(0, memory.init(previous)); });
+  ASSERT_EQ(0, memory.init(128UL << 20));
+  auto flat = FlatIndexParamBuilder()
+                  .with_data_type(DataType::DT_FP32)
+                  .with_dimension(kDimension)
+                  .with_metric_type(MetricType::kL2sq)
+                  .build();
+  auto source = IndexFactory::CreateAndInitIndex(*flat);
+  auto target = IndexFactory::CreateAndInitIndex(
+      *MakeParam(MetricType::kL2sq, QuantizerType::kNone));
+  ASSERT_TRUE(source && target);
+  ASSERT_EQ(0, source->open(source_path, {storage, true}));
+  ASSERT_EQ(0, target->open(target_path, {storage, true}));
+  constexpr uint32_t rows = 20000;
+  const std::array<float, kDimension> vector{};
+  for (uint32_t id = 0; id < rows; ++id) {
+    ASSERT_EQ(0, source->add({DenseVector{vector.data()}}, id));
+  }
+  ASSERT_EQ(0, source->flush());
+
+  size_t filter_calls = 0;
+  IndexFilter filter;
+  filter.set([&](uint64_t) {
+    ++filter_calls;
+    return true;
+  });
+  {
+    ailego::MemoryReservation occupied;
+    constexpr size_t headroom = 96UL << 10;
+    ASSERT_GT(memory.available(), headroom);
+    occupied.add_array(memory.available() - headroom, 1);
+    ASSERT_LT(memory.available(), rows * sizeof(void *));
+    EXPECT_EQ(0, target->merge({source}, filter));
+    EXPECT_EQ(rows, filter_calls);
+    EXPECT_EQ(0U, target->get_doc_count());
+  }
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, source->close());
+}
+
+TEST(HnswBulkMergeTest, ReopenedEmptyBufferPoolTargetUsesInPlaceMerge) {
+  namespace ailego = zvec::ailego;
+  using Storage = StorageOptions::StorageType;
+  const std::string directory = "bulk_bp_existing_target";
+  const auto source_path = directory + "/source.index";
+  const auto target_path = directory + "/target.index";
+  zvec::test_util::RemoveTestPath(directory);
+  AILEGO_DEFER([&] { zvec::test_util::RemoveTestPath(directory); });
+
+  auto &memory = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = memory.capacity();
+  AILEGO_DEFER([&] { EXPECT_EQ(0, memory.init(previous)); });
+  ASSERT_EQ(0, memory.init(256UL << 20));
+  auto param = MakeParam(MetricType::kL2sq, QuantizerType::kNone);
+  auto source = IndexFactory::CreateAndInitIndex(*param);
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_TRUE(source && target);
+  ASSERT_EQ(0, source->open(source_path, {Storage::kMMAP, true}));
+  const auto vectors = RandomVectors(16);
+  AddVectors(source.get(), vectors);
+  ASSERT_EQ(0, source->flush());
+
+  const StorageOptions create{Storage::kBufferPool, true};
+  ASSERT_EQ(0, target->open(target_path, create));
+  ASSERT_EQ(0, target->close());
+  const auto original = ailego::File::IdentifyPath(target_path);
+  ASSERT_TRUE(original.valid);
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_TRUE(target);
+  ASSERT_EQ(0, target->open(target_path, create));
+  ASSERT_EQ(0U, target->get_doc_count());
+
+  size_t filter_calls = 0;
+  IndexFilter filter;
+  filter.set([&](uint64_t) {
+    ++filter_calls;
+    return false;
+  });
+  ASSERT_EQ(0, target->merge({source}, filter));
+  EXPECT_EQ(vectors.size(), filter_calls);
+  EXPECT_EQ(vectors.size(), target->get_doc_count());
+  EXPECT_TRUE(original == ailego::File::IdentifyPath(target_path));
+  ASSERT_EQ(0, target->close());
+
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_TRUE(target);
+  ASSERT_EQ(0, target->open(target_path, {Storage::kBufferPool, false, true}));
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, target->fetch(15, &fetched));
+  const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+  ASSERT_EQ(kDimension * sizeof(float), bytes.size());
+  EXPECT_EQ(0, std::memcmp(bytes.data(), vectors[15].data(), bytes.size()));
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, source->close());
+}
+
 TEST(HnswBulkMergeTest, BufferPoolPublicationFailureKeepsTargetOpenForRetry) {
   namespace fs = std::filesystem;
   namespace ailego = zvec::ailego;
