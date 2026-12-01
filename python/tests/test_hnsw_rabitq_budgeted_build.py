@@ -24,8 +24,7 @@ SUPPORTED = (
     sys.platform in ("linux", "darwin", "win32")
     and platform.machine().lower() in ("x86_64", "amd64", "arm64", "aarch64")
     and not (
-        sys.platform == "win32"
-        and platform.machine().lower() in ("arm64", "aarch64")
+        sys.platform == "win32" and platform.machine().lower() in ("arm64", "aarch64")
     )
 )
 
