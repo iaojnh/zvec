@@ -44,6 +44,19 @@ class IndexStreamer : public IndexRunner {
   //! Destructor
   ~IndexStreamer() override = default;
 
+  //! Report a failed query context admission with its original status.
+  virtual int create_context_with_status(Context::Pointer &context) const {
+    context = create_context();
+    return context ? 0 : IndexError_Runtime;
+  }
+
+  virtual int get_sparse_doc_count(uint32_t *count) const {
+    auto provider = create_sparse_provider();
+    if (!provider) return IndexError_Runtime;
+    *count = provider->count();
+    return 0;
+  }
+
   //! Initialize the streamer
   virtual int init(const IndexMeta & /*meta*/,
                    const ailego::Params & /*params*/) {
@@ -89,11 +102,6 @@ class IndexStreamer : public IndexRunner {
 
   //! Retrieve meta of index
   virtual const IndexMeta &meta() const = 0;
-
-  virtual int create_context_with_status(Context::Pointer &context) const {
-    context = create_context();
-    return context ? 0 : IndexError_Runtime;
-  }
 
   virtual int prepare_add_with_id(uint32_t, const void *,
                                   const IndexQueryMeta &, Context::Pointer &,

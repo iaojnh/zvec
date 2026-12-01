@@ -86,6 +86,11 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
                                   IndexStorage::MemoryBlock &block,
                                   int &sparse_length) const override;
 
+  bool supports_resident_sparse_reads() const override;
+  int read_resident_sparse_vectors(
+      const node_id_t *ids, uint32_t count,
+      class ResidentReadScope &scope) const override;
+
   //! Get sparse vector feature data by key
   int get_sparse_vector_by_key(
       key_t key, uint32_t *sparse_count, std::string *sparse_indices_buffer,
@@ -124,8 +129,8 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
 
   //! Append neighbor_id to node id neighbors on level
   //! Notice: the caller must be ensure the neighbors not full
-  void add_neighbor(level_t level, node_id_t id, uint32_t size,
-                    node_id_t neighbor_id) override;
+  int add_neighbor(level_t level, node_id_t id, uint32_t size,
+                   node_id_t neighbor_id) override;
 
   //! Dump index by dumper
   int dump(const IndexDumper::Pointer &dumper) override;

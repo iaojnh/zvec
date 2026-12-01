@@ -660,18 +660,7 @@ int HnswRabitqStreamer::add_with_id_impl(
   }
 
   level_t level = alg_->get_random_level();
-  ret = entity_.add_vector_with_id(level, id, converted_vector.data());
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw streamer add vector failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  bool complete = false;
-  AILEGO_DEFER([&] {
-    if (!complete) entity_.mark_failed_build();
-  });
-  ret = alg_->add_node(id, level, ctx);
+  ret = alg_->add_node(id, true, level, converted_vector.data(), ctx);
   if (ailego_unlikely(ret != 0)) {
     LOG_ERROR("Hnsw steamer add node failed");
     (*stats_.mutable_discarded_count())++;
@@ -680,11 +669,10 @@ int HnswRabitqStreamer::add_with_id_impl(
 
   if (ailego_unlikely(ctx->error())) {
     (*stats_.mutable_discarded_count())++;
-    return IndexError_Runtime;
+    return ctx->error_code();
   }
   (*stats_.mutable_added_count())++;
 
-  complete = true;
   return 0;
 } catch (const GraphStorageError &error) {
   return error.code;
@@ -767,19 +755,7 @@ int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
   }
 
   level_t level = alg_->get_random_level();
-  node_id_t id;
-  ret = entity_.add_vector(level, pkey, converted_vector.data(), &id);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw streamer add vector failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  bool complete = false;
-  AILEGO_DEFER([&] {
-    if (!complete) entity_.mark_failed_build();
-  });
-  ret = alg_->add_node(id, level, ctx);
+  ret = alg_->add_node(pkey, false, level, converted_vector.data(), ctx);
   if (ailego_unlikely(ret != 0)) {
     LOG_ERROR("Hnsw steamer add node failed");
     (*stats_.mutable_discarded_count())++;
@@ -788,11 +764,10 @@ int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
 
   if (ailego_unlikely(ctx->error())) {
     (*stats_.mutable_discarded_count())++;
-    return IndexError_Runtime;
+    return ctx->error_code();
   }
   (*stats_.mutable_added_count())++;
 
-  complete = true;
   return 0;
 } catch (const GraphStorageError &error) {
   return error.code;

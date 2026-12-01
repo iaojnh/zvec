@@ -74,7 +74,9 @@ class IVFCentroidIndex {
              IndexSearcher::Context::Pointer &ctx);
 
   //! Search the nearest point, must be called in local thread pool
-  int search_nearest_centroid(const void *query, size_t len, uint32_t *id);
+  int search_nearest_centroid(const void *query, size_t len,
+                              IndexSearcher::Context::Pointer &context,
+                              uint32_t *centroid);
 
   //! Transform Data and Search the nearest point, called while adding record
   int transform_and_search_nearest_centroid(

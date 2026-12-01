@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "hnsw_algorithm.h"
-#include <mutex>
-#include <ailego/pattern/defer.h>
-#include <ailego/pattern/scope_guard.h>
+#include "utility/resident_read_scope.h"
 
 namespace zvec {
 namespace core {
@@ -492,7 +490,11 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
   }
 
   candidates.emplace(*entry_point, *dist);
+  ResidentReadScope read_scope;
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
+    read_scope.reset();
+    neighbor_vec_blocks.clear();
+    provider_vec_blocks.clear();
     auto top = candidates.begin();
     node_id_t main_node = top->first;
     dist_t main_dist = top->second;
@@ -538,10 +540,21 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
       continue;
     }
 
-    neighbor_vec_blocks.clear();
-    provider_vec_blocks.clear();
-    int ret;
-    if (ailego_unlikely(use_provider)) {
+    bool scoped = false;
+    if constexpr (std::is_same_v<EntityType, HnswBufferPoolStreamerEntity>) {
+      if (!use_provider) {
+        scoped =
+            entity.try_get_vector_views(neighbor_ids.data(), size, read_scope);
+      }
+    }
+    int ret = 0;
+    if (scoped) {
+      for (uint32_t i = 0; i < size; ++i) {
+        neighbor_vecs[i] = read_scope.data(i);
+        if (has_extra_values)
+          neighbor_extra_values[i] = ctx->get_extra_values(neighbor_vecs[i]);
+      }
+    } else if (ailego_unlikely(use_provider)) {
       ret = dc.get_vector(neighbor_ids.data(), size, provider_vec_blocks);
     } else {
       ret = entity.get_vector_typed(neighbor_ids.data(), size,
@@ -559,7 +572,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
           neighbor_extra_values[i] = ctx->get_extra_values(neighbor_vecs[i]);
         }
       }
-    } else {
+    } else if (!scoped) {
       for (uint32_t i = 0; i < size; ++i) {
         neighbor_vecs[i] = neighbor_vec_blocks[i].data();
         if (has_extra_values) {
@@ -837,8 +850,13 @@ void HnswAlgorithm<EntityType>::update_neighbors(HnswDistCalculator &dc,
     prune_blocks.clear();
     // The active build metric may describe the provider's original vectors,
     // not the representation stored in the BufferPool entity.
+    ResidentReadScope read_scope;
+    const bool scoped = !dc.has_provider() &&
+                        read_entity.try_get_vector_views(
+                            prune_ids.data(), prune_ids.size(), read_scope);
     const int ret =
-        dc.has_provider()
+        scoped ? 0
+        : dc.has_provider()
             ? dc.get_vector(prune_ids.data(), prune_ids.size(), prune_blocks)
             : read_entity.get_vector_for_prune(prune_ids.data(),
                                                prune_ids.size(), prune_blocks);
@@ -851,8 +869,9 @@ void HnswAlgorithm<EntityType>::update_neighbors(HnswDistCalculator &dc,
       dist_t cur_node_dist = topk_heap[i].second;
       bool good = true;
       for (const size_t selected : selected_indices) {
-        const dist_t pair_distance =
-            dc.dist(prune_blocks[i].data(), prune_blocks[selected].data());
+        const dist_t pair_distance = dc.dist(
+            scoped ? read_scope.data(i) : prune_blocks[i].data(),
+            scoped ? read_scope.data(selected) : prune_blocks[selected].data());
         if (pair_distance <= cur_node_dist) {
           good = false;
           break;
@@ -959,13 +978,23 @@ void HnswAlgorithm<EntityType>::reverse_update_neighbors(
     }
 
     candidate_blocks.clear();
+    ResidentReadScope read_scope;
+    const bool scoped =
+        !dc.has_provider() &&
+        read_entity.try_get_vector_views(candidate_ids.data(),
+                                         candidate_ids.size(), read_scope);
     const int ret =
-        dc.has_provider()
+        scoped ? 0
+        : dc.has_provider()
             ? dc.get_vector(candidate_ids.data(), candidate_ids.size(),
                             candidate_blocks)
             : read_entity.get_vector_for_prune(
                   candidate_ids.data(), candidate_ids.size(), candidate_blocks);
     CheckGraphStorage(ret);
+
+    const auto vector_at = [&](size_t index) {
+      return scoped ? read_scope.data(index) : candidate_blocks[index].data();
+    };
 
     update_heap.clear();
     // Use block indices until pruning is complete.  This keeps sorted heap
@@ -973,8 +1002,7 @@ void HnswAlgorithm<EntityType>::reverse_update_neighbors(
     // map.
     update_heap.emplace(1, dist);
     for (size_t i = 0; i < size; ++i) {
-      const dist_t candidate_distance =
-          dc.dist(candidate_blocks[0].data(), candidate_blocks[i + 2].data());
+      const dist_t candidate_distance = dc.dist(vector_at(0), vector_at(i + 2));
       update_heap.emplace(static_cast<node_id_t>(i + 2), candidate_distance);
     }
     update_heap.sort();
@@ -986,9 +1014,8 @@ void HnswAlgorithm<EntityType>::reverse_update_neighbors(
       bool good = true;
       if (selected_count != 0) {
         for (size_t j = 0; j < selected_count; ++j) {
-          const dist_t pair_distance =
-              dc.dist(candidate_blocks[candidate_block_index].data(),
-                      candidate_blocks[update_heap[j].first].data());
+          const dist_t pair_distance = dc.dist(vector_at(candidate_block_index),
+                                               vector_at(update_heap[j].first));
           if (pair_distance <= candidate_distance) {
             good = false;
             break;
@@ -1010,13 +1037,14 @@ void HnswAlgorithm<EntityType>::reverse_update_neighbors(
     for (auto &selected : update_heap.mutable_container()) {
       selected.first = candidate_ids[selected.first];
     }
-    CheckGraphStorage(
-        entity_.update_neighbors(level, id, update_heap.container()));
+    // Distances are complete. Release every payload pin before the graph
+    // write can need budget or evict pages, including cross-page view pins.
+    read_scope.reset();
+    candidate_blocks.clear();
+    entity_.update_neighbors(level, id, update_heap.container());
 
     node_lock.unlock();
     update_heap.clear();
-    // Release BufferStorage pins before this worker consumes its next node.
-    candidate_blocks.clear();
   } else {
     update_heap.emplace(link_id, dist);
     for (size_t i = 0; i < size; ++i) {

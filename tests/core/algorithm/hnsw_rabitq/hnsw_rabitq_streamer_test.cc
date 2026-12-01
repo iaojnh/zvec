@@ -13,10 +13,12 @@
 // limitations under the License.
 
 #include "hnsw_rabitq_streamer.h"
+#include <array>
 #include <memory>
 #include <string>
 #include <gtest/gtest.h>
 #include <rabitqlib/utils/cpu_features.hpp>
+#include "utility/resident_read_scope.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/ailego/utility/file_helper.h"
 #include "zvec/core/framework/index_holder.h"
@@ -24,6 +26,7 @@
 #include "hnsw_rabitq_streamer.h"
 #include "rabitq_converter.h"
 #include "rabitq_reformer.h"
+#include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace std;
 using namespace zvec::ailego;
@@ -60,6 +63,252 @@ void HnswRabitqStreamerTest::TearDown() {
   ailego::FileHelper::RemovePath(dir_.c_str());
 }
 
+TEST_F(HnswRabitqStreamerTest, TestBudgetedProviderBatchFailure) {
+  class FailingProvider final : public IndexProvider {
+   public:
+    using IndexProvider::get_vector;
+    using IndexProvider::get_vectors;
+    Iterator::Pointer create_iterator() override {
+      return nullptr;
+    }
+    size_t count() const override {
+      return 2;
+    }
+    size_t dimension() const override {
+      return dim;
+    }
+    size_t element_size() const override {
+      return dim * sizeof(float);
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DT_FP32;
+    }
+    const void *get_vector(uint64_t) const override {
+      return nullptr;
+    }
+    const std::string &owner_class() const override {
+      static const std::string name("FailingProvider");
+      return name;
+    }
+    int get_vectors(const uint64_t *, uint32_t,
+                    IndexProvider::VectorBlocks &) const override {
+      used_budgeted_batch = true;
+      if (throw_bad_alloc) throw std::bad_alloc();
+      return status;
+    }
+    mutable bool used_budgeted_batch{false};
+    int status{IndexError_NoMemory};
+    bool throw_bad_alloc{false};
+  };
+
+  IndexStreamer::Stats stats;
+  HnswRabitqStreamerEntity entity(stats);
+  entity.set_use_key_info_map(false);
+  auto metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(*index_meta_ptr_, ailego::Params()));
+  HnswRabitqAddDistCalculator calculator(&entity, metric, dim);
+  auto provider = std::make_shared<FailingProvider>();
+  calculator.set_provider(provider);
+  node_id_t ids[] = {0, 1};
+  IndexProvider::VectorBlocks blocks;
+  EXPECT_EQ(IndexError_NoMemory, calculator.get_vectors(ids, 2, blocks));
+  EXPECT_TRUE(provider->used_budgeted_batch);
+  EXPECT_TRUE(calculator.error());
+  EXPECT_EQ(IndexError_NoMemory, calculator.error_code());
+  provider->status = IndexError_ReadData;
+  EXPECT_EQ(IndexError_ReadData, calculator.get_vectors(ids, 2, blocks));
+  EXPECT_EQ(IndexError_NoMemory, calculator.error_code());
+  calculator.clear();
+  EXPECT_FALSE(calculator.error());
+  EXPECT_EQ(0, calculator.error_code());
+  provider->throw_bad_alloc = true;
+  EXPECT_EQ(IndexError_NoMemory, calculator.get_vectors(ids, 2, blocks));
+  EXPECT_TRUE(calculator.error());
+  EXPECT_EQ(IndexError_NoMemory, calculator.error_code());
+
+  calculator.clear();
+  provider->throw_bad_alloc = false;
+  provider->used_budgeted_batch = false;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t old_capacity = pool.capacity();
+  AILEGO_DEFER([&] { EXPECT_EQ(0, pool.init(old_capacity)); });
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  ASSERT_EQ(0, pool.init(pool.queue_allocated() + 1));
+  EXPECT_EQ(IndexError_NoMemory, calculator.get_vectors(ids, 2, blocks));
+  EXPECT_FALSE(provider->used_budgeted_batch);
+  EXPECT_TRUE(calculator.error());
+  EXPECT_EQ(IndexError_NoMemory, calculator.error_code());
+}
+
+TEST_F(HnswRabitqStreamerTest, PruneBatchRefusalFallsBackAfterDiscovery) {
+  class Graph final : public HnswRabitqStreamerEntity {
+   public:
+    using HnswRabitqStreamerEntity::HnswRabitqStreamerEntity;
+    const Neighbors get_neighbors(level_t, node_id_t id) const override {
+      const auto &row = edges[id];
+      return Neighbors(row.size(), row.empty() ? &empty : row.data());
+    }
+    int add_vector_with_id(level_t, node_id_t, const void *) override {
+      ++published;
+      return 0;
+    }
+    int update_neighbors(
+        level_t, node_id_t id,
+        const TopkHeap::Container &row) override {
+      edges[id].clear();
+      for (const auto &neighbor : row) edges[id].push_back(neighbor.first);
+      return 0;
+    }
+    void add_neighbor(level_t, node_id_t id, uint32_t,
+                      node_id_t neighbor) override {
+      edges[id].push_back(neighbor);
+    }
+    void update_ep_and_level(node_id_t id, level_t level) override {
+      HnswRabitqEntity::update_ep_and_level(id, level);
+    }
+
+    std::array<std::vector<node_id_t>, 3> edges{{{1}, {0}, {}}};
+    size_t published{0};
+    node_id_t empty{0};
+  };
+
+  class Provider final : public MultiPassIndexProvider<IndexMeta::DT_FP32> {
+   public:
+    explicit Provider(const Graph &graph)
+        : MultiPassIndexProvider(dim), graph_(graph) {}
+    using MultiPassIndexProvider::get_vector;
+    int get_vector(uint64_t key,
+                   IndexStorage::MemoryBlock &block) const override {
+      if (graph_.published != 0) ++scalar_after_publish;
+      return MultiPassIndexProvider::get_vector(key, block);
+    }
+    int get_vectors(const uint64_t *keys, uint32_t count,
+                    IndexProvider::VectorBlocks &blocks) const override {
+      if (refuse && graph_.published != 0) {
+        ++refused_batches;
+        return IndexError_NoMemory;
+      }
+      return IndexProvider::get_vectors(keys, count, blocks);
+    }
+
+    bool refuse{false};
+    mutable size_t refused_batches{0};
+    mutable size_t scalar_after_publish{0};
+
+   private:
+    const Graph &graph_;
+  };
+
+  auto metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(*index_meta_ptr_, ailego::Params()));
+  std::array<std::vector<node_id_t>, 3> expected;
+  for (bool refuse : {false, true}) {
+    IndexStreamer::Stats stats;
+    auto graph = std::make_shared<Graph>(stats);
+    graph->set_use_key_info_map(false);
+    graph->set_l0_neighbor_cnt(2);
+    graph->set_upper_neighbor_cnt(2);
+    graph->set_ef_construction(8);
+    graph->set_prune_cnt(1);
+    graph->update_ep_and_level(0, 0);
+    *graph->mutable_doc_cnt() = 3;
+    auto provider = std::make_shared<Provider>(*graph);
+    provider->refuse = refuse;
+    NumericalVector<float> row(dim);
+    for (node_id_t id = 0; id < 3; ++id) {
+      std::fill(row.begin(), row.end(), 0.0f);
+      row[id] = 1.0f;
+      ASSERT_TRUE(provider->emplace(id, row));
+    }
+    HnswRabitqContext ctx(dim, metric, graph);
+    ctx.set_min_scan_limit(64);
+    ctx.set_max_scan_limit(64);
+    ASSERT_EQ(0, ctx.init(HnswRabitqContext::kStreamerContext));
+    ctx.set_provider(provider);
+    ctx.reset_query(row.data());
+    HnswRabitqAlgorithm algorithm(*graph);
+    ASSERT_EQ(0, algorithm.add_node(2, true, 0, nullptr, &ctx));
+    EXPECT_EQ(0, ctx.error_code());
+    EXPECT_EQ(1u, graph->published);
+    EXPECT_FALSE(graph->edges[2].empty());
+    if (refuse) {
+      EXPECT_GT(provider->refused_batches, 0u);
+      EXPECT_GT(provider->scalar_after_publish, 0u);
+      EXPECT_EQ(expected, graph->edges);
+    } else {
+      expected = graph->edges;
+    }
+  }
+}
+
+TEST_F(HnswRabitqStreamerTest, TestBuildRejectsFailedNeighborReads) {
+  class NeighborReadEntity final : public HnswRabitqStreamerEntity {
+   public:
+    using HnswRabitqStreamerEntity::HnswRabitqStreamerEntity;
+    const Neighbors get_neighbors(level_t, node_id_t) const override {
+      return fail ? Neighbors() : Neighbors(0, &empty);
+    }
+    int add_vector_with_id(level_t, node_id_t, const void *) override {
+      ++published;
+      return 0;
+    }
+    int update_neighbors(
+        level_t, node_id_t,
+        const TopkHeap::Container &) override {
+      return 0;
+    }
+    void add_neighbor(level_t, node_id_t, uint32_t, node_id_t) override {}
+    void update_ep_and_level(node_id_t ep, level_t level) override {
+      HnswRabitqEntity::update_ep_and_level(ep, level);
+    }
+    bool fail{true};
+    size_t published{0};
+    node_id_t empty{0};
+  };
+  IndexStreamer::Stats stats;
+  auto entity = std::make_shared<NeighborReadEntity>(stats);
+  entity->set_use_key_info_map(false);
+  entity->set_l0_neighbor_cnt(4);
+  entity->set_upper_neighbor_cnt(2);
+  entity->set_ef_construction(8);
+  *entity->mutable_doc_cnt() = 2;
+  auto metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_EQ(0, metric->init(*index_meta_ptr_, ailego::Params()));
+  auto provider =
+      std::make_shared<MultiPassIndexProvider<IndexMeta::DT_FP32>>(dim);
+  NumericalVector<float> row(dim);
+  std::fill(row.begin(), row.end(), 0.0f);
+  ASSERT_TRUE(provider->emplace(0, row));
+  ASSERT_TRUE(provider->emplace(1, row));
+  HnswRabitqContext ctx(dim, metric, entity);
+  ctx.set_min_scan_limit(64);
+  ctx.set_max_scan_limit(64);
+  ASSERT_EQ(0, ctx.init(HnswRabitqContext::kStreamerContext));
+  ctx.set_provider(provider);
+  HnswRabitqAlgorithm algorithm(*entity);
+  // Exercise both the upper entry search and the base-layer search. A valid
+  // empty list still has a header; a failed read has no data at all.
+  for (level_t max_level : {0, 1}) {
+    entity->update_ep_and_level(0, max_level);
+    ctx.clear();
+    ctx.reset_query(row.data());
+    entity->fail = true;
+    entity->published = 0;
+    ASSERT_EQ(IndexError_ReadData,
+              algorithm.add_node(1, true, 0, nullptr, &ctx));
+    EXPECT_EQ(IndexError_ReadData, ctx.error_code());
+    EXPECT_EQ(0u, entity->published);
+    ctx.clear();
+    ctx.reset_query(row.data());
+    entity->fail = false;
+    ASSERT_EQ(0, algorithm.add_node(1, true, 0, nullptr, &ctx));
+    EXPECT_EQ(0, ctx.error_code());
+    EXPECT_EQ(1u, entity->published);
+  }
+}
+
 TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {
   IndexStreamer::Stats stats;
   HnswRabitqStreamerEntity entity(stats);
@@ -83,9 +332,115 @@ TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {
   ASSERT_EQ(0, entity.close());
 }
 
+TEST_F(HnswRabitqStreamerTest, ResidentVectorViewsReleasePinsAndKeepOrder) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, pool.init(64UL * 1024 * 1024));
+  const auto initial_pages = pool.stats().page_used;
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init(ailego::Params()));
+    ASSERT_EQ(0, storage->open(dir_ + "/Views" + backend, true));
+    IndexStreamer::Stats stats;
+    auto entity = std::make_shared<HnswRabitqStreamerEntity>(stats);
+    entity->set_scaling_factor(5);
+    entity->set_l0_neighbor_cnt(16);
+    entity->set_upper_neighbor_cnt(8);
+    entity->set_ex_bits(6);
+    entity->set_chunk_size(16 * 1024);
+    entity->update_rabitq_params_and_vector_size(768);
+    ASSERT_EQ(0, entity->init(300));
+    ASSERT_EQ(0, entity->open(storage, 8UL * 1024 * 1024, false));
+    std::vector<char> bytes(entity->vector_size());
+    for (node_id_t id = 0; id < 300; ++id) {
+      std::fill(bytes.begin(), bytes.end(), static_cast<char>(id % 127));
+      node_id_t inserted = kInvalidNodeId;
+      ASSERT_EQ(0, entity->add_vector(0, id + 1000, bytes.data(), &inserted));
+      ASSERT_EQ(id, inserted);
+    }
+    entity->update_ep_and_level(0, 0);
+    auto clone = entity->clone();
+    ASSERT_NE(nullptr, clone);
+    EXPECT_EQ(std::string(backend) == "BufferStorage",
+              clone->supports_vector_views());
+    ResidentReadScope scope;
+    const node_id_t ids[] = {299, 0, 42, 299, 128, 3};
+    const bool supported = clone->try_get_vector_views(ids, 6, scope);
+    if (std::string(backend) == "BufferStorage") {
+      ASSERT_TRUE(supported);
+      EXPECT_GT(scope.pinned_count, 0U);
+      EXPECT_LE(scope.pinned_count, 12U);
+      for (size_t i = 0; i < 6; ++i) {
+        const auto *data = static_cast<const char *>(scope.data(i));
+        ASSERT_NE(nullptr, data);
+        for (size_t d = 0; d < bytes.size(); ++d)
+          ASSERT_EQ(static_cast<char>(ids[i] % 127), data[d]);
+      }
+    } else {
+      EXPECT_FALSE(supported);
+    }
+    // Refusing an oversized or empty batch must release every prior pin.
+    EXPECT_FALSE(clone->try_get_vector_views(
+        ids, ResidentReadScope::kMaxReads + 1, scope));
+    EXPECT_EQ(0U, scope.pinned_count);
+    EXPECT_FALSE(scope.owner);
+    EXPECT_FALSE(clone->try_get_vector_views(ids, 0, scope));
+    clone.reset();
+    ASSERT_EQ(0, entity->close());
+    entity.reset();
+    ASSERT_EQ(0, storage->close());
+    storage.reset();
+    EXPECT_EQ(initial_pages, pool.stats().page_used);
+    if (std::string(backend) == "BufferStorage") {
+      ASSERT_EQ(0, scope.pinned_count);
+      storage = IndexFactory::CreateStorage(backend);
+      ASSERT_EQ(0, storage->init(ailego::Params()));
+      ASSERT_EQ(0, storage->open(dir_ + "/Views" + backend, false));
+      entity = std::make_shared<HnswRabitqStreamerEntity>(stats);
+      entity->set_scaling_factor(5);
+      entity->set_l0_neighbor_cnt(16);
+      entity->set_upper_neighbor_cnt(8);
+      entity->set_ex_bits(6);
+      entity->set_chunk_size(16 * 1024);
+      entity->update_rabitq_params_and_vector_size(768);
+      ASSERT_EQ(0, entity->init(300));
+      ASSERT_EQ(0, entity->open(storage, 8UL * 1024 * 1024, false));
+      // Node pages are cold after reopening. Refusal leaves no pins and the
+      // original scalar reads must remain able to bring them into the pool.
+      EXPECT_FALSE(entity->try_get_vector_views(ids, 6, scope));
+      EXPECT_EQ(0U, scope.pinned_count);
+      EXPECT_FALSE(scope.owner);
+      for (auto id : ids) ASSERT_NE(nullptr, entity->get_vector(id));
+      ASSERT_TRUE(entity->try_get_vector_views(ids, 6, scope));
+      for (size_t i = 0; i < 6; ++i)
+        EXPECT_EQ(static_cast<char>(ids[i] % 127),
+                  *static_cast<const char *>(scope.data(i)));
+      scope.reset();
+      ASSERT_EQ(0, entity->close());
+      entity.reset();
+      ASSERT_EQ(0, storage->close());
+      storage.reset();
+      EXPECT_EQ(initial_pages, pool.stats().page_used);
+    }
+  }
+}
+
 TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
-  auto holder =
-      make_shared<MultiPassIndexProvider<IndexMeta::DataType::DT_FP32>>(dim);
+  class Provider final : public MultiPassIndexProvider<IndexMeta::DT_FP32> {
+   public:
+    Provider() : MultiPassIndexProvider(dim) {}
+    int get_vectors(
+        const uint64_t *keys, uint32_t count,
+        std::vector<IndexStorage::MemoryBlock> &blocks) const override {
+      ++batch_reads;
+      if (fail_batch) return IndexError_ReadData;
+      return IndexProvider::get_vectors(keys, count, blocks);
+    }
+    bool fail_batch{false};
+    mutable size_t batch_reads{0};
+  };
+  auto holder = std::make_shared<Provider>();
   size_t doc_cnt = 1000UL;
   for (size_t i = 0; i < doc_cnt; i++) {
     NumericalVector<float> vec(dim);
@@ -108,6 +463,7 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
   params.set("proxima.hnsw_rabitq.streamer.max_neighbor_count", 16U);
   params.set("proxima.hnsw_rabitq.streamer.upper_neighbor_count", 8U);
   params.set("proxima.hnsw_rabitq.streamer.scaling_factor", 5U);
+  params.set("proxima.hnsw_rabitq.streamer.filter_same_key", true);
   params.set("proxima.hnsw_rabitq.general.dimension", dim);
   ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
@@ -120,9 +476,26 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
   auto context = streamer->create_context();
   for (auto it = holder->create_iterator(); it->is_valid(); it->next()) {
     IndexQueryMeta query_meta(IndexMeta::DataType::DT_FP32, dim);
+    if (it->key() == 18) {
+      holder->fail_batch = true;
+      const auto batch_reads = holder->batch_reads;
+      EXPECT_EQ(IndexError_Duplicate,
+                streamer->add_impl(5, it->data(), query_meta, context));
+      EXPECT_EQ(IndexError_Duplicate,
+                streamer->add_with_id_impl(5, it->data(), query_meta, context));
+      EXPECT_EQ(batch_reads, holder->batch_reads);
+      EXPECT_EQ(IndexError_ReadData,
+                streamer->add_impl(it->key(), it->data(), query_meta, context));
+      EXPECT_EQ(IndexError_ReadData,
+                streamer->add_with_id_impl(it->key(), it->data(), query_meta,
+                                           context));
+      EXPECT_EQ(18u, streamer->create_provider()->count());
+      holder->fail_batch = false;
+    }
     ASSERT_EQ(0,
               streamer->add_impl(it->key(), it->data(), query_meta, context));
   }
+  EXPECT_GT(holder->batch_reads, 0u);
   streamer->flush(0UL);
 
   // Perform search verification

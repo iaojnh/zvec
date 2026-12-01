@@ -24,6 +24,7 @@
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/ailego/io/file.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_factory.h>
 #include "utility/immutable_segment_view.h"
 #include "utility/ordinal_access_holder.h"
@@ -37,7 +38,7 @@ namespace core {
 
 struct DiskAnnBuilderEntity::BufferedBuildState {
   std::string prefix;
-  std::string directory;
+  std::filesystem::path directory;
   std::string vector_path;
   std::string graph_path;
   std::string code_path;
@@ -53,17 +54,27 @@ struct DiskAnnBuilderEntity::BufferedBuildState {
 
   int ensure_directory() {
     if (!directory.empty()) return 0;
+    const auto parent = ailego::FileHelper::PathFromUtf8(prefix).parent_path();
+    if (!parent.empty() &&
+        !ailego::File::MakePath(ailego::FileHelper::PathToUtf8(parent))) {
+      LOG_ERROR("Create DiskANN build parent failed: %s",
+                ailego::FileHelper::GetLastErrorString().c_str());
+      return IndexError_OpenFile;
+    }
     static std::atomic<uint64_t> sequence{0};
     const auto stamp =
         std::chrono::steady_clock::now().time_since_epoch().count();
     for (size_t attempt = 0; attempt < 64; ++attempt) {
-      std::string candidate =
+      auto candidate = ailego::FileHelper::PathFromUtf8(
           prefix + ".diskann-build-" + std::to_string(stamp) + "-" +
-          std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
-      // Prepare all potentially allocating strings before owning a directory.
-      std::string vectors_candidate = candidate + "/vectors";
-      std::string graph_candidate = candidate + "/graph";
-      std::string codes_candidate = candidate + "/codes";
+          std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
+      // Prepare all potentially allocating paths before owning a directory.
+      auto vectors_candidate =
+          ailego::FileHelper::PathToUtf8(candidate / "vectors");
+      auto graph_candidate =
+          ailego::FileHelper::PathToUtf8(candidate / "graph");
+      auto codes_candidate =
+          ailego::FileHelper::PathToUtf8(candidate / "codes");
       std::error_code error;
       if (std::filesystem::create_directory(candidate, error)) {
         directory = std::move(candidate);

@@ -44,7 +44,7 @@ class DistanceImpl {
         dim_(dim) {}
 
   // Reuse a private workspace; a copied handle must keep its old query intact.
-  std::shared_ptr<QueryBuffer> take_query_buffer(bool process_rss) {
+  std::shared_ptr<QueryBuffer> take_query_buffer(bool process_rss = false) {
     const QueryBuffer::allocator_type allocator(process_rss);
     if (owned_query_ && owned_query_.use_count() == 1 &&
         owned_query_->get_allocator() == allocator)

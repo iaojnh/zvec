@@ -271,16 +271,17 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   IndexMeta meta_{};
   uint32_t original_dim_{0};
+  template <typename T>
+  using ModelVector = std::vector<T, ailego::WorkspaceAllocator<T>>;
+
   uint32_t num_chunk_{0};
   bool process_rss_workspace_{false};
+  ModelVector<uint32_t> chunk_offsets_;
 
   //! Centroids stored as raw bytes in the original data type:
   //! consecutive [kNumCentroids][chunk_dim(m)] blocks, totaling
   //! kNumCentroids * original_dim_ * sizeof(T) bytes.
   //! T = float for kFp32, ailego::Float16 for kFp16.
-  template <typename T>
-  using ModelVector = std::vector<T, ailego::WorkspaceAllocator<T>>;
-  ModelVector<uint32_t> chunk_offsets_;
   ModelVector<uint8_t> centroids_;
 
   //! Global centroid (per-dimension mean) for zero-mean centering.

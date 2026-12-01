@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <new>
 #include "zvec/core/framework/index_meta.h"
 #include "zvec/core/framework/index_metric.h"
 #include "zvec/core/framework/index_provider.h"
@@ -91,6 +92,7 @@ class HnswRabitqAddDistCalculator {
   //! Reset query vector data
   inline void reset_query(const void *query) {
     error_ = false;
+    error_code_ = 0;
     query_ = query;
   }
 
@@ -142,10 +144,11 @@ class HnswRabitqAddDistCalculator {
 
     IndexStorage::MemoryBlock feat_block;
     IndexStorage::MemoryBlock query_block;
-    if (ailego_unlikely(get_vector(lhs, feat_block) != 0 ||
-                        get_vector(rhs, query_block) != 0)) {
+    int ret = get_vector(lhs, feat_block);
+    if (ret == 0) ret = get_vector(rhs, query_block);
+    if (ailego_unlikely(ret != 0)) {
       LOG_ERROR("Get nullptr vector");
-      error_ = true;
+      set_error(ret);
       return 0.0f;
     }
 
@@ -192,6 +195,7 @@ class HnswRabitqAddDistCalculator {
   inline void clear() {
     compare_cnt_ = 0;
     error_ = false;
+    error_code_ = 0;
   }
 
   inline void clear_compare_cnt() {
@@ -200,6 +204,10 @@ class HnswRabitqAddDistCalculator {
 
   inline bool error() const {
     return error_;
+  }
+
+  int error_code() const {
+    return error_ ? (error_code_ != 0 ? error_code_ : IndexError_Runtime) : 0;
   }
 
   //! Get distances compute times
@@ -216,15 +224,31 @@ class HnswRabitqAddDistCalculator {
   }
 
   int get_vectors(const node_id_t *ids, uint32_t count,
-                  IndexProvider::VectorBlocks &vec_blocks) const {
-    std::vector<key_t> keys(count);
-    for (uint32_t i = 0; i < count; ++i) {
-      keys[i] = entity_->get_key(ids[i]);
-      if (keys[i] == kInvalidKey) {
-        return IndexError_NoExist;
-      }
-    }
-    return provider_->get_vectors(keys.data(), count, vec_blocks);
+                  IndexProvider::VectorBlocks &vec_blocks) {
+    ailego::BudgetedVector<key_t> keys;
+    return get_vectors(ids, count, vec_blocks, keys);
+  }
+
+  // Pruning can recover from a failed batch with scalar reads.
+  int try_get_vectors(const node_id_t *ids, uint32_t count,
+                      IndexProvider::VectorBlocks &vec_blocks) {
+    ailego::BudgetedVector<key_t> keys;
+    return try_get_vectors(ids, count, vec_blocks, keys);
+  }
+
+  // Search-local capacity is reused across graph expansions and released at
+  // the end of the search, rather than retained by an idle cached context.
+  int get_vectors(const node_id_t *ids, uint32_t count,
+                  IndexProvider::VectorBlocks &vec_blocks,
+                  ailego::BudgetedVector<key_t> &keys) {
+    const int ret = try_get_vectors(ids, count, vec_blocks, keys);
+    if (ret != 0) set_error(ret);
+    return ret;
+  }
+
+  void set_error(int code) {
+    error_ = true;
+    if (error_code_ == 0) error_code_ = code;
   }
 
   int get_vector(node_id_t id, IndexStorage::MemoryBlock &vec_block) const {
@@ -249,6 +273,19 @@ class HnswRabitqAddDistCalculator {
       delete;
 
  private:
+  int try_get_vectors(const node_id_t *ids, uint32_t count,
+                      IndexProvider::VectorBlocks &vec_blocks,
+                      ailego::BudgetedVector<key_t> &keys) try {
+    keys.resize(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      keys[i] = entity_->get_key(ids[i]);
+      if (keys[i] == kInvalidKey) return IndexError_NoExist;
+    }
+    return provider_->get_vectors(keys.data(), count, vec_blocks);
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
   const HnswRabitqEntity *entity_;
   IndexMetric::MatrixDistance distance_;
   IndexMetric::MatrixBatchDistance batch_distance_;
@@ -258,6 +295,7 @@ class HnswRabitqAddDistCalculator {
 
   uint32_t compare_cnt_;  // record distance compute times
   bool error_{false};
+  int error_code_{0};
 
   // get raw vector
   IndexProvider::Pointer provider_;

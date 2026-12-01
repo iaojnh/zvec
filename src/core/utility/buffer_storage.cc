@@ -38,6 +38,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_version.h>
+#include "resident_read_scope.h"
 #include "reusable_read_scratch.h"
 #include "utility_params.h"
 
@@ -139,6 +140,7 @@ class BufferStorage : public IndexStorage {
   /*! Index Storage Segment
    */
   class WrappedSegment : public IndexStorage::Segment,
+                         public ResidentReadSegment,
                          public std::enable_shared_from_this<Segment> {
    public:
     WrappedSegment(BufferStorage *owner, SegmentState *state,
@@ -280,6 +282,87 @@ class BufferStorage : public IndexStorage {
     bool read_borrowed_batch_immutable(BorrowedRead *reads,
                                        size_t count) override {
       return read_borrowed_batch_impl(reads, count, /*immutable=*/true);
+    }
+
+    bool try_read_resident_views(const BorrowedRead *reads, size_t count,
+                                 ResidentReadScope &scope) const override {
+      scope.reset();
+      if (!reads || count == 0 || count > ResidentReadScope::kMaxReads ||
+          !active() || !owner_->cache_enabled_ ||
+          !owner_->buffer_pool_handle_ || !owner_->buffer_pool_)
+        return false;
+      scope.lookup.fill(0);
+      scope.owner = owner_->buffer_pool_handle_;
+      const auto fail = [&]() {
+        scope.reset();
+        return false;
+      };
+      const auto acquire_page = [&](ailego::block_id_t id) -> char * {
+        size_t slot = (id * uint64_t{11400714819323198485ULL}) &
+                      (ResidentReadScope::kLookupSize - 1);
+        while (scope.lookup[slot] && scope.ids[scope.lookup[slot] - 1] != id)
+          slot = (slot + 1) & (ResidentReadScope::kLookupSize - 1);
+        if (!scope.lookup[slot]) {
+          if (scope.pinned_count == ResidentReadScope::kMaxReads)
+            return nullptr;
+          char *page = owner_->buffer_pool_->try_acquire_buffer(id);
+          if (!page) return nullptr;
+          const size_t index = scope.pinned_count++;
+          scope.ids[index] = id;
+          scope.pages[index] = page;
+          scope.lookup[slot] = static_cast<uint16_t>(index + 1);
+        }
+        return scope.pages[scope.lookup[slot] - 1];
+      };
+      const WrappedSegment *last_segment = nullptr;
+      for (size_t i = 0; i < count; ++i) {
+        const auto &request = reads[i];
+        if (request.segment != last_segment) {
+          const auto *segment =
+              dynamic_cast<const WrappedSegment *>(request.segment);
+          if (!segment || segment->generation_ != generation_) return fail();
+          last_segment = segment;
+        }
+        const size_t segment_size =
+            last_segment ? last_segment->data_size() : 0;
+        if (!last_segment || request.offset > segment_size ||
+            request.length > segment_size - request.offset)
+          return fail();
+        if (request.length == 0) {
+          scope.values[i] = nullptr;
+          continue;
+        }
+        const size_t start = last_segment->data_offset();
+        if (request.offset > SIZE_MAX - start) return fail();
+        const size_t absolute = start + request.offset;
+        const size_t offset = absolute % ailego::kVectorPageSize;
+        const auto id = absolute / ailego::kVectorPageSize;
+        const size_t first_bytes = ailego::kVectorPageSize - offset;
+        if (request.length > first_bytes) {
+          // Keep both pages pinned before copying, without I/O or budget
+          // admission while earlier views are pinned. Large records/batches
+          // retain the owning fallback after fail() releases every pin.
+          const size_t copy_offset =
+              ailego_align(scope.copied_bytes, AILEGO_CACHE_LINE_SIZE);
+          if (request.length > ailego::kVectorPageSize ||
+              copy_offset > scope.copy_capacity() ||
+              request.length > scope.copy_capacity() - copy_offset)
+            return fail();
+          char *first = acquire_page(id);
+          char *second = first ? acquire_page(id + 1) : nullptr;
+          if (!first || !second) return fail();
+          char *copy = scope.copy_data() + copy_offset;
+          std::memcpy(copy, first + offset, first_bytes);
+          std::memcpy(copy + first_bytes, second, request.length - first_bytes);
+          scope.values[i] = copy;
+          scope.copied_bytes = copy_offset + request.length;
+        } else {
+          char *page = acquire_page(id);
+          if (!page) return fail();
+          scope.values[i] = page + offset;
+        }
+      }
+      return true;
     }
 
     static constexpr size_t kResidentBatch = 32;
@@ -1351,6 +1434,7 @@ class BufferStorage : public IndexStorage {
   int open_with_options(const std::string &path,
                         const OpenOptions &options) override try {
     BufferStorage candidate;
+    candidate.temporary_ = temporary_;
     candidate.segment_meta_capacity_ = segment_meta_capacity_;
     AllShardsExclusiveLatch latch(mapping_shards_);
     if (has_prepared_writes()) return IndexError_Runtime;
@@ -1361,7 +1445,7 @@ class BufferStorage : public IndexStorage {
     ailego::File::Identity created_file;
     bool published = false;
     AILEGO_DEFER([&] {
-      if (created_file.valid && !published) {
+      if (!temporary_ && created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
         if (!ailego::File::DeleteIfSame(path, created_file)) {
           LOG_ERROR("Failed to remove incomplete index file %s", path.c_str());
@@ -1489,7 +1573,12 @@ class BufferStorage : public IndexStorage {
   int open_unpublished(const std::string &path, const OpenOptions &options,
                        ailego::File::Identity *created_file) {
     const bool writable = !options.read_only;
-    if (!ailego::File::IsExist(path) && options.create_if_missing) {
+    if (temporary_) {
+      // The scratch owner already holds a private directory and removes this
+      // file using its precomputed path, including on failed admission.
+      const int ret = init_index(path, created_file);
+      if (ret != 0) return ret;
+    } else if (!ailego::File::IsExist(path) && options.create_if_missing) {
       ailego::File::Identity private_identity;
       if (ailego::StagedPath::supported()) {
         staged_file_ = std::make_unique<ailego::StagedPath>();
@@ -1515,6 +1604,8 @@ class BufferStorage : public IndexStorage {
       const auto &io_path = staged_file_ ? staged_file_->path() : path;
       auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
           io_path, writable, staged_file_ != nullptr);
+      // Admission and parsing may release this pool before it is published.
+      if (temporary_) candidate_pool->discard_on_close();
       if (created_file->valid &&
           !(FileIdentity(candidate_pool->file_descriptor()) == *created_file)) {
         LOG_ERROR("Index file was replaced during creation %s", path.c_str());
@@ -1839,6 +1930,13 @@ class BufferStorage : public IndexStorage {
     return this->close_index();
   }
 
+ private:
+  int open_temporary(const std::string &path) override {
+    temporary_ = true;
+    return open(path, true);
+  }
+
+ public:
   //! Append a segment into storage
   int append(const std::string &id, size_t size) override {
     return this->append_segment(id, size);
@@ -2122,7 +2220,7 @@ class BufferStorage : public IndexStorage {
       accepted_checkpoint_requests =
           std::exchange(accept_checkpoint_requests_, false);
     }
-    const int status = flush_pending ? flush_index_locked() : 0;
+    const int status = flush_pending && !temporary_ ? flush_index_locked() : 0;
     std::lock_guard<std::mutex> lock(checkpoint_mutex_);
     if (status != 0 && !discard) {
       accept_checkpoint_requests_ = accepted_checkpoint_requests;
@@ -2586,6 +2684,7 @@ class BufferStorage : public IndexStorage {
 
   ailego::VecBufferPool::Pointer buffer_pool_{nullptr};
   bool cache_enabled_{false};
+  bool temporary_{false};
   ailego::VecBufferPoolHandle::Pointer buffer_pool_handle_{nullptr};
 
   // Segment metadata capacity written by init_index().

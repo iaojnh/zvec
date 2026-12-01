@@ -30,6 +30,17 @@ class FlatStreamerContext : public IndexStreamer::Context {
     this->reset(owner);
   }
 
+  static IndexStreamer::Context::Pointer Create(
+      const FlatStreamer<BATCH_SIZE> *owner) {
+    ailego::MemoryReservation memory;
+    std::unique_ptr<FlatStreamerContext> context;
+    memory.add_for_allocation(sizeof(FlatStreamerContext), [&] {
+      context = std::make_unique<FlatStreamerContext>(owner);
+    });
+    context->memory_.swap(memory);
+    return context;
+  }
+
   //! Destructor
   ~FlatStreamerContext() override = default;
 
@@ -278,6 +289,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
   }
 
  private:
+  ailego::MemoryReservation memory_;
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   const VectorSource *vector_source_{nullptr};
   FlatSearchScratch search_scratch_{};

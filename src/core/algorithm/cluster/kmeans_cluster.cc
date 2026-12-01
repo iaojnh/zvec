@@ -1251,13 +1251,15 @@ void KmeansCluster::update_centroid_thread(
   if (accum->count() == 0u) {
     return;
   }
-  ailego::BudgetedAlignedBuffer feature(centroid->size(), 32);
-  if (!accum->mean(feature.data(), feature.size()) ||
-      !NormalizeCosineCentroid(feature.data(), feature.size(),
+  ailego::BudgetedStringWorkspace feature;
+  feature.reserve(centroid->size());
+  feature.value.resize(centroid->size());
+  if (!accum->mean(feature.value.data(), feature.value.size()) ||
+      !NormalizeCosineCentroid(feature.value.data(), feature.value.size(),
                                cosine_normalize_dim_, meta_.data_type())) {
     return;
   }
-  centroid->set_feature(feature.data(), feature.size());
+  *centroid->mutable_buffer() = feature.value;
 } catch (const std::bad_alloc &) {
   workspace_error_.store(IndexError_NoMemory, std::memory_order_relaxed);
 } catch (const std::exception &) {

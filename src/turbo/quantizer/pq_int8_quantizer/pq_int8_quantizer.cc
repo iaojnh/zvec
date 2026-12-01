@@ -148,6 +148,11 @@ int PqInt8Quantizer::init(const IndexMeta &meta,
     return kErrUnsupported;
   }
 
+  buffered_training_ = false;
+  if (params.has("buffered_training") &&
+      !params.get<bool>("buffered_training", &buffered_training_)) {
+    return kErrUnsupported;
+  }
   num_chunk_ = nsq;
 
   // Immutable DiskANN read models have their own RSS quota. Training
@@ -179,11 +184,6 @@ int PqInt8Quantizer::init(const IndexMeta &meta,
   params.get("markov_chain_length", &markov_chain_length_);
   params.get("epsilon", &epsilon_);
   params.get("use_zero_mean", &use_zero_mean_);
-  buffered_training_ = true;
-  if (params.has("buffered_training") &&
-      !params.get<bool>("buffered_training", &buffered_training_)) {
-    return kErrUnsupported;
-  }
   build_sdc_table_ = true;
   // Accept main's option and the existing build-storage option. Both select
   // the same derivative; keep only one state and one allocation.
@@ -528,7 +528,8 @@ int PqInt8Quantizer::compute_dist_table() try {
   const size_t count = static_cast<size_t>(num_chunk_) * k * k;
   std::vector<float> table;
   std::shared_ptr<core::PagedBuildBuffer> paged;
-  if (ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+  if (buffered_training_ &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0) {
     paged = std::make_shared<core::PagedBuildBuffer>();
     int ret = paged->init(count * sizeof(float));
     if (ret != 0) return ret;
@@ -637,7 +638,7 @@ void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
   }
 
   // OPQ: rotate last, mirroring train().
-  ailego::BudgetedVector<float> rotated_vec_storage;
+  ModelVector<float> rotated_vec_storage;
   vec = opq_.apply(vec, &rotated_vec_storage);
 
   // Encode with L2-only batch distance (search-metric independent),
@@ -682,7 +683,7 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
 
   // For Cosine: normalize FIRST (Cosine uses an L2 LUT on normalized data),
   // consistent with train() / quantize_data().
-  ModelVector<uint8_t> norm_query_storage(centroids_.get_allocator());
+  ModelVector<uint8_t> norm_query_storage;
   const void *query = input;
 
   if (meta_.metric_name() == "Cosine") {
@@ -703,7 +704,7 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
   }
 
   // Zero-mean centering: subtract centroid before LUT computation.
-  ModelVector<uint8_t> centered_query_storage(centroids_.get_allocator());
+  ModelVector<uint8_t> centered_query_storage;
   if (use_zero_mean_) {
     centered_query_storage.resize(original_dim_ * elem_size);
     std::memcpy(centered_query_storage.data(), query,
@@ -724,13 +725,8 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
   }
 
   // OPQ: rotate last, exactly as quantize_data() does.
-  ModelVector<float> rotated_query_storage(centroid_.get_allocator());
-  if (opq_.enabled()) {
-    rotated_query_storage.resize(original_dim_);
-    opq_.rotate(static_cast<const float *>(query),
-                rotated_query_storage.data());
-    query = rotated_query_storage.data();
-  }
+  ModelVector<float> rotated_query_storage;
+  query = opq_.apply(query, &rotated_query_storage);
 
   // LUT[m][j] = distance(q_m, c_m[j]) via the metric-aware batch_fn_.
   // L2/Cosine: ||q_m - c_m[j]||^2   IP: -dot(q_m, c_m[j]).
@@ -979,7 +975,7 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
   //! Preprocessing mirrors quantize_query() so the query lands in the same
   //! space as the codebook: Cosine normalization only (inert on the residual
   //! path, whose metric is intrinsically L2); zero-mean is gated out above.
-  ModelVector<uint8_t> norm_query_storage(centroids_.get_allocator());
+  ModelVector<uint8_t> norm_query_storage;
   const void *prep = query;
   if (meta_.metric_name() == "Cosine") {
     norm_query_storage.resize(original_dim_ * elem_size);
@@ -998,7 +994,7 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
     prep = norm_query_storage.data();
   }
 
-  ModelVector<uint8_t> centered_query_storage(centroids_.get_allocator());
+  ModelVector<uint8_t> centered_query_storage;
   if (use_zero_mean_) {
     centered_query_storage.resize(original_dim_ * elem_size);
     std::memcpy(centered_query_storage.data(), prep, original_dim_ * elem_size);
@@ -1019,7 +1015,7 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
 
   //! Rotation closes the preprocessing chain here as well, keeping this path
   //! in lockstep with quantize_query().
-  ailego::BudgetedVector<float> rotated_query_storage;
+  ModelVector<float> rotated_query_storage;
   prep = opq_.apply(prep, &rotated_query_storage);
 
   //! term3 LUT: -2<q^m, c_m[j]>.  The IP kernel returns the negated inner
@@ -1243,7 +1239,10 @@ DistanceImpl PqInt8Quantizer::sym_distance(const void *query,
 // Serialization
 // ---------------------------------------------------------------------------
 int PqInt8Quantizer::serialize(std::string *out) const {
-  return serialize(out, nullptr);
+  if (!out || !initialized_) return kErrUnsupported;
+  return SerializeString(
+      serialized_size(),
+      [this](const auto &sink) { return serialize_to(sink); }, out);
 }
 
 size_t PqInt8Quantizer::serialized_size() const {

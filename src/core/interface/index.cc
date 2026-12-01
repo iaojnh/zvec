@@ -39,6 +39,12 @@ bool has_group_by_search(const BaseIndexQueryParam::Pointer &search_param) {
   return search_param->group_by_param && search_param->group_by_param->group_by;
 }
 
+bool UsesRawFlatFp32(IndexType index_type, const turbo::Quantizer &quantizer) {
+  return index_type == IndexType::kFlat &&
+         quantizer.type() == turbo::QuantizeType::kFp32 &&
+         quantizer.meta().extra_meta_size() == 0;
+}
+
 // A multipass training view over merge sources. Decode through each source's
 // existing quantizer or reformer, just as the merge reducer does. This lets
 // global quantizers train from FP16/UINT8 Flat references without materializing
@@ -385,7 +391,8 @@ uint32_t Index::get_doc_count() const {
     return -1;
   }
   if (is_sparse_) {
-    return streamer_->create_sparse_provider()->count();
+    uint32_t count;
+    return streamer_->get_sparse_doc_count(&count) == 0 ? count : UINT32_MAX;
   }
   return streamer_->create_provider()->count();
 }
@@ -892,8 +899,10 @@ int Index::finish_streamer_open(const StorageOptions &storage_options) {
     }
   }
 
-  // TODO: context pool
-  if (!pending_quantizer_training_ && !init_context()) {
+  // Flat admits its worker context when the first operation needs it.
+  // Opening a storage handle alone does not need query scratch.
+  if (!pending_quantizer_training_ && param_.index_type != IndexType::kFlat &&
+      !init_context()) {
     LOG_ERROR("Failed to init context");
     return core::IndexError_Runtime;
   }
@@ -1463,6 +1472,15 @@ int Index::_prepare_dense_query(
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector_data.vector);
   *prepared_query = dense_vector.data;
+  // The raw FP32 Flat layout already matches the original query bytes.
+  if (turbo_quantizer_ &&
+      UsesRawFlatFp32(param_.index_type, *turbo_quantizer_)) {
+    *prepared_meta = input_vector_meta_;
+    prepared_meta->set_meta(core::IndexMeta::DT_FP32,
+                            input_vector_meta_.dimension(),
+                            static_cast<uint32_t>(turbo_quantizer_->type()), 0);
+    return 0;
+  }
   if (turbo_quantizer_ || reformer_) {
     size_t bytes = std::max<size_t>(input_vector_meta_.element_size(),
                                     streamer_vector_meta_.element_size());
@@ -1650,9 +1668,10 @@ int Index::_collect_dense_result(
     }
   }
   if (turbo_quantizer_) {
-    // External HNSW vectors are already in the caller's input layout. They
-    // are not stored quantizer codes and therefore must not be dequantized.
-    if (context->fetch_vector() && !param_.use_external_vector) {
+    // External vectors and raw FP32 Flat results already hold input bytes.
+    // Keep their owned vector blocks as the result payload.
+    if (context->fetch_vector() && !param_.use_external_vector &&
+        !UsesRawFlatFp32(param_.index_type, *turbo_quantizer_)) {
       int revert_err = 0;
       auto revert_one = [&](const void *vec, std::vector<std::string> *out) {
         if (revert_err) return;
@@ -1806,7 +1825,8 @@ int Index::_sparse_search(const VectorData &vector_data,
                                  context);
   }
   if (ret != 0) {
-    LOG_ERROR("Failed to search sparse vector");
+    LOG_ERROR("Failed to search sparse vector: %s",
+              core::IndexError::What(ret));
     return ret;
   }
   // Retrieve group_by results if applicable
@@ -1919,7 +1939,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_Unsupported;
   }
   for (const auto &index : indexes) {
-    if (index && index->param_.index_type == IndexType::kFlat &&
+    if (!index) return core::IndexError_InvalidArgument;
+    if (index->param_.index_type == IndexType::kFlat &&
         index->param_.use_external_vector) {
       return core::IndexError_Unsupported;
     }
@@ -1956,12 +1977,10 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
                      true);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
                      effective_write_concurrency);
-  // Only buffered storage needs a pageable rebuild copy. Keep mmap's
-  // existing borrowing and graph construction paths.
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_SPOOL_VECTORS,
                      storage_ && (storage_->name() == "BufferStorage" ||
-                                  storage_->name() == "ChunkReadStorage" ||
-                                  storage_->name() == "BufferReadStorage"));
+                                  storage_->name() == "BufferReadStorage" ||
+                                  storage_->name() == "ChunkReadStorage"));
   if (reducer->init(reducer_params) != 0) {
     LOG_ERROR("Failed to init reducer");
     return core::IndexError_Runtime;
@@ -2047,10 +2066,10 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       return core::IndexError_Runtime;
     }
   }
-  const int reduce_ret = reducer->reduce(filter);
-  if (reduce_ret != 0) {
-    LOG_ERROR("Failed to reduce, ret=%d", reduce_ret);
-    return reduce_ret;
+  const int status = reducer->reduce(filter);
+  if (status != 0) {
+    LOG_ERROR("Failed to reduce, ret=%d", status);
+    return status;
   }
   is_trained_ = true;
   return 0;

@@ -536,13 +536,11 @@ int HnswSparseStreamer::add_with_id_impl(uint32_t id,
   ctx->clear();
   ctx->update_dist_caculator_distance(add_distance_);
 
-  ailego::BudgetedStringWorkspace sparse_query_workspace;
-  auto &sparse_query_buffer = sparse_query_workspace.value;
-  sparse_query_workspace.reserve(8 + size_t(sparse_count) *
-                                         (10 + entity_.sparse_unit_size()));
-  SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_query,
-                                   entity_.sparse_unit_size(),
-                                   sparse_query_buffer);
+  std::string sparse_query_buffer;
+  ret = SparseUtility::EncodeSparseRow(sparse_count, sparse_indices,
+                                       sparse_query, entity_.sparse_unit_size(),
+                                       sparse_query_buffer);
+  if (ret != 0) return ret;
 
   ctx->reset_query(sparse_query_buffer.data());
   if (!ctx->check_need_adjuct_ctx(entity_.doc_cnt()))
@@ -637,13 +635,11 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
   ctx->clear();
   ctx->update_dist_caculator_distance(add_distance_);
 
-  ailego::BudgetedStringWorkspace sparse_query_workspace;
-  auto &sparse_query_buffer = sparse_query_workspace.value;
-  sparse_query_workspace.reserve(8 + size_t(sparse_count) *
-                                         (10 + entity_.sparse_unit_size()));
-  SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_query,
-                                   entity_.sparse_unit_size(),
-                                   sparse_query_buffer);
+  std::string sparse_query_buffer;
+  ret = SparseUtility::EncodeSparseRow(sparse_count, sparse_indices,
+                                       sparse_query, entity_.sparse_unit_size(),
+                                       sparse_query_buffer);
+  if (ret != 0) return ret;
 
   ctx->reset_query(sparse_query_buffer.data());
   if (!ctx->check_need_adjuct_ctx(entity_.doc_cnt()))
@@ -702,7 +698,6 @@ int HnswSparseStreamer::search_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const IndexQueryMeta &qmeta, uint32_t count,
     IndexStreamer::Context::Pointer &context) const try {
-  if (entity_.failed_build()) return IndexError_NoReady;
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -793,8 +788,6 @@ int HnswSparseStreamer::search_impl(
 
   complete = true;
   return 0;
-} catch (const GraphStorageError &error) {
-  return error.code;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
 }
@@ -818,7 +811,6 @@ int HnswSparseStreamer::search_bf_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const IndexQueryMeta &qmeta, uint32_t count,
     IndexStreamer::Context::Pointer &context) const try {
-  if (entity_.failed_build()) return IndexError_NoReady;
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -934,8 +926,6 @@ int HnswSparseStreamer::search_bf_impl(
 
   complete = true;
   return 0;
-} catch (const GraphStorageError &error) {
-  return error.code;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
 }
@@ -959,14 +949,9 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const std::vector<std::vector<uint64_t>> &p_keys,
     const IndexQueryMeta &qmeta, uint32_t count,
-    Context::Pointer &context) const try {
-  if (entity_.failed_build()) return IndexError_NoReady;
+    Context::Pointer &context) const {
   return search_bf_key_batch(sparse_count, sparse_indices, sparse_query, p_keys,
                              qmeta, count, context);
-} catch (const GraphStorageError &error) {
-  return error.code;
-} catch (const std::bad_alloc &) {
-  return IndexError_NoMemory;
 }
 
 int HnswSparseStreamer::search_bf_key_batch(

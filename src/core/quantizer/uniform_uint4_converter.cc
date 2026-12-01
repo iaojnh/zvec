@@ -206,9 +206,8 @@ class UniformUint4Converter : public IndexConverter {
         size_t actual_records = 0;
         for (; iter->is_valid(); iter->next(), ++actual_records) {
           const void *record = iter->data();
-          if (!record || !iter->is_valid()) {
-            return IndexError_ReadData;
-          }
+          if (int ret = iter->status()) return ret;
+          if (!record) return IndexError_ReadData;
           for (size_t d = 0; d < original_dimension_; ++d) {
             const float value = SourceValue(record, source_type, d);
             if (!std::isfinite(value)) {
@@ -224,6 +223,7 @@ class UniformUint4Converter : public IndexConverter {
             if ((key & prefix_mask) == upper.prefix) ++upper_hist[bucket];
           }
         }
+        if (int ret = iter->status()) return ret;
         if (actual_records != record_count ||
             !ChooseBucket(shift, lower_hist, &lower) ||
             !ChooseBucket(shift, upper_hist, &upper)) {
@@ -248,9 +248,8 @@ class UniformUint4Converter : public IndexConverter {
       record_count = 0;
       for (; iter->is_valid(); iter->next(), ++record_count) {
         const void *record = iter->data();
-        if (!record || !iter->is_valid()) {
-          return IndexError_ReadData;
-        }
+        if (int ret = iter->status()) return ret;
+        if (!record) return IndexError_ReadData;
         for (size_t d = 0; d < original_dimension_; ++d) {
           const float value = SourceValue(record, source_type, d);
           if (!std::isfinite(value)) return IndexError_InvalidArgument;
@@ -258,6 +257,7 @@ class UniformUint4Converter : public IndexConverter {
           maximum = std::max(maximum, value);
         }
       }
+      if (int ret = iter->status()) return ret;
       range_ = maximum - minimum_;
     }
 

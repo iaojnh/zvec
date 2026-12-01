@@ -13,10 +13,22 @@
 // limitations under the License.
 
 #include "vamana_algorithm.h"
+#include <array>
 #include <type_traits>
+#include "utility/resident_read_scope.h"
 
 namespace zvec {
 namespace core {
+
+namespace {
+struct EmptyVamanaReadScope {
+  void reset() {}
+};
+template <typename Entity>
+using VamanaReadScope =
+    std::conditional_t<std::is_same_v<Entity, VamanaBufferPoolStreamerEntity>,
+                       ResidentReadScope, EmptyVamanaReadScope>;
+}  // namespace
 
 // ============================================================================
 // add_node: Insert a new node into the Vamana graph.
@@ -74,9 +86,7 @@ int VamanaAlgorithm<EntityType>::add_node(node_id_t id,
   entity_.update_neighbor_dists(id, pruned_neighbors);
 
   // Step 4: Reverse-link updates
-  update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
-
-  return 0;
+  return update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
 } catch (const GraphStorageError &error) {
   return error.code;
 } catch (const std::bad_alloc &) {
@@ -446,7 +456,12 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
   }
   candidates.emplace(entry_point, entry_dist);
 
+  VamanaReadScope<EntityType> read_scope;
+  if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>)
+    ctx->bind_vector_read_workspace(read_scope);
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
+    if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>)
+      neighbor_vec_blocks.clear();
     auto top = candidates.begin();
     node_id_t current_node = top->first;
     dist_t current_dist = top->second;
@@ -484,26 +499,55 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
     }
     if (unvisited_count == 0) continue;
 
-    // Batch fetch vectors using typed access (reuse pre-allocated buffer)
-    neighbor_vec_blocks.clear();
-    CheckGraphStorage(entity.get_vector_typed(
-        neighbor_ids.data(), unvisited_count, neighbor_vec_blocks));
-
-    for (uint32_t i = 0; i < std::min(prefetch_offset, unvisited_count); ++i) {
-      const void *vector = neighbor_vec_blocks[i].data();
-      ailego_prefetch_lines(vector, prefetch_lines);
-    }
-
-    // Batch distance computation (reuse pre-allocated buffers).
-    for (uint32_t i = 0; i < unvisited_count; ++i) {
-      neighbor_vecs[i] = neighbor_vec_blocks[i].data();
+    if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
+      bool resident = false;
+      if (ctx->immutable_vector_reads())
+        resident = entity.try_read_resident_vectors(
+            neighbor_ids.data(), unvisited_count, read_scope);
+      if (resident) {
+        for (uint32_t i = 0; i < unvisited_count; ++i)
+          neighbor_vecs[i] = read_scope.data(i);
+      }
+      if (!resident) {
+        const int ret = entity.get_vector_typed(
+            neighbor_ids.data(), unvisited_count, neighbor_vec_blocks);
+        if (ailego_unlikely(ret != 0)) {
+          dc.set_error();
+          break;
+        }
+        for (uint32_t i = 0; i < unvisited_count; ++i)
+          neighbor_vecs[i] = neighbor_vec_blocks[i].data();
+      }
+      for (uint32_t i = 0; i < std::min(prefetch_offset, unvisited_count); ++i)
+        ailego_prefetch_lines(neighbor_vecs[i], prefetch_lines);
       if (has_extra_values) {
-        extra_values[i] =
-            entity.get_extra_values_ptr(neighbor_ids[i], neighbor_vecs[i]);
+        for (uint32_t i = 0; i < unvisited_count; ++i)
+          extra_values[i] =
+              entity.get_extra_values_ptr(neighbor_ids[i], neighbor_vecs[i]);
+      }
+    } else {
+      neighbor_vec_blocks.clear();
+      const int ret = entity.get_vector_typed(
+          neighbor_ids.data(), unvisited_count, neighbor_vec_blocks);
+      if (ailego_unlikely(ret != 0)) {
+        dc.set_error();
+        break;
+      }
+      for (uint32_t i = 0; i < std::min(prefetch_offset, unvisited_count); ++i)
+        ailego_prefetch_lines(neighbor_vec_blocks[i].data(), prefetch_lines);
+      for (uint32_t i = 0; i < unvisited_count; ++i) {
+        neighbor_vecs[i] = neighbor_vec_blocks[i].data();
+        if (has_extra_values)
+          extra_values[i] =
+              entity.get_extra_values_ptr(neighbor_ids[i], neighbor_vecs[i]);
       }
     }
     dc.batch_dist(neighbor_vecs.data(), unvisited_count, dists.data(),
                   has_extra_values ? extra_values.data() : nullptr);
+    if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
+      read_scope.reset();
+      neighbor_vec_blocks.clear();
+    }
 
     for (uint32_t i = 0; i < unvisited_count; ++i) {
       node_id_t node = neighbor_ids[i];
@@ -675,9 +719,7 @@ int VamanaAlgorithm<EntityType>::refine_node(node_id_t id, float alpha,
 
   CheckGraphStorage(entity_.update_neighbors(id, pruned_neighbors));
   entity_.update_neighbor_dists(id, pruned_neighbors);
-  update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
-
-  return 0;
+  return update_neighbors_and_reverse_links(id, pruned_neighbors, ctx);
 } catch (const GraphStorageError &error) {
   return error.code;
 } catch (const std::bad_alloc &) {
@@ -730,24 +772,16 @@ void VamanaAlgorithm<EntityType>::robust_prune(node_id_t id,
     n = maxc;
   }
 
-  // Pre-cache all candidate vectors at once
   auto &vec_cache = ctx->prune_vec_cache();
   vec_cache.resize(n);
-  ailego::MemoryReservation vector_blocks_memory;
-  vector_blocks_memory.add_array(n, sizeof(IndexStorage::MemoryBlock));
-  std::vector<IndexStorage::MemoryBlock> vector_blocks(n);
-  if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
-    auto &ids = ctx->search_neighbor_ids_buf();
-    ids.resize(n);
-    for (size_t i = 0; i < n; ++i) ids[i] = candidates[i].first;
-    CheckGraphStorage(entity_.get_vector_typed(
-        ids.data(), static_cast<uint32_t>(n), vector_blocks));
-    for (size_t i = 0; i < n; ++i) vec_cache[i] = vector_blocks[i].data();
-  } else {
+  std::vector<IndexStorage::MemoryBlock> vector_blocks;
+  if constexpr (!std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
+    vector_blocks.resize(n);
     for (size_t i = 0; i < n; ++i) {
-      CheckGraphStorage(
-          entity_.get_vector(candidates[i].first, vector_blocks[i]));
-      vec_cache[i] = vector_blocks[i].data();
+      vec_cache[i] =
+          entity_.get_vector(candidates[i].first, vector_blocks[i]) == 0
+              ? vector_blocks[i].data()
+              : nullptr;
     }
   }
 
@@ -764,6 +798,33 @@ void VamanaAlgorithm<EntityType>::robust_prune(node_id_t id,
   batch_vecs.resize(n);
   batch_dists.resize(n);
   batch_indices.resize(n);
+
+  VamanaReadScope<EntityType> read_scope;
+  if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>)
+    ctx->bind_vector_read_workspace(read_scope);
+  bool resident = false;
+  if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
+    if (ctx->immutable_vector_reads() && n <= ResidentReadScope::kMaxReads) {
+      result.reserve(std::min<size_t>(n, max_degree));
+      std::array<node_id_t, ResidentReadScope::kMaxReads> ids;
+      for (size_t i = 0; i < n; ++i) ids[i] = candidates[i].first;
+      resident = entity_.try_read_resident_vectors(ids.data(), n, read_scope);
+      if (resident) {
+        for (size_t i = 0; i < n; ++i) vec_cache[i] = read_scope.data(i);
+      }
+    }
+  }
+  if constexpr (std::is_same_v<EntityType, VamanaBufferPoolStreamerEntity>) {
+    if (!resident) {
+      vector_blocks.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        vec_cache[i] =
+            entity_.get_vector(candidates[i].first, vector_blocks[i]) == 0
+                ? vector_blocks[i].data()
+                : nullptr;
+      }
+    }
+  }
 
   // Multi-round alpha sweep (DiskANN: cur_alpha starts at 1, increments *1.2)
   float cur_alpha = 1.0f;
@@ -860,13 +921,15 @@ void VamanaAlgorithm<EntityType>::robust_prune(node_id_t id,
 // exceeds max_degree, prune it using RobustPrune.
 // ============================================================================
 template <typename EntityType>
-void VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
+int VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
     node_id_t id,
     const std::vector<std::pair<node_id_t, dist_t>> &new_neighbors,
     VamanaContext *ctx) {
   for (const auto &[neighbor_id, dist] : new_neighbors) {
-    reverse_update_neighbor(id, neighbor_id, dist, ctx);
+    const int ret = reverse_update_neighbor(id, neighbor_id, dist, ctx);
+    if (ret != 0) return ret;
   }
+  return 0;
 }
 
 // ============================================================================
@@ -875,26 +938,27 @@ void VamanaAlgorithm<EntityType>::update_neighbors_and_reverse_links(
 // + the new one into a candidate set and RobustPrune.
 // ============================================================================
 template <typename EntityType>
-void VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
-                                                          node_id_t neighbor_id,
-                                                          dist_t dist,
-                                                          VamanaContext *ctx) {
+int VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
+                                                         node_id_t neighbor_id,
+                                                         dist_t dist,
+                                                         VamanaContext *ctx) {
   std::lock_guard<std::mutex> lock(lock_pool_[neighbor_id & kLockMask]);
 
   const Neighbors current_neighbors = entity_.get_neighbors(neighbor_id);
+  if (!current_neighbors.data) return IndexError_ReadData;
   uint32_t current_size = current_neighbors.size();
   uint32_t max_deg = entity_.max_degree();
 
   // Check if `id` is already a neighbor
   for (uint32_t i = 0; i < current_size; ++i) {
-    if (current_neighbors[i] == id) return;
+    if (current_neighbors[i] == id) return 0;
   }
 
   if (current_size < max_deg) {
     // Simply append and record distance
-    entity_.add_neighbor(neighbor_id, current_size, id);
-    entity_.set_neighbor_dist(neighbor_id, current_size, dist);
-    return;
+    const int ret = entity_.add_neighbor(neighbor_id, current_size, id);
+    if (ret != 0) return ret;
+    return entity_.set_neighbor_dist(neighbor_id, current_size, dist);
   }
 
   // Need to prune: collect current neighbors + new node into candidates
@@ -915,7 +979,8 @@ void VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
   } else {
     // Fallback: compute distances (first time or dist storage not loaded)
     IndexStorage::MemoryBlock neighbor_block;
-    CheckGraphStorage(entity_.get_vector(neighbor_id, neighbor_block));
+    if (ailego_unlikely(entity_.get_vector(neighbor_id, neighbor_block) != 0))
+      return IndexError_ReadData;
     for (uint32_t i = 0; i < current_size; ++i) {
       node_id_t nbr = current_neighbors[i];
       const void *nbr_vec = entity_.get_vector(nbr);
@@ -936,6 +1001,7 @@ void VamanaAlgorithm<EntityType>::reverse_update_neighbor(node_id_t id,
   const auto &prune_result = ctx->prune_result();
   CheckGraphStorage(entity_.update_neighbors(neighbor_id, prune_result));
   entity_.update_neighbor_dists(neighbor_id, prune_result);
+  return 0;
 }
 
 // Explicit template instantiation for all entity types

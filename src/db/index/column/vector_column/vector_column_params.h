@@ -19,7 +19,7 @@
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/ailego/parallel/thread_pool.h>
-#include <zvec/core/interface/index_param.h>
+#include <zvec/core/interface/index.h>
 #include <zvec/db/query_params.h>
 #include <zvec/db/type.h>
 #include "db/index/common/index_filter.h"
@@ -46,11 +46,18 @@ struct VectorData {
 // VectorData with memory management
 using DenseVectorBuffer = ailego::BudgetedStringBuffer;
 
-struct SparseVectorBuffer {
-  std::string indices;  // uint32_t
-  std::string values;
-
+struct SparseVectorBuffer : core_interface::SparseVectorBuffer {
   using IndexType = uint32_t;
+  SparseVectorBuffer() = default;
+  SparseVectorBuffer(std::string sparse_indices, std::string sparse_values) {
+    indices = std::move(sparse_indices);
+    values = std::move(sparse_values);
+    core_interface::SparseVectorBuffer::count = count();
+  }
+  explicit SparseVectorBuffer(
+      core_interface::SparseVectorBuffer &&buffer) noexcept
+      : core_interface::SparseVectorBuffer(std::move(buffer)) {}
+
   uint32_t count() const {
     return indices.size() / sizeof(IndexType);
   }

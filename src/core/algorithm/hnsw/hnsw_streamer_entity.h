@@ -1071,6 +1071,9 @@ class HnswBufferPoolStreamerEntity : public HnswStreamerEntity {
         views);
   }
 
+  bool try_get_vector_views(const node_id_t *ids, uint32_t count,
+                            class ResidentReadScope &scope) const;
+
   int get_vector_for_prune(
       const node_id_t *ids, uint32_t count,
       ailego::BudgetedVector<IndexStorage::MemoryBlock> &vec_blocks) const;

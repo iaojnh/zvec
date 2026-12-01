@@ -13,11 +13,13 @@
 // limitations under the License.
 #include "hnsw_sparse_streamer_entity.h"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <iostream>
 #include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/resident_read_scope.h"
 #include "utility/sparse_utility.h"
 #include "hnsw_sparse_dist_calculator.h"
 
@@ -208,6 +210,67 @@ int HnswSparseStreamerEntity::get_vector_metas(
   return 0;
 }
 
+bool HnswSparseStreamerEntity::supports_resident_sparse_reads() const {
+  const auto storage = broker_->storage();
+  return storage && storage->memory_block_type() ==
+                        IndexStorage::MemoryBlock::MBT_BUFFERPOOL;
+}
+
+int HnswSparseStreamerEntity::read_resident_sparse_vectors(
+    const node_id_t *ids, uint32_t count, ResidentReadScope &scope) const {
+  scope.reset();
+  if (!ids || !count || count > ResidentReadScope::kMaxReads ||
+      sparse_meta_size() < sizeof(uint64_t) + sizeof(uint32_t))
+    return IndexError_NotImplemented;
+  std::array<IndexStorage::Segment::BorrowedRead, ResidentReadScope::kMaxReads>
+      reads;
+  struct Location {
+    uint64_t offset;
+    uint32_t bytes;
+  };
+  std::array<Location, ResidentReadScope::kMaxReads> locations;
+  // Metadata can be rewritten by add-with-id. Copy only the locator through
+  // fetch(), preserving the ordinary page read lock, without an owned block.
+  // No payload page is pinned while these reads or chunk synchronization run.
+  std::array<char, sizeof(uint64_t) + sizeof(uint32_t)> meta;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto loc = get_vector_chunk_loc(ids[i]);
+    if (loc.first >= node_chunks_.size()) return IndexError_NotImplemented;
+    const auto &segment = node_chunks_[loc.first];
+    if (!segment) return IndexError_ReadData;
+    if (segment->fetch(loc.second, meta.data(), meta.size()) != meta.size()) {
+      const int error = segment->read_error();
+      return error == IndexError_NoMemory ? IndexError_NotImplemented
+             : error != 0                 ? error
+                                          : IndexError_ReadData;
+    }
+    std::memcpy(&locations[i].offset, meta.data(), sizeof(uint64_t));
+    std::memcpy(&locations[i].bytes, meta.data() + sizeof(uint64_t),
+                sizeof(uint32_t));
+    if (!locations[i].bytes || locations[i].bytes > ailego::kVectorPageSize)
+      return IndexError_NotImplemented;
+  }
+  IndexStorage::Segment::Pointer first;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!locations[i].bytes) return IndexError_NotImplemented;
+    const uint32_t chunk = locations[i].offset >> 32;
+    const uint32_t offset = locations[i].offset;
+    const auto loc = get_sparse_chunk_loc(chunk, offset);
+    if (loc.first >= sparse_node_chunks_.size())
+      return IndexError_NotImplemented;
+    const auto &segment = sparse_node_chunks_[loc.first];
+    if (!segment) return IndexError_ReadData;
+    if (i == 0) first = segment;
+    // Sparse payloads are append-only; an overwritten locator leaves the old
+    // payload valid. Adjacency and locator bytes are never borrowed here.
+    reads[i] = {segment.get(), loc.second, locations[i].bytes, nullptr};
+  }
+  const auto *reader = scope.resident_reader(first);
+  return reader && reader->try_read_resident_views(reads.data(), count, scope)
+             ? 0
+             : IndexError_NotImplemented;
+}
+
 //! Get vector feature data by key
 const void *HnswSparseStreamerEntity::get_sparse_data(uint64_t offset,
                                                       uint32_t len) const {
@@ -313,9 +376,9 @@ key_t HnswSparseStreamerEntity::get_key(node_id_t id) const {
   return *reinterpret_cast<const key_t *>(key_block.data());
 }
 
-void HnswSparseStreamerEntity::add_neighbor(level_t level, node_id_t id,
-                                            uint32_t size,
-                                            node_id_t neighbor_id) {
+int HnswSparseStreamerEntity::add_neighbor(level_t level, node_id_t id,
+                                           uint32_t size,
+                                           node_id_t neighbor_id) {
   auto loc = get_neighbor_chunk_loc(level, id);
   size_t offset =
       loc.second + sizeof(NeighborsHeader) + size * sizeof(node_id_t);
@@ -324,11 +387,17 @@ void HnswSparseStreamerEntity::add_neighbor(level_t level, node_id_t id,
   const uint32_t neighbors = size + 1;
   const IndexStorage::SegmentData writes[] = {
       {offset, sizeof(neighbor_id), &neighbor_id},
-      {loc.second, sizeof(neighbors), &neighbors},
-  };
-  if (!loc.first->write_batch(writes, 2)) {
-    throw GraphStorageError{loc.first->write_error()};
+      {loc.second, sizeof(neighbors), &neighbors}};
+  if (ailego_likely(loc.first->write_batch(writes, 2))) return 0;
+
+  // A cross-page append may only have memory to pin one page at a time.
+  // The caller holds the node lock. Publish the count after the edge.
+  if (loc.first->write(writes[0].offset, &neighbor_id, sizeof(neighbor_id)) !=
+      sizeof(neighbor_id)) {
+    return loc.first->write_error();
   }
+  // Keep the count write intact even if the field itself straddles a page.
+  return loc.first->write_batch(writes + 1, 1) ? 0 : loc.first->write_error();
 }
 
 int HnswSparseStreamerEntity::init_chunks(

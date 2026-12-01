@@ -20,6 +20,7 @@
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_document.h>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_meta.h>
 
 namespace zvec {
@@ -277,6 +278,15 @@ class SparseUtility {
     return true;
   }
 
+  static int EncodeSparseRow(uint32_t count, const uint32_t *indices,
+                             const void *values, uint32_t unit_size,
+                             std::string &encoded) try {
+    TransSparseFormat(count, indices, values, unit_size, encoded);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
   template <typename Buffer>
   static void TransSparseFormat(uint32_t sparse_count,
                                 const uint32_t *sparse_index,
@@ -358,9 +368,7 @@ class SparseUtility {
     }
   }
 
-  // Legacy caller-owned strings cannot carry an engine reservation. With a
-  // pool enabled, fill supplied capacity only; use IndexSparseDocument for
-  // outputs that must grow. Check both buffers before changing either one.
+  // Admit both external outputs before appending any decoded bytes.
   static void ReverseSparseFormatToExternal(const void *buffer,
                                             uint32_t *sparse_count,
                                             std::string *indices,
@@ -370,10 +378,11 @@ class SparseUtility {
     if (count > (SIZE_MAX - indices->size()) / sizeof(uint32_t) ||
         (unit_size && count > (SIZE_MAX - values->size()) / unit_size))
       throw std::bad_alloc();
-    if (ailego::MemoryLimitPool::get_instance().capacity() &&
-        (indices->size() + count * sizeof(uint32_t) > indices->capacity() ||
-         values->size() + count * unit_size > values->capacity()))
-      throw std::bad_alloc();
+    ailego::MemoryReservation indices_growth, values_growth;
+    ailego::ReserveStringCapacity(*indices, indices_growth,
+                                  indices->size() + count * sizeof(uint32_t));
+    ailego::ReserveStringCapacity(*values, values_growth,
+                                  values->size() + count * unit_size);
     ReverseSparseFormat(buffer, sparse_count, indices, values, unit_size);
   }
 

@@ -229,8 +229,10 @@ int HnswSparseBuilderEntity::add_vector(level_t level, key_t key,
   }
 
   std::string sparse_buffer;
-  SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_vec,
-                                   sparse_unit_size(), sparse_buffer);
+  const int status =
+      SparseUtility::EncodeSparseRow(sparse_count, sparse_indices, sparse_vec,
+                                     sparse_unit_size(), sparse_buffer);
+  if (status != 0) return status;
 
   uint32_t sparse_len = sparse_buffer.size();
 
@@ -508,19 +510,18 @@ int HnswSparseBuilderEntity::update_neighbors(
   return write_neighbors(level, id, hd);
 }
 
-void HnswSparseBuilderEntity::add_neighbor(level_t level, node_id_t id,
-                                           uint32_t /*size*/,
-                                           node_id_t neighbor_id) {
+int HnswSparseBuilderEntity::add_neighbor(level_t level, node_id_t id,
+                                          uint32_t /*size*/,
+                                          node_id_t neighbor_id) {
   IndexStorage::MemoryBlock block;
-  if (neighbor_block(level, id, block) != 0) return;
-  auto *hd = const_cast<NeighborsHeader *>(
+  int ret = neighbor_block(level, id, block);
+  if (ret != 0) return ret;
+  auto *header = const_cast<NeighborsHeader *>(
       static_cast<const NeighborsHeader *>(block.data()));
-  if (hd->neighbor_cnt >= neighbor_cnt(level)) {
-    record_error(IndexError_InvalidArgument);
-    return;
-  }
-  hd->neighbors[hd->neighbor_cnt++] = neighbor_id;
-  write_neighbors(level, id, hd);
+  if (header->neighbor_cnt >= neighbor_cnt(level))
+    return record_error(IndexError_InvalidArgument);
+  header->neighbors[header->neighbor_cnt++] = neighbor_id;
+  return write_neighbors(level, id, header);
 }
 
 int HnswSparseBuilderEntity::dump(const IndexDumper::Pointer &dumper) {

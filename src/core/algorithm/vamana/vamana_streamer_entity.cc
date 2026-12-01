@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "vamana_streamer_entity.h"
-#include <ailego/pattern/defer.h>
+#include <array>
 #include <ailego/utility/memory_helper.h>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_stats.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/resident_read_scope.h"
 
 namespace zvec {
 namespace core {
@@ -111,6 +112,27 @@ int VamanaStreamerEntity::get_vector(const node_id_t *ids, uint32_t count,
     vecs[i] = buffers[i].assign(blocks[i], vector_size());
   }
   return 0;
+}
+
+bool VamanaStreamerEntity::try_read_resident_vectors(
+    const node_id_t *ids, uint32_t count, ResidentReadScope &scope) const {
+  scope.reset();
+  if (!ids || !count || count > ResidentReadScope::kMaxReads ||
+      !vector_size() || vector_size() > ailego::kVectorPageSize)
+    return false;
+  std::array<IndexStorage::Segment::BorrowedRead, ResidentReadScope::kMaxReads>
+      reads;
+  IndexStorage::Segment::Pointer first;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto loc = get_vector_chunk_loc(ids[i]);
+    if (loc.first >= node_chunks_.size()) return false;
+    const auto &segment = node_chunks_[loc.first];
+    if (!segment) return false;
+    if (i == 0) first = segment;
+    reads[i] = {segment.get(), loc.second, vector_size(), nullptr};
+  }
+  const auto *reader = scope.resident_reader(first);
+  return reader && reader->try_read_resident_views(reads.data(), count, scope);
 }
 
 int VamanaStreamerEntity::get_vector(
@@ -340,31 +362,28 @@ int VamanaStreamerEntity::update_neighbors(
   return 0;
 }
 
-void VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
-                                        node_id_t neighbor_id) {
+int VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
+                                       node_id_t neighbor_id) {
   auto loc = get_neighbor_chunk_loc(id);
-  if (size >= max_degree()) return;
+  if (size >= max_degree()) return IndexError_InvalidArgument;
 
-  // Read current neighbors
-  IndexStorage::MemoryBlock mem_block;
-  size_t ret = loc.first->read(loc.second, mem_block, neighbor_size_);
-  if (ailego_unlikely(ret != neighbor_size_)) {
-    LOG_ERROR("Read neighbor header failed, ret=%zu", ret);
-    throw GraphStorageError{loc.first->read_error()};
+  // The caller serializes updates to this node. Preserve the other entries
+  // and publish the count only after the new edge is written.
+  const uint32_t count = size + 1;
+  const IndexStorage::SegmentData writes[] = {
+      {loc.second + sizeof(NeighborsHeader) + size * sizeof(node_id_t),
+       sizeof(neighbor_id), &neighbor_id},
+      {loc.second, sizeof(count), &count}};
+  if (ailego_likely(loc.first->write_batch(writes, 2))) return 0;
+
+  // A cross-page append may only have memory to pin one page at a time.
+  // The caller holds the node lock. Publish the count after the edge.
+  if (loc.first->write(writes[0].offset, &neighbor_id, sizeof(neighbor_id)) !=
+      sizeof(neighbor_id)) {
+    return loc.first->write_error();
   }
-
-  // Copy to mutable buffer, update, and write back
-  ailego::BudgetedVector<uint8_t> buffer(neighbor_size_);
-  memcpy(buffer.data(), mem_block.data(), neighbor_size_);
-  auto *hd = reinterpret_cast<NeighborsHeader *>(buffer.data());
-  hd->neighbors[size] = neighbor_id;
-  hd->neighbor_cnt = size + 1;
-
-  ret = loc.first->write(loc.second, buffer.data(), neighbor_size_);
-  if (ailego_unlikely(ret != neighbor_size_)) {
-    LOG_ERROR("Write neighbor failed, ret=%zu", ret);
-    throw GraphStorageError{IndexError_WriteData};
-  }
+  // Keep the count write intact even if the field itself straddles a page.
+  return loc.first->write_batch(writes + 1, 1) ? 0 : loc.first->write_error();
 }
 
 void VamanaStreamerEntity::update_entry_point(node_id_t ep) {
@@ -777,9 +796,10 @@ int VamanaContiguousStreamerEntity::update_neighbors(
   return 0;
 }
 
-void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
-                                                  node_id_t neighbor_id) {
-  VamanaMmapStreamerEntity::add_neighbor(id, size, neighbor_id);
+int VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
+                                                 node_id_t neighbor_id) {
+  const int ret = VamanaMmapStreamerEntity::add_neighbor(id, size, neighbor_id);
+  if (ret != 0) return ret;
   if (ailego_likely(graph_base_ != nullptr && id < graph_capacity_) &&
       size < max_degree()) {
     ailego_assert_with(*packed_degree(id) == size,
@@ -787,6 +807,7 @@ void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
     mutable_packed_adjacency(id)[size] = neighbor_id;
     *mutable_packed_degree(id) = size + 1;
   }
+  return 0;
 }
 
 // ============================================================================
@@ -942,18 +963,20 @@ void VamanaStreamerEntity::update_neighbor_dists(
     throw GraphStorageError{IndexError_WriteData};
 }
 
-void VamanaStreamerEntity::set_neighbor_dist(node_id_t id, uint32_t idx,
-                                             dist_t dist) {
-  if (!dist_loaded_) throw GraphStorageError{IndexError_NoReady};
+int VamanaStreamerEntity::set_neighbor_dist(node_id_t id, uint32_t idx,
+                                            dist_t dist) {
+  if (!dist_loaded_) return 0;
 
   auto loc = get_dist_chunk_loc(id);
-  if (ailego_unlikely(loc.first >= dist_chunks_.size()))
-    throw GraphStorageError{IndexError_WriteData};
+  if (ailego_unlikely(loc.first >= dist_chunks_.size() ||
+                      !dist_chunks_[loc.first]))
+    return IndexError_WriteData;
 
-  uint32_t offset = loc.second + idx * sizeof(dist_t);
-  if (dist_chunks_[loc.first]->write(offset, &dist, sizeof(dist_t)) !=
-      sizeof(dist_t))
-    throw GraphStorageError{IndexError_WriteData};
+  const uint32_t offset = loc.second + idx * sizeof(dist_t);
+  auto &chunk = dist_chunks_[loc.first];
+  if (chunk->write(offset, &dist, sizeof(dist_t)) != sizeof(dist_t))
+    return chunk->write_error();
+  return 0;
 }
 
 // calculate_medoid: Compute the medoid (entry point) following DiskANN's

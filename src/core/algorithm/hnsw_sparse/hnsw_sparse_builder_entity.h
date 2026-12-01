@@ -13,7 +13,7 @@
 // limitations under the License.
 #pragma once
 
-#include <atomic>
+#include <ailego/pattern/scope_guard.h>
 #include <zvec/ailego/internal/platform.h>
 #include "hnsw_sparse_entity.h"
 
@@ -26,6 +26,25 @@ class HnswSparseBuilderEntity : public HnswSparseEntity {
   int add_vector(level_t level, key_t key, const uint32_t sparse_count,
                  const uint32_t *sparse_indices, const void *sparse_vec,
                  node_id_t *id) override;
+
+  // Input rows are append-only until graph construction begins.
+  auto guard_row_import(const bool &complete) {
+    return ailego::ScopeGuard::Make(
+        [this, &complete, rows = doc_cnt(),
+         sparse_bytes = sparse_data_buffer_.size(),
+         upper_bytes = upper_neighbors_buffer_.size()] {
+          if (complete) return;
+          vectors_buffer_.resize(size_t{rows} * node_size());
+          keys_buffer_.resize(size_t{rows} * sizeof(key_t));
+          neighbors_buffer_.resize(size_t{rows} * neighbors_size_);
+          upper_neighbors_buffer_.resize(upper_bytes);
+          neighbors_index_.erase(neighbors_index_.begin() + rows,
+                                 neighbors_index_.end());
+          sparse_data_buffer_.resize(sparse_bytes);
+          sparse_data_offset_ = sparse_bytes;
+          *mutable_doc_cnt() = rows;
+        });
+  }
 
   //! Get primary key of the node id
   key_t get_key(node_id_t id) const override;
@@ -51,8 +70,8 @@ class HnswSparseBuilderEntity : public HnswSparseEntity {
                        const TopkHeap::Container &neighbors) override;
 
   //! add a neighbor to id in graph level
-  void add_neighbor(level_t level, node_id_t id, uint32_t size,
-                    node_id_t neighbor_id) override;
+  int add_neighbor(level_t level, node_id_t id, uint32_t size,
+                   node_id_t neighbor_id) override;
 
   //! Get vector sparse feature data by chunk index and offset
   const void *get_sparse_data(uint64_t offset, uint32_t len) const override;

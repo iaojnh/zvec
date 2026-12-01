@@ -194,7 +194,7 @@ int FlatIndex::search_with_source(
 }
 
 int FlatIndex::open(const std::string &file_path,
-                    StorageOptions storage_options) {
+                    StorageOptions storage_options) try {
   if (is_open_) return core::IndexError_NoReady;
   // Restore the persisted encoding while keeping the configured structural
   // meta for the streamer's open-time compatibility checks.
@@ -225,11 +225,17 @@ int FlatIndex::open(const std::string &file_path,
         // opened an older file with a different storage precision.
         quantizer_params = persisted_meta.quantizer_params();
       }
+      const bool buffered_training =
+          storage_options.create_new &&
+          storage_options.type == StorageOptions::StorageType::kBufferPool &&
+          ailego::MemoryLimitPool::get_instance().capacity() != 0;
+      quantizer_params.set("buffered_training", buffered_training);
       int ret =
           create_and_init_turbo_quantizer(quantizer_name, quantizer_params);
       if (ret != 0) {
         return ret;
       }
+      turbo_quantizer_->set_buffered_training(buffered_training);
       ret = create_and_init_streamer(param_);
       if (ret != 0) {
         return ret;
@@ -237,6 +243,8 @@ int FlatIndex::open(const std::string &file_path,
     }
   }
   return Index::open(file_path, storage_options);
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int FlatIndex::fallback_to_legacy_pipeline() {

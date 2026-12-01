@@ -56,6 +56,31 @@ class FlatStreamerEntity {
  public:
   typedef std::shared_ptr<FlatStreamerEntity> Pointer;
 
+  struct ProviderDirectory {
+    ailego::MemoryReservation metadata;
+    IndexStorage::Pointer storage;
+    ailego::BudgetedVector<IndexStorage::Segment::Pointer> segments;
+    ailego::BudgetedVector<uint64_t> first_ids;
+    uint64_t generation{0}, count{0};
+    size_t block_bytes{0}, row_bytes{0}, rows_per_block{0};
+  };
+  // Shared aligned snapshot storage for provider batches and direct reads.
+  // Failure requests exact-size row allocations from the caller.
+  static IndexStorage::MemoryBlock acquire_provider_arena(
+      class ReusableReadScratch &scratch, size_t bytes, size_t count,
+      size_t *stride);
+
+  std::unique_ptr<ProviderDirectory> prepare_provider_directory(
+      uint64_t count) const;
+  int get_directory_vectors(const uint64_t *keys, uint32_t count,
+                            std::vector<IndexStorage::MemoryBlock> &blocks,
+                            const ProviderDirectory &directory,
+                            class ReusableReadScratch *scratch) const;
+  int get_directory_vectors(const uint64_t *keys, uint32_t count,
+                            IndexProvider::VectorBlocks &blocks,
+                            const ProviderDirectory &directory,
+                            class ReusableReadScratch *scratch) const;
+
   //! Constructor
   explicit FlatStreamerEntity(IndexStreamer::Stats &stats);
 
@@ -123,7 +148,7 @@ class FlatStreamerEntity {
 
   //! Retrieve the total vectors in the index
   size_t vector_count() const {
-    return meta_.header.total_vector_count;
+    return published_count_.load(std::memory_order_acquire);
   }
 
   // Retain the mmap backing for data read through existing iterators.
@@ -167,10 +192,30 @@ class FlatStreamerEntity {
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
                          IndexProvider::VectorBlocks &blocks) const;
 
+  bool supports_direct_snapshots() const {
+    return storage_ && (storage_->name() == "MMapFileStorage" ||
+                        storage_->name() == "MMapFileReadStorage");
+  }
+
+  // Provider snapshots can read directly into their final, budgeted arena.
+  // NotImplemented requests the existing path when optional admission fails.
+  int get_vector_snapshots(const uint64_t *keys, uint32_t count,
+                           std::vector<IndexStorage::MemoryBlock> &blocks,
+                           class ReusableReadScratch &scratch) const;
+  int get_vector_snapshots(const uint64_t *keys, uint32_t count,
+                           IndexProvider::VectorBlocks &blocks,
+                           class ReusableReadScratch &scratch) const;
+
  private:
   template <typename Blocks>
-  int get_vectors_by_key_impl(const uint64_t *keys, uint32_t count,
-                              Blocks &blocks) const;
+  int get_directory_vectors_impl(const uint64_t *keys, uint32_t count,
+                                 Blocks &blocks,
+                                 const ProviderDirectory &directory,
+                                 class ReusableReadScratch *scratch) const;
+  template <typename Blocks>
+  int get_vectors_by_key_impl(
+      const uint64_t *keys, uint32_t count, Blocks &blocks,
+      class ReusableReadScratch *scratch = nullptr) const;
 
  public:
   //! Create a new iterator
@@ -303,7 +348,7 @@ class FlatStreamerEntity {
 
   virtual int add_vector_with_id(const uint32_t id, const void *query,
                                  const uint32_t element_size);
-  int prepare_add_vector_with_id(
+  virtual int prepare_add_vector_with_id(
       uint32_t id, const void *query, uint32_t size,
       std::unique_ptr<IndexStreamer::PreparedAdd> *out);
 
@@ -421,8 +466,13 @@ class FlatStreamerEntity {
   //! Retrive storage segment by index
   IndexStorage::Segment::Pointer get_segment(size_t index) const {
     // Copy the shared_ptr before unlocking: append may reallocate the cache.
-    // Readers can also mutate the cache through the lazy fill below.
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    {
+      std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
+      if (index < segments_.size()) return segments_[index];
+    }
+    // Lazy fill mutates the append-only directory. Release the read lock
+    // before taking the write lock, and recheck after another writer ran.
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     for (size_t i = segments_.size(); i <= index; ++i) {
       auto segment_id =
           ailego::StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, i);
@@ -456,8 +506,13 @@ class FlatStreamerEntity {
   int load_segment_keys_to_map(BlockLocation block);
 
   // Positions are derived from block layout; only one prefix per segment.
+  int resolve_key_locked(uint64_t key, VectorLocation *loc) const;
+
   bool locate_position(uint64_t id, VectorLocation *loc,
                        size_t *key_offset = nullptr) const;
+  // Requires segments_mutex_; does not access the key map.
+  bool locate_position_locked(uint64_t id, VectorLocation *loc,
+                              size_t *key_offset = nullptr) const;
 
   Pointer clone_impl(bool copy_key_map, bool propagate_oom = false) const;
 
@@ -621,9 +676,13 @@ class FlatStreamerEntity {
 
   //! Members
   std::mutex mutex_{};
-  // Protects the segment cache, independently of the serialized add path.
+  // Protects the append-only segment directory and positional prefixes.
+  // Loaded reads share the lock; reserve, publication and lazy fill exclude
+  // other readers, independently of the serialized add path.
   // Open/close and initial loading require external lifecycle exclusion.
-  mutable std::mutex segments_mutex_{};
+  mutable ailego::SharedMutex segments_mutex_{};
+  std::atomic<uint64_t> directory_generation_{0};
+  std::atomic<uint32_t> published_count_{0};
   // Distance loops repeatedly read this metadata. Keep it off the cache line
   // written by segment-cache locking in concurrent queries.
   alignas(AILEGO_CACHE_LINE_SIZE) IndexMeta index_meta_{};
@@ -644,7 +703,9 @@ class FlatStreamerEntity {
                          std::equal_to<uint64_t>,
                          ailego::RetainedBlockAllocator<
                              std::pair<const uint64_t, VectorLocation>>>;
+  // With the full map disabled, only non-positional keys need map entries.
   KeyMap key_info_map_{};
+  std::atomic<bool> has_nonpositional_rows_{false};
   // Only external sources need an ordered directory for bounded random reads.
   // Mapped backing stays charged until the directory storage is released.
   std::vector<uint64_t, ailego::RetainedBlockAllocator<uint64_t>>
@@ -652,23 +713,30 @@ class FlatStreamerEntity {
 
   // Reserve both bucket capacity and the node before publishing vector bytes.
   // Failed admission leaves the lookup table unchanged and releases the node.
-  KeyMap::node_type prepare_key(uint64_t key) {
-    if (!use_key_info_map_) return {};
+  KeyMap::node_type prepare_key(uint64_t key, uint64_t ordinal) {
+    if (!use_key_info_map_ && key == ordinal) return {};
     std::unique_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
+    if (!use_key_info_map_) {
+      has_nonpositional_rows_.store(true, std::memory_order_release);
+      if (key == kInvalidKey) return {};
+    }
     if (key_info_map_.find(key) != key_info_map_.end()) return {};
     if (use_external_vector_ &&
         external_keys_.size() == external_keys_.capacity())
       external_keys_.reserve(std::max(size_t{8}, external_keys_.size() * 2));
-    if (key_info_map_.size() + 1 >
-        key_info_map_.bucket_count() * key_info_map_.max_load_factor())
+    // An empty libstdc++ map reports an initial bucket that has not been
+    // allocated. Reserve before transferring the first extracted node.
+    if (key_info_map_.empty() ||
+        key_info_map_.size() + 1 >
+            key_info_map_.bucket_count() * key_info_map_.max_load_factor())
       key_info_map_.reserve(std::max(size_t{8}, key_info_map_.size() * 2));
     KeyMap pending(key_info_map_.get_allocator());
     pending.emplace(key, VectorLocation{});
     return pending.extract(key);
   }
   void publish_key(uint64_t key, const VectorLocation &loc,
-                   KeyMap::node_type pending) {
-    if (!use_key_info_map_) return;
+                   KeyMap::node_type pending, uint64_t ordinal) {
+    if (!use_key_info_map_ && (key == ordinal || key == kInvalidKey)) return;
     std::unique_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
     if (pending) {
       pending.mapped() = loc;
@@ -678,6 +746,12 @@ class FlatStreamerEntity {
     } else {
       key_info_map_.find(key)->second = loc;
     }
+  }
+
+  // Writers hold mutex_ and publish only after bytes and key are visible.
+  void publish_vector_count() {
+    published_count_.store(++meta_.header.total_vector_count,
+                           std::memory_order_release);
   }
 
   ailego::BudgetedVector<uint64_t> segment_first_id_{};
@@ -704,6 +778,9 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
   int add(uint64_t key, const void *vec, size_t size) override;
   int add_vector_with_id(uint32_t id, const void *query,
                          uint32_t element_size) override;
+  int prepare_add_vector_with_id(
+      uint32_t id, const void *query, uint32_t size,
+      std::unique_ptr<IndexStreamer::PreparedAdd> *out) override;
 
   int search(const void *query, const IndexFilter &filter, uint32_t *scan_count,
              IndexCandidateHeap *heap, IndexContext::Stats *context_stats,

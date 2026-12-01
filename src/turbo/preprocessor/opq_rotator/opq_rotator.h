@@ -24,6 +24,7 @@
 // which are themselves included from outside the turbo include root.
 #include <turbo/preprocessor/preprocessor.h>
 #include <turbo/serialization.h>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
 #include "core/utility/paged_build_buffer.h"
 
 namespace zvec {
@@ -39,10 +40,12 @@ class OpqRotator : public Preprocessor {
   //! Matrix is initialized with a random orthogonal matrix (seeded), so
   //! apply() is valid even before the first fit().
   static Pointer create(int dim, uint64_t seed = 42);
+  static int create_for_training(int dim, Pointer *out, uint64_t seed = 42);
 
   //! Restore a saved matrix without generating a random one first.
   //! Returns nullptr if the serialized rotator is invalid.
   static Pointer from_serialized(const void *data, size_t len);
+  static int from_serialized(const void *data, size_t len, Pointer *out);
 
   //! \p x      original-space training matrix, num x dim, packed.
   //! \p x_hat  codebook reconstruction of the same vectors in the ROTATED
@@ -93,7 +96,7 @@ class OpqRotator : public Preprocessor {
 
   //! Rotation matrix R, row-major dim x dim: apply() = R * in,
   //! apply_inverse() = R^T * in.
-  std::vector<float> matrix_;
+  ailego::BudgetedVector<float> matrix_;
   std::unique_ptr<core::PagedBuildBuffer> paged_matrix_;
 
   RotatorKernels kernels_{};

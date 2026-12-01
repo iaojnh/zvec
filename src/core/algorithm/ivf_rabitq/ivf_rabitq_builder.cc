@@ -78,12 +78,6 @@ int BuildIvfRabitqData(const std::shared_ptr<IvfRabitqReformer> &reformer,
   size_t ex_bits = reformer->ex_bits();
   size_t cluster_count = reformer->num_clusters();
 
-  if (!holder || holder->data_type() != IndexMeta::DT_FP32 ||
-      holder->dimension() < dimension ||
-      dimension > std::numeric_limits<size_t>::max() / sizeof(float) ||
-      holder->element_size() < dimension * sizeof(float)) {
-    return IndexError_Mismatch;
-  }
   VectorBuildSource::Pointer source;
   int ret = VectorBuildSource::Create(holder, &source);
   if (ret != 0) return ret;

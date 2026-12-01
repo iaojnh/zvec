@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cmath>
+#include <array>
 #include <cstring>
 #include <random>
 #include <type_traits>
@@ -293,12 +294,15 @@ TEST(PqTrainingSamples, QuantizersPropagateInputMemoryFailureAndCanRetry) {
 
   for (bool buffered : {false, true}) {
     SCOPED_TRACE(buffered);
-    PqInt4Quantizer pq4;
     PqInt8Quantizer pq8;
-    PqFastQuantizer fast;
-    for (Quantizer *quantizer : std::array<Quantizer *, 3>{&pq4, &pq8, &fast}) {
-      quantizer->set_buffered_training(buffered);
+    PqInt4Quantizer pq4;
+    PqFastQuantizer fast_pq4;
+    const std::array<Quantizer *, 3> quantizers{&pq8, &pq4, &fast_pq4};
+    for (auto *quantizer : quantizers) {
+      SCOPED_TRACE(static_cast<int>(quantizer->type()));
+      params.set("buffered_training", buffered);
       ASSERT_EQ(0, quantizer->init(meta, params));
+      quantizer->set_buffered_training(buffered);
       for (bool on_data : {false, true}) {
         failing->fail_on_data = on_data;
         EXPECT_EQ(core::IndexError_NoMemory, quantizer->train(failing));

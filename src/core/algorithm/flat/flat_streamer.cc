@@ -283,8 +283,7 @@ IndexStreamer::Context::UPointer FlatStreamer<BATCH_SIZE>::create_context()
     LOG_ERROR("Failed to create Context, open storage first!");
     return Context::UPointer();
   }
-  return IndexStreamer::Context::Pointer(
-      new FlatStreamerContext<BATCH_SIZE>(this));
+  return FlatStreamerContext<BATCH_SIZE>::Create(this);
 }
 
 template <size_t BATCH_SIZE>

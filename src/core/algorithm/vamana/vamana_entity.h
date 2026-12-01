@@ -256,8 +256,10 @@ class VamanaEntity {
       const std::vector<std::pair<node_id_t, dist_t>> & /*neighbors*/) {
     return IndexError_NotImplemented;
   }
-  virtual void add_neighbor(node_id_t /*id*/, uint32_t /*size*/,
-                            node_id_t /*neighbor_id*/) {}
+  virtual int add_neighbor(node_id_t /*id*/, uint32_t /*size*/,
+                           node_id_t /*neighbor_id*/) {
+    return IndexError_NotImplemented;
+  }
 
   // --- Neighbor distance storage (CSR-like, lazy-loaded) ---
   // Each node has max_degree dist_t slots, the i-th slot stores the distance
@@ -287,8 +289,10 @@ class VamanaEntity {
       const std::vector<std::pair<node_id_t, dist_t>> & /*neighbors*/) {}
 
   // Set the distance for the `idx`-th neighbor of node `id`.
-  virtual void set_neighbor_dist(node_id_t /*id*/, uint32_t /*idx*/,
-                                 dist_t /*dist*/) {}
+  virtual int set_neighbor_dist(node_id_t /*id*/, uint32_t /*idx*/,
+                                dist_t /*dist*/) {
+    return 0;
+  }
 
   virtual int dump(const IndexDumper::Pointer & /*dumper*/) {
     return IndexError_NotImplemented;

@@ -309,38 +309,22 @@ int IVFCentroidIndex::search(const void *query, const IndexQueryMeta &qmeta,
   return 0;
 }
 
-int IVFCentroidIndex::search_nearest_centroid(const void *query, size_t len,
-                                              uint32_t *id) try {
-  if (!query || !id) return IndexError_InvalidArgument;
-  *id = kInvalidID;
-  //! Called in building index precedure, so transform the query is needless
-  if (len != meta_.element_size()) {
-    LOG_ERROR("Invalid query size actual: %zu, expected: %u", len,
-              meta_.element_size());
-    return IndexError_InvalidArgument;
+int IVFCentroidIndex::search_nearest_centroid(
+    const void *query, size_t len, IndexSearcher::Context::Pointer &context,
+    uint32_t *centroid) {
+  if (len != meta_.element_size()) return IndexError_InvalidArgument;
+  if (!context) {
+    context = searcher_->create_context();
+    if (!context) return IndexError_NoMemory;
   }
-
-  auto &context = [&]() -> IndexSearcher::Context::Pointer & {
-    std::lock_guard<std::mutex> lock(contexts_mutex_);
-    auto &slot = contexts_[std::this_thread::get_id()];
-    if (!slot) slot = searcher_->create_context();
-    return slot;
-  }();
-  if (!context) return IndexError_NoMemory;
   context->set_topk(1);
-
   IndexQueryMeta qmeta(meta_.data_type(), meta_.dimension());
   int ret = searcher_->search_impl(query, qmeta, context);
-  if (ret != 0) {
-    LOG_ERROR("Failed to search nearest centroid, with ret %d", ret);
-    return ret;
-  }
-
-  if (context->result().empty()) return IndexError_Runtime;
-  *id = static_cast<uint32_t>(context->result()[0].key());
+  if (ret != 0) return ret;
+  const auto &result = context->result();
+  if (result.empty()) return IndexError_Runtime;
+  *centroid = static_cast<uint32_t>(result.front().key());
   return 0;
-} catch (const std::bad_alloc &) {
-  return IndexError_NoMemory;
 }
 
 int IVFCentroidIndex::transform_and_search_nearest_centroid(

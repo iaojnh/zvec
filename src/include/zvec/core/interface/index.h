@@ -89,6 +89,11 @@ struct SparseVectorBuffer {
 
  public:
   SparseVectorBuffer() = default;
+  SparseVectorBuffer(uint32_t sparse_count, std::string sparse_indices = {},
+                     std::string sparse_values = {})
+      : count(sparse_count),
+        indices(std::move(sparse_indices)),
+        values(std::move(sparse_values)) {}
   explicit SparseVectorBuffer(core::IndexSparseDocument &&document) {
     document.swap_buffers(count, indices, values, memory_);
   }
@@ -173,6 +178,8 @@ struct SearchResult {
   std::vector<std::vector<std::string>> group_reverted_vector_list_{};
   std::vector<std::vector<std::string>> group_reverted_sparse_values_list_{};
 };
+
+class BufferedInput;
 
 class ZVEC_CORE_API Index {
  public:
@@ -397,7 +404,6 @@ class ZVEC_CORE_API Index {
   // caches only borrow them, so closing on another thread releases readers.
   std::shared_ptr<IndexContextRegistry> contexts_;
   core::IndexStorage::Pointer storage_{};
-
   // Direct builder input only; Collection merge borrows its providers.
   std::shared_ptr<BufferedInput> buffered_input_{};
 

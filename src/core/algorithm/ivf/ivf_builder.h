@@ -339,19 +339,22 @@ class IVFBuilder : public IndexBuilder {
     return converter;
   }
 
-  //! Select the nearest centroid id for the vector
+  void record_error(int status) {
+    int expected = 0;
+    err_code_.compare_exchange_strong(expected, status);
+  }
   void label(const char *vectors, size_t element_size, uint32_t first_id,
              size_t count) try {
+    IndexSearcher::Context::Pointer context;
     for (size_t i = 0; i < count; ++i) {
+      if (err_code_.load() != 0) return;
       const uint32_t id = first_id + static_cast<uint32_t>(i);
       uint32_t centroid_idx = IVFCentroidIndex::kInvalidID;
       const int label_ret = centroid_index_->search_nearest_centroid(
-          vectors + i * element_size, element_size, &centroid_idx);
+          vectors + i * element_size, element_size, context, &centroid_idx);
       if (label_ret != 0) {
         LOG_ERROR("Failed to search nearest centroid in CentroidIndex");
-        if (!error_.exchange(true)) {
-          err_code_ = label_ret;
-        }
+        record_error(label_ret);
         return;
       }
       ailego_assert_with(centroid_idx < labels_.size(), "Index Overflow");
@@ -360,7 +363,7 @@ class IVFBuilder : public IndexBuilder {
         int ret = label_records_.write(size_t{id} * sizeof(record), &record,
                                        sizeof(record));
         if (ret != 0) {
-          if (!error_.exchange(true)) err_code_ = ret;
+          record_error(ret);
           return;
         }
         continue;
@@ -369,7 +372,7 @@ class IVFBuilder : public IndexBuilder {
       labels_[centroid_idx].emplace_back(id);
     }
   } catch (const std::bad_alloc &) {
-    if (!error_.exchange(true)) err_code_ = IndexError_NoMemory;
+    record_error(IndexError_NoMemory);
   }
 
 
@@ -411,8 +414,7 @@ class IVFBuilder : public IndexBuilder {
   ailego::BudgetedVector<IndexConverter::Pointer> quantizers_{};
   std::shared_ptr<zvec::turbo::Quantizer> turbo_quantizer_{};
 
-  std::atomic_bool error_{false};
-  int err_code_{0};
+  std::atomic<int> err_code_{0};
 
   uint32_t thread_count_{0};
   uint32_t sample_count_{0};

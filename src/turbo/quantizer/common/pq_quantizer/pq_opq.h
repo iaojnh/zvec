@@ -41,11 +41,11 @@ class PqOpq {
   int init(uint32_t dim, DataType data_type, const ailego::Params &params);
 
   bool enabled() const {
-    return preprocessor_ != nullptr;
+    return dim_ != 0;
   }
 
   uint8_t rotate_type() const {
-    return enabled() ? static_cast<uint8_t>(RotateType::kOpq) : uint8_t{0};
+    return preprocessor_ ? static_cast<uint8_t>(RotateType::kOpq) : uint8_t{0};
   }
 
   //! Operates on packed fp32 data, leaving it rotated by the final matrix.
@@ -65,8 +65,14 @@ class PqOpq {
                  const ReconstructSum &reconstruct);
 
   //! Returns input unchanged when disabled, otherwise rotates into buffer.
+  template <typename Allocator>
   const void *apply(const void *input,
-                    ailego::BudgetedVector<float> *buffer) const;
+                    std::vector<float, Allocator> *buffer) const {
+    if (!preprocessor_) return input;
+    buffer->resize(dim_);
+    rotate(static_cast<const float *>(input), buffer->data());
+    return buffer->data();
+  }
 
   //! These two operations require enabled() and non-overlapping buffers.
   void rotate(const float *input, float *output) const;
@@ -75,19 +81,21 @@ class PqOpq {
   //! Retains the existing rotator blob format; disabled OPQ has an empty blob.
   int serialize(std::string *out) const;
   size_t serialized_size() const {
-    return enabled() ? preprocessor_->serialized_size() : 0;
+    return preprocessor_ ? preprocessor_->serialized_size() : 0;
   }
   int serialize_to(const SerializationSink &sink) const {
-    return enabled() ? preprocessor_->serialize_to(sink) : 0;
+    return preprocessor_ ? preprocessor_->serialize_to(sink) : 0;
   }
   int deserialize(uint8_t rotate_type, uint32_t dim, const void *data,
                   size_t len);
 
  private:
+  int prepare_training();
   void rotate_batch(const float *input, size_t num, float *output) const;
 
   static constexpr float kMinImprovement = 1e-4f;
   OpqRotator::Pointer preprocessor_;
+  uint32_t dim_{0};
   uint32_t opq_iter_{5};
   uint32_t opq_pq_iter_{4};
 };

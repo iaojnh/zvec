@@ -259,8 +259,8 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) try {
   uint32_t next_id = 0;
   if (target_builder_ == nullptr) {
     if (is_sparse_) {
-      auto provider = target_streamer_->create_sparse_provider();
-      if (provider) next_id = provider->count();
+      int ret = target_streamer_->get_sparse_doc_count(&next_id);
+      if (ret != 0) return ret;
     } else {
       auto provider = target_streamer_->create_provider();
       if (provider) next_id = provider->count();
@@ -320,6 +320,9 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) try {
       add_results.end()) {
     return IndexError_NoMemory;
   }
+  if (std::find(add_results.begin(), add_results.end(), IndexError_Canceled) !=
+      add_results.end())
+    return IndexError_Canceled;
   const auto read_error = std::find_if(read_results.begin(), read_results.end(),
                                        [](int item) { return item != 0; });
   if (read_error != read_results.end()) {
@@ -438,7 +441,7 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     }
     if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
       LOG_DEBUG("read_vec cancelled.");
-      return 0;
+      return IndexError_Canceled;
     }
     const uint64_t key = iterator->key();
     if (iterator->status() != 0) {
@@ -524,7 +527,13 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
 void MixedStreamerReducer::add_vec(int *result) try {
   AILEGO_DEFER([&] { mt_list_.done(); });
   ailego::ElapsedTime timer;
-  auto target_streamer_context = target_streamer_->create_context();
+  IndexStreamer::Context::Pointer target_streamer_context;
+  int context_status =
+      target_streamer_->create_context_with_status(target_streamer_context);
+  if (context_status != 0) {
+    *result = context_status;
+    return;
+  }
   auto target_streamer_query_meta = IndexQueryMeta{
       IndexMeta::MetaType::MT_DENSE, target_streamer_->meta().data_type(),
       target_streamer_->meta().dimension()};
@@ -539,6 +548,7 @@ void MixedStreamerReducer::add_vec(int *result) try {
   while (mt_list_.consume(&vector_item)) {
     if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
       LOG_DEBUG("add_vec cancelled.");
+      *result = IndexError_Canceled;
       return;
     }
 
@@ -555,17 +565,21 @@ void MixedStreamerReducer::add_vec(int *result) try {
             target_streamer_quantizer_->quantized_datapoint_vector_length());
         IndexQueryMeta quantized_meta;
         if (target_streamer_quantizer_->requires_original_vectors()) {
-          if (target_streamer_quantizer_->quantize_datapoint(
-                  vector, original_query_meta_, &new_vector.value,
-                  &quantized_meta) != 0) {
+          new_vector.reserve(
+              target_streamer_quantizer_->quantized_datapoint_vector_length());
+          const int ret = target_streamer_quantizer_->quantize_datapoint(
+              vector, original_query_meta_, &new_vector.value, &quantized_meta);
+          if (ret != 0) {
             LOG_ERROR("Failed to quantize vector. pkey[%zu]",
                       (size_t)vector_item.pkey_);
-            *result = IndexError_Runtime;
+            *result = ret;
             return;
           }
         } else {
-          new_vector.value.resize(
-              target_streamer_quantizer_->quantized_datapoint_vector_length());
+          const size_t bytes =
+              target_streamer_quantizer_->quantized_datapoint_vector_length();
+          new_vector.reserve(bytes);
+          new_vector.value.resize(bytes);
           target_streamer_quantizer_->quantize_data(vector,
                                                     new_vector.value.data());
           quantized_meta.set_meta(
@@ -610,7 +624,13 @@ void MixedStreamerReducer::add_vec(int *result) try {
 void MixedStreamerReducer::add_sparse_vec(int *result) try {
   AILEGO_DEFER([&] { sparse_mt_list_.done(); });
   ailego::ElapsedTime timer;
-  auto target_streamer_context = target_streamer_->create_context();
+  IndexStreamer::Context::Pointer target_streamer_context;
+  int context_status =
+      target_streamer_->create_context_with_status(target_streamer_context);
+  if (context_status != 0) {
+    *result = context_status;
+    return;
+  }
   auto target_streamer_query_meta = IndexQueryMeta{
       IndexMeta::MetaType::MT_SPARSE,
       target_streamer_->meta().data_type(),
@@ -624,6 +644,7 @@ void MixedStreamerReducer::add_sparse_vec(int *result) try {
   while (sparse_mt_list_.consume(&sparse_vector_item)) {
     if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
       LOG_DEBUG("add_sparse_vec cancelled.");
+      *result = IndexError_Canceled;
       return;
     }
     auto sparse_count = sparse_vector_item.sparse_indices_.size();
@@ -680,7 +701,7 @@ int MixedStreamerReducer::read_sparse_vec(
   while (iterator->is_valid()) {
     if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
       LOG_DEBUG("read_sparse_vec cancelled.");
-      return 0;
+      return IndexError_Canceled;
     }
     const uint64_t key = iterator->key();
     if (iterator->status() != 0) return iterator->status();

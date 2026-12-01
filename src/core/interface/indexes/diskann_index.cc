@@ -220,9 +220,12 @@ int DiskAnnIndex::open(const std::string &file_path,
   // A fresh builder is created at train/merge time, after open selected the
   // storage mode. Temporary build pages share the same pool as source pages;
   // mmap keeps the existing in-memory construction path.
-  proxima_index_params_.set(
-      core::PARAM_DISKANN_BUILDER_BUFFERED_BUILD,
-      storage_options.type == StorageOptions::StorageType::kBufferPool);
+  const bool buffered_build =
+      storage_options.create_new &&
+      storage_options.type == StorageOptions::StorageType::kBufferPool &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0;
+  proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_BUFFERED_BUILD,
+                            buffered_build);
   proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_BUILD_STORAGE_PATH,
                             file_path_ + ".build");
   if (storage_options.create_new && turbo_quantizer_) {
@@ -239,7 +242,7 @@ int DiskAnnIndex::open(const std::string &file_path,
     if (ret != 0) return ret;
     is_trained_ = true;
   } else {
-    if (storage_options.type == StorageOptions::StorageType::kBufferPool) {
+    if (buffered_build) {
       buffered_input_ = std::make_shared<BufferedInput>(input_vector_meta_,
                                                         file_path_ + ".input");
     }
@@ -272,7 +275,7 @@ int DiskAnnIndex::generate_holder() {
                               converter_, &holder_);
 }
 
-int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) {
+int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
     LOG_ERROR("this diskann index is trained or has a pending build");
@@ -287,18 +290,19 @@ int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) {
   if (!dense_vector.data) return core::IndexError_InvalidArgument;
   std::lock_guard<std::mutex> lock(mutex_);
   if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
-  std::string out_vector_buffer = std::string(
+  std::string out_vector_buffer(
       static_cast<const char *>(dense_vector.data),
       input_vector_meta_.dimension() * input_vector_meta_.unit_size());
-
   if (doc_cache_.size() <= doc_id) {
     doc_cache_.resize(doc_id + 1, std::make_pair(kInvalidKey, std::string{}));
   }
   doc_cache_[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
-int DiskAnnIndex::train() {
+int DiskAnnIndex::train() try {
   if (is_trained_) return 0;
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (build_stage_ == BuildStage::kCollecting) {
@@ -321,6 +325,10 @@ int DiskAnnIndex::train() {
     build_stage_ = BuildStage::kBuilt;
   }
   return dump_and_open();
+} catch (const std::bad_alloc &) {
+  if (build_stage_ == BuildStage::kTrained)
+    build_stage_ = BuildStage::kCollecting;
+  return core::IndexError_NoMemory;
 }
 
 int DiskAnnIndex::reset_builder() {
@@ -388,7 +396,7 @@ int DiskAnnIndex::_dense_fetch(const uint32_t doc_id,
     std::lock_guard<std::mutex> lock(mutex_);
     if (buffered_input_) {
       DenseVectorBuffer result;
-      int ret = buffered_input_->fetch(doc_id, &result);
+      const int ret = buffered_input_->fetch(doc_id, &result.data);
       if (ret == 0) vector_data_buffer->vector_buffer = std::move(result);
       return ret;
     }
@@ -447,7 +455,7 @@ int DiskAnnIndex::_prepare_for_search(
 
 int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
                         const IndexFilter &filter,
-                        const MergeOptions &options) {
+                        const MergeOptions &options) try {
   if (indexes.empty()) return 0;
   if (is_trained_) return core::IndexError_Unsupported;
   int ret = reset_builder();
@@ -458,6 +466,8 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
   build_stage_ = BuildStage::kBuilt;
   is_trained_ = false;
   return dump_and_open();
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 #endif  // DISKANN_SUPPORTED

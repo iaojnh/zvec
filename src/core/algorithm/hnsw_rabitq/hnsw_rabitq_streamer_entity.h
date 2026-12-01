@@ -60,6 +60,11 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
   //! Get vector feature data by key
   const void *get_vector(node_id_t id) const override;
 
+  bool supports_vector_views() const override;
+
+  bool try_get_vector_views(const node_id_t *ids, uint32_t count,
+                            ResidentReadScope &scope) const override;
+
   //! Get vectors feature data by local ids
   int get_vector(const node_id_t *ids, uint32_t count,
                  const void **vecs) const override;
@@ -162,6 +167,10 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
   //! Set params
   inline void set_filter_same_key(bool val) {
     filter_same_key_ = val;
+  }
+
+  bool is_duplicate_key(key_t key) const {
+    return filter_same_key_ && get_id(key) != kInvalidNodeId;
   }
 
   //! Set params

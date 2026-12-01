@@ -24,7 +24,6 @@
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
-#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
@@ -81,6 +80,26 @@ void IVFBuilderTest::prepare_index_holder(uint32_t base_key, uint32_t num) {
   }
 
   holder_.reset(holder);
+}
+
+TEST_F(IVFBuilderTest, LabelWorkerReturnsNoMemoryAndBuildCanRetry) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  {
+    IVFBuilder builder;
+    prepare_index_holder(0, 32);
+    threads_ = std::make_shared<SingleQueueIndexThreads>(1, false);
+    ASSERT_EQ(0, builder.init(index_meta_, params_));
+    ASSERT_EQ(0, builder.train(threads_, holder_));
+    const size_t free = pool.capacity() - pool.used();
+    ASSERT_TRUE(pool.try_charge_workspace(free));
+    const int ret = builder.build(threads_, holder_);
+    pool.release_external(free);
+    EXPECT_EQ(IndexError_NoMemory, ret);
+    EXPECT_EQ(0, builder.build(threads_, holder_));
+  }
+  EXPECT_EQ(0, pool.init(previous_capacity));
 }
 
 enum class IteratorErrorOperation { kValidity, kKey, kData };
@@ -418,9 +437,10 @@ TEST_F(IVFBuilderTest, LabelQueueIsBoundedForHighDimensionalVectors) {
           query = half.data();
         }
         uint32_t expected = IVFCentroidIndex::kInvalidID;
+        IndexSearcher::Context::Pointer context;
         ASSERT_EQ(0, builder.centroid_index()->search_nearest_centroid(
                          query, builder.centroid_index()->meta().element_size(),
-                         &expected));
+                         context, &expected));
         ASSERT_EQ(centroid, expected);
         ++checked;
       }
@@ -519,6 +539,85 @@ class OrdinalTestHolder : public IndexHolder, public OrdinalAccessHolder {
   std::vector<uint64_t> keys_;
   std::vector<std::string> vectors_;
 };
+
+template <typename Base>
+class RemappedKeyHolder final : public Base {
+ public:
+  using Base::Base;
+
+  IndexHolder::Iterator::Pointer create_iterator() override {
+    class Iterator final : public IndexHolder::Iterator {
+     public:
+      explicit Iterator(IndexHolder::Iterator::Pointer source)
+          : source_(std::move(source)) {}
+      const void *data() const override {
+        return source_->data();
+      }
+      uint64_t key() const override {
+        return source_->key() + 1000;
+      }
+      bool is_valid() const override {
+        return source_->is_valid();
+      }
+      void next() override {
+        source_->next();
+      }
+
+     private:
+      IndexHolder::Iterator::Pointer source_;
+    };
+    return std::make_unique<Iterator>(Base::create_iterator());
+  }
+};
+
+TEST_F(IVFBuilderTest, DerivedOrdinalsPreserveIteratorKeysAfterReopen) {
+  using Holder = MultiPassIndexHolder<IndexMeta::DT_FP32>;
+  using Provider = MultiPassIndexProvider<IndexMeta::DT_FP32>;
+  auto holder = std::make_shared<RemappedKeyHolder<Holder>>(dimension_);
+  auto provider = std::make_shared<RemappedKeyHolder<Provider>>(dimension_);
+  constexpr size_t count = 32;
+  for (size_t id = 0; id < count; ++id) {
+    NumericalVector<float> row(dimension_);
+    for (size_t d = 0; d < dimension_; ++d) row[d] = id * 10 + d;
+    ASSERT_TRUE(holder->emplace(id, row));
+    ASSERT_TRUE(provider->emplace(id, row));
+  }
+
+  for (const IndexHolder::Pointer &input :
+       {IndexHolder::Pointer(holder), IndexHolder::Pointer(provider)}) {
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_));
+    ASSERT_EQ(0, builder.train(threads_, input));
+    ASSERT_EQ(0, builder.build(threads_, input));
+    const std::string path = "ivf-remapped-keys.index";
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, builder.dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+
+    auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, false));
+    auto streamer = IndexFactory::CreateStreamer("IVFStreamer");
+    ASSERT_EQ(0, streamer->init(index_meta_, {}));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto reopened = streamer->create_provider();
+    ASSERT_NE(nullptr, reopened);
+    EXPECT_EQ(count, reopened->count());
+    for (size_t id = 0; id < count; ++id) {
+      EXPECT_EQ(nullptr, reopened->get_vector(id));
+      const auto *row =
+          static_cast<const float *>(reopened->get_vector(1000 + id));
+      ASSERT_NE(nullptr, row);
+      for (size_t d = 0; d < dimension_; ++d)
+        EXPECT_FLOAT_EQ(id * 10 + d, row[d]);
+    }
+    reopened.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+    File::RemovePath(path);
+  }
+}
 
 TEST_F(IVFBuilderTest, HalfFloatOrdinalReaderConvertsLazilyAndRetainsSource) {
   // Exercise vectorized conversion plus a tail, negative/fractional values,
@@ -640,10 +739,11 @@ TEST_F(IVFBuilderTest, HalfFloatOrdinalReaderPreservesErrorsAndFallback) {
   ASSERT_EQ(0, reader->read(0, &key, &data));
   ASSERT_NE(nullptr, data);
 
-  // A source may decline ordinal access even though it supports iteration.
-  // This must leave the reader intact and sequential conversion usable.
-  source->create_error = IndexError_NotImplemented;
-  ASSERT_EQ(0, converter->transform(source));
+  // Use an iterator-only source. The numerical holder now also supports
+  // ordinal reads for paged training and can no longer exercise fallback.
+  auto sequential = std::make_shared<IteratorErrorHolder>(
+      holder_, holder_->count(), IteratorErrorOperation::kData);
+  ASSERT_EQ(0, converter->transform(sequential));
   auto fallback = converter->result();
   auto *unsupported = dynamic_cast<OrdinalAccessHolder *>(fallback.get());
   ASSERT_NE(nullptr, unsupported);

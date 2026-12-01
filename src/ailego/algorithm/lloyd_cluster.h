@@ -488,13 +488,6 @@ class LloydCluster {
     ContainerType centers(centroids_.dimension());
     BudgetedVector<double> accumulator_scratch;
 
-    auto comp = [](float i, float j) {
-      if (std::isnan(i)) return false;
-      if (std::isnan(j)) return true;
-
-      return i < j;
-    };
-
     std::array<float, BatchCount> nearest_scores;
     std::array<size_t, BatchCount> nearest_indexes;
 
@@ -517,11 +510,13 @@ class LloydCluster {
 
         for (size_t k = 0; k < BatchCount; ++k) {
           const float *start = &scores[k * BatchCount];
-          const float *result =
-              std::min_element(start, start + BatchCount, comp);
-          if (*result < nearest_scores[k]) {
-            nearest_scores[k] = *result;
-            nearest_indexes[k] = j + (result - start);
+          for (size_t c = 0; c < BatchCount; ++c) {
+            // Strict improvement skips NaN scores and preserves the first
+            // centroid on ties, including across preceding centroid blocks.
+            if (start[c] < nearest_scores[k]) {
+              nearest_scores[k] = start[c];
+              nearest_indexes[k] = j + c;
+            }
           }
         }
       }  // end of for
@@ -577,8 +572,17 @@ class LloydCluster {
                                           std::memory_order_relaxed);
   }
 
+  template <typename Context>
+  static auto reset_accumulator_storage(Context &context, int)
+      -> decltype(context.set_accumulator_storage(nullptr), void()) {
+    context.set_accumulator_storage(nullptr);
+  }
+
+  template <typename Context>
+  static void reset_accumulator_storage(Context &, long) {}
+
   void reset_matrix_storage(size_t dim) {
-    context_.set_accumulator_storage(nullptr);
+    reset_accumulator_storage(context_, 0);
     matrix_storage_.reset();
     centroid_matrix_storage_.reset();
     stored_matrix_count_ = 0;

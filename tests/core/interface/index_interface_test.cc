@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -48,6 +49,8 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/vamana/vamana_entity.h"
 #include "algorithm/vamana/vamana_streamer.h"
+#include "mixed_reducer/mixed_reducer_params.h"
+#include "mixed_reducer/mixed_streamer_reducer.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_factory.h"
@@ -1432,106 +1435,299 @@ TEST(IndexInterface, DiskAnnBufferPoolSearchAcrossBudgets) {
 }
 #endif  // DISKANN_SUPPORTED
 
-TEST(IndexInterface, PropagatesSparseReadStatuses) {
-  using namespace zvec::core;
-  class FaultingStreamer : public IndexStreamer {
-   public:
-    int open(IndexStorage::Pointer) override {
-      return 0;
+TEST(IndexInterface, FlatFirstQueryBudgetRefusalCanRetry) {
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(128U << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  const std::string path = "flat_first_query_budget.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto param = FlatIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_is_sparse(false)
+                   .with_dimension(4)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  float values[4]{};
+  VectorData data{DenseVector{values}};
+  auto query = FlatQueryParamBuilder().with_topk(1).build();
+  auto check = [&] {
+    SearchResult result;
+    {
+      zvec::ailego::MemoryReservation pressure;
+      pressure.add(pool.available());
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(data, query, &result));
     }
-    int flush(uint64_t) override {
-      return 0;
-    }
-    int close() override {
-      return 0;
-    }
-    int cleanup() override {
-      return 0;
-    }
-    const IndexMeta &meta() const override {
-      return meta_;
-    }
-    const Stats &stats() const override {
-      return stats_;
-    }
-
-    int search_impl(uint32_t, const uint32_t *, const void *,
-                    const IndexQueryMeta &, Context::Pointer &) const override {
-      return IndexError_NoMemory;
-    }
-    int search_bf_impl(uint32_t, const uint32_t *, const void *,
-                       const IndexQueryMeta &,
-                       Context::Pointer &) const override {
-      return IndexError_NoMemory;
-    }
-    int search_bf_by_keys_impl(uint32_t, const uint32_t *, const void *,
-                               const std::vector<uint64_t> &,
-                               const IndexQueryMeta &,
-                               Context::Pointer &) const override {
-      return IndexError_NoMemory;
-    }
-    int get_sparse_vector_by_id(uint32_t, uint32_t *, std::string *,
-                                std::string *) const override {
-      return IndexError_NoMemory;
-    }
-
-   private:
-    IndexMeta meta_;
-    Stats stats_;
+    EXPECT_EQ(0, index->search(data, query, &result));
+    EXPECT_TRUE(result.doc_list_.empty());
   };
+  check();
+  std::thread worker(check);
+  worker.join();
+  ASSERT_EQ(0, index->close());
+  zvec::test_util::RemoveTestFiles(path);
+}
 
-  class TestIndex : public HNSWIndex {
-   public:
-    using HNSWIndex::init;
+TEST(IndexInterface, FlatFirstInternalIdsQueryBudgetRefusalCanRetry) {
+  using namespace zvec::ailego;
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  const std::string path = "flat_first_internal_ids_budget.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup =
+      ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+  auto param = FlatIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_dimension(4)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  const float values[4]{};
+  const VectorData data{DenseVector{values}};
+  ASSERT_EQ(0, index->add(data, 0));
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(
+      0, index->open(path, {StorageOptions::StorageType::kMMAP, false, true}));
+  auto query = FlatQueryParamBuilder().with_topk(1).build();
 
-    void set_streamer(IndexStreamer::Pointer streamer) {
-      streamer_ = std::move(streamer);
+  auto check = [&] {
+    int64_t id = -1;
+    {
+      MemoryReservation pressure;
+      pressure.add(pool.available());
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search_internal_ids(data, query, &id, nullptr));
+      EXPECT_EQ(-1, id);
     }
+    ASSERT_EQ(0, index->search_internal_ids(data, query, &id, nullptr));
+    EXPECT_EQ(0, id);
   };
+  ASSERT_NO_FATAL_FAILURE(check());
+  std::thread worker(check);
+  worker.join();
+  ASSERT_EQ(0, index->close());
+}
 
-  auto param = HNSWIndexParamBuilder()
+TEST(IndexInterface, FlatFetchedVectorsTransferOwnershipUnderBudget) {
+  using namespace zvec::ailego;
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  for (bool sparse : {false, true}) {
+    SCOPED_TRACE(sparse);
+    const std::string path =
+        "flat_fetched_budget_" + std::to_string(sparse) + ".index";
+    zvec::test_util::RemoveTestFiles(path);
+    auto cleanup =
+        ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+    const uint32_t count = sparse ? 4096 : 8192;
+    auto param = FlatIndexParamBuilder()
+                     .with_metric_type(sparse ? MetricType::kInnerProduct
+                                              : MetricType::kL2sq)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(count)
+                     .with_is_sparse(sparse)
+                     .build();
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+    std::vector<float> values(count, 1.0F);
+    std::vector<uint32_t> dimensions(count);
+    std::iota(dimensions.begin(), dimensions.end(), 0);
+    VectorData data{DenseVector{values.data()}};
+    if (sparse)
+      data.vector = zvec::core_interface::SparseVector{count, dimensions.data(),
+                                                       values.data()};
+    ASSERT_EQ(0, index->add(data, 0));
+    VectorData search_data = data;
+    if (sparse)
+      search_data.vector = zvec::core_interface::SparseVector{
+          1, dimensions.data(), values.data()};
+    auto warm = FlatQueryParamBuilder().with_topk(1).build();
+    {
+      SearchResult result;
+      ASSERT_EQ(0, index->search(search_data, warm, &result));
+    }
+    std::vector<SearchResult> results;
+    for (bool grouped : {false, true}) {
+      SCOPED_TRACE(grouped);
+      auto query =
+          FlatQueryParamBuilder().with_topk(1).with_fetch_vector(true).build();
+      if (grouped) {
+        query->group_by_param = std::make_shared<GroupByParam>();
+        query->group_by_param->group_count = 1;
+        query->group_by_param->group_topk = 1;
+        query->group_by_param->group_by = [](uint64_t) { return "all"; };
+      }
+      auto &result = results.emplace_back();
+      MemoryReservation pressure;
+      const size_t room = sparse ? 72000 : 40000;
+      ASSERT_GT(pool.available(), room);
+      pressure.add(pool.available() - room);
+      ASSERT_EQ(0, index->search(search_data, query, &result));
+    }
+    ASSERT_EQ(0, index->close());
+    for (auto &result : results) {
+      const auto &docs = result.group_doc_list_.empty()
+                             ? result.doc_list_
+                             : result.group_doc_list_.front().docs();
+      ASSERT_EQ(1u, docs.size());
+      EXPECT_EQ(0u, docs[0].key());
+      auto copy = docs[0];
+      if (sparse) {
+        const auto &value = docs[0].sparse_doc();
+        EXPECT_EQ(count, value.sparse_count());
+        ASSERT_EQ(count * sizeof(float), value.sparse_values().size());
+        EXPECT_EQ(0, std::memcmp(value.sparse_values().data(), values.data(),
+                                 count * sizeof(float)));
+        EXPECT_EQ(0, std::memcmp(value.sparse_indices().data(),
+                                 dimensions.data(), count * sizeof(uint32_t)));
+        EXPECT_NE(value.sparse_values().data(),
+                  copy.sparse_doc().sparse_values().data());
+      } else {
+        ASSERT_NE(nullptr, docs[0].vector());
+        EXPECT_EQ(0, std::memcmp(docs[0].vector(), values.data(),
+                                 count * sizeof(float)));
+        EXPECT_NE(docs[0].vector(), copy.vector());
+      }
+    }
+  }
+}
+
+TEST(IndexInterface, IdleFlatSparseThreadReleasesQueryEncoding) {
+  using namespace zvec::ailego;
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  const std::string path = "flat_sparse_idle_encoding.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup =
+      ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+  auto param = FlatIndexParamBuilder()
                    .with_metric_type(MetricType::kInnerProduct)
                    .with_data_type(DataType::DT_FP32)
                    .with_is_sparse(true)
                    .build();
-  const std::string path = "sparse_read_status.index";
-  zvec::test_util::RemoveTestFiles(path);
-  TestIndex index;
-  ASSERT_EQ(0, index.init(*param));
-  ASSERT_EQ(0, index.open(path, {StorageOptions::StorageType::kMMAP, true}));
-  const auto streamer = index.index_searcher();
-  const auto faulting_streamer = std::make_shared<FaultingStreamer>();
-  const uint32_t coordinate = 7;
-  const float value = 2.f;
-  const VectorData vector{SparseVector{1, &coordinate, &value}};
-  ASSERT_EQ(0, index.add(vector, 0));
-  VectorDataBuffer fetched;
-  ASSERT_EQ(0, index.fetch(0, &fetched));
-
-  auto query = HNSWQueryParamBuilder()
-                   .with_topk(1)
-                   .with_fetch_vector(true)
-                   .with_ef_search(4)
-                   .build();
-  const std::vector<uint64_t> keys{0};
-  for (int mode = 0; mode < 3; ++mode) {
-    SCOPED_TRACE(mode);
-    query->is_linear = mode == 1;
-    query->borrowed_bf_pks = mode == 2 ? &keys : nullptr;
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  constexpr uint32_t count = 16384;
+  std::vector<uint32_t> dims(count);
+  std::iota(dims.begin(), dims.end(), 0);
+  std::vector<float> values(count, 1.0F);
+  const VectorData row{
+      zvec::core_interface::SparseVector{1, dims.data(), values.data()}};
+  const VectorData large{
+      zvec::core_interface::SparseVector{count, dims.data(), values.data()}};
+  ASSERT_EQ(0, index->add(row, 0));
+  auto query = FlatQueryParamBuilder().with_topk(1).build();
+  auto run = [&](const VectorData &data) {
     SearchResult result;
-    ASSERT_EQ(0, index.search(vector, query, &result));
-    ASSERT_EQ(1U, result.doc_list_.size());
-    index.set_streamer(faulting_streamer);
-    EXPECT_EQ(IndexError_NoMemory, index.search(vector, query, &result));
-    EXPECT_TRUE(result.doc_list_.empty());
-    index.set_streamer(streamer);
+    const int ret = index->search(data, query, &result);
+    if (ret == 0) {
+      EXPECT_EQ(1u, result.doc_list_.size());
+      if (!result.doc_list_.empty()) EXPECT_EQ(0u, result.doc_list_[0].key());
+    }
+    return ret;
+  };
+  ASSERT_EQ(0, run(row));
+  {
+    std::promise<void> ready, release;
+    std::promise<int> completed;
+    MemoryReservation pressure;
+    std::promise<void> start;
+    std::thread worker([&] {
+      EXPECT_EQ(0, run(row));
+      ready.set_value();
+      start.get_future().wait();
+      completed.set_value(run(large));
+      release.get_future().wait();
+    });
+    bool started = false;
+    auto join = ScopeGuard::Make([&] {
+      if (!started) start.set_value();
+      release.set_value();
+      worker.join();
+    });
+    ready.get_future().wait();
+    ASSERT_GT(pool.available(), 150000u);
+    pressure.add(pool.available() - 150000);
+    start.set_value();
+    started = true;
+    EXPECT_EQ(0, completed.get_future().get());
+    EXPECT_EQ(0, run(large));
   }
+  ASSERT_EQ(0, index->close());
+}
 
-  index.set_streamer(faulting_streamer);
-  EXPECT_EQ(IndexError_NoMemory, index.fetch(0, &fetched));
-  index.set_streamer(streamer);
-  ASSERT_EQ(0, index.close());
-  zvec::test_util::RemoveTestFiles(path);
+TEST(IndexInterface, CancelledLastMergeRowIsNotPublished) {
+  for (bool sparse : {false, true}) {
+    auto param = FlatIndexParamBuilder()
+                     .with_metric_type(MetricType::kInnerProduct)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(4)
+                     .with_is_sparse(sparse)
+                     .build();
+    auto source = IndexFactory::CreateAndInitIndex(*param);
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_TRUE(source && target);
+    const std::string input = "cancel_merge_input.index";
+    const std::string output = "cancel_merge_output.index";
+    zvec::test_util::RemoveTestFiles(input);
+    zvec::test_util::RemoveTestFiles(output);
+    ASSERT_EQ(0,
+              source->open(input, {StorageOptions::StorageType::kMMAP, true}));
+    ASSERT_EQ(0,
+              target->open(output, {StorageOptions::StorageType::kMMAP, true}));
+    float values[4]{1, 2, 3, 4};
+    uint32_t dims[]{3};
+    VectorData vector{DenseVector{values}};
+    if (sparse) vector.vector = SparseVector{1, dims, values};
+    ASSERT_EQ(0, source->add(vector, 0));
+    {
+      zvec::ailego::ThreadPool workers(1, false);
+      zvec::core::MixedStreamerReducer reducer;
+      zvec::ailego::Params params;
+      params.set(zvec::core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
+                 1);
+      ASSERT_EQ(0, reducer.init(params));
+      reducer.set_thread_pool(&workers);
+      std::atomic<bool> stop{false};
+      reducer.set_stop_flag(&stop);
+      auto target_streamer = target->index_searcher();
+      const auto &meta = target_streamer->meta();
+      ASSERT_EQ(
+          0, reducer.set_target_streamer_wiht_info(
+                 nullptr, target_streamer, nullptr, nullptr,
+                 zvec::core::IndexQueryMeta(meta.meta_type(), meta.data_type(),
+                                            meta.dimension())));
+      ASSERT_EQ(0, reducer.feed_streamer_with_reformer(source->index_searcher(),
+                                                       nullptr));
+      zvec::core::IndexFilter filter;
+      filter.set([&](uint64_t) {
+        stop.store(true);
+        return false;
+      });
+      EXPECT_EQ(zvec::core::IndexError_Canceled, reducer.reduce(filter));
+      EXPECT_EQ(zvec::core::IndexError_NoReady, reducer.dump(nullptr));
+      EXPECT_EQ(0u, target->get_doc_count());
+    }
+    EXPECT_EQ(0, source->close());
+    EXPECT_EQ(0, target->close());
+    zvec::test_util::RemoveTestFiles(input);
+    zvec::test_util::RemoveTestFiles(output);
+  }
 }
 
 TEST(IndexInterface, SparseGeneral) {
@@ -1946,6 +2142,69 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_pair(DataType::DT_INT4, MetricType::kL2sq),
         std::make_pair(DataType::DT_INT4, MetricType::kCosine)));
 
+TEST(IndexInterface, MmapHnswToInnerProductIvfPreservesVectors) {
+  using zvec::ailego::MemoryLimitPool;
+  using zvec::ailego::ScopeGuard;
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const std::string source_path = "mmap_hnsw_mips_source.index";
+  const std::string target_path = "mmap_hnsw_mips_target.index";
+  auto cleanup = [&] {
+    zvec::test_util::RemoveTestFiles(source_path);
+    zvec::test_util::RemoveTestFiles(target_path);
+  };
+  cleanup();
+  auto cleanup_files = ScopeGuard::Make(cleanup);
+
+  constexpr uint32_t dimension = 128;
+  constexpr uint32_t count = 93;
+  auto source_param = HNSWIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(dimension)
+                          .with_m(16)
+                          .build();
+  auto target_param = IVFIndexParamBuilder()
+                          .with_metric_type(MetricType::kInnerProduct)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(dimension)
+                          .with_n_list(1)
+                          .build();
+  auto source = IndexFactory::CreateAndInitIndex(*source_param);
+  auto target = IndexFactory::CreateAndInitIndex(*target_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(
+      0, source->open(source_path, {StorageOptions::StorageType::kMMAP, true}));
+  ASSERT_EQ(
+      0, target->open(target_path, {StorageOptions::StorageType::kMMAP, true}));
+  std::array<std::array<float, dimension>, count> rows{};
+  for (uint32_t i = 0; i < count; ++i) {
+    for (size_t d = 0; d < dimension; ++d) {
+      rows[i][d] = static_cast<float>(((i + 1) * (d + 1)) % 173) * 0.01f;
+    }
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{rows[i].data()}}, i));
+  }
+  ASSERT_EQ(0, target->merge({source}, {}));
+  ASSERT_EQ(0, source->close());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, target->open(target_path,
+                            {StorageOptions::StorageType::kMMAP, false}));
+  ASSERT_EQ(count, target->get_doc_count());
+  for (uint32_t i = 0; i < count; ++i) {
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(i, &fetched));
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(sizeof(rows[i]), bytes.size());
+    std::array<float, dimension> actual;
+    std::memcpy(actual.data(), bytes.data(), bytes.size());
+    for (size_t d = 0; d < dimension; ++d)
+      EXPECT_FLOAT_EQ(rows[i][d], actual[d]);
+  }
+}
+
 TEST(IndexInterface, MergeUnquantizedFlatAndIvfSourcesWithOrdinalReads) {
   constexpr uint32_t kDim = 16;
   constexpr uint32_t kCount = 67;
@@ -1982,7 +2241,9 @@ TEST(IndexInterface, MergeUnquantizedFlatAndIvfSourcesWithOrdinalReads) {
                               kDim * sizeof(float));
       }
     }
-    if (s == 1) ASSERT_EQ(0, source->train());
+    if (s == 1) {
+      ASSERT_EQ(0, source->train());
+    }
     sources.push_back(std::move(source));
   }
   auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
@@ -6060,4 +6321,63 @@ TEST(IndexInterface, NativeFp16CandidateBatchAroundTwelveIsExact) {
     ASSERT_EQ(0, index->close());
     zvec::test_util::RemoveTestFiles(path);
   }
+}
+
+TEST(IndexInterface, SparseQueryModesReturnNoMemoryAndCanRetry) {
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(128U << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  std::vector<float> values(4096, 1.0f);
+  std::vector<uint32_t> dims(values.size());
+  for (uint32_t i = 0; i < dims.size(); ++i) dims[i] = i << 16;
+  const VectorData row{SparseVector{1, dims.data(), values.data()}};
+  const VectorData query{SparseVector{static_cast<uint32_t>(dims.size()),
+                                      dims.data(), values.data()}};
+
+  auto check = [&](const BaseIndexParam &param,
+                   const BaseIndexQueryParam::Pointer &options) {
+    SCOPED_TRACE(static_cast<int>(param.index_type));
+    const std::string path = "sparse_query_budget.index";
+    zvec::test_util::RemoveTestFiles(path);
+    auto index = IndexFactory::CreateAndInitIndex(param);
+    ASSERT_TRUE(index);
+    ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+    ASSERT_EQ(0, index->add(row, 0));
+    SearchResult result;
+    ASSERT_EQ(0, index->search(row, options, &result));
+    {
+      zvec::ailego::MemoryReservation pressure;
+      ASSERT_GT(pool.available(), 1024u);
+      pressure.add(pool.available() - 1024);
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(query, options, &result));
+      options->is_linear = true;
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(query, options, &result));
+      options->bf_pks = std::make_shared<std::vector<uint64_t>>(1, 0);
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(query, options, &result));
+    }
+    options->is_linear = false;
+    options->bf_pks.reset();
+    ASSERT_EQ(0, index->search(query, options, &result));
+    ASSERT_EQ(1u, result.doc_list_.size());
+    EXPECT_EQ(0u, result.doc_list_[0].key());
+    ASSERT_EQ(0, index->close());
+    zvec::test_util::RemoveTestFiles(path);
+  };
+  check(*FlatIndexParamBuilder()
+             .with_metric_type(MetricType::kInnerProduct)
+             .with_data_type(DataType::DT_FP32)
+             .with_is_sparse(true)
+             .build(),
+        FlatQueryParamBuilder().with_topk(1).build());
+  check(*HNSWIndexParamBuilder()
+             .with_metric_type(MetricType::kInnerProduct)
+             .with_data_type(DataType::DT_FP32)
+             .with_is_sparse(true)
+             .build(),
+        HNSWQueryParamBuilder().with_topk(1).build());
 }

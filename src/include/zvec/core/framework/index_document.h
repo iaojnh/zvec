@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/buffer/budgeted_heap.h>
 #include <zvec/core/framework/index_storage.h>
@@ -246,9 +247,6 @@ class IndexDocument {
     }
   }
 
-  IndexDocument(IndexDocument &&) noexcept = default;
-  IndexDocument &operator=(IndexDocument &&) noexcept = default;
-
   //! Assignment
   IndexDocument &operator=(const IndexDocument &rhs) {
     if (this != &rhs) {
@@ -266,6 +264,25 @@ class IndexDocument {
         vec_mem_block_.reset();
       }
       sparse_doc_ = rhs.sparse_doc_;
+    }
+    return *this;
+  }
+
+  IndexDocument(IndexDocument &&rhs) noexcept {
+    *this = std::move(rhs);
+  }
+
+  IndexDocument &operator=(IndexDocument &&rhs) noexcept {
+    if (this != &rhs) {
+      key_ = rhs.key_;
+      score_ = rhs.score_;
+      index_ = rhs.index_;
+      vector_ = std::exchange(rhs.vector_, nullptr);
+      vector_string_ = std::move(rhs.vector_string_);
+      vector_backing_ =
+          std::exchange(rhs.vector_backing_, VectorBacking::kNone);
+      vec_mem_block_ = std::move(rhs.vec_mem_block_);
+      sparse_doc_ = std::move(rhs.sparse_doc_);
     }
     return *this;
   }

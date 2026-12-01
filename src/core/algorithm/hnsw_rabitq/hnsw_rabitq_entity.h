@@ -27,6 +27,8 @@
 namespace zvec {
 namespace core {
 
+class ResidentReadScope;
+
 using node_id_t = uint32_t;
 using key_t = uint64_t;
 using level_t = int32_t;
@@ -229,6 +231,16 @@ struct HnswNeighborMeta {
 
 class HnswRabitqEntity {
  public:
+  virtual bool supports_vector_views() const {
+    return false;
+  }
+
+  // Optional, non-escaping views for one graph expansion. Unsupported or cold
+  // storage keeps the ordinary owning read path.
+  virtual bool try_get_vector_views(const node_id_t *, uint32_t,
+                                    ResidentReadScope &) const {
+    return false;
+  }
   //! Constructor
   HnswRabitqEntity() = default;
 

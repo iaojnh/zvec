@@ -125,12 +125,14 @@ int HNSWIndex::open(const std::string &file_path,
 }
 
 int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
-                     const IndexFilter &filter, const MergeOptions &options) {
+                     const IndexFilter &filter,
+                     const MergeOptions &options) try {
   // Reusing an existing graph is an append operation. Only an unpublished,
-  // empty mmap target can replace its temporary graph with a packed index.
+  // empty target can replace its temporary graph with a packed index.
   if (!is_open_ || is_read_only_ || indexes.empty() || is_sparse_ ||
       !storage_options_.create_new ||
-      storage_options_.type != StorageOptions::StorageType::kMMAP ||
+      (storage_options_.type != StorageOptions::StorageType::kMMAP &&
+       storage_options_.type != StorageOptions::StorageType::kBufferPool) ||
       get_doc_count() != 0 || param_.use_external_vector || param_.provider ||
       param_.use_contiguous_memory || !turbo_quantizer_ ||
       proxima_index_meta_.quantizer_name() != "Fp32Quantizer") {
@@ -141,56 +143,130 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_InvalidArgument;
   }
 
-  core::HnswBulkBuilder builder(proxima_index_meta_, proxima_index_params_,
-                                turbo_quantizer_, streamer_vector_meta_);
-  for (const auto &index : indexes) {
-    if (!index || index.get() == this) return core::IndexError_InvalidArgument;
-    const auto &meta = index->index_searcher()->meta();
-    // Borrow encoded records only when they mean exactly the same thing to
-    // both indexes, including cosine's normalized values and norm tail.
-    if (meta.quantizer_name() != "Fp32Quantizer" ||
-        meta.quantizer_revision() != proxima_index_meta_.quantizer_revision() ||
-        meta.data_type() != proxima_index_meta_.data_type() ||
-        meta.dimension() != proxima_index_meta_.dimension() ||
-        meta.element_size() != proxima_index_meta_.element_size() ||
-        meta.metric_name() != proxima_index_meta_.metric_name() ||
-        meta.meta_type() != core::IndexMeta::MT_DENSE) {
-      return Index::merge(indexes, filter, options);
+  bool fallback = false;
+  const auto unsupported = [&]() {
+    fallback = true;
+    return core::IndexError_NotImplemented;
+  };
+  const auto try_bulk = [&]() -> int {
+    ailego::MemoryReservation graph_memory;
+    const bool buffer_pool =
+        storage_options_.type == StorageOptions::StorageType::kBufferPool;
+    core::HnswBulkBuilder builder(proxima_index_meta_, proxima_index_params_,
+                                  turbo_quantizer_, streamer_vector_meta_);
+    for (const auto &index : indexes) {
+      if (!index || index.get() == this)
+        return core::IndexError_InvalidArgument;
+      const auto &meta = index->index_searcher()->meta();
+      // Borrow encoded records only when they mean exactly the same thing to
+      // both indexes, including cosine's normalized values and norm tail.
+      if (meta.quantizer_name() != "Fp32Quantizer" ||
+          meta.quantizer_revision() !=
+              proxima_index_meta_.quantizer_revision() ||
+          meta.data_type() != proxima_index_meta_.data_type() ||
+          meta.dimension() != proxima_index_meta_.dimension() ||
+          meta.element_size() != proxima_index_meta_.element_size() ||
+          meta.metric_name() != proxima_index_meta_.metric_name() ||
+          meta.meta_type() != core::IndexMeta::MT_DENSE) {
+        return unsupported();
+      }
+      int ret;
+      try {
+        ret = builder.add_source(index->create_index_provider());
+      } catch (const std::bad_alloc &) {
+        if (buffer_pool) return unsupported();
+        throw;
+      }
+      if (ret == core::IndexError_NotImplemented) {
+        return unsupported();
+      }
+      if (ret != 0) return ret;
     }
-    int ret = builder.add_source(index->create_index_provider());
-    if (ret == core::IndexError_NotImplemented) {
-      return Index::merge(indexes, filter, options);
+
+    if (buffer_pool && ailego::MemoryLimitPool::get_instance().capacity()) {
+      // Charge a conservative upper bound for the graph-only mapping. Small
+      // budgets keep the original paged build; never admit an unbounded mmap
+      // build merely because its final reader will use the buffer pool.
+      uint64_t count = 0;
+      for (const auto &index : indexes) {
+        if (!index || index.get() == this)
+          return core::IndexError_InvalidArgument;
+        const auto n = index->get_doc_count();
+        if (n > UINT32_MAX - count) return core::IndexError_Overflow;
+        count += n;
+      }
+      uint32_t upper = core::HnswEntity::kDefaultUpperMaxNeighborCnt;
+      proxima_index_params_.get(core::PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT,
+                                &upper);
+      float multiplier = core::HnswEntity::kDefaultL0MaxNeighborCntMultiplier;
+      proxima_index_params_.get(
+          core::PARAM_HNSW_STREAMER_L0_MAX_NEIGHBOR_COUNT_MULTIPLIER,
+          &multiplier);
+      uint32_t scaling = upper;
+      proxima_index_params_.get(core::PARAM_HNSW_STREAMER_SCALING_FACTOR,
+                                &scaling);
+      size_t chunk = core::HnswEntity::kDefaultChunkSize;
+      proxima_index_params_.get(core::PARAM_HNSW_STREAMER_CHUNK_SIZE, &chunk);
+      // init() validates these bounds; refusing a nonstandard shape is an
+      // eligibility decision, not a change to the ordinary merge's validation.
+      if (!upper || upper > core::HnswEntity::kMaxNeighborCnt || scaling < 5 ||
+          scaling > 1000 || !std::isfinite(multiplier) || multiplier <= 0 ||
+          multiplier * upper > core::HnswEntity::kMaxNeighborCnt)
+        return unsupported();
+      size_t levels = 0;
+      const double mult = 1 / std::log(static_cast<double>(scaling));
+      while (std::exp(-static_cast<double>(levels) / mult) *
+                 (1 - std::exp(-1 / mult)) >=
+             1e-9)
+        ++levels;
+      const size_t per_node =
+          256 +
+          (static_cast<size_t>(multiplier * upper) + 1) *
+              sizeof(core::node_id_t) +
+          levels * (256 + (upper + 1) * sizeof(core::node_id_t));
+      try {
+        graph_memory.add_array(count, per_node);
+        graph_memory.add_array(
+            8, chunk ? chunk : core::HnswEntity::kDefaultChunkSize);
+      } catch (const std::bad_alloc &) {
+        return unsupported();
+      }
     }
+    int ret = builder.prepare(filter);
     if (ret != 0) return ret;
-  }
+    if (builder.empty()) {
+      is_trained_ = true;
+      return 0;
+    }
+    HnswBuildVectorSource source(builder);
+    ret = builder.build(file_path_, source, options.write_concurrency,
+                        options.pool);
+    if (ret != 0) return ret;
 
-  int ret = builder.prepare(filter);
-  if (ret != 0) return ret;
-  if (builder.empty()) {
-    is_trained_ = true;
-    return 0;
-  }
-  HnswBuildVectorSource source(builder);
-  ret = builder.build(file_path_, source, options.write_concurrency,
-                      options.pool);
-  if (ret != 0) return ret;
-
-  ret = close();
-  if (ret != 0) return ret;
-  // The target is still unpublished and empty. Remove it before renaming so
-  // replacement also works on platforms whose rename cannot overwrite files.
-  if (!ailego::File::Delete(file_path_)) return core::IndexError_WriteData;
-  if (!ailego::File::Rename(builder.packed_path(), file_path_)) {
-    return core::IndexError_WriteData;
-  }
-  auto reopen_options = storage_options_;
-  reopen_options.create_new = false;
-  // Reinitialize to discard the closed streamer's entity and cached context.
-  ret = Index::init(param_);
-  if (ret != 0) return ret;
-  ret = open(file_path_, reopen_options);
-  if (ret == 0) is_trained_ = true;
-  return ret;
+    graph_memory.retain_at_most(0);
+    ret = close();
+    if (ret != 0) return ret;
+    // The target is still unpublished and empty. Remove it before renaming so
+    // replacement also works on platforms whose rename cannot overwrite files.
+    if (!ailego::File::Delete(file_path_)) return core::IndexError_WriteData;
+    if (!ailego::File::Rename(builder.packed_path(), file_path_)) {
+      return core::IndexError_WriteData;
+    }
+    auto reopen_options = storage_options_;
+    reopen_options.create_new = false;
+    // Reinitialize to discard the closed streamer's entity and cached context.
+    ret = Index::init(param_);
+    if (ret != 0) return ret;
+    ret = open(file_path_, reopen_options);
+    if (ret == 0) is_trained_ = true;
+    return ret;
+  };
+  const int result = try_bulk();
+  // All optional graph reservations and retained sources have been released
+  // before starting the original paged path.
+  return fallback ? Index::merge(indexes, filter, options) : result;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int HNSWIndex::open_streamer(const StorageOptions &options) {
@@ -233,8 +309,6 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
     metric_ = std::move(legacy.metric_);
     proxima_index_meta_ = std::move(legacy.proxima_index_meta_);
     streamer_vector_meta_ = legacy.streamer_vector_meta_;
-    contexts_ = std::move(legacy.contexts_);
-    use_legacy_pipeline_ = true;
     turbo_quantizer_.reset();
     return 0;
   }

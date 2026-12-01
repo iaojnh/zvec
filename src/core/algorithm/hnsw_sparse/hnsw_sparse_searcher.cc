@@ -320,8 +320,6 @@ int HnswSparseSearcher::search_impl(const uint32_t *sparse_count,
 
   complete = true;
   return 0;
-} catch (const GraphStorageError &error) {
-  return error.code;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
 }
@@ -437,8 +435,6 @@ int HnswSparseSearcher::search_bf_impl(
 
   complete = true;
   return 0;
-} catch (const GraphStorageError &error) {
-  return error.code;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
 }
@@ -448,13 +444,9 @@ int HnswSparseSearcher::search_bf_by_p_keys_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const std::vector<std::vector<uint64_t>> &p_keys,
     const IndexQueryMeta &qmeta, uint32_t count,
-    Context::Pointer &context) const try {
+    Context::Pointer &context) const {
   return search_bf_key_batch(sparse_count, sparse_indices, sparse_query, p_keys,
                              qmeta, count, context);
-} catch (const GraphStorageError &error) {
-  return error.code;
-} catch (const std::bad_alloc &) {
-  return IndexError_NoMemory;
 }
 
 int HnswSparseSearcher::search_bf_key_batch(

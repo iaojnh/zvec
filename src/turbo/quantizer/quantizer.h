@@ -313,14 +313,6 @@ class Quantizer {
     return DistanceImpl{};
   }
 
-  // Internal fused query preparation. Quantizers may construct the LUT
-  // directly in the handle's sole, budgeted workspace.
-  virtual int prepare_distance(const void *query, DistanceImpl *out) const {
-    ailego::BudgetedString scratch(quantized_query_vector_length(), '\0');
-    quantize_query(query, scratch.data());
-    *out = distance(scratch.data(), IndexQueryMeta());
-    return 0;
-  }
   //! Optional, versioned auxiliary layout. Zero disables packed scanning.
   //! pack_scan_block accepts 1..32 row-major codes and zero-pads unused lanes.
   virtual size_t scan_block_size() const {
@@ -332,6 +324,15 @@ class Quantizer {
   virtual std::unique_ptr<BlockScanner> block_scanner(
       const DistanceImpl &) const {
     return nullptr;
+  }
+
+  // Internal fused query preparation. Quantizers may construct the LUT
+  // directly in the handle's sole, budgeted workspace.
+  virtual int prepare_distance(const void *query, DistanceImpl *out) const {
+    ailego::BudgetedString scratch(quantized_query_vector_length(), '\0');
+    quantize_query(query, scratch.data());
+    *out = distance(scratch.data(), IndexQueryMeta());
+    return 0;
   }
 
   //! Optional many-to-many kernel for the same encoded layout and arithmetic
@@ -414,7 +415,7 @@ class Quantizer {
 
   QuantizeType type_;
   uint32_t extra_meta_size_{0};
-  bool buffered_training_{true};
+  bool buffered_training_{false};
 };
 
 }  // namespace turbo

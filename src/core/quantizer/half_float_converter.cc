@@ -331,11 +331,11 @@ class HalfFloatSparseHolder : public IndexSparseHolder {
 
     //! Test if the iterator is valid
     bool is_valid() const override {
-      return front_iter_->is_valid();
+      return status() == 0 && front_iter_->is_valid();
     }
 
     int status() const override {
-      return front_iter_->status();
+      return status_ != 0 ? status_ : front_iter_->status();
     }
 
     //! Retrieve primary key
@@ -365,17 +365,23 @@ class HalfFloatSparseHolder : public IndexSparseHolder {
     }
 
    private:
-    inline void transform_record() {
-      if (front_iter_->is_valid()) {
-        sparse_buffer_.resize(front_iter_->sparse_count());
-        ailego::FloatHelper::ToFP16(
-            reinterpret_cast<const float *>(front_iter_->sparse_data()),
-            front_iter_->sparse_count(), sparse_buffer_.data());
+    void transform_record() try {
+      if (!is_valid()) return;
+      const uint32_t count = front_iter_->sparse_count();
+      const auto *data = static_cast<const float *>(front_iter_->sparse_data());
+      if (front_iter_->status() != 0 || !count) return;
+      if (!data) {
+        status_ = IndexError_ReadData;
+        return;
       }
+      sparse_buffer_.resize(count);
+      ailego::FloatHelper::ToFP16(data, count, sparse_buffer_.data());
+    } catch (const std::bad_alloc &) {
+      status_ = IndexError_NoMemory;
     }
 
-    ailego::BudgetedVector<uint16_t> sparse_buffer_{};
-
+    ailego::BudgetedVector<uint16_t> sparse_buffer_;
+    int status_{0};
     IndexSparseHolder::Iterator::Pointer front_iter_{};
   };
 

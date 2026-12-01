@@ -13,8 +13,8 @@
 // limitations under the License.
 
 #include "hnsw_streamer_entity.h"
-#include <ailego/pattern/defer.h>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
+#include "utility/resident_read_scope.h"
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #endif
@@ -419,6 +419,25 @@ int HnswStreamerEntity::get_vector(
     }
   }
   return 0;
+}
+
+bool HnswBufferPoolStreamerEntity::try_get_vector_views(
+    const node_id_t *ids, uint32_t count, ResidentReadScope &scope) const {
+  scope.reset();
+  if (count == 0 || count > ResidentReadScope::kMaxReads) return false;
+  std::array<IndexStorage::Segment::BorrowedRead, ResidentReadScope::kMaxReads>
+      reads;
+  size_t first_chunk = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto loc = get_vector_chunk_loc(ids[i]);
+    if (loc.first >= node_chunks_.size()) return false;
+    if (i == 0) first_chunk = loc.first;
+    reads[i] = {node_chunks_[loc.first].get(), loc.second, vector_size(),
+                nullptr};
+  }
+  auto *segment = scope.resident_reader(node_chunks_[first_chunk], first_chunk);
+  return segment &&
+         segment->try_read_resident_views(reads.data(), count, scope);
 }
 
 int HnswBufferPoolStreamerEntity::get_vector_for_prune(

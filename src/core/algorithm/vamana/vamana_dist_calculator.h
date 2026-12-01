@@ -151,6 +151,10 @@ class VamanaDistCalculator {
   inline void clear_compare_cnt() {
     compare_cnt_ = 0;
   }
+  void set_error() {
+    error_ = true;
+  }
+
   inline bool error() const {
     return error_;
   }
