@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "flat_streamer_entity.h"
+#include <array>
 #include <cstdint>
 #include <numeric>
 #include <zvec/core/framework/index_error.h>
@@ -1315,10 +1316,7 @@ int FlatStreamerEntity::get_vectors_by_key_impl(
         auto segment_id =
             ailego::StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, j);
         auto segment = storage_->get(segment_id);
-        if (!segment) {
-          LOG_ERROR("Failed to get segment %s", segment_id.c_str());
-          return -1;
-        }
+        if (!segment) return IndexError_ReadData;
         segments_.emplace_back(std::move(segment));
       }
       const size_t slot = segment_index & (kOwnerSlots - 1);
@@ -1372,6 +1370,8 @@ int FlatStreamerEntity::get_vectors_by_key_impl(
 int FlatStreamerEntity::retain_stable_data(
     std::shared_ptr<const void> *lifetime) const {
   if (!lifetime) return IndexError_InvalidArgument;
+  // External Flat stores keys only, so its iterator cannot supply rows.
+  if (use_external_vector_) return IndexError_NotImplemented;
   // MBT_MMAP also describes caller-managed scratch, so its tag alone cannot
   // establish that iterator data remains valid across reads.
   if (!storage_ || (storage_->name() != "MMapFileStorage" &&
