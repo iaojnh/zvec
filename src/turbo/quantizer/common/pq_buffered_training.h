@@ -71,6 +71,22 @@ class PqMatrixSlice final : public ailego::LloydClusterMatrixStorage {
   size_t size_;
 };
 
+// Subspaces already run in parallel. Run each subspace's Lloyd tasks on
+// its current worker instead of starting another single-worker pool.
+class PqInlineExecutor {
+ public:
+  size_t count() const {
+    return 1;
+  }
+  const PqInlineExecutor *make_group() const {
+    return this;
+  }
+  void submit(ailego::ClosureHandler task) const {
+    task->run();
+  }
+  void wait_finish() const {}
+};
+
 template <class T, class Centroids, class Center>
 int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
                     const PqBufferedTrainingOptions &options,
@@ -176,7 +192,7 @@ int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
       const size_t width = chunk_dim(m);
       const size_t offset = offsets[m] * num * sizeof(T);
       const size_t bytes = num * width * sizeof(T);
-      using Algorithm = NumericalKmeans<T, core::SingleQueueIndexThreads>;
+      using Algorithm = NumericalKmeans<T, PqInlineExecutor>;
       Algorithm algorithm(options.centroid_count, width);
       auto matrix_status = [&] {
         const int status = algorithm.matrix_status();
@@ -204,8 +220,8 @@ int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
       // the import tile before centroid scratch overlaps the OPQ tiles; two
       // retained 64 KiB tiles can otherwise consume the last I/O pages.
       Workspace().swap(rows);
-      core::SingleQueueIndexThreads local_threads(1, false);
-      Kmc2CentroidsGenerator<Algorithm, core::SingleQueueIndexThreads> gen;
+      PqInlineExecutor local_threads;
+      Kmc2CentroidsGenerator<Algorithm, PqInlineExecutor> gen;
       gen.set_chain_length(options.chain_length);
       gen.set_assumption_free(false);
       algorithm.init_centroids(local_threads, gen);
