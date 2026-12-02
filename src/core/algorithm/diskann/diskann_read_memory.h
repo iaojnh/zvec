@@ -99,7 +99,7 @@ class DiskAnnReadReservation {
   void allocate(size_t maximum, Allocate &&allocate) {
     ailego_assert(bytes_ == 0);
     auto &pool = ailego::MemoryLimitPool::get_instance();
-    if (!pool.try_reserve_process_backing(maximum)) throw std::bad_alloc();
+    if (!pool.reserve_process_backing(maximum)) throw std::bad_alloc();
     size_t actual;
     try {
       actual = allocate();

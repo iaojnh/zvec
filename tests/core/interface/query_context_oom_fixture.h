@@ -30,6 +30,11 @@ struct AllocationProbe {
 
 thread_local AllocationProbe *probe = nullptr;
 thread_local size_t refused_allocation_size = 0;
+struct AlignedAllocationFailure {
+  size_t bytes{};
+  size_t occurrence{};
+};
+thread_local AlignedAllocationFailure refused_aligned_allocation;
 }  // namespace
 
 void *operator new(std::size_t size) {
@@ -54,6 +59,10 @@ void *operator new(std::size_t size, const std::nothrow_t &) noexcept {
 }
 
 void *operator new(std::size_t size, std::align_val_t alignment) {
+  if (refused_aligned_allocation.occurrence &&
+      size == refused_aligned_allocation.bytes &&
+      --refused_aligned_allocation.occurrence == 0)
+    throw std::bad_alloc();
   const bool track = probe && probe->context && !probe->refused;
   if (track && probe->allocated_aligned == probe->fail_after_aligned) {
     probe->refused = true;

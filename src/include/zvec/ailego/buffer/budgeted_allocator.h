@@ -134,7 +134,7 @@ class ProcessRssAllocator {
     if (count > max_size()) throw std::bad_alloc();
     const size_t bytes = allocation_size(count);
     auto &pool = MemoryLimitPool::get_instance();
-    if (!pool.try_reserve_process_backing(bytes)) throw std::bad_alloc();
+    if (!pool.reserve_process_backing(bytes)) throw std::bad_alloc();
     void *raw;
     try {
       raw = ::operator new(bytes, std::align_val_t{alignof(Header)});
