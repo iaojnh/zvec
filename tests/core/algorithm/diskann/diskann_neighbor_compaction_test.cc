@@ -309,6 +309,27 @@ class FailedNeighborEntity : public DiskAnnBuilderEntity {
   }
 };
 
+TEST(DiskAnnContextTest, DistanceUsesCopiedQuery) {
+  IndexMeta meta(IndexMeta::DT_FP32, 16);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(meta, ailego::Params()));
+  auto entity = std::make_shared<DiskAnnBuilderEntity>();
+  ASSERT_EQ(0, entity->init(meta, 4, 10, 0, 1));
+  DiskAnnContext ctx(meta, metric, entity);
+  ASSERT_EQ(
+      0, ctx.init(DiskAnnContext::kBuilderContext, 4, 1, meta.element_size()));
+
+  ailego::NumericalVector<float> input(16, 2.0f);
+  ctx.reset_query(input.data());
+  std::fill_n(input.data(), 16, 0.0f);
+  EXPECT_FLOAT_EQ(64.0f, ctx.dist_calculator().dist(input.data()));
+
+  ctx.reset_query(input.data());
+  EXPECT_FLOAT_EQ(0.0f, ctx.dist_calculator().dist(input.data()));
+}
+
 TEST(DiskAnnNeighborPoolErrors, AlgorithmPropagatesAllocationFailures) {
   IndexMeta meta(IndexMeta::DT_FP32, 16);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params());
