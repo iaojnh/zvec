@@ -317,6 +317,16 @@ int setup_io_ctx(IOContext &ctx) {
   return setup_io_ctx(ctx, /*report_failure=*/true);
 }
 
+static void set_search_workspace(IOContext ctx, size_t bytes) {
+#if defined(__linux__) && !defined(__ANDROID__)
+  if (bytes && ctx && ctx->type == ailego::IOBackendType::kIoUring)
+    ctx->ring.set_read_workspace_size(bytes);
+#else
+  (void)ctx;
+  (void)bytes;
+#endif
+}
+
 static int prepare_bypass_read_context(IOContext &ctx) {
   if (ctx) return 0;
 #if !defined(_WIN32) && !defined(_WIN64)
@@ -959,6 +969,12 @@ static bool admit_graph_page(ailego::VecBufferPool &pool,
 
 int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
                                       IOContext &ctx, bool /*async*/) {
+  return read_for_search(read_reqs, ctx, 0);
+}
+
+int BufferPoolAlignedFileReader::read_for_search(
+    std::vector<AlignedRead> &read_reqs, IOContext &ctx,
+    size_t workspace_bytes) {
   if (!pool_ || !opened_) {
     LOG_ERROR("BufferPoolAlignedFileReader: backing file is not open");
     return IndexError_Runtime;
@@ -1012,6 +1028,7 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     if (!pool_->cache_enabled()) {
       const int status = prepare_bypass_read_context(ctx);
       if (status != 0) return status;
+      set_search_workspace(ctx, workspace_bytes);
       const int ret = bypass_reader_.read(read_reqs, ctx);
       if (ret == 0) {
         for (const AlignedRead &req : read_reqs) {
@@ -1261,6 +1278,7 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     if (!bypass_requests.empty()) {
       const int status = prepare_bypass_read_context(ctx);
       if (status != 0) return status;
+      set_search_workspace(ctx, workspace_bytes);
       const int read_ret = bypass_reader_.read(bypass_requests, ctx);
       if (read_ret != 0) {
         return read_ret;
@@ -1419,6 +1437,12 @@ bool BufferPoolAlignedFileReader::try_submit_cached_nodes(
 int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
                                         std::vector<AlignedRead> &requests,
                                         IOContext &ctx) {
+  return submit_for_search(batch, requests, ctx, 0);
+}
+
+int BufferPoolAlignedFileReader::submit_for_search(
+    PendingBatch &batch, std::vector<AlignedRead> &requests, IOContext &ctx,
+    size_t workspace_bytes) {
   if (batch.has_async_requests()) return IndexError_InvalidArgument;
 #if defined(__linux__) && !defined(__ANDROID__)
   if (ctx && (ctx->aio_active || ctx->ring.has_pending_reads()))
@@ -1469,7 +1493,7 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
     }
   }
   const auto synchronous = [&] {
-    const int ret = read(requests, ctx);
+    const int ret = read_for_search(requests, ctx, workspace_bytes);
     if (!ret) {
       batch.used_pread = true;
       batch.n_submitted = requests.size();
@@ -1629,6 +1653,7 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
       }
     }
     pool_->record_bypass_recheck(rechecked, 0);
+    set_search_workspace(ctx, workspace_bytes);
     const int ret = bypass_reader_.submit(plan->native, plan->reads, ctx);
     if (ret) return ret;
   } else {
