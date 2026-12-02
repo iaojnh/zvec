@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "flat_searcher.h"
 #include <zvec/core/framework/index_helper.h>
+#include <zvec/core/framework/index_scan_windows.h>
 #include <zvec/core/framework/index_searcher.h>
 #include "flat_distance_matrix.h"
 #include "flat_searcher_context.h"
@@ -203,6 +204,14 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     LOG_ERROR("Invalid data size %zd of features segment",
               features_segment_->data_size());
     return IndexError_Mismatch;
+  }
+
+  const uint32_t window = scan_window_size();
+  if (!window) return IndexError_InvalidArgument;
+  if (!column_major_order_) {
+    if (auto *reader =
+            dynamic_cast<IndexScanWindows *>(features_segment_.get()))
+      reader->hint_scan_windows(0, features_segment_->data_size(), window);
   }
 
   const int keys_status =

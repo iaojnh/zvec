@@ -7,11 +7,12 @@
 #include <limits>
 #include <thread>
 #include <vector>
-#include <gtest/gtest.h>
 #include <ailego/pattern/scope_guard.h>
 #include <core/utility/chunk_read_storage.h>
+#include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/framework/index_factory.h>
+#include <zvec/core/framework/index_scan_windows.h>
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -74,6 +75,65 @@ class ChunkReadLeaseReuseTest : public testing::Test {
   std::shared_ptr<ChunkReadStorage> storage;
   IndexStorage::Segment::Pointer segment;
 };
+TEST_F(ChunkReadLeaseReuseTest, ScanWindowsShareFullAndTailReadsAcrossClones) {
+  constexpr size_t offset = 64;
+  const size_t window = 3 * page;
+  const size_t tail = page + 97;
+  auto *scan = dynamic_cast<IndexScanWindows *>(segment.get());
+  ASSERT_NE(nullptr, scan);
+  scan->hint_scan_windows(offset, window + tail, window);
+  EXPECT_EQ(0u, storage->stats().io_bytes);
+  auto reader = segment->clone();
+  IndexStorage::MemoryBlock block, retained;
+  ASSERT_EQ(1u, reader->read(offset, block, 1));
+  EXPECT_LT(storage->stats().io_bytes, window);
+  ASSERT_EQ(window, segment->read(offset, retained, window));
+  ASSERT_EQ(tail, reader->read(offset + window, block, tail));
+  check(block, offset + window, tail);
+  const auto before = storage->stats();
+  ASSERT_EQ(window, reader->read(offset, block, window));
+  EXPECT_EQ(retained.data(), block.data());
+  check(block, offset, window);
+  ASSERT_EQ(tail, segment->read(offset + window, block, tail));
+  EXPECT_EQ(before.io_bytes, storage->stats().io_bytes);
+  EXPECT_EQ(0u, storage->stats().copied_bytes);
+}
+
+TEST_F(ChunkReadLeaseReuseTest, EvictedScanWindowUsesPagesUntilBudgetRecovers) {
+  const size_t window = 3 * page;
+  auto *scan = dynamic_cast<IndexScanWindows *>(segment.get());
+  ASSERT_NE(nullptr, scan);
+  scan->hint_scan_windows(0, window, window);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(window, segment->read(0, block, window));
+  const size_t cold_io = storage->stats().io_bytes;
+  block.reset();
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
+  for (size_t i = 0; i < 16 && storage->stats().cache_bytes; ++i)
+    queue.reclaim_for_allocation(page);
+  ASSERT_EQ(0u, storage->stats().cache_bytes);
+  // Retain the first two pages across budget admission. Only the missing
+  // suffix of the window should cause file I/O.
+  IndexStorage::MemoryBlock first_page, second_page;
+  ASSERT_EQ(1u, segment->read(0, first_page, 1));
+  ASSERT_EQ(1u, segment->read(page, second_page, 1));
+  const size_t reserved = pool.available() - 4 * page;
+  ASSERT_TRUE(pool.try_charge_external(reserved));
+  {
+    auto refund =
+        ailego::ScopeGuard::Make([&] { pool.release_external(reserved); });
+    const auto before = storage->stats();
+    ASSERT_EQ(window, segment->read(0, block, window));
+    check(block, 0, window);
+    EXPECT_LT(storage->stats().io_bytes - before.io_bytes, cold_io);
+    EXPECT_GT(storage->stats().copied_bytes, before.copied_bytes);
+  }
+  block.reset();
+  const auto copied = storage->stats().copied_bytes;
+  ASSERT_EQ(window, segment->read(0, block, window));
+  check(block, 0, window);
+  EXPECT_EQ(copied, storage->stats().copied_bytes);
+}
 TEST_F(ChunkReadLeaseReuseTest, WarmHitReusesChargedDescriptorAtFullBudget) {
   IndexStorage::MemoryBlock block, other;
   ASSERT_EQ(64u, segment->read(32, block, 64));

@@ -15,6 +15,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include <zvec/core/framework/index_scan_windows.h>
 #include <zvec/core/framework/index_unpacker.h>
 #include "ailego/utility/memory_helper.h"
 #include "utility_params.h"
@@ -823,7 +824,13 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     io_bytes.fetch_add(got, std::memory_order_relaxed);
     return got >= required;
   }
-  Entry *cached(Entry *item) {
+  bool can_cache_scan_file() const {
+    const size_t resident = cache_bytes.load(std::memory_order_relaxed);
+    const size_t missing = file_size - std::min(file_size, resident);
+    return file_size <= cache_limit &&
+           missing <= Pool::get_instance().prefetch_available();
+  }
+  Entry *cached(Entry *item, bool scan_window = false) {
     const size_t key = reinterpret_cast<size_t>(item);
     if (!item) {
       misses.fetch_add(1, std::memory_order_relaxed);
@@ -848,6 +855,12 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
 #endif
       return nullptr;  // Another loader/evictor owns this residency cycle.
     }
+    // Filling or reloading a large window can displace useful pages. Use the
+    // normal page cache while the rest of this index exceeds spare capacity.
+    if (scan_window && !can_cache_scan_file()) {
+      item->refs.store(kUnloaded, std::memory_order_release);
+      return nullptr;
+    }
     // A just-evicted posting batch must demonstrate reuse before spending
     // cache backing again. One-pass reads still execute in reserved scratch.
     // Metadata and the first residency are admitted immediately.
@@ -869,7 +882,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     if (!buffer) {
       cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
       item->refs.store(kUnloaded, std::memory_order_release);
-      if (requests != 0) Pool::get_instance().request_cache_reclaim(capacity);
+      if (!scan_window && requests != 0)
+        Pool::get_instance().request_cache_reclaim(capacity);
       return nullptr;
     }
     const bool valid = read_data(physical, requested, buffer->data,
@@ -969,7 +983,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
   }
   size_t scatter(size_t offset, size_t len, Segment::ScatterBlock &out,
-                 Layout *layout = nullptr) {
+                 Layout *layout = nullptr, bool scan_windows = false) {
     out.reset();
     if (!len || offset > file_size || len > file_size - offset ||
         len > (adaptive ? (1UL << 30) : max_read_bytes))
@@ -980,8 +994,16 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     };
     auto *first = locate(offset);
     const bool single = first && len <= first->bytes - (offset - first->offset);
+    // A point read must not load an entire scan window. A full-window miss
+    // that cannot get contiguous backing uses the ordinary shared page cache.
     if (single) {
-      if (auto *item = cached(first)) {
+      Entry *item = first;
+      if (scan_windows && (offset != first->offset || len != first->bytes)) {
+        if (!pin(*first, reinterpret_cast<size_t>(first))) item = nullptr;
+      } else {
+        item = cached(first, scan_windows);
+      }
+      if (item) {
         out.lease = lease(out, nullptr, item, reinterpret_cast<size_t>(item));
         out.spans.push_back(
             {item->data.load(std::memory_order_relaxed) + offset - item->offset,
@@ -990,6 +1012,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
         return len;
       }
     }
+    if (scan_windows) return scatter(offset, len, out);
     const size_t page = ailego::MemoryHelper::PageSize();
     auto *view = acquire_view(len + 2 * page);
     if (!view) {
@@ -1182,7 +1205,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
 #endif
 };
 
-class ChunkReadStorage::ReadSegment : public IndexStorage::Segment {
+class ChunkReadStorage::ReadSegment : public IndexStorage::Segment,
+                                      public IndexScanWindows {
  public:
   ReadSegment(std::shared_ptr<State> state,
               const IndexUnpacker::SegmentMeta &meta)
@@ -1234,6 +1258,24 @@ class ChunkReadStorage::ReadSegment : public IndexStorage::Segment {
 #endif
     return true;
   }
+  void hint_scan_windows(size_t offset, size_t bytes, size_t window) override
+      try {
+    if (layout_ || std::min(bytes, window) <= state_->chunk_bytes ||
+        offset > size_ || bytes > size_ - offset || !state_->can_cache_scan_file())
+      return;
+    ReadChunks chunks;
+    chunks.reserve(1 + (bytes - 1) / window);
+    while (bytes) {
+      const size_t len = std::min(window, bytes);
+      chunks.push_back({offset, len});
+      offset += len;
+      bytes -= len;
+    }
+    scan_windows_ = set_read_chunks(chunks) == 0;
+  } catch (const std::bad_alloc &) {
+    // Optional cache metadata. The page reader remains usable.
+  }
+
   int set_read_chunks(const ReadChunks &chunks) override try {
     if (layout_) return IndexError_InvalidArgument;
     if (chunks.size() >
@@ -1383,7 +1425,7 @@ class ChunkReadStorage::ReadSegment : public IndexStorage::Segment {
       return 0;
     }
     return state_->scatter(offset_ + offset, std::min(len, capacity() - offset),
-                           out, layout_);
+                           out, layout_, scan_windows_);
   } catch (const std::bad_alloc &) {
     out.reset();
     chunk_read_error = IndexError_NoMemory;
@@ -1394,6 +1436,7 @@ class ChunkReadStorage::ReadSegment : public IndexStorage::Segment {
   size_t offset_, size_, padding_;
   uint32_t crc_;
   State::Layout *layout_{nullptr};
+  bool scan_windows_{false};
 #if defined(__linux__) && !defined(__ANDROID__)
   uint64_t prefetch_requester_{next_prefetch_requester()};
 #endif

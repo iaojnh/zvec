@@ -15,6 +15,7 @@
 
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_module.h>
+#include <zvec/core/framework/index_scan_windows.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/framework/index_unpacker.h>
 
@@ -31,6 +32,7 @@ class IndexSegmentStorage : public IndexStorage {
   /*! Index Container Segment
    */
   class Segment : public IndexStorage::Segment,
+                  public IndexScanWindows,
                   public std::enable_shared_from_this<Segment> {
    public:
     //! Index Container Pointer
@@ -89,6 +91,13 @@ class IndexSegmentStorage : public IndexStorage {
 
     int read_error() const override {
       return parent_->read_error();
+    }
+
+    void hint_scan_windows(size_t offset, size_t bytes,
+                           size_t window) override {
+      if (offset > data_size_ || bytes > data_size_ - offset) return;
+      if (auto *reader = dynamic_cast<IndexScanWindows *>(parent_.get()))
+        reader->hint_scan_windows(data_offset_ + offset, bytes, window);
     }
 
     bool supports_read_chunks() const override {

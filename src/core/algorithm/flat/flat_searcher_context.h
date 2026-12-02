@@ -215,9 +215,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
     magic_ = owner->magic();
     feature_size_ = owner->meta().element_size();
 
-    uint32_t block_size = feature_size_ * BATCH_SIZE;
-    actual_read_size_ =
-        (owner->read_block_size() + block_size - 1) / block_size * block_size;
+    actual_read_size_ = owner->scan_window_size();
     features_segment_ = owner->clone_features_segment();
     quantizer_ = owner->quantizer();
     owner_ = owner;

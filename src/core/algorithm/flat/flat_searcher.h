@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <limits>
 #include <map>
 #include <memory>
 #include <thread>
@@ -154,9 +155,12 @@ class FlatSearcher : public IndexSearcher {
     return magic_;
   }
 
-  //! Retrieve block size of data read
-  uint32_t read_block_size() const {
-    return read_block_size_;
+  // A scan window must contain a whole number of distance-kernel batches.
+  uint32_t scan_window_size() const {
+    const uint64_t batch = uint64_t{meta_.element_size()} * BATCH_SIZE;
+    if (!batch || !read_block_size_) return 0;
+    const uint64_t bytes = ((read_block_size_ - 1) / batch + 1) * batch;
+    return bytes <= std::numeric_limits<uint32_t>::max() ? bytes : 0;
   }
 
   //! Retrieve primary key via index id
