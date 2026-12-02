@@ -268,6 +268,10 @@ class BufferPoolAlignedFileReader : public AlignedFileReader {
            bool async = false) override;
   int submit(PendingBatch &batch, std::vector<AlignedRead> &read_reqs,
              IOContext &ctx) override;
+  int read_for_search(std::vector<AlignedRead> &requests, IOContext &ctx,
+                      size_t workspace_bytes);
+  int submit_for_search(PendingBatch &batch, std::vector<AlignedRead> &requests,
+                        IOContext &ctx, size_t workspace_bytes);
   // Copy only each requested node into its original sector-buffer position.
   // Returns false without writing destinations when any source is not resident;
   // the caller must then submit the complete sector reads normally.
