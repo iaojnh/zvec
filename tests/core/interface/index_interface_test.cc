@@ -2748,19 +2748,11 @@ TEST(IndexInterface, DumpRetryReadsOriginalBufferPoolSourceAfterReopen) {
       if (!original) ASSERT_EQ(0, writer->close());
     }
 
-    const bool diskann_target = output_param->index_type == IndexType::kDiskAnn;
-    std::string target_path = parent + "/index";
-    if (diskann_target) {
-      // Allow DiskANN to create sibling graph scratch before dump fails.
-      ASSERT_TRUE(std::filesystem::create_directory(parent));
-      target_path = parent;
-    } else {
-      std::ofstream blocker(parent);
-      ASSERT_TRUE(blocker.good());
-    }
+    // Block the final file while leaving its sibling build workspaces usable.
+    ASSERT_TRUE(std::filesystem::create_directory(parent));
     auto target = IndexFactory::CreateAndInitIndex(*output_param);
     ASSERT_NE(nullptr, target);
-    ASSERT_EQ(0, target->open(target_path, {bp, true}));
+    ASSERT_EQ(0, target->open(parent, {bp, true}));
     EXPECT_NE(0, target->merge({source}, {}));
     ASSERT_EQ(0, source->close());
     EXPECT_EQ(nullptr, source->create_index_provider());
@@ -2795,8 +2787,7 @@ TEST(IndexInterface, IvfDumpRetryUsesSnapshotOfWritableFlat) {
 
   const std::string root = "ivf_retry_writable_flat";
   const auto source_path = root + "/source";
-  const auto blocker_path = root + "/blocked";
-  const auto target_path = blocker_path + "/index";
+  const auto target_path = root + "/blocked";
   auto cleanup = zvec::ailego::ScopeGuard::Make(
       [&] { zvec::test_util::RemoveTestFiles(root); });
   auto flat = FlatIndexParamBuilder()
@@ -2838,9 +2829,7 @@ TEST(IndexInterface, IvfDumpRetryUsesSnapshotOfWritableFlat) {
       filter.set([](uint64_t id) { return id == 0; });
     }
 
-    std::ofstream blocker(blocker_path);
-    ASSERT_TRUE(blocker.good());
-    blocker.close();
+    ASSERT_TRUE(std::filesystem::create_directory(target_path));
     auto target = IndexFactory::CreateAndInitIndex(*ivf);
     ASSERT_NE(nullptr, target);
     ASSERT_EQ(0, target->open(target_path, {bp, true}));
@@ -2858,7 +2847,7 @@ TEST(IndexInterface, IvfDumpRetryUsesSnapshotOfWritableFlat) {
     EXPECT_EQ(row_count + static_cast<uint32_t>(append),
               source->get_doc_count());
 
-    zvec::test_util::RemoveTestFiles(blocker_path);
+    zvec::test_util::RemoveTestFiles(target_path);
     ASSERT_EQ(0, target->train());
     ASSERT_EQ(0, target->close());
     ASSERT_EQ(0, source->close());
@@ -3072,15 +3061,13 @@ TEST(IndexInterface, IvfCloseAndReopenUsesNewSessionForLaterMerge) {
     }
 
     const auto blocker_path = root + "/blocked";
-    std::ofstream blocker(blocker_path);
-    ASSERT_TRUE(blocker.good());
-    blocker.close();
+    ASSERT_TRUE(std::filesystem::create_directory(blocker_path));
     auto first_target = IndexFactory::CreateAndInitIndex(*ivf);
     auto second_target = IndexFactory::CreateAndInitIndex(*ivf);
     ASSERT_NE(nullptr, source);
     ASSERT_NE(nullptr, first_target);
     ASSERT_NE(nullptr, second_target);
-    ASSERT_EQ(0, first_target->open(blocker_path + "/index", {bp, true}));
+    ASSERT_EQ(0, first_target->open(blocker_path, {bp, true}));
     ASSERT_NE(0, first_target->merge({source}, {}));
 
     ASSERT_EQ(zvec::core::IndexError_NoReady,

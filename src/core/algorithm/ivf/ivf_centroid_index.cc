@@ -421,24 +421,14 @@ IndexHolder::Pointer IVFCentroidIndex::quantize_holder(
   return converter->result();
 }
 
-int IVFCentroidIndex::build_index(
-    const IndexCluster::CentroidList &centroid_list,
-    const IndexDumper::Pointer &dumper) {
+int IVFCentroidIndex::build_index(IndexHolder::Pointer holder,
+                                  const IndexDumper::Pointer &dumper) {
   IndexBuilder::Pointer builder = IndexFactory::CreateBuilder(builder_class_);
   if (!builder) {
     LOG_ERROR("Failed to create builder %s", builder_class_.c_str());
     return IndexError_NoExist;
   }
 
-  IndexHolder::Pointer holder =
-      std::make_shared<CentroidsIndexHolder>(meta_, centroid_list);
-  if (!holder) {
-    return IndexError_NoMemory;
-  }
-  if (holder->count() == 0) {
-    LOG_ERROR("No centroids to build");
-    return IndexError_InvalidArgument;
-  }
   centroids_count_ = holder->count();
 
   //! Set default params if not given
@@ -484,10 +474,45 @@ int IVFCentroidIndex::build_index(
   return 0;
 }
 
+bool IVFCentroidIndex::reserve_inline_dump(const IndexHolder &holder) try {
+  // The default Flat builder writes just the feature, key and mapping rows.
+  // Keep its small serialized indexes in memory when the pool can admit them.
+  if (builder_class_ != kDefaultBuilder || !quantizer_class_.empty())
+    return false;
+  constexpr size_t kInlineDumpLimit = 64 * 1024;
+  const size_t row_bytes =
+      holder.element_size() + sizeof(uint64_t) + sizeof(uint32_t);
+  if (holder.count() > kInlineDumpLimit / row_bytes) return false;
+
+  std::string meta_bytes;
+  meta_.serialize(&meta_bytes);
+  std::string builder_params;
+  ailego::Params::SerializeToBuffer(builder_params_, &builder_params);
+  // Allow the Flat searcher/builder fields, segment table and alignment as
+  // well as the contents serialized from the caller's parameters.
+  const size_t metadata_bytes = meta_bytes.size() + builder_params.size() +
+                                std::strlen(IndexVersion::Details()) + 1024;
+  const size_t row_payload = holder.count() * row_bytes;
+  if (metadata_bytes > kInlineDumpLimit - row_payload) return false;
+
+  // Growing the MemoryDumper rope can retain an old and a new allocation
+  // until the new buffer contains the full package.
+  dump_memory_.add(3 * (row_payload + metadata_bytes));
+  return true;
+} catch (const std::bad_alloc &) {
+  return false;
+}
+
 int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list) {
   index_building_ = true;
-  //! Build and dump the index
-  const bool paged = ailego::MemoryLimitPool::get_instance().capacity() != 0;
+  auto holder = std::make_shared<CentroidsIndexHolder>(meta_, centroid_list);
+  if (holder->count() == 0) {
+    LOG_ERROR("No centroids to build");
+    return IndexError_InvalidArgument;
+  }
+
+  const bool paged = ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
+                     !reserve_inline_dump(*holder);
   IndexDumper::Pointer dumper =
       IndexFactory::CreateDumper(paged ? "FileDumper" : "MemoryDumper");
   if (!dumper) {
@@ -512,7 +537,7 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list) {
     LOG_ERROR("IndexDumper create path %s failed", path_.c_str());
     return ret;
   }
-  ret = this->build_index(centroid_list, dumper);
+  ret = this->build_index(std::move(holder), dumper);
   ivf_check_error_code(ret);
 
   if (paged) {
@@ -532,6 +557,7 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list) {
     }
     (*rope)[0].read(0, &data_, 0);
     size_ = (*rope)[0].size();
+    dump_memory_.retain_at_most(2 * size_);
   }
   //! Load the index
   IndexStorage::Pointer container = IndexFactory::CreateStorage(

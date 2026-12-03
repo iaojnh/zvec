@@ -16,6 +16,7 @@
 #include <mutex>
 #include <thread>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_framework.h>
 #include "utility/temporary_buffer_storage.h"
@@ -230,8 +231,10 @@ class IVFCentroidIndex {
     IndexMeta::DataType data_type_{IndexMeta::DataType::DT_UNDEFINED};
   };
 
-  int build_index(const IndexCluster::CentroidList &centroid_list,
+  int build_index(IndexHolder::Pointer holder,
                   const IndexDumper::Pointer &dumper);
+
+  bool reserve_inline_dump(const IndexHolder &holder);
 
   //! Prepare trainer for clustering index
   IndexTrainer::Pointer prepare_trainer(
@@ -249,6 +252,7 @@ class IVFCentroidIndex {
   //! Members
   IndexMeta meta_{};
 
+  ailego::MemoryReservation dump_memory_;
   TemporaryBufferStorage::Pointer dump_file_;
   IndexSearcher::Pointer searcher_{};
   // Contexts belong to this index, not a process-long thread_local holding an
