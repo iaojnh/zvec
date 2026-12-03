@@ -173,6 +173,15 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
       loaded.streamer_vector_meta_ = streamer_vector_meta_;
       loaded.converter_ = converter_;
       loaded.reformer_ = reformer_;
+      // Loading another index can replace the rotation held by its reformer.
+      // Keep the previous session's decoder valid for outstanding readers.
+      if (is_open_ && reformer_ && storage != storage_) {
+        loaded.reformer_ =
+            core::IndexFactory::CreateReformer(reformer_->name());
+        if (!loaded.reformer_) return core::IndexError_NoExist;
+        ret = loaded.reformer_->init(proxima_index_meta_.reformer_params());
+        if (ret != 0) return ret;
+      }
     } else {
       loaded.proxima_index_meta_.set_meta(param_.data_type, param_.dimension);
       ret = loaded.parse_metric_name(param_);
@@ -238,6 +247,7 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
 
 int IVFIndex::open(const std::string &file_path,
                    StorageOptions storage_options) {
+  if (int ret = restore_merge_source(param_); ret != 0) return ret;
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;

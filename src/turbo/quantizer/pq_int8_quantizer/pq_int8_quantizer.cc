@@ -285,10 +285,9 @@ int PqInt8Quantizer::train(IndexHolder::Pointer holder) {
   }
 
   std::vector<uint8_t> all_data;
-  if (!CollectPqTrainingSamples(holder, kMaxTrainVectors, vec_bytes,
-                                &all_data)) {
-    return kErrUnsupported;
-  }
+  const int ret =
+      CollectPqTrainingSamples(holder, kMaxTrainVectors, vec_bytes, &all_data);
+  if (ret != 0) return ret;
   holder.reset();
 
   size_t data_stride = original_dim_ * elem_size;

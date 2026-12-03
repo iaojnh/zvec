@@ -129,7 +129,7 @@ struct MappingProvider {
   explicit MappingProvider(bool column_major = false,
                            size_t block_rows = kVectorCount,
                            bool keep_original = true,
-                           size_t row_block = SIZE_MAX)
+                           size_t row_block = SIZE_MAX, size_t list_count = 1)
       : mapping(std::make_shared<TestSegment<uint32_t>>(kVectorCount)),
         entity(std::make_shared<IVFEntity>()) {
     // IVFEntity contains a header with a flexible array member, so MSVC
@@ -145,7 +145,7 @@ struct MappingProvider {
     header.index_meta_size = static_cast<uint32_t>(serialized_meta.size());
     header.header_size = sizeof(header) + header.index_meta_size;
     header.total_vector_count = kVectorCount;
-    header.inverted_list_count = 1;
+    header.inverted_list_count = list_count;
     header.block_vector_count = block_rows;
     header.block_size = block_rows * meta.element_size();
     header.block_count = (kVectorCount + block_rows - 1) / block_rows;
@@ -181,7 +181,7 @@ struct MappingProvider {
       std::memcpy(offsets->values().data() + id * sizeof(location), &location,
                   sizeof(location));
     }
-    auto inverted_meta = std::make_shared<TestSegment<InvertedListMeta>>(1);
+    inverted_meta = std::make_shared<TestSegment<InvertedListMeta>>(list_count);
     inverted_meta->values()[0].block_count = header.block_count;
     inverted_meta->values()[0].vector_count = kVectorCount;
     storage->segments = {{IVF_INVERTED_HEADER_SEG_ID, header_segment},
@@ -205,6 +205,7 @@ struct MappingProvider {
   int load_status{IndexError_Runtime};
   std::shared_ptr<TestSegment<uint32_t>> mapping;
   std::shared_ptr<TestSegment<float>> features;
+  std::shared_ptr<TestSegment<InvertedListMeta>> inverted_meta;
   IVFEntity::Pointer entity;
   IndexProvider::Pointer provider;
 };
@@ -420,28 +421,75 @@ TEST(IVFIndexProviderTest, BatchOrdinalsPropagateMappingReadErrors) {
             batch->read_batch(1, &rank, &key, row, sizeof(row)));
 }
 
-TEST(IVFIndexProviderTest, SingleOrdinalSurvivesRejectedCrossPageBlock) {
-  MappingProvider fixture(true, 32);
+TEST(IVFIndexProviderTest, ScalarFallbackReusesModeUntilBatchReadsRecover) {
+  constexpr size_t list_count = 128;
+  MappingProvider fixture(true, 32, false, SIZE_MAX, list_count);
   ASSERT_EQ(0, fixture.load_status);
   auto *access = dynamic_cast<OrdinalAccessHolder *>(fixture.provider.get());
   OrdinalAccessHolder::Reader::Pointer reader;
   ASSERT_EQ(0, access->create_ordinal_reader(&reader));
   auto *batch = dynamic_cast<OrdinalAccessHolder::BatchReader *>(reader.get());
   ASSERT_NE(nullptr, batch);
-  fixture.features->limit_read(4, IndexError_NoMemory);
+  fixture.features->limit_read(sizeof(float), IndexError_NoMemory);
   const uint32_t rank = kVectorCount - 2;
   uint64_t key;
   float output[kDimension];
+  const size_t initial_reads = fixture.inverted_meta->fetch_calls();
   EXPECT_EQ(IndexError_NoMemory,
             batch->read_batch(1, &rank, &key, output, sizeof(output)));
   const void *row = nullptr;
-  ASSERT_EQ(0, reader->read(rank, &key, &row));
-  ASSERT_NE(nullptr, row);
-  EXPECT_EQ(rank + 1, key);
-  EXPECT_EQ(static_cast<float>(rank + 1), static_cast<const float *>(row)[1]);
-  fixture.features->limit_read(4, IndexError_ReadData);
+  for (uint32_t i = 0; i < 16; ++i) {
+    ASSERT_EQ(0, reader->read(rank - i, &key, &row));
+    ASSERT_NE(nullptr, row);
+    EXPECT_EQ(rank - i + 1, key);
+    for (size_t d = 0; d < kDimension; ++d)
+      EXPECT_FLOAT_EQ(key, static_cast<const float *>(row)[d]);
+  }
+  EXPECT_EQ(list_count, fixture.inverted_meta->fetch_calls() - initial_reads);
+
+  // Rank maps to lane 1 in the first block. Its first component fails.
+  fixture.features->limit_read(sizeof(float), IndexError_ReadData);
+  fixture.features->fail_at(sizeof(float), false);
   EXPECT_EQ(IndexError_ReadData, reader->read(rank, &key, &row));
   EXPECT_EQ(nullptr, row);
+  fixture.features->clear_failure();
+  reader->reset();
+  ASSERT_EQ(0, reader->read(rank, &key, &row));
+  EXPECT_EQ(list_count, fixture.inverted_meta->fetch_calls() - initial_reads);
+
+  fixture.features->limit_read(SIZE_MAX, IndexError_ReadData);
+  ASSERT_EQ(0, batch->read_batch(1, &rank, &key, output, sizeof(output)));
+  EXPECT_EQ(2 * list_count,
+            fixture.inverted_meta->fetch_calls() - initial_reads);
+  const size_t mapping_reads = fixture.mapping->fetch_calls();
+  ASSERT_EQ(0, reader->read(rank - 1, &key, &row));
+  EXPECT_EQ(rank, key);
+  EXPECT_EQ(mapping_reads, fixture.mapping->fetch_calls());
+}
+
+TEST(IVFIndexProviderTest, ScalarReadStopsRetryingRejectedListDirectory) {
+  constexpr size_t failed_list = 62;
+  MappingProvider fixture(true, 32, false, SIZE_MAX, 128);
+  ASSERT_EQ(0, fixture.load_status);
+  auto *access = dynamic_cast<OrdinalAccessHolder *>(fixture.provider.get());
+  ASSERT_NE(nullptr, access);
+  OrdinalAccessHolder::Reader::Pointer reader;
+  ASSERT_EQ(0, access->create_ordinal_reader(&reader));
+  fixture.inverted_meta->limit_read(SIZE_MAX, IndexError_NoMemory);
+  fixture.inverted_meta->fail_at(failed_list * sizeof(InvertedListMeta), false);
+  const size_t initial_reads = fixture.inverted_meta->fetch_calls();
+
+  for (uint32_t rank = 8; rank < 24; ++rank) {
+    uint64_t key;
+    const void *row = nullptr;
+    ASSERT_EQ(0, reader->read(rank, &key, &row));
+    ASSERT_NE(nullptr, row);
+    EXPECT_EQ(rank + 1, key);
+    for (size_t d = 0; d < kDimension; ++d)
+      EXPECT_FLOAT_EQ(key, static_cast<const float *>(row)[d]);
+  }
+  EXPECT_EQ(failed_list + 1,
+            fixture.inverted_meta->fetch_calls() - initial_reads);
 }
 
 TEST(IVFIndexProviderTest, CoalescesOnlyAdjacentFullColumnPostings) {

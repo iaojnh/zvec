@@ -88,15 +88,14 @@ inline int CollectPqTrainingSamplesImpl(
 
 // Preserve legacy sampling order with O(limit * vector_size) copied data.
 // Iterators may reuse their buffers. Leave output unchanged on read failure.
-inline bool CollectPqTrainingSamples(const core::IndexHolder::Pointer &holder,
-                                     size_t limit, size_t vec_bytes,
-                                     std::vector<uint8_t> *output) {
+inline int CollectPqTrainingSamples(const core::IndexHolder::Pointer &holder,
+                                    size_t limit, size_t vec_bytes,
+                                    std::vector<uint8_t> *output) {
   return CollectPqTrainingSamplesImpl(
-             holder, limit, vec_bytes, vec_bytes, output,
-             [vec_bytes](std::vector<uint8_t> &data, size_t slot,
-                         const void *row) {
-               std::memcpy(data.data() + slot * vec_bytes, row, vec_bytes);
-             }) == 0;
+      holder, limit, vec_bytes, vec_bytes, output,
+      [vec_bytes](std::vector<uint8_t> &data, size_t slot, const void *row) {
+        std::memcpy(data.data() + slot * vec_bytes, row, vec_bytes);
+      });
 }
 
 // Borrow only from sources that explicitly guarantee immutable, stable data.

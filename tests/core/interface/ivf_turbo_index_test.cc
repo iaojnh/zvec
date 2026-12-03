@@ -219,12 +219,12 @@ void MergeWithUnavailableTempDirectory(
   // A source index is an existing regular file. Using it as the temp
   // directory makes even short-lived scratch files fail at creation.
 #ifdef _WIN32
-  constexpr const char *kTempEnv = "TMP";
+  static constexpr char kTempEnv[] = "TMP";
   auto set_temp = [](const char *value) {
     return _putenv_s(kTempEnv, value ? value : "");
   };
 #else
-  constexpr const char *kTempEnv = "TMPDIR";
+  static constexpr char kTempEnv[] = "TMPDIR";
   auto set_temp = [](const char *value) {
     return value ? setenv(kTempEnv, value, 1) : unsetenv(kTempEnv);
   };

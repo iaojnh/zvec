@@ -34,6 +34,7 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "mixed_reducer/mixed_streamer_reducer.h"
+#include "utility/positioned_index_iterator.h"
 #include "utility/temporary_buffer_storage.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
@@ -2054,6 +2055,109 @@ TEST(MergedProviderIndexHolderTest, FallbackOrdinalKeysUseTheWorkspaceBudget) {
   ASSERT_NE(nullptr, data);
   EXPECT_FLOAT_EQ(static_cast<float>(kCount - 1),
                   static_cast<const float *>(data)[0]);
+}
+
+TEST(MergedProviderIndexHolderTest, SparseKeyBudgetFallbackSeeksBucketRanks) {
+  class PositionedRows final : public CountingProvider {
+   public:
+    PositionedRows(size_t count, size_t rows_per_segment)
+        : CountingProvider(MakeProvider({}),
+                           std::make_shared<ProviderLifetimeStats>()),
+          count_(count),
+          rows_per_segment_(rows_per_segment) {}
+    size_t count() const override {
+      return count_;
+    }
+    IndexHolder::Iterator::Pointer create_iterator() override {
+      class Cursor final : public IndexHolder::Iterator,
+                           public PositionedIndexIterator {
+       public:
+        explicit Cursor(PositionedRows &rows) : rows_(rows) {}
+        bool is_valid() const override {
+          return rank_ < rows_.count();
+        }
+        uint64_t key() const override {
+          return 3 * rank_ + 7;
+        }
+        const void *data() const override {
+          row_[0] = static_cast<float>(rank_);
+          row_[1] = row_[0] + 0.5F;
+          return row_.data();
+        }
+        void next() override {
+          ++rank_;
+          ++rows_.steps;
+        }
+        uint64_t position() const override {
+          return rows_.position_at(rank_);
+        }
+        int seek(uint64_t position, size_t rank) override {
+          if (rank >= rows_.count() || position != rows_.position_at(rank))
+            return IndexError_Mismatch;
+          ++rows_.seeks;
+          rank_ = rank;
+          return 0;
+        }
+
+       private:
+        PositionedRows &rows_;
+        size_t rank_{0};
+        mutable std::array<float, kDimension> row_{};
+      };
+      return std::make_unique<Cursor>(*this);
+    }
+    uint64_t position_at(size_t rank) const {
+      return ((uint64_t{1} + rank / rows_per_segment_) << 32) |
+             (rank % rows_per_segment_);
+    }
+    size_t steps{0}, seeks{0};
+
+   private:
+    size_t count_, rows_per_segment_;
+  };
+
+  RestoreTestBudget restore;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(2UL << 20));
+  constexpr size_t count = 8193;
+  for (size_t rows_per_segment : {size_t{101}, size_t{1}}) {
+    auto provider = std::make_shared<PositionedRows>(count, rows_per_segment);
+    auto source = MakeSource(std::make_shared<FixedProviderStreamer>(provider));
+    MergedProviderIndexHolder holder(source.provider_meta, {source}, {},
+                                     /*prefer_ordinal_reads=*/true);
+    IndexFilter filter;
+    filter.set([](uint64_t key) { return (key - 7) / 3 % 7 == 0; });
+    ASSERT_EQ(0, holder.init(filter));
+    constexpr size_t remaining = 32UL << 10;
+    ASSERT_GT(holder.count() * sizeof(uint64_t), remaining);
+    const size_t filler = pool.capacity() - pool.used() - remaining;
+    ASSERT_TRUE(pool.try_charge_workspace(filler));
+    AILEGO_DEFER([&] { pool.release_external(filler); });
+    OrdinalAccessHolder::Reader::Pointer reader;
+    if (rows_per_segment == 1) {
+      // Even the compact position directory cannot fit this fragmented source.
+      EXPECT_EQ(IndexError_NoMemory, holder.create_ordinal_reader(&reader));
+      EXPECT_EQ(nullptr, reader);
+      continue;
+    }
+    ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+    provider->steps = 0;
+    for (size_t bucket = 0; bucket < 16; ++bucket) {
+      for (size_t ordinal = bucket; ordinal < holder.count(); ordinal += 16) {
+        const size_t rank = ordinal + ordinal / 6 + 1;
+        uint64_t key;
+        const void *data = nullptr;
+        ASSERT_EQ(0, reader->read(ordinal, &key, &data));
+        ASSERT_NE(nullptr, data);
+        ASSERT_EQ(ordinal, key);
+        ASSERT_EQ(static_cast<float>(rank),
+                  static_cast<const float *>(data)[0]);
+      }
+    }
+    EXPECT_EQ(0u, provider->steps);
+    EXPECT_EQ(holder.count(), provider->seeks);
+    EXPECT_LE(pool.used(), pool.capacity());
+  }
 }
 
 TEST(MergedProviderIndexHolderTest, SparseKeysRemainReadableUnderBudgetPressure) {

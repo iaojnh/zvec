@@ -192,6 +192,7 @@ int FlatIndex::search_with_source(
 
 int FlatIndex::open(const std::string &file_path,
                     StorageOptions storage_options) try {
+  if (int ret = restore_merge_source(param_); ret != 0) return ret;
   if (is_open_) return core::IndexError_NoReady;
   // Restore the persisted encoding while keeping the configured structural
   // meta for the streamer's open-time compatibility checks.

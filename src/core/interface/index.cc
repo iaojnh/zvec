@@ -236,15 +236,32 @@ core::IndexContext::Pointer &Index::acquire_context() {
 
 // An idle DiskANN context belongs to its index and thread. Active contexts
 // are owned by individual calls, including calls made from a query callback.
-struct Index::DiskAnnContextRegistry {
+struct Index::IndexResources {
+  std::weak_ptr<MergeSourceSession> merge_source;
+  bool restore_on_open{false};
   std::mutex mutex;
   std::map<std::thread::id, core::IndexContext::Pointer> idle;
 };
 
-struct Index::ThreadDiskAnnContexts {
-  std::weak_ptr<DiskAnnContextRegistry> latest;
+bool Index::uses_diskann_contexts() const {
+  // Other index types can lazily allocate resources during a concurrent merge.
+  return param_.index_type == IndexType::kDiskAnn && resources_;
+}
 
-  void release(const std::shared_ptr<DiskAnnContextRegistry> &registry) {
+bool Index::needs_source_restore() const {
+  return resources_ && resources_->restore_on_open;
+}
+
+int Index::initialize_merge_source(const BaseIndexParam &param) {
+  const int ret = init(param);
+  if (ret == 0) resources_->restore_on_open = false;
+  return ret;
+}
+
+struct Index::ThreadDiskAnnContexts {
+  std::weak_ptr<IndexResources> latest;
+
+  void release(const std::shared_ptr<IndexResources> &registry) {
     std::lock_guard<std::mutex> lock(registry->mutex);
     registry->idle.erase(std::this_thread::get_id());
   }
@@ -260,12 +277,12 @@ Index::ThreadDiskAnnContexts &Index::thread_diskann_contexts() {
 }
 
 Index::QueryContext::QueryContext(Index &index) : index_(index) {
-  const auto &registry = index_.diskann_contexts_;
-  if (!registry) {
+  if (!index_.uses_diskann_contexts()) {
     context_ = &index_.acquire_context();
     status_ = *context_ ? 0 : core::IndexError_Runtime;
     return;
   }
+  const auto &registry = index_.resources_;
   auto &cache = Index::thread_diskann_contexts();
   if (auto previous = cache.latest.lock(); previous && previous != registry) {
     cache.release(previous);
@@ -281,10 +298,9 @@ Index::QueryContext::QueryContext(Index &index) : index_(index) {
 }
 
 Index::QueryContext::~QueryContext() {
-  const auto &registry = index_.diskann_contexts_;
-  if (!reusable_ || !diskann_ || !registry ||
-      Index::thread_diskann_contexts().latest.lock() != registry)
-    return;
+  if (!reusable_ || !diskann_ || !index_.uses_diskann_contexts()) return;
+  const auto &registry = index_.resources_;
+  if (Index::thread_diskann_contexts().latest.lock() != registry) return;
   try {
     std::lock_guard<std::mutex> lock(registry->mutex);
     auto &slot = registry->idle[std::this_thread::get_id()];
@@ -328,7 +344,7 @@ core::IndexStreamer::Pointer Index::index_searcher() {
 }
 
 core::IndexProvider::Pointer Index::create_index_provider() const {
-  if (pending_quantizer_training_) return nullptr;
+  if (pending_quantizer_training_ || !streamer_) return nullptr;
   return streamer_->create_provider();
 }
 
@@ -572,9 +588,9 @@ int Index::init(const BaseIndexParam &param) {
     }
   }
   param_ = param;  // will lose the original type info
-  if (param.index_type == IndexType::kDiskAnn && !diskann_contexts_) {
+  if (param.index_type == IndexType::kDiskAnn && !resources_) {
     try {
-      diskann_contexts_ = std::make_shared<DiskAnnContextRegistry>();
+      resources_ = std::make_shared<IndexResources>();
     } catch (const std::bad_alloc &) {
       return core::IndexError_NoMemory;
     }
@@ -634,6 +650,10 @@ int Index::open_streamer(const StorageOptions &options) {
 }
 
 int Index::open(const std::string &file_path, StorageOptions storage_options) {
+  if (needs_source_restore()) {
+    int ret = initialize_merge_source(*get_param());
+    if (ret != 0) return ret;
+  }
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
@@ -779,6 +799,29 @@ int Index::finish_streamer_open(const StorageOptions &storage_options) {
   return 0;
 }
 
+// Providers may consult the streamer again for each centroid during dump.
+// The alias handed to the reducer keeps this exact open session alive.
+struct Index::MergeSourceSession {
+  core::IndexStorage::Pointer storage;
+  core::IndexStreamer::Pointer streamer;
+};
+
+core::IndexStreamer::Pointer Index::borrow_merge_source() {
+  // Independent merges may borrow the same read-only source concurrently.
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (!resources_) resources_ = std::make_shared<IndexResources>();
+  auto session = resources_->merge_source.lock();
+  if (!session || session->streamer != streamer_ ||
+      session->storage != storage_) {
+    session = std::make_shared<MergeSourceSession>();
+    session->storage = storage_;
+    session->streamer = streamer_;
+    resources_->merge_source = session;
+  }
+  return core::IndexStreamer::Pointer(session, session->streamer.get());
+}
+
 int Index::close() {
   if (!is_open_) {
     LOG_ERROR("Index is not open");
@@ -791,7 +834,13 @@ int Index::close() {
       return core::IndexError_Runtime;
     }
   }
-  if (ailego_unlikely(streamer_->cleanup() != 0)) {
+  auto borrowed = resources_ ? resources_->merge_source.lock() : nullptr;
+  // Some readers can open a new file without an intervening close. Only
+  // detach resources that the current public handle still shares with a build.
+  if (borrowed && borrowed->streamer != streamer_ &&
+      borrowed->storage != storage_)
+    borrowed.reset();
+  if (!borrowed && ailego_unlikely(streamer_->cleanup() != 0)) {
     LOG_ERROR("Failed to cleanup streamer");
     return core::IndexError_Runtime;
   }
@@ -802,11 +851,23 @@ int Index::close() {
   if (context_index() < context_list.size()) {
     context_list[context_index()].reset();
   }
-  if (diskann_contexts_) {
-    std::lock_guard<std::mutex> lock(diskann_contexts_->mutex);
-    diskann_contexts_->idle.clear();
+  if (uses_diskann_contexts()) {
+    std::lock_guard<std::mutex> lock(resources_->mutex);
+    resources_->idle.clear();
   }
-  if (ailego_unlikely(storage_->close() != 0)) {
+  if (borrowed) {
+    // A failed target dump may resume after this object has opened another
+    // file. Keep its streamer, storage and decoder in the original session.
+    resources_->restore_on_open = true;
+    resources_->merge_source.reset();
+    streamer_.reset();
+    storage_.reset();
+    reformer_.reset();
+    converter_.reset();
+    turbo_quantizer_.reset();
+    proxima_index_meta_.clear();
+    proxima_index_params_.clear();
+  } else if (ailego_unlikely(storage_->close() != 0)) {
     LOG_ERROR("Failed to close storage");
     return core::IndexError_Runtime;
   }
@@ -932,7 +993,7 @@ int Index::search(const VectorData &vector_data,
   if (acquired.status() != 0 || !context) return acquired.status();
   SearchResult diskann_result;
   SearchResult *output = result;
-  if (diskann_contexts_) result = &diskann_result;
+  if (uses_diskann_contexts()) result = &diskann_result;
 
   int prepare_ret = _prepare_for_search(vector_data, search_param, context);
   if (prepare_ret != 0) {
@@ -1014,7 +1075,7 @@ int Index::search(const VectorData &vector_data,
   if (context) {
     context->reset();
   }
-  if (diskann_contexts_ && ret == 0) *output = std::move(diskann_result);
+  if (uses_diskann_contexts() && ret == 0) *output = std::move(diskann_result);
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
@@ -1022,7 +1083,7 @@ int Index::search(const VectorData &vector_data,
 }
 
 int Index::handle_search_allocation_failure() {
-  if (!diskann_contexts_) {
+  if (!uses_diskann_contexts()) {
     if (param_.index_type != IndexType::kFlat && !is_sparse_) throw;
     // Drop any partially prepared query scratch and release its budget.
     if (context_index() < context_list.size())
@@ -1793,8 +1854,13 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_Runtime;
   }
 
+  const bool reads_during_dump =
+      builder_ && (builder_->name() == "IVFBuilder" ||
+                   builder_->name() == "DiskAnnBuilder");
   for (const auto &index : indexes) {
-    if (reducer->feed_streamer_with_reformer(index->streamer_, index->reformer_,
+    auto source =
+        reads_during_dump ? index->borrow_merge_source() : index->streamer_;
+    if (reducer->feed_streamer_with_reformer(source, index->reformer_,
                                              index->turbo_quantizer_) != 0) {
       LOG_ERROR("Failed to feed streamer");
       return core::IndexError_Runtime;

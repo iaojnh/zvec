@@ -315,12 +315,26 @@ class ZVEC_CORE_API Index {
   };
 
  private:
-  struct DiskAnnContextRegistry;
+  struct MergeSourceSession;
+  core::IndexStreamer::Pointer borrow_merge_source();
+  struct IndexResources;
+  bool uses_diskann_contexts() const;
+  bool needs_source_restore() const;
+  int initialize_merge_source(const BaseIndexParam &param);
   struct ThreadDiskAnnContexts;
   static ThreadDiskAnnContexts &thread_diskann_contexts();
-  std::shared_ptr<DiskAnnContextRegistry> diskann_contexts_;
+  std::shared_ptr<IndexResources> resources_;
 
  protected:
+  // Closing a borrowed source releases the public handle. Its next open
+  // creates a fresh pipeline before loading a new file or decoder state.
+  template <typename Param>
+  int restore_merge_source(const Param &param) {
+    if (!needs_source_restore()) return 0;
+    const Param configured(param);
+    return initialize_merge_source(configured);
+  }
+
   bool is_trained_{false};
   // Trained streaming quantizers open their empty target after merge training.
   bool pending_quantizer_training_{false};
@@ -520,6 +534,10 @@ class ZVEC_CORE_API HNSWIndex : public Index {
 class ZVEC_CORE_API VamanaIndex : public Index {
  public:
   VamanaIndex() = default;
+  int open(const std::string &path, StorageOptions options) override {
+    if (int ret = restore_merge_source(param_); ret != 0) return ret;
+    return Index::open(path, options);
+  }
 
   int merge(const std::vector<Index::Pointer> &indexes,
             const IndexFilter &filter,
@@ -541,6 +559,10 @@ class ZVEC_CORE_API VamanaIndex : public Index {
 class ZVEC_CORE_API HNSWRabitqIndex : public Index {
  public:
   HNSWRabitqIndex() = default;
+  int open(const std::string &path, StorageOptions options) override {
+    if (int ret = restore_merge_source(param_); ret != 0) return ret;
+    return Index::open(path, options);
+  }
 
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;

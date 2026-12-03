@@ -97,6 +97,7 @@ int IVFRabitqIndex::create_and_init_streamer(const BaseIndexParam &param) {
 
 int IVFRabitqIndex::open(const std::string &file_path,
                          StorageOptions storage_options) {
+  if (int ret = restore_merge_source(param_); ret != 0) return ret;
 #if !RABITQ_SUPPORTED
   (void)file_path;
   (void)storage_options;

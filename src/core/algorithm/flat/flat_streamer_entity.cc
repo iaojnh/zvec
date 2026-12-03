@@ -1398,6 +1398,34 @@ IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const {
                                FlatStreamerEntity::Iterator(std::move(entity)));
 }
 
+int FlatStreamerEntity::Iterator::seek(uint64_t position, size_t rank) {
+  if (status_ != 0) return status_;
+  const size_t count = entity_->vector_count();
+  const uint32_t segment = position >> 32;
+  const uint32_t row = static_cast<uint32_t>(position);
+  const size_t width = entity_->block_vector_count();
+  if (rank >= count || !width || !segment ||
+      segment >= entity_->segments_.size())
+    return IndexError_OutOfRange;
+  const uint32_t block = row / width;
+  const uint32_t slot = row % width;
+  if (rank < slot) return IndexError_Mismatch;
+  if (segment != segment_id_ || block != block_index_) {
+    segment_id_ = segment;
+    block_index_ = block;
+    remaining_ = count - rank + slot;
+    read_next_block();
+    if (status_ != 0) return status_;
+    if (segment != segment_id_ || block != block_index_)
+      return IndexError_Mismatch;
+  }
+  if (slot >= block_vector_count_) return IndexError_Mismatch;
+  remaining_ = count - rank;
+  block_vector_index_ = slot;
+  if (entity_->storage_->vec_buffer_pool()) read_key();
+  return status_;
+}
+
 void FlatStreamerEntity::Iterator::read_next_block() {
   if (remaining_ == 0) return;
   auto block_size = entity_->linear_block_size();

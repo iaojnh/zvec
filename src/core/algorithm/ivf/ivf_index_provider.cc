@@ -19,6 +19,7 @@ class IVFIndexProvider::OrdinalReader final
     if (!key || !data) return IndexError_InvalidArgument;
     *data = nullptr;
     if (ordinal >= entity_->vector_count()) return IndexError_OutOfRange;
+    std::lock_guard<std::mutex> lock(*mutex_);
     try {
       row_.resize(width_);
     } catch (const std::bad_alloc &) {
@@ -26,26 +27,27 @@ class IVFIndexProvider::OrdinalReader final
       row_.resize(width_);
     }
     const auto rank = static_cast<uint32_t>(ordinal);
-    int ret = read_batch(1, &rank, key, row_.data(), width_);
-    if (ret == IndexError_NoMemory) {
-      // A single row can fit even when the rank/key windows, list directory or
-      // a cross-page posting cannot. Fetch into caller-owned row storage.
-      release_windows();
-      std::lock_guard<std::mutex> lock(*mutex_);
-      uint32_t id;
-      ret = entity_->read_mapped_ids(rank, 1, &id);
-      if (ret != 0) return ret;
-      if (id >= entity_->vector_count()) return IndexError_InvalidFormat;
-      ret = entity_->read_local_keys(id, 1, key);
-      if (ret != 0) return ret;
-      if (*key == kInvalidKey) return IndexError_ReadData;
-      if (entity_->quantizer() && !entity_->has_orignal_feature()) {
-        lane_.resize(entity_->meta().element_size());
-        ret = entity_->fetch_local_row(id, lane_.data(), lane_.size());
-        if (ret == 0) ret = copy_row(lane_.data(), row_.data(), false);
-      } else {
-        ret = entity_->fetch_local_row(id, row_.data(), width_);
+    if (!direct_rows_) {
+      int ret = read_windows(1, &rank, key, row_.data());
+      if (ret != IndexError_NoMemory) {
+        if (ret == 0) *data = row_.data();
+        return ret;
       }
+    }
+
+    uint32_t id;
+    int ret = entity_->read_mapped_ids(rank, 1, &id);
+    if (ret != 0) return ret;
+    if (id >= entity_->vector_count()) return IndexError_InvalidFormat;
+    ret = entity_->read_local_keys(id, 1, key);
+    if (ret != 0) return ret;
+    if (*key == kInvalidKey) return IndexError_ReadData;
+    if (entity_->quantizer() && !entity_->has_orignal_feature()) {
+      lane_.resize(entity_->meta().element_size());
+      ret = entity_->fetch_local_row(id, lane_.data(), lane_.size());
+      if (ret == 0) ret = copy_row(lane_.data(), row_.data(), false);
+    } else {
+      ret = entity_->fetch_local_row(id, row_.data(), width_);
     }
     if (ret == 0) *data = row_.data();
     return ret;
@@ -54,7 +56,7 @@ class IVFIndexProvider::OrdinalReader final
   }
 
   int read_batch(size_t count, const uint32_t *ordinals, uint64_t *keys,
-                 void *rows, size_t row_bytes) override try {
+                 void *rows, size_t row_bytes) override {
     if (!count) return 0;
     if (!ordinals || !rows || !width_ || row_bytes != width_ ||
         count > SIZE_MAX / width_)
@@ -62,22 +64,7 @@ class IVFIndexProvider::OrdinalReader final
 
     // Segment implementations may reuse scratch between reads on one entity.
     std::lock_guard<std::mutex> lock(*mutex_);
-    auto *out = static_cast<uint8_t *>(rows);
-    const size_t stride =
-        std::max<size_t>(width_, entity_->meta().element_size());
-    const size_t window =
-        std::min(kWindow, std::max<size_t>(1, kReadBytes / stride));
-    for (size_t offset = 0; offset < count;) {
-      size_t n = std::min(window, count - offset);
-      int ret = read_window(n, ordinals + offset,
-                            keys ? keys + offset : nullptr, out);
-      if (ret != 0) return ret;
-      offset += n;
-      out += n * width_;
-    }
-    return 0;
-  } catch (const std::bad_alloc &) {
-    return IndexError_NoMemory;
+    return read_windows(count, ordinals, keys, static_cast<uint8_t *>(rows));
   }
 
   void reset() override {
@@ -102,6 +89,7 @@ class IVFIndexProvider::OrdinalReader final
   };
 
   void release_windows() {
+    direct_rows_ = true;
     blocks_ = {};
     decltype(mapping_)().swap(mapping_);
     decltype(key_cache_)().swap(key_cache_);
@@ -109,6 +97,32 @@ class IVFIndexProvider::OrdinalReader final
     decltype(packed_)().swap(packed_);
     mapping_base_ = keys_base_ = packed_offset_ = SIZE_MAX;
     run_blocks_ = 0;
+  }
+
+  // Keep scalar reads on the direct path after a rejected window. An explicit
+  // batch can retry the window and restore it for subsequent scalar reads.
+  int read_windows(size_t count, const uint32_t *ordinals, uint64_t *keys,
+                   uint8_t *out) try {
+    const size_t stride =
+        std::max<size_t>(width_, entity_->meta().element_size());
+    const size_t window =
+        std::min(kWindow, std::max<size_t>(1, kReadBytes / stride));
+    for (size_t offset = 0; offset < count;) {
+      const size_t n = std::min(window, count - offset);
+      int ret = read_window(n, ordinals + offset,
+                            keys ? keys + offset : nullptr, out);
+      if (ret != 0) {
+        if (ret == IndexError_NoMemory) release_windows();
+        return ret;
+      }
+      offset += n;
+      out += n * width_;
+    }
+    direct_rows_ = false;
+    return 0;
+  } catch (const std::bad_alloc &) {
+    release_windows();
+    return IndexError_NoMemory;
   }
 
   static void sort_requests(Request *requests, size_t count) {
@@ -428,6 +442,7 @@ class IVFIndexProvider::OrdinalReader final
   IVFEntity::Pointer entity_;
   std::shared_ptr<std::mutex> mutex_;
   size_t width_;
+  bool direct_rows_{false};
   ailego::BudgetedVector<uint32_t> list_ends_, mapping_;
   ailego::BudgetedVector<uint64_t> key_cache_;
   size_t mapping_base_{SIZE_MAX}, keys_base_{SIZE_MAX};
