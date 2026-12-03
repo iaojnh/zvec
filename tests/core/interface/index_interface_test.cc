@@ -32,6 +32,7 @@
 #include <utility>
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
@@ -3125,7 +3126,8 @@ namespace {
 template <uint32_t kDimension = 512>
 void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
                                          uint32_t row_count, size_t headroom,
-                                         bool through_symlink) {
+                                         bool through_symlink,
+                                         bool protect_parent = false) {
   constexpr size_t kBudget = 96UL << 20;
   constexpr rlim_t kWriteLimit = 4096;
   const auto bp = StorageOptions::StorageType::kBufferPool;
@@ -3136,15 +3138,21 @@ void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
   const auto run = [&] {
     zvec::test_util::RemoveTestFiles(root);
     ASSERT_TRUE(std::filesystem::create_directory(root));
-    const auto target_path = root + "/target";
+    const auto output_parent = protect_parent ? root + "/output" : root;
+    if (protect_parent) {
+      ASSERT_TRUE(std::filesystem::create_directory(output_parent));
+    }
+    const auto target_path = output_parent + "/target";
     const std::filesystem::path link_destination = "target-data";
     const auto output_path =
         through_symlink ? std::filesystem::path(root) / link_destination
                         : std::filesystem::path(target_path);
-    if (through_symlink) {
+    if (through_symlink || protect_parent) {
       std::ofstream referent(output_path);
       ASSERT_TRUE(referent.good());
       referent.close();
+    }
+    if (through_symlink) {
       std::filesystem::create_symlink(link_destination, target_path);
     }
     const auto check_pending_output = [&] {
@@ -3152,7 +3160,11 @@ void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
         EXPECT_TRUE(std::filesystem::is_symlink(target_path));
         EXPECT_EQ(link_destination, std::filesystem::read_symlink(target_path));
       }
-      EXPECT_FALSE(std::filesystem::exists(output_path));
+      if (protect_parent) {
+        EXPECT_EQ(kWriteLimit, std::filesystem::file_size(output_path));
+      } else {
+        EXPECT_FALSE(std::filesystem::exists(output_path));
+      }
     };
     const auto flat = FlatIndexParamBuilder()
                           .with_metric_type(MetricType::kL2sq)
@@ -3192,6 +3204,14 @@ void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
     auto release = zvec::ailego::ScopeGuard::Make([&] {
       if (reserve) budget.release_external(reserve);
     });
+    using std::filesystem::perm_options;
+    using std::filesystem::perms;
+    auto restore_permissions = zvec::ailego::ScopeGuard::Make([&] {
+      if (protect_parent) {
+        std::filesystem::permissions(output_parent, perms::owner_write,
+                                     perm_options::add);
+      }
+    });
     {
       const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
       ASSERT_NE(SIG_ERR, old_handler);
@@ -3207,7 +3227,8 @@ void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
       // list assignment have finished using their private workspace files.
       class DumpLimit final : public zvec::ailego::Logger {
        public:
-        explicit DumpLimit(const struct rlimit &limit) : limit_(limit) {}
+        DumpLimit(const struct rlimit &limit, std::string protected_parent)
+            : limit_(limit), protected_parent_(std::move(protected_parent)) {}
         int init(const zvec::ailego::Params &) override {
           return 0;
         }
@@ -3216,15 +3237,23 @@ void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
         }
         void log(int, const char *, int, const char *format, va_list) override {
           if (std::strcmp(format, "Begin IVFBuilder::dump") == 0) {
+            if (!protected_parent_.empty()) {
+              std::filesystem::permissions(
+                  protected_parent_, std::filesystem::perms::owner_write,
+                  std::filesystem::perm_options::remove, permissions_error);
+            }
             result = setrlimit(RLIMIT_FSIZE, &limit_);
           }
         }
+        std::error_code permissions_error;
         int result{-1};
 
        private:
         struct rlimit limit_;
+        std::string protected_parent_;
       };
-      auto fault = std::make_shared<DumpLimit>(limit);
+      auto fault = std::make_shared<DumpLimit>(
+          limit, protect_parent ? output_parent : std::string{});
       auto previous = zvec::ailego::LoggerBroker::Register(fault);
       zvec::ailego::LoggerBroker::SetLevel(zvec::ailego::Logger::LEVEL_INFO);
       auto restore_logger = zvec::ailego::ScopeGuard::Make([&] {
@@ -3232,6 +3261,7 @@ void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
         zvec::ailego::LoggerBroker::SetLevel(zvec::ailego::Logger::LEVEL_WARN);
       });
       ASSERT_EQ(zvec::core::IndexError_WriteData, target->merge({source}, {}));
+      ASSERT_FALSE(fault->permissions_error);
       ASSERT_EQ(0, fault->result);
       check_pending_output();
       ASSERT_EQ(zvec::core::IndexError_WriteData, target->train());
@@ -3246,7 +3276,26 @@ void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
     ASSERT_EQ(std::string(reinterpret_cast<const char *>(updated.data()),
                           sizeof(updated)),
               std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    if (protect_parent) {
+      // Refuse to write to another file published at the same destination.
+      std::filesystem::permissions(output_parent, perms::owner_write,
+                                   perm_options::add);
+      const auto saved_path = output_parent + "/partial";
+      std::filesystem::rename(output_path, saved_path);
+      const std::string replacement = "replacement";
+      std::ofstream(output_path) << replacement;
+      EXPECT_EQ(zvec::core::IndexError_CreateFile, target->train());
+      EXPECT_EQ(replacement, ReadIndexBytesForTest(output_path.string()));
+      ASSERT_TRUE(std::filesystem::remove(output_path));
+      std::filesystem::rename(saved_path, output_path);
+      std::filesystem::permissions(output_parent, perms::owner_write,
+                                   perm_options::remove);
+    }
     ASSERT_EQ(0, target->train());
+    if (protect_parent) {
+      std::filesystem::permissions(output_parent, perms::owner_write,
+                                   perm_options::add);
+    }
     if (through_symlink) {
       ASSERT_TRUE(std::filesystem::is_symlink(target_path));
       ASSERT_EQ(link_destination, std::filesystem::read_symlink(target_path));
@@ -3289,14 +3338,21 @@ TEST(IndexInterfaceDeathTest, IvfMergeRetriesAfterShortWrite) {
 TEST(IndexInterfaceDeathTest, IvfMergeRetriesAfterShortWriteBelowOutputSize) {
   // Keep the key table below its paging threshold so the fault targets only
   // the final IVF file. The vectors still exceed the available budget.
-  CheckIvfMergeRetriesAfterShortWrite<2048>("ivf_merge_retry_short_write_budget",
-                                            2049, /*headroom=*/14UL << 20,
-                                            /*through_symlink=*/false);
+  CheckIvfMergeRetriesAfterShortWrite<2048>(
+      "ivf_merge_retry_short_write_budget", 2049, /*headroom=*/14UL << 20,
+      /*through_symlink=*/false);
 }
 
 TEST(IndexInterfaceDeathTest, IvfMergeRetriesAfterShortWriteThroughSymlink) {
   CheckIvfMergeRetriesAfterShortWrite("ivf_merge_retry_short_write_symlink", 32,
                                       /*headroom=*/0, /*through_symlink=*/true);
+}
+
+TEST(IndexInterfaceDeathTest, IvfMergeRetriesWithUnremovablePartialFile) {
+  if (geteuid() == 0) GTEST_SKIP() << "Requires directory permissions";
+  CheckIvfMergeRetriesAfterShortWrite("ivf_merge_retry_unremovable", 32,
+                                      /*headroom=*/0, /*through_symlink=*/false,
+                                      /*protect_parent=*/true);
 }
 #endif
 

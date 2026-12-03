@@ -80,14 +80,35 @@ class PendingFileOutput {
     return size_;
   }
 
+  void retain_partial_file(ailego::File file) noexcept {
+    partial_file_ = std::move(file);
+  }
+
   int publish(const std::string &destination) {
     if (!staged_.path().empty()) {
       return staged_.publish() ? 0 : IndexError_CreateFile;
     }
 
+    part_.close();
+    if (partial_file_.is_valid() && destination == spill_destination_) {
+      const auto identity = partial_file_.identity();
+      if (identity == ailego::File::IdentifyPath(destination)) {
+        // The file can be writable even when the directory forbids removal.
+        // Write through the retained handle so a replacement is never changed.
+        if (!partial_file_.seek(0, ailego::File::Origin::Begin) ||
+            !partial_file_.truncate(0)) {
+          return IndexError_WriteData;
+        }
+        const int ret = replay(partial_file_);
+        if (ret != 0) return ret;
+        return identity == ailego::File::IdentifyPath(destination)
+                   ? 0
+                   : IndexError_CreateFile;
+      }
+    }
+
     // The attempt owns its staging path. Another write failure discards
     // only that attempt and leaves the complete output retryable.
-    part_.close();
     ailego::StagedPath attempt;
     if (!attempt.prepare(destination, /*defer_parent_creation=*/true)) {
       return IndexError_CreateFile;
@@ -96,18 +117,23 @@ class PendingFileOutput {
     if (!file.create_exclusive(attempt.path().c_str())) {
       return IndexError_CreateFile;
     }
-    if (const int ret = replay_parts(file); ret != 0) return ret;
-    for (const auto &block : blocks_) {
-      if (file.write(block.data(), block.size()) != block.size()) {
-        return IndexError_WriteData;
-      }
-    }
+    if (const int ret = replay(file); ret != 0) return ret;
     file.close();
     return attempt.publish() ? 0 : IndexError_CreateFile;
   }
 
  private:
   static constexpr size_t kBlockBytes = 64 * 1024;
+
+  int replay(ailego::File &file) const {
+    if (const int ret = replay_parts(file); ret != 0) return ret;
+    for (const auto &block : blocks_) {
+      if (file.write(block.data(), block.size()) != block.size()) {
+        return IndexError_WriteData;
+      }
+    }
+    return 0;
+  }
 
   void append_memory(const char *bytes, size_t length) {
     while (length != 0) {
@@ -201,6 +227,7 @@ class PendingFileOutput {
   std::string spill_destination_;
   std::unique_ptr<ailego::StagedPath> spill_;
   ailego::File part_;
+  ailego::File partial_file_;
   ailego::BudgetedVector<ailego::BudgetedVector<char>> blocks_;
   size_t part_limit_{std::numeric_limits<size_t>::max()};
   size_t part_count_{0};

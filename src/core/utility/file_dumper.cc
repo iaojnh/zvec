@@ -207,9 +207,15 @@ struct FileDumper : public IndexDumper, public FileDumpRecovery {
   void remove_incomplete_file() noexcept {
     if (!file_.is_valid()) return;
     try {
-      ailego::File::DeleteIfSame(output_path_, file_.identity());
+      if (ailego::File::DeleteIfSame(output_path_, file_.identity())) {
+        file_.close();
+        return;
+      }
     } catch (...) {
-      // Recovery never publishes over a path it could not clear.
+      // Keep the original handle when cleanup cannot complete.
+    }
+    if (pending_output_ && output_path_ == recovery_destination_) {
+      pending_output_->retain_partial_file(std::move(file_));
     }
     file_.close();
   }
