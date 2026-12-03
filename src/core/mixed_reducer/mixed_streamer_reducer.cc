@@ -748,6 +748,16 @@ int MixedStreamerReducer::read_sparse_vec(
 }
 
 int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
+  const bool reads_during_dump = target_builder_->name() == "IVFBuilder" ||
+                                 target_builder_->name() == "DiskAnnBuilder";
+  const bool accepts_provider_input =
+      reads_during_dump || target_builder_->name() == "IvfRabitqBuilder";
+  std::vector<uint8_t> snapshot_sources;
+  if (params_.get(PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
+                  &snapshot_sources) &&
+      snapshot_sources.size() != streamers_.size()) {
+    return IndexError_InvalidArgument;
+  }
   ailego::MemoryReservation source_memory;
   source_memory.add_array(streamers_.size(),
                           sizeof(MergedProviderIndexHolder::Source));
@@ -757,6 +767,10 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
   for (size_t i = 0; i < streamers_.size(); ++i) {
     MergedProviderIndexHolder::Source source;
     source.owner = streamers_[i];
+    // A caller must identify stable source sessions before retaining them for
+    // a later dump. Core reducer callers without that information copy rows.
+    source.snapshot_required =
+        reads_during_dump && (snapshot_sources.empty() || snapshot_sources[i]);
     source.reformer = source_streamers_reformers_[i];
     source.quantizer = source_streamers_quantizers_[i];
     const auto &meta = streamers_[i]->meta();
@@ -782,9 +796,7 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
       original_query_meta_, std::move(sources), std::move(source_memory),
       params_.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT) &&
           ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
-          (target_builder_->name() == "IVFBuilder" ||
-           target_builder_->name() == "DiskAnnBuilder" ||
-           target_builder_->name() == "IvfRabitqBuilder"));
+          accepts_provider_input);
   int ret = holder->init(filter, stop_flag_);
   if (ret != 0) {
     LOG_ERROR("Failed to initialize merged provider holder, ret=%d", ret);
@@ -798,12 +810,10 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
   IndexHolder::Pointer target_holder = holder;
   // IVF and DiskAnn propagate source read failures during dump. IVF RaBitQ
   // consumes its input during train/build, checking every read, and dumps
-  // only its owned paged output. None needs a full in-memory input snapshot.
+  // only its owned paged output. These paths can retain provider-backed input.
   // Other builders retain an owned multipass snapshot, as before, so their
   // dump paths never depend on a source provider or its deferred error state.
-  if (target_builder_->name() != "IVFBuilder" &&
-      target_builder_->name() != "DiskAnnBuilder" &&
-      target_builder_->name() != "IvfRabitqBuilder") {
+  if (!accepts_provider_input) {
     switch (holder->data_type()) {
       case IndexMeta::DataType::DT_FP32:
         ret = MaterializeMergedInput<IndexMeta::DataType::DT_FP32, float>(

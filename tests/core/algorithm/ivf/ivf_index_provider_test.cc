@@ -182,8 +182,18 @@ struct MappingProvider {
                   sizeof(location));
     }
     inverted_meta = std::make_shared<TestSegment<InvertedListMeta>>(list_count);
-    inverted_meta->values()[0].block_count = header.block_count;
-    inverted_meta->values()[0].vector_count = kVectorCount;
+    size_t next = 0;
+    for (size_t list = 0; list < list_count && next < kVectorCount; ++list) {
+      auto &entry = inverted_meta->values()[list];
+      const size_t remaining = kVectorCount - next;
+      const size_t rows =
+          list + 1 == list_count ? remaining : std::min(block_rows, remaining);
+      entry.id_offset = static_cast<uint32_t>(next);
+      entry.offset = next * meta.element_size();
+      entry.vector_count = static_cast<uint32_t>(rows);
+      entry.block_count = static_cast<uint32_t>(1 + (rows - 1) / block_rows);
+      next += rows;
+    }
     storage->segments = {{IVF_INVERTED_HEADER_SEG_ID, header_segment},
                          {IVF_INVERTED_BODY_SEG_ID, features},
                          {IVF_INVERTED_META_SEG_ID, inverted_meta},
@@ -467,21 +477,65 @@ TEST(IVFIndexProviderTest, ScalarFallbackReusesModeUntilBatchReadsRecover) {
   EXPECT_EQ(mapping_reads, fixture.mapping->fetch_calls());
 }
 
+TEST(IVFIndexProviderTest, AlternatingReadersReuseEachSourceListDirectory) {
+  constexpr size_t list_count = 128;
+  constexpr float second_source_offset = 10000;
+  MappingProvider sources[] = {
+      MappingProvider(true, 32, false, SIZE_MAX, list_count),
+      MappingProvider(true, 32, false, SIZE_MAX, list_count)};
+  size_t initial_reads[2];
+  for (size_t i = 0; i < 2; ++i) {
+    ASSERT_EQ(0, sources[i].load_status);
+    initial_reads[i] = sources[i].inverted_meta->fetch_calls();
+  }
+  for (float &v : sources[1].features->values()) v += second_source_offset;
+  OrdinalAccessHolder::ReaderState::Pointer states[2];
+  for (uint32_t i = 0; i < 256; ++i) {
+    const size_t index = i % 2;
+    // Model the reader/provider recreation at every source switch in dump.
+    auto &source = sources[index];
+    IVFIndexProvider provider(source.entity->meta(), source.entity, "test");
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ASSERT_EQ(
+        0, provider.create_ordinal_reader_with_state(&reader, &states[index]));
+    auto *batch =
+        dynamic_cast<OrdinalAccessHolder::BatchReader *>(reader.get());
+    ASSERT_NE(nullptr, batch);
+    const uint32_t rank = i / 2 * 32;
+    uint64_t key;
+    float row[kDimension];
+    ASSERT_EQ(0, batch->read_batch(1, &rank, &key, row, sizeof(row)));
+    ASSERT_EQ(rank + 1, key);
+    for (float v : row) {
+      EXPECT_FLOAT_EQ(key + (index ? second_source_offset : 0), v);
+    }
+  }
+  for (size_t i = 0; i < 2; ++i)
+    EXPECT_EQ(list_count,
+              sources[i].inverted_meta->fetch_calls() - initial_reads[i]);
+}
+
 TEST(IVFIndexProviderTest, ScalarReadStopsRetryingRejectedListDirectory) {
   constexpr size_t failed_list = 62;
   MappingProvider fixture(true, 32, false, SIZE_MAX, 128);
   ASSERT_EQ(0, fixture.load_status);
-  auto *access = dynamic_cast<OrdinalAccessHolder *>(fixture.provider.get());
-  ASSERT_NE(nullptr, access);
-  OrdinalAccessHolder::Reader::Pointer reader;
-  ASSERT_EQ(0, access->create_ordinal_reader(&reader));
+  OrdinalAccessHolder::ReaderState::Pointer state;
   fixture.inverted_meta->limit_read(SIZE_MAX, IndexError_NoMemory);
   fixture.inverted_meta->fail_at(failed_list * sizeof(InvertedListMeta), false);
   const size_t initial_reads = fixture.inverted_meta->fetch_calls();
 
   for (uint32_t rank = 8; rank < 24; ++rank) {
+    IVFIndexProvider provider(fixture.entity->meta(), fixture.entity, "test");
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ASSERT_EQ(0, provider.create_ordinal_reader_with_state(&reader, &state));
     uint64_t key;
     const void *row = nullptr;
+    float output[kDimension];
+    auto *batch =
+        dynamic_cast<OrdinalAccessHolder::BatchReader *>(reader.get());
+    ASSERT_NE(nullptr, batch);
+    ASSERT_EQ(IndexError_NoMemory,
+              batch->read_batch(1, &rank, &key, output, sizeof(output)));
     ASSERT_EQ(0, reader->read(rank, &key, &row));
     ASSERT_NE(nullptr, row);
     EXPECT_EQ(rank + 1, key);

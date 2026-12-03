@@ -54,6 +54,9 @@ class MergedProviderIndexHolder final : public IndexHolder,
     IndexQueryMeta provider_meta{};
     // Decode with the quantizer (preferred) or the legacy reformer.
     bool need_revert{false};
+    bool snapshot_required{false};
+    // Decoded, retained rows in merged ordinal order for a mutable source.
+    std::shared_ptr<const ailego::BudgetedVector<char>> snapshot_rows;
 
     // Filled by init() and consumed by each merged iterator.
     uint64_t logical_id_base{0};
@@ -65,6 +68,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
     size_t output_end{0};
     bool native_ordinals{false};
     bool native_batches{false};
+    OrdinalAccessHolder::ReaderState::Pointer ordinal_state;
     bool consecutive_keys{false};
     bool positioned{false};
     uint64_t first_position{0};
