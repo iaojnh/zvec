@@ -28,6 +28,7 @@
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
 #include <zvec/turbo/batch_topk.h>
+#include "utility/positioned_index_iterator.h"
 #include "flat_index_format.h"
 #include "flat_utility.h"
 
@@ -316,6 +317,7 @@ class FlatStreamerEntity {
   FlatStreamerEntity &operator=(const FlatStreamerEntity &) = delete;
 
  private:
+  Pointer clone_impl(bool copy_key_maps) const;
   int search_batch_rows(const void *query, const IndexFilter &filter,
                         uint32_t *scan_count, IndexDocumentHeap *heap,
                         IndexContext::Stats *context_stats,
@@ -323,7 +325,8 @@ class FlatStreamerEntity {
 
   /*! Iterator of all the linear list
    */
-  class Iterator : public IndexProvider::Iterator {
+  class Iterator : public IndexProvider::Iterator,
+                   public PositionedIndexIterator {
    public:
     //! Constructor
     Iterator(const FlatStreamerEntity::Pointer &entity) : entity_(entity) {
@@ -338,6 +341,16 @@ class FlatStreamerEntity {
     bool is_valid() const override {
       return is_valid_;
     }
+    int status() const override {
+      return status_;
+    }
+    uint64_t position() const override {
+      const uint64_t row =
+          uint64_t{block_index_} * entity_->block_vector_count() +
+          block_vector_index_;
+      return (uint64_t{segment_id_} << 32) | row;
+    }
+    int seek(uint64_t position, size_t rank) override;
     //! Retrieve primary key
     uint64_t key() const override {
       return keys_[block_vector_index_];
@@ -365,6 +378,7 @@ class FlatStreamerEntity {
     uint32_t block_vector_index_{0u};
     uint32_t block_vector_count_{0u};
     bool is_valid_{true};
+    int status_{0};
   };
 
   //! Retrive storage segment by index

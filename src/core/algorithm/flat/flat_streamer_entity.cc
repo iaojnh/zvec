@@ -662,6 +662,11 @@ int FlatStreamerEntity::search_bf(const void *query, const IndexFilter &filter,
 }
 
 FlatStreamerEntity::Pointer FlatStreamerEntity::clone() const {
+  return clone_impl(true);
+}
+
+FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
+    bool copy_key_maps) const {
   std::vector<IndexStorage::Segment::Pointer> segments;
   {
     std::lock_guard<std::mutex> lock(segments_mutex_);
@@ -675,7 +680,8 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone() const {
       return nullptr;
     }
   }
-  auto entity = new (std::nothrow) FlatStreamerEntity(stats_);
+  auto entity = std::unique_ptr<FlatStreamerEntity>(
+      new (std::nothrow) FlatStreamerEntity(stats_));
   if (!entity) {
     LOG_ERROR("Failed to New FlatStreamerEntity object");
     return nullptr;
@@ -688,14 +694,16 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone() const {
   entity->meta_ = this->meta_;
   entity->quantizer_ = this->quantizer_;
   entity->key_info_map_lock_ = this->key_info_map_lock_;
-  entity->key_info_map_ = this->key_info_map_;
-  entity->id_key_vector_ = this->id_key_vector_;
-  entity->withid_key_info_map_ = this->withid_key_info_map_;
-  entity->withid_key_map_ = this->withid_key_map_;
+  if (copy_key_maps) {
+    entity->key_info_map_ = this->key_info_map_;
+    entity->id_key_vector_ = this->id_key_vector_;
+    entity->withid_key_info_map_ = this->withid_key_info_map_;
+    entity->withid_key_map_ = this->withid_key_map_;
+  }
   entity->filter_same_key_ = this->filter_same_key_;
   entity->vec_unit_size_ = this->vec_unit_size_;
   entity->vec_cols_ = this->vec_cols_;
-  return FlatStreamerEntity::Pointer(entity);
+  return FlatStreamerEntity::Pointer(std::move(entity));
 }
 
 int FlatStreamerEntity::get_vector_by_position(
@@ -1103,7 +1111,8 @@ int FlatStreamerEntity::retain_stable_data(
 IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const {
   // An external scan requires a request-bound source.
   if (use_external_vector_) return nullptr;
-  auto entity = this->clone();
+  // Iteration and seeks use persisted blocks without per-key lookup tables.
+  auto entity = clone_impl(false);
   if (!entity) {
     LOG_ERROR("Failed to clone entity");
     return nullptr;
@@ -1111,6 +1120,30 @@ IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const {
 
   return Iterator::Pointer(new (std::nothrow)
                                FlatStreamerEntity::Iterator(std::move(entity)));
+}
+
+int FlatStreamerEntity::Iterator::seek(uint64_t position, size_t rank) {
+  if (status_ != 0) return status_;
+  const uint32_t segment = position >> 32;
+  const uint32_t row = static_cast<uint32_t>(position);
+  const size_t width = entity_->block_vector_count();
+  if (rank >= entity_->vector_count() || !width || !segment ||
+      segment >= entity_->segments_.size())
+    return IndexError_OutOfRange;
+  const uint32_t block = row / width;
+  const uint32_t slot = row % width;
+  if (segment != segment_id_ || block != block_index_) {
+    segment_id_ = segment;
+    block_index_ = block;
+    is_valid_ = true;
+    read_next_block();
+    if (status_ != 0) return status_;
+    if (!is_valid_ || segment != segment_id_ || block != block_index_)
+      return IndexError_Mismatch;
+  }
+  if (slot >= block_vector_count_) return IndexError_Mismatch;
+  block_vector_index_ = slot;
+  return 0;
 }
 
 void FlatStreamerEntity::Iterator::read_next_block() {
@@ -1123,8 +1156,10 @@ void FlatStreamerEntity::Iterator::read_next_block() {
       block_index_ = 0;
       continue;
     }
+    block_.reset();
     if (segment->read(off, block_, block_size) != block_size) {
       LOG_ERROR("Failed to read block, off=%zu", off);
+      status_ = segment->read_error();
       break;
     }
     data_ = block_.data();
@@ -1135,6 +1170,10 @@ void FlatStreamerEntity::Iterator::read_next_block() {
       continue;
     }
 
+    if (hd->vector_count > entity_->block_vector_count()) {
+      status_ = IndexError_InvalidFormat;
+      break;
+    }
     block_vector_count_ = hd->vector_count;
     block_vector_index_ = 0;
     size_t elemsize = entity_->index_meta_.element_size();
