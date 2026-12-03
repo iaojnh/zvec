@@ -2176,6 +2176,75 @@ TEST(IndexInterface, IvfFailedMergeCanResumeDumpOrRestartWithNewInputs) {
   zvec::test_util::RemoveTestFiles(source_path);
 }
 
+TEST(IndexInterface, IvfReopensTrainedUniformUint8Decoder) {
+  const auto storage_type = StorageOptions::StorageType::kBufferPool;
+  auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64u << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  const std::string target_path = "ivf_uniform_uint8_reopen.index";
+  const std::string source_path = "ivf_uniform_uint8_source.index";
+  auto cleanup = [&] {
+    zvec::test_util::RemoveTestFiles(target_path);
+    zvec::test_util::RemoveTestFiles(source_path);
+  };
+  auto remove_files = zvec::ailego::ScopeGuard::Make(cleanup);
+  const auto target_param =
+      IVFIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(16)
+          .with_n_list(1)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kUniformUint8))
+          .build();
+  const auto source_param = FlatIndexParamBuilder()
+                                .with_metric_type(MetricType::kL2sq)
+                                .with_data_type(DataType::DT_FP32)
+                                .with_dimension(16)
+                                .build();
+  auto row = [](uint32_t id) {
+    std::array<float, 16> result;
+    // The span of 510 requires a trained scale and bias.
+    result.fill(static_cast<float>(1000 + 170 * id));
+    return result;
+  };
+  for (bool merge : {false, true}) {
+    SCOPED_TRACE(merge);
+    cleanup();
+    auto target = IndexFactory::CreateAndInitIndex(*target_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(target_path, {storage_type, true}));
+    auto input =
+        merge ? IndexFactory::CreateAndInitIndex(*source_param) : target;
+    ASSERT_NE(nullptr, input);
+    if (merge) ASSERT_EQ(0, input->open(source_path, {storage_type, true}));
+    for (uint32_t id = 0; id < 4; ++id) {
+      const auto value = row(id);
+      ASSERT_EQ(0, input->add(VectorData{DenseVector{value.data()}}, id));
+    }
+    ASSERT_EQ(0, merge ? target->merge({input}, {}) : target->train());
+    if (merge) ASSERT_EQ(0, input->close());
+    ASSERT_EQ(0, target->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*target_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(target_path, {storage_type, false, true}));
+    ASSERT_EQ(4u, reopened->get_doc_count());
+    for (uint32_t id = 0; id < 4; ++id) {
+      const auto expected = row(id);
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(id, &fetched));
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+          << id;
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+}
+
 TEST(IndexInterface, IvfReleasesBuildStateAndPreservesStoredVectors) {
   constexpr uint32_t kDimension = 16;
   constexpr uint32_t kCount = 64;

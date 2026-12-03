@@ -389,6 +389,8 @@ class ZVEC_CORE_API FlatIndex : public Index {
 };
 
 class ZVEC_CORE_API IVFIndex : public Index {
+  friend class Index;
+
  public:
   IVFIndex() = default;
 
