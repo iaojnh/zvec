@@ -69,6 +69,38 @@ int RetainProviderData(const IndexProvider::Pointer &provider,
 
 }  // namespace
 
+class MergedProviderIndexHolder::SnapshotRows {
+ public:
+  SnapshotRows(size_t row_bytes, size_t source_count)
+      : row_bytes_(row_bytes),
+        rows_per_block_(std::max<size_t>(
+            1, std::min(source_count, kBlockBytes / row_bytes))) {}
+
+  void append(const void *row) {
+    const size_t bytes_per_block = rows_per_block_ * row_bytes_;
+    if (blocks_.empty() || blocks_.back().size() == bytes_per_block) {
+      // Growing the directory moves only block handles. Each payload is
+      // allocated once and stays at the same address for the holder lifetime.
+      auto &block = blocks_.emplace_back();
+      if (bytes_per_block > block.max_size()) throw std::bad_alloc();
+      block.reserve(bytes_per_block);
+    }
+    const auto *bytes = static_cast<const char *>(row);
+    blocks_.back().insert(blocks_.back().end(), bytes, bytes + row_bytes_);
+  }
+
+  const void *row(size_t rank) const {
+    return blocks_[rank / rows_per_block_].data() +
+           (rank % rows_per_block_) * row_bytes_;
+  }
+
+ private:
+  static constexpr size_t kBlockBytes = 64 * 1024;
+  const size_t row_bytes_;
+  const size_t rows_per_block_;
+  ailego::BudgetedVector<ailego::BudgetedVector<char>> blocks_;
+};
+
 class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
  public:
   explicit Iterator(MergedProviderIndexHolder *owner) : owner_(owner) {
@@ -380,7 +412,7 @@ class MergedProviderIndexHolder::OrdinalReader final
     const auto &source = owner_->sources_[source_index_];
     const size_t rank = ordinal - source_begin_;
     if (source.snapshot_rows) {
-      *data = source.snapshot_rows->data() + rank * owner_->element_size();
+      *data = source.snapshot_rows->row(rank);
       *key = ordinal;
       return 0;
     }
@@ -887,16 +919,10 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
                                (provider_count % kBitsPerWord != 0));
     }
 
-    std::shared_ptr<ailego::BudgetedVector<char>> snapshot;
+    std::shared_ptr<SnapshotRows> snapshot;
     if (source.snapshot_required) {
-      snapshot = std::make_shared<ailego::BudgetedVector<char>>();
-      if (!has_filter_) {
-        if (source.provider_count > snapshot->max_size() / element_size()) {
-          set_status(IndexError_Overflow);
-          return status();
-        }
-        snapshot->reserve(source.provider_count * element_size());
-      }
+      snapshot =
+          std::make_shared<SnapshotRows>(element_size(), source.provider_count);
     }
 
     auto iter = provider->create_iterator();
@@ -968,12 +994,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
             source_data = decoded.value.data();
           }
           if (snapshot) {
-            if (element_size() > snapshot->max_size() - snapshot->size()) {
-              set_status(IndexError_Overflow);
-              return status();
-            }
-            const auto *bytes = static_cast<const char *>(source_data);
-            snapshot->insert(snapshot->end(), bytes, bytes + element_size());
+            snapshot->append(source_data);
           }
           data_validated = true;
         }

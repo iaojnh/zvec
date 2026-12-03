@@ -41,6 +41,8 @@ namespace core {
 class MergedProviderIndexHolder final : public IndexHolder,
                                         public OrdinalAccessHolder,
                                         public StableVectorHolder {
+  class SnapshotRows;
+
  public:
   typedef std::shared_ptr<MergedProviderIndexHolder> Pointer;
 
@@ -56,7 +58,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
     bool need_revert{false};
     bool snapshot_required{false};
     // Decoded, retained rows in merged ordinal order for a mutable source.
-    std::shared_ptr<const ailego::BudgetedVector<char>> snapshot_rows;
+    std::shared_ptr<const SnapshotRows> snapshot_rows;
 
     // Filled by init() and consumed by each merged iterator.
     uint64_t logical_id_base{0};
