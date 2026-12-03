@@ -41,6 +41,10 @@ namespace zvec::turbo {
 class Quantizer;
 }  // namespace zvec::turbo
 
+namespace zvec::core {
+class PendingFileOutput;
+}  // namespace zvec::core
+
 namespace zvec::core_interface {
 
 class ZVEC_CORE_API IndexFactory;
@@ -316,6 +320,7 @@ class ZVEC_CORE_API Index {
 
   size_t context_index_{std::numeric_limits<size_t>::max()};
   core::IndexStorage::Pointer storage_{};
+  std::shared_ptr<core::PendingFileOutput> pending_merge_output_;
 
   bool is_open_{false};
   bool is_sparse_{false};
@@ -432,10 +437,10 @@ class ZVEC_CORE_API IVFIndex : public Index {
 
   std::shared_ptr<zvec::turbo::Quantizer> ivf_quantizer_{};
 
-  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
+  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped, kMergeFailed };
 
   int reset_builder();
-  int dump_and_open();
+  int dump_and_open(bool from_merge = false);
 
   BuildStage build_stage_{BuildStage::kCollecting};
   IVFIndexParam param_{};
@@ -443,6 +448,8 @@ class ZVEC_CORE_API IVFIndex : public Index {
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   core::IndexHolder::Pointer holder_{};
   std::string file_path_;
+  // Pin the original referent until the completed merge opens successfully.
+  std::string merge_dump_path_;
 };
 
 

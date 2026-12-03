@@ -12,15 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <filesystem>
 #include <memory>
+#include <new>
 #include <string>
 #include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
+#include "utility/pending_file_output.h"
 #include "utility/utility_params.h"
 #include "holder_builder.h"
 #if RABITQ_SUPPORTED
@@ -29,6 +33,42 @@
 #endif
 
 namespace zvec::core_interface {
+namespace {
+
+bool ResolveMergeOutputPath(const std::string &path, std::string *destination) {
+  namespace fs = std::filesystem;
+  std::error_code error;
+  auto resolved = fs::absolute(ailego::FileHelper::PathFromUtf8(path), error);
+  if (error) return false;
+
+  // Follow final links even when their referent is absent. canonical() alone
+  // cannot resolve a dangling link when the failed dump has removed its file.
+  constexpr unsigned kMaxLinkDepth = 40;
+  for (unsigned depth = 0;; ++depth) {
+    const auto status = fs::symlink_status(resolved, error);
+    if (error && error != std::errc::no_such_file_or_directory &&
+        error != std::errc::not_a_directory) {
+      return false;
+    }
+    if (!fs::is_symlink(status)) break;
+    if (depth == kMaxLinkDepth) return false;
+    const auto referent = fs::read_symlink(resolved, error);
+    if (error) return false;
+    resolved = resolved.parent_path() / referent;
+  }
+
+  // Resolve links in the existing parent chain while allowing a temporarily
+  // missing or blocked parent to be repaired before publishing.
+  auto normalized = fs::weakly_canonical(resolved, error);
+  if (error && error != std::errc::no_such_file_or_directory &&
+      error != std::errc::not_a_directory) {
+    return false;
+  }
+  *destination = ailego::FileHelper::PathToUtf8(error ? resolved : normalized);
+  return !destination->empty();
+}
+
+}  // namespace
 
 int IVFIndex::create_and_init_converter_reformer(
     const QuantizerParam &param, const BaseIndexParam &index_param) {
@@ -237,7 +277,8 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
 }
 
 int IVFIndex::open(const std::string &file_path,
-                   StorageOptions storage_options) {
+                   StorageOptions storage_options) try {
+  if (is_open_ && pending_merge_output_) return core::IndexError_NoReady;
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
@@ -277,12 +318,22 @@ int IVFIndex::open(const std::string &file_path,
     ret = load_streamer(storage);
     if (ret != 0) return ret;
     is_trained_ = true;
+  } else {
+    if (!builder_) {
+      const int ret = reset_builder();
+      if (ret != 0) return ret;
+    }
+    build_stage_ = BuildStage::kCollecting;
+    is_trained_ = false;
   }
   storage_ = std::move(storage);
   file_path_ = file_path;
+  merge_dump_path_.clear();
   is_read_only_ = storage_options.read_only;
   is_open_ = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int IVFIndex::generate_holder() {
@@ -315,7 +366,7 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) {
   return 0;
 }
 
-int IVFIndex::train() {
+int IVFIndex::train() try {
   if (is_trained_) {
     return 0;
   }
@@ -339,6 +390,8 @@ int IVFIndex::train() {
     build_stage_ = BuildStage::kBuilt;
   }
   return dump_and_open();
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int IVFIndex::reset_builder() {
@@ -368,49 +421,105 @@ int IVFIndex::reset_builder() {
   return 0;
 }
 
-int IVFIndex::dump_and_open() {
+int IVFIndex::dump_and_open(bool from_merge) {
   if (build_stage_ == BuildStage::kBuilt) {
+    // Once merge returns to the caller, its sources can be overwritten by
+    // other processes. A retry needs a complete output, even if publication
+    // failed. Drop an incomplete merge instead of rereading its old inputs.
+    if (from_merge) build_stage_ = BuildStage::kMergeFailed;
+    AILEGO_DEFER([&]() {
+      if (build_stage_ == BuildStage::kMergeFailed) builder_.reset();
+    });
+    if (from_merge && !ResolveMergeOutputPath(file_path_, &merge_dump_path_)) {
+      return core::IndexError_CreateFile;
+    }
+    const auto &destination = from_merge ? merge_dump_path_ : file_path_;
+    std::shared_ptr<core::PendingFileOutput> pending_output;
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     if (!dumper) {
       return core::IndexError_NoExist;
     }
 
-    int ret = dumper->create(file_path_);
-    if (ret != 0) {
-      return ret;
-    }
+    auto *recovery = from_merge
+                         ? dynamic_cast<core::FileDumpRecovery *>(dumper.get())
+                         : nullptr;
+    if (recovery) recovery->enable_write_recovery(destination);
     AILEGO_DEFER([&]() {
-      if (dumper) dumper->close();
+      if (dumper) {
+        if (recovery) {
+          recovery->discard();
+        } else {
+          dumper->close();
+        }
+      }
     });
-    ret = builder_->dump(dumper);
+
+    const int create_error = dumper->create(destination);
+    if (create_error != 0) {
+      if (!from_merge || create_error != core::IndexError_CreateFile) {
+        return create_error;
+      }
+      // Serialize directly to the final format in a private workspace. Only
+      // a blocked destination takes this path, and the file is moved on retry.
+      pending_output = std::make_shared<core::PendingFileOutput>();
+      if (!pending_output->prepare(destination) ||
+          dumper->create(pending_output->path()) != 0) {
+        return create_error;
+      }
+    }
+    int ret = builder_->dump(dumper);
     if (ret != 0) {
-      return ret;
+      return recovery && recovery->write_error() ? recovery->write_error()
+                                                 : ret;
     }
     // Dump converter state (e.g., rotator for INT8+rotate) to dumper
-    if (converter_ && converter_->dump(dumper) != 0) {
-      LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
-      return core::IndexError_Runtime;
+    if (converter_) {
+      ret = converter_->dump(dumper);
+      if (ret != 0) {
+        return recovery && recovery->write_error() ? recovery->write_error()
+                                                   : ret;
+      }
     }
     ret = dumper->close();
-    if (ret != 0) {
-      return ret;
+    const int write_error = recovery ? recovery->write_error() : 0;
+    if (ret != 0) return write_error ? write_error : ret;
+    if (write_error != 0) {
+      pending_output = recovery->take_pending_output();
+      if (!pending_output) return write_error;
     }
     dumper.reset();
 
-    // A retry at kDumped only reopens the file.
     builder_.reset();
     build_stage_ = BuildStage::kDumped;
+    if (pending_output) {
+      pending_merge_output_ = std::move(pending_output);
+      return create_error ? create_error : write_error;
+    }
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }
 
+  if (!from_merge && !merge_dump_path_.empty()) {
+    std::string current_destination;
+    if (!ResolveMergeOutputPath(file_path_, &current_destination) ||
+        current_destination != merge_dump_path_) {
+      return core::IndexError_CreateFile;
+    }
+  }
+  const auto &destination =
+      merge_dump_path_.empty() ? file_path_ : merge_dump_path_;
+  if (pending_merge_output_) {
+    const int ret = pending_merge_output_->publish(destination);
+    if (ret != 0) return ret;
+    pending_merge_output_.reset();
+  }
   AILEGO_DEFER([&]() {
     if (!is_trained_) {
       if (streamer_) streamer_->close();
       storage_->close();
     }
   });
-  int ret = storage_->open(file_path_, false);
+  int ret = storage_->open(destination, false);
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
               core::IndexError::What(ret));
@@ -419,6 +528,7 @@ int IVFIndex::dump_and_open() {
   ret = load_streamer(storage_);
   if (ret != 0) return ret;
   is_trained_ = true;
+  merge_dump_path_.clear();
   // Only the reformer is needed after the persisted index is ready. Destroy
   // the build-only converter and its input ownership chain, but keep it on
   // every failure path so dump/open can be retried with the trained state.
@@ -565,7 +675,8 @@ int IVFIndex::_prepare_for_search(
 }
 
 int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
-                    const IndexFilter &filter, const MergeOptions &options) {
+                    const IndexFilter &filter,
+                    const MergeOptions &options) try {
   if (indexes.empty()) {
     return 0;
   }
@@ -581,15 +692,20 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (ret != 0) {
     return ret;
   }
+  pending_merge_output_.reset();
+  merge_dump_path_.clear();
   build_stage_ = BuildStage::kCollecting;
   int pre_ret = Index::merge(indexes, filter, options);
   if (pre_ret != 0) {
     return pre_ret;
   }
   build_stage_ = BuildStage::kBuilt;
-  // Index::merge marks the reduce phase complete. IVF is not usable until
-  // dump/open finishes; train() may resume that phase if it fails.
+  holder_.reset();
+  // Index::merge marks the reduce phase complete. IVF is usable after its
+  // completed file is published and opened.
   is_trained_ = false;
-  return dump_and_open();
+  return dump_and_open(/*from_merge=*/true);
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 }  // namespace zvec::core_interface

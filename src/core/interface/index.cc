@@ -781,7 +781,8 @@ int Index::close() {
     return core::IndexError_Runtime;
   }
 
-  if (!is_read_only_ && !pending_quantizer_training_) {
+  if (!is_read_only_ && !pending_quantizer_training_ &&
+      !pending_merge_output_) {
     if (ailego_unlikely(flush() != 0)) {
       LOG_ERROR("Failed to cleanup streamer");
       return core::IndexError_Runtime;
@@ -807,6 +808,7 @@ int Index::close() {
     LOG_ERROR("Failed to close storage");
     return core::IndexError_Runtime;
   }
+  pending_merge_output_.reset();
   is_open_ = false;
   return 0;
 }

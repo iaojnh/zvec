@@ -368,6 +368,11 @@ bool StagedPath::supported() {
 }
 
 bool StagedPath::prepare(const std::string &destination) {
+  return prepare(destination, false);
+}
+
+bool StagedPath::prepare(const std::string &destination,
+                         bool defer_parent_creation) {
   ClearFsError();
   if (!directory_.empty() || !supported()) return false;
   std::error_code absolute_error;
@@ -387,7 +392,23 @@ bool StagedPath::prepare(const std::string &destination) {
   }
   auto parent = target.parent_path();
   if (parent.empty()) parent = ".";
-  if (!MakePathImpl(parent)) return false;
+  if (defer_parent_creation) {
+    std::error_code error;
+    while (!fs::is_directory(parent, error)) {
+      // Walk only past blocked or absent path components. An inaccessible
+      // directory must not cause output to be staged in a different location.
+      if (error && error != std::errc::no_such_file_or_directory &&
+          error != std::errc::not_a_directory) {
+        SetFsError(error);
+        return false;
+      }
+      const auto ancestor = parent.parent_path();
+      if (ancestor.empty() || ancestor == parent) return false;
+      parent = ancestor;
+    }
+  } else if (!MakePathImpl(parent)) {
+    return false;
+  }
   destination_ = FileHelper::PathToUtf8(target);
   static std::atomic<uint64_t> sequence{0};
   const auto stamp =
@@ -412,6 +433,7 @@ bool StagedPath::prepare(const std::string &destination) {
     if (created) {
       directory_.swap(private_directory);
       path_.swap(private_path);
+      defer_parent_creation_ = defer_parent_creation;
       return true;
     }
   }
@@ -422,6 +444,10 @@ bool StagedPath::prepare(const std::string &destination) {
 bool StagedPath::publish() {
   ClearFsError();
   if (path_.empty()) return false;
+  if (defer_parent_creation_ &&
+      !MakePathImpl(FileHelper::PathFromUtf8(destination_).parent_path())) {
+    return false;
+  }
 #if defined(_WIN32) || defined(_WIN64)
   const auto source = FileHelper::PathFromUtf8(path_);
   const auto target = FileHelper::PathFromUtf8(destination_);

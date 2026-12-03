@@ -36,6 +36,9 @@ class ZVEC_AILEGO_API StagedPath {
 
   static bool supported();
   bool prepare(const std::string &destination);
+  // A pending result can be staged at an existing ancestor if the requested
+  // parent is temporarily blocked. Recreate the parent when publishing.
+  bool prepare(const std::string &destination, bool defer_parent_creation);
   bool publish();
 
   const std::string &path() const {
@@ -46,6 +49,7 @@ class ZVEC_AILEGO_API StagedPath {
   std::string destination_;
   std::string directory_;
   std::string path_;
+  bool defer_parent_creation_{false};
 };
 
 /*! File Helper Module
