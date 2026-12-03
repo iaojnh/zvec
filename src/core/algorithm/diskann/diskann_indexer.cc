@@ -310,6 +310,13 @@ int DiskAnnIndexer::init(DiskAnnSearcherEntity &entity,
     return ret;
   }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+  // Reserve only for a search index, after its required allocations succeed.
+  if (buffer_backed_) {
+    static_cast<BufferPoolAlignedFileReader *>(reader_.get())
+        ->prepare_search_read_reserve();
+  }
+#endif
   return 0;
 }
 
