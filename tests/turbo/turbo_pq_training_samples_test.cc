@@ -214,17 +214,24 @@ TEST(PqTrainingSamples, ReusedIteratorBuffersRequireCopying) {
 class FailingHolder : public StableHolder {
  public:
   using StableHolder::StableHolder;
+  size_t count() const override {
+    return reported_count ? reported_count : source_->count();
+  }
   Iterator::Pointer create_iterator() override {
+    if (null_iterator) return nullptr;
     struct FailingIterator : Iterator {
-      FailingIterator(Iterator::Pointer input, bool on_data, int failure)
-          : input_(std::move(input)), on_data_(on_data), failure_(failure) {}
+      FailingIterator(Iterator::Pointer input, const FailingHolder &owner)
+          : input_(std::move(input)), owner_(owner) {}
       const void *data() const override {
-        if (on_data_) error_ = failure_;
+        if (owner_.fail_on_data && position_ == 3) {
+          error_ = owner_.injected_error;
+          if (owner_.null_data) return nullptr;
+        }
         return input_->data();
       }
       bool is_valid() const override {
         bool valid = input_->is_valid();
-        if (!valid) error_ = failure_;
+        if (!valid) error_ = owner_.injected_error;
         return valid;
       }
       int status() const override {
@@ -235,17 +242,20 @@ class FailingHolder : public StableHolder {
       }
       void next() override {
         input_->next();
+        ++position_;
       }
       Iterator::Pointer input_;
-      bool on_data_;
-      int failure_;
+      const FailingHolder &owner_;
+      size_t position_ = 0;
       mutable int error_ = 0;
     };
-    return std::make_unique<FailingIterator>(source_->create_iterator(),
-                                             fail_on_data, error);
+    return std::make_unique<FailingIterator>(source_->create_iterator(), *this);
   }
+  size_t reported_count = 0;
+  int injected_error = core::IndexError_ReadData;
   bool fail_on_data = false;
-  int error = core::IndexError_ReadData;
+  bool null_data = false;
+  bool null_iterator = false;
 };
 
 TEST(PqTrainingSamples, ReadErrorsLeaveBothOutputsUnchanged) {
@@ -269,8 +279,8 @@ TEST(PqTrainingSamples, ReadErrorsLeaveBothOutputsUnchanged) {
     EXPECT_EQ(&sentinel, rows[0]);
     EXPECT_EQ(owner, lifetime);
     std::vector<uint8_t> copied{0x5a};
-    EXPECT_FALSE(
-        CollectPqTrainingSamples(input, 65536, 4 * sizeof(float), &copied));
+    EXPECT_EQ(core::IndexError_ReadData,
+              ReadPqTrainingSamples(input, 65536, 4 * sizeof(float), &copied));
     EXPECT_EQ(std::vector<uint8_t>{0x5a}, copied);
   }
 }
@@ -285,7 +295,7 @@ TEST(PqTrainingSamples, QuantizersPropagateInputMemoryFailureAndCanRetry) {
   constexpr size_t kDim = 16;
   auto source = MakeSource<IndexMeta::DT_FP32>(512, kDim);
   auto failing = std::make_shared<FailingHolder>(source);
-  failing->error = core::IndexError_NoMemory;
+  failing->injected_error = core::IndexError_NoMemory;
   IndexMeta meta(IndexMeta::DT_FP32, kDim);
   meta.set_metric("Cosine", 0, ailego::Params());
   ailego::Params params;
@@ -308,6 +318,58 @@ TEST(PqTrainingSamples, QuantizersPropagateInputMemoryFailureAndCanRetry) {
         EXPECT_EQ(core::IndexError_NoMemory, quantizer->train(failing));
       }
       EXPECT_EQ(0, quantizer->train(source));
+    }
+  }
+}
+
+TEST(PqTrainingSamples, FourBitTrainingRejectsIncompleteInputBeforePublishing) {
+  PqInt4Quantizer ordinary;
+  PqFastQuantizer fast;
+  Quantizer *variants[] = {&ordinary, &fast};
+  IndexMeta meta(IndexMeta::DT_FP32, 8);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", uint32_t{4});
+  params.set("thread_count", uint32_t{1});
+  auto good = MakeSource<IndexMeta::DT_FP32>(64, 8);
+
+  for (Quantizer *quantizer : variants) {
+    SCOPED_TRACE(static_cast<int>(quantizer->type()));
+    ASSERT_EQ(0, quantizer->init(meta, params));
+    for (bool retrain : {false, true}) {
+      if (retrain) ASSERT_EQ(0, quantizer->train(good));
+      std::string before;
+      ASSERT_EQ(0, quantizer->serialize(&before));
+      auto expect_failure = [&](const std::shared_ptr<FailingHolder> &holder,
+                                int error) {
+        EXPECT_EQ(error, quantizer->train(holder));
+        std::string after;
+        ASSERT_EQ(0, quantizer->serialize(&after));
+        EXPECT_EQ(before, after);
+      };
+
+      auto broken = std::make_shared<FailingHolder>(good);
+      broken->null_iterator = true;
+      expect_failure(broken, core::IndexError_ReadData);
+      broken->null_iterator = false;
+      broken->fail_on_data = true;
+      broken->null_data = true;
+      broken->injected_error = 0;
+      expect_failure(broken, core::IndexError_ReadData);
+      broken->injected_error = core::IndexError_NoMemory;
+      expect_failure(broken, core::IndexError_NoMemory);
+      // A storage backend may return a pointer and set a sticky read error.
+      broken->null_data = false;
+      broken->injected_error = core::IndexError_Canceled;
+      expect_failure(broken, core::IndexError_Canceled);
+      // A terminal iterator error must survive even when all rows were seen.
+      broken->fail_on_data = false;
+      expect_failure(broken, core::IndexError_Canceled);
+      broken->injected_error = 0;
+      for (size_t declared : {good->count() - 1, good->count() + 1}) {
+        broken->reported_count = declared;
+        expect_failure(broken, core::IndexError_Mismatch);
+      }
     }
   }
 }

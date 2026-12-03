@@ -220,6 +220,13 @@ int CreateReformerFromConverterMeta(
 
 }  // namespace
 
+// A deferred dump may need to open another provider on the same source.
+// Keep the exact storage and streamer alive after the public handle closes.
+struct MergeSourceSession {
+  core::IndexStorage::Pointer storage;
+  core::IndexStreamer::Pointer streamer;
+};
+
 struct IndexContextRegistry {
   struct Slot {
     core::IndexContext::Pointer context;
@@ -230,6 +237,9 @@ struct IndexContextRegistry {
            ailego::BudgetedAllocator<Entry>>
       slots;
   std::mutex mutex;
+  std::mutex merge_mutex;
+  std::weak_ptr<MergeSourceSession> merge_source;
+  bool restore_merge_pipeline{false};
 
   void erase_idle(const std::thread::id &thread) {
     auto entry = slots.find(thread);
@@ -267,6 +277,33 @@ size_t context_index(IndexType type, bool sparse) {
 Index::Index() : contexts_(std::make_shared<IndexContextRegistry>()) {}
 
 Index::~Index() = default;
+
+bool Index::needs_source_restore() const {
+  return contexts_->restore_merge_pipeline;
+}
+
+int Index::initialize_merge_source(const BaseIndexParam &param) {
+  const int ret = reset_build_pipeline(param);
+  if (ret == 0) {
+    contexts_->restore_merge_pipeline = false;
+    streamer_needs_init_ = false;
+  }
+  return ret;
+}
+
+core::IndexStreamer::Pointer Index::borrow_merge_source() {
+  // Independent merges may start from the same immutable source.
+  std::lock_guard<std::mutex> lock(contexts_->merge_mutex);
+  auto session = contexts_->merge_source.lock();
+  if (!session || session->streamer != streamer_ ||
+      session->storage != storage_) {
+    session = std::make_shared<MergeSourceSession>();
+    session->storage = storage_;
+    session->streamer = streamer_;
+    contexts_->merge_source = session;
+  }
+  return core::IndexStreamer::Pointer(session, session->streamer.get());
+}
 
 bool Index::init_context() {
   return static_cast<bool>(acquire_context());
@@ -402,7 +439,7 @@ core::IndexStreamer::Pointer Index::index_searcher() {
 }
 
 core::IndexProvider::Pointer Index::create_index_provider() const {
-  if (pending_quantizer_training_) return nullptr;
+  if (!is_open_ || pending_quantizer_training_ || !streamer_) return nullptr;
   return streamer_->create_provider();
 }
 
@@ -715,6 +752,10 @@ int Index::open(const std::string &file_path,
     return core::IndexError_Runtime;
   }
   if (is_open_) return core::IndexError_NoReady;
+  if (needs_source_restore()) {
+    const int ret = initialize_merge_source(*get_param());
+    if (ret != 0) return ret;
+  }
   bool opened = false;
   // Persisted metadata may replace the entire quantization pipeline. Keep
   // one consistent snapshot, including failures partway through preparation.
@@ -990,6 +1031,23 @@ int Index::close() {
     const int close_ret = storage_->close();
     is_open_ = false;
     return cleanup_ret != 0 ? cleanup_ret : close_ret;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(contexts_->merge_mutex);
+    if (auto session = contexts_->merge_source.lock();
+        session && session->streamer == streamer_ &&
+        session->storage == storage_) {
+      contexts_->restore_merge_pipeline = true;
+      contexts_->merge_source.reset();
+      streamer_.reset();
+      storage_.reset();
+      reformer_.reset();
+      converter_.reset();
+      turbo_quantizer_.reset();
+      is_open_ = false;
+      return 0;
+    }
   }
 
   const int cleanup_ret = streamer_->cleanup();
@@ -1940,6 +1998,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   }
   for (const auto &index : indexes) {
     if (!index) return core::IndexError_InvalidArgument;
+    if (!index->is_open_ || !index->streamer_) return core::IndexError_NoReady;
     if (index->param_.index_type == IndexType::kFlat &&
         index->param_.use_external_vector) {
       return core::IndexError_Unsupported;
@@ -2059,8 +2118,13 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_Runtime;
   }
 
+  const bool reads_during_dump =
+      builder_ && (builder_->name() == "IVFBuilder" ||
+                   builder_->name() == "DiskAnnBuilder");
   for (const auto &index : indexes) {
-    if (reducer->feed_streamer_with_reformer(index->streamer_, index->reformer_,
+    auto source =
+        reads_during_dump ? index->borrow_merge_source() : index->streamer_;
+    if (reducer->feed_streamer_with_reformer(source, index->reformer_,
                                              index->turbo_quantizer_) != 0) {
       LOG_ERROR("Failed to feed streamer");
       return core::IndexError_Runtime;

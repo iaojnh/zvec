@@ -375,12 +375,24 @@ class ZVEC_CORE_API Index {
   };
 
  private:
+  core::IndexStreamer::Pointer borrow_merge_source();
+  bool needs_source_restore() const;
+  int initialize_merge_source(const BaseIndexParam &param);
   struct DiskAnnContextRegistry;
   struct ThreadDiskAnnContexts;
   static ThreadDiskAnnContexts &thread_diskann_contexts();
   std::shared_ptr<DiskAnnContextRegistry> diskann_contexts_;
 
  protected:
+  // A borrowed source keeps the previous session alive across close().
+  // Reopen with a separate pipeline before loading persisted metadata.
+  template <typename Param>
+  int restore_merge_source(const Param &param) {
+    if (!needs_source_restore()) return 0;
+    const Param configured(param);
+    return initialize_merge_source(configured);
+  }
+
   bool is_trained_{false};
   // Trained streaming quantizers open their empty target after merge training.
   bool pending_quantizer_training_{false};

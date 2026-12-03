@@ -18,7 +18,6 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <random>
 #include <vector>
 #include <ailego/pattern/defer.h>
 #include <turbo/algorithm/kmeans.h>
@@ -28,6 +27,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_threads.h>
 #include "quantizer/common/pq_buffered_training.h"
+#include "quantizer/common/pq_training_samples.h"
 
 namespace zvec {
 namespace turbo {
@@ -292,11 +292,12 @@ int PqInt4Quantizer::train(IndexHolder::Pointer holder) try {
   // Preserve the seeded partial Fisher-Yates sample order without copying
   // the full corpus before sampling.
   std::vector<uint8_t> all_data;
-  int input_status =
+  const int input_status =
       ReadPqTrainingSamples(holder, kMaxTrainVectors, vec_bytes, &all_data);
   if (input_status != 0) return input_status;
+  holder.reset();
 
-  size_t data_stride = original_dim_ * elem_size;
+  const size_t data_stride = vec_bytes;
 
   // For Cosine: normalize training data so centroids are learned in
   // normalized space (L2 minimization == maximizing cosine similarity).

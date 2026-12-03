@@ -4,6 +4,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <ailego/utility/math_helper.h>
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
@@ -11,6 +12,7 @@
 #include <zvec/core/framework/index_streamer.h>
 #include "algorithm/flat/flat_streamer_entity.h"
 #include "tests/test_util.h"
+#include "utility/positioned_index_iterator.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec::core;
@@ -48,6 +50,77 @@ void FlatStreamerTest::SetUp() {
 
 void FlatStreamerTest::TearDown() {
   zvec::test_util::RemoveTestPath(dir_);
+}
+
+TEST_F(FlatStreamerTest, SparsePositionsSurviveReopen) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(old_budget)); });
+  const std::string path = dir_ + "sparse-cursor.index";
+  constexpr size_t kDimension = 2;
+  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, Params{});
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, kDimension);
+  static constexpr size_t count = 101;
+  const auto key_at = [](size_t i) { return 7 + 5 * (count - 1 - i); };
+  {
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    auto flat = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_NE(nullptr, storage);
+    ASSERT_NE(nullptr, flat);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, true));
+    ASSERT_EQ(0, flat->init(meta, {}));
+    ASSERT_EQ(0, flat->open(storage));
+    auto context = flat->create_context();
+    ASSERT_NE(nullptr, context);
+    for (size_t i = 0; i < count; ++i) {
+      const float row[kDimension] = {static_cast<float>(i),
+                                     -static_cast<float>(i)};
+      ASSERT_EQ(0, flat->add_impl(key_at(i), row, query_meta, context));
+    }
+    ASSERT_EQ(0, flat->flush(0));
+    ASSERT_EQ(0, flat->close());
+    ASSERT_EQ(0, storage->close());
+  }
+
+  auto storage = IndexFactory::CreateStorage("BufferReadStorage");
+  auto flat = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, flat);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  ASSERT_EQ(0, flat->init(meta, {}));
+  ASSERT_EQ(0, flat->open(storage));
+  auto provider = flat->create_provider();
+  ASSERT_NE(nullptr, provider);
+  auto iter = provider->create_iterator();
+  auto *cursor = dynamic_cast<PositionedIndexIterator *>(iter.get());
+  ASSERT_NE(nullptr, cursor);
+  std::vector<uint64_t> positions;
+  for (; iter->is_valid(); iter->next()) {
+    ASSERT_EQ(key_at(positions.size()), iter->key());
+    positions.push_back(cursor->position());
+  }
+  ASSERT_EQ(0, iter->status());
+  ASSERT_EQ(count, positions.size());
+  // Restore positions on a fresh cursor as the holder does at dump time.
+  iter = provider->create_iterator();
+  cursor = dynamic_cast<PositionedIndexIterator *>(iter.get());
+  ASSERT_NE(nullptr, cursor);
+  for (size_t bucket = 0; bucket < 16; ++bucket) {
+    for (size_t rank = bucket; rank < count; rank += 16) {
+      ASSERT_EQ(0, cursor->seek(positions[rank], rank));
+      ASSERT_EQ(key_at(rank), iter->key());
+      ASSERT_EQ(positions[rank], cursor->position());
+      const auto *row = static_cast<const float *>(iter->data());
+      ASSERT_NE(nullptr, row);
+      ASSERT_EQ(static_cast<float>(rank), row[0]);
+      ASSERT_EQ(-static_cast<float>(rank), row[1]);
+    }
+  }
 }
 
 TEST_F(FlatStreamerTest, TestLinearSearch) {

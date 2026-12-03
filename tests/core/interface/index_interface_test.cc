@@ -16,6 +16,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -2683,6 +2684,193 @@ TEST(IndexInterface, IvfFailedMergeCanResumeDumpOrRestartWithNewInputs) {
   }
   ASSERT_EQ(0, source->close());
   zvec::test_util::RemoveTestFiles(source_path);
+}
+
+TEST(IndexInterface, DumpRetryReadsOriginalBufferPoolSourceAfterReopen) {
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64u << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+  const std::string first = "ivf_retry_bp_first.index";
+  const std::string second = "ivf_retry_bp_second.index";
+  const std::string parent = "ivf_retry_bp_blocker";
+  auto cleanup = [&] {
+    for (const auto &path : {first, second, parent})
+      zvec::test_util::RemoveTestFiles(path);
+  };
+  auto remove_files = zvec::ailego::ScopeGuard::Make([&] { cleanup(); });
+  auto flat = FlatIndexParamBuilder()
+                  .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+                  .with_metric_type(MetricType::kL2sq)
+                  .with_data_type(DataType::DT_FP32)
+                  .with_dimension(16)
+                  .build();
+  auto ivf = IVFIndexParamBuilder()
+                 .with_metric_type(MetricType::kL2sq)
+                 .with_data_type(DataType::DT_FP32)
+                 .with_dimension(16)
+                 .with_n_list(1)
+                 .build();
+  std::vector<std::pair<BaseIndexParam::Pointer, BaseIndexParam::Pointer>>
+      cases{{flat, ivf}, {ivf, ivf}};
+#if DISKANN_SUPPORTED
+  auto diskann = DiskAnnIndexParamBuilder()
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(16)
+                     .with_max_degree(8)
+                     .with_list_size(16)
+                     .with_pq_chunk_num(2)
+                     .build();
+  cases.emplace_back(flat, diskann);
+#endif
+  for (const auto &[param, output_param] : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "source=" << static_cast<int>(param->index_type)
+                 << " target=" << static_cast<int>(output_param->index_type));
+    const bool flat_source = param->index_type == IndexType::kFlat;
+    cleanup();
+    auto source = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, source);
+    for (bool original : {false, true}) {
+      auto writer =
+          original ? source : IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, writer);
+      ASSERT_EQ(0, writer->open(original ? first : second, {bp, true}));
+      for (uint32_t i = 0; i < 64; ++i) {
+        std::array<float, 16> row;
+        row.fill(float(i + (original ? 1 : 1001)));
+        ASSERT_EQ(0, writer->add(VectorData{DenseVector{row.data()}}, i));
+      }
+      if (!flat_source) ASSERT_EQ(0, writer->train());
+      if (!original) ASSERT_EQ(0, writer->close());
+    }
+
+    const bool diskann_target = output_param->index_type == IndexType::kDiskAnn;
+    std::string target_path = parent + "/index";
+    if (diskann_target) {
+      // Allow DiskANN to create sibling graph scratch before dump fails.
+      ASSERT_TRUE(std::filesystem::create_directory(parent));
+      target_path = parent;
+    } else {
+      std::ofstream blocker(parent);
+      ASSERT_TRUE(blocker.good());
+    }
+    auto target = IndexFactory::CreateAndInitIndex(*output_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(target_path, {bp, true}));
+    EXPECT_NE(0, target->merge({source}, {}));
+    ASSERT_EQ(0, source->close());
+    EXPECT_EQ(nullptr, source->create_index_provider());
+    ASSERT_EQ(0, source->open(second, {bp, false, true}));
+    zvec::test_util::RemoveTestFiles(parent);
+    ASSERT_EQ(0, target->train());
+
+    for (uint32_t i = 0; i < 64; ++i) {
+      for (bool original : {true, false}) {
+        std::array<float, 16> expected;
+        expected.fill(float(i + (original ? 1 : 1001)));
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, (original ? target : source)->fetch(i, &fetched));
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                              sizeof(expected)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+            << i;
+      }
+    }
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+  }
+}
+
+TEST(IndexInterface, IvfCloseAndReopenUsesNewSessionForLaterMerge) {
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64u << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  const std::string root = "ivf_direct_reopen";
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root); });
+  auto ivf = IVFIndexParamBuilder()
+                 .with_metric_type(MetricType::kL2sq)
+                 .with_data_type(DataType::DT_FP32)
+                 .with_dimension(16)
+                 .with_n_list(1)
+                 .build();
+  BaseIndexParam::Pointer flat =
+      FlatIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(16)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+          .build();
+  const auto first = root + "/first";
+  const auto second = root + "/second";
+  auto row = [](bool original, uint32_t id) {
+    std::array<float, 16> values;
+    values.fill(float(id + (original ? 1 : 1001)));
+    return values;
+  };
+  for (const auto &source_param : {ivf, flat}) {
+    SCOPED_TRACE(static_cast<int>(source_param->index_type));
+    zvec::test_util::RemoveTestFiles(root);
+    for (bool original : {true, false}) {
+      auto writer = IndexFactory::CreateAndInitIndex(*source_param);
+      ASSERT_NE(nullptr, writer);
+      ASSERT_EQ(0, writer->open(original ? first : second, {bp, true}));
+      for (uint32_t id = 0; id < 4; ++id) {
+        auto values = row(original, id);
+        ASSERT_EQ(0, writer->add(VectorData{DenseVector{values.data()}}, id));
+      }
+      if (source_param->index_type == IndexType::kIVF) {
+        ASSERT_EQ(0, writer->train());
+      }
+      ASSERT_EQ(0, writer->close());
+    }
+
+    const auto blocker_path = root + "/blocked";
+    std::ofstream blocker(blocker_path);
+    ASSERT_TRUE(blocker.good());
+    blocker.close();
+    auto source = IndexFactory::CreateAndInitIndex(*source_param);
+    auto first_target = IndexFactory::CreateAndInitIndex(*ivf);
+    auto second_target = IndexFactory::CreateAndInitIndex(*ivf);
+    ASSERT_NE(nullptr, source);
+    ASSERT_NE(nullptr, first_target);
+    ASSERT_NE(nullptr, second_target);
+    ASSERT_EQ(0, source->open(first, {bp, false, true}));
+    ASSERT_EQ(0, first_target->open(blocker_path + "/index", {bp, true}));
+    ASSERT_NE(0, first_target->merge({source}, {}));
+
+    ASSERT_EQ(zvec::core::IndexError_NoReady,
+              source->open(second, {bp, false, true}));
+    ASSERT_EQ(0, source->close());
+    ASSERT_EQ(0, source->open(second, {bp, false, true}));
+    ASSERT_EQ(0, second_target->open(root + "/output", {bp, true}));
+    ASSERT_EQ(0, second_target->merge({source}, {}));
+    ASSERT_EQ(0, source->close());
+    zvec::test_util::RemoveTestFiles(blocker_path);
+    ASSERT_EQ(0, first_target->train());
+
+    for (bool original : {true, false}) {
+      const auto &target = original ? first_target : second_target;
+      for (uint32_t id = 0; id < 4; ++id) {
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, target->fetch(id, &fetched));
+        auto expected = row(original, id);
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                              sizeof(expected)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+            << "original=" << original << " id=" << id;
+      }
+      ASSERT_EQ(0, target->close());
+    }
+  }
 }
 
 TEST(IndexInterface, IvfReleasesBuildStateAndPreservesStoredVectors) {

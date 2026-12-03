@@ -66,6 +66,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
     bool native_ordinals{false};
     bool native_batches{false};
     bool consecutive_keys{false};
+    bool positioned{false};
+    uint64_t first_position{0};
     uint64_t first_key{0};
     size_t key_offset{0};
     ailego::BudgetedVector<size_t> kept_per_group{};

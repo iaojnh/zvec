@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <new>
 #include <utility>
@@ -23,6 +24,7 @@
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_error.h>
+#include "utility/positioned_index_iterator.h"
 
 namespace zvec {
 namespace core {
@@ -271,7 +273,14 @@ size_t MergedProviderIndexHolder::Source::iterator_rank(size_t rank) const {
 }
 
 struct MergedProviderIndexHolder::OrdinalMap {
+  struct Run {
+    std::pair<size_t, size_t> source_rank;
+    uint64_t position;
+  };
   ailego::BudgetedVector<uint64_t> keys;
+  // Each source's first run is inline in Source. Allocate only for breaks
+  // in physical continuity, such as crossing a storage segment.
+  ailego::BudgetedVector<Run> runs;
   bool scan_keys{false};
 };
 
@@ -305,31 +314,44 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
     // A source iterator can locate any rank even when a key table cannot fit.
     map.scan_keys = true;
   }
-  if (!map.scan_keys) {
-    for (size_t index = 0; index < sources_.size(); ++index) {
-      const auto &source = sources_[index];
-      if (source.native_ordinals || source.consecutive_keys) continue;
-      auto provider = acquire_provider(index, true);
-      if (!provider) return status();
-      auto iter = provider->create_iterator();
-      if (!iter) return IndexError_Runtime;
-      size_t ordinal = 0;
-      for (; iter->is_valid(); iter->next(), ++ordinal) {
-        if (iter->status() != 0) return iter->status();
-        if (canceled()) return IndexError_Canceled;
-        if (ordinal >= source.iterated_count) return IndexError_Mismatch;
-        if (keep(index, ordinal)) {
-          const uint64_t key = iter->key();
-          if (iter->status() != 0) return iter->status();
-          if (map.keys.size() >= key_count_) return IndexError_Mismatch;
-          map.keys.push_back(key);
-        }
-      }
+  for (size_t index = 0; index < sources_.size(); ++index) {
+    const auto &source = sources_[index];
+    if (source.native_ordinals || source.consecutive_keys ||
+        (map.scan_keys && !source.positioned))
+      continue;
+    if (map.scan_keys &&
+        source.output_end == (index ? sources_[index - 1].output_end : 0))
+      continue;
+    auto provider = acquire_provider(index, true);
+    if (!provider) return status();
+    auto iter = provider->create_iterator();
+    if (!iter) return IndexError_Runtime;
+    auto *cursor = dynamic_cast<PositionedIndexIterator *>(iter.get());
+    if (map.scan_keys && !cursor) return IndexError_Mismatch;
+    uint64_t expected = source.first_position;
+    size_t ordinal = 0;
+    for (; iter->is_valid(); iter->next(), ++ordinal) {
       if (iter->status() != 0) return iter->status();
-      if (ordinal != source.iterated_count) return IndexError_Mismatch;
+      if (canceled()) return IndexError_Canceled;
+      if (ordinal >= source.iterated_count) return IndexError_Mismatch;
+      if (map.scan_keys) {
+        const uint64_t position = cursor->position();
+        if (ordinal == 0 && position != expected) return IndexError_Mismatch;
+        if (position != expected)
+          map.runs.push_back({{index, ordinal}, position});
+        expected = position + 1;
+      } else if (keep(index, ordinal)) {
+        const uint64_t key = iter->key();
+        if (iter->status() != 0) return iter->status();
+        if (map.keys.size() >= key_count_) return IndexError_Mismatch;
+        map.keys.push_back(key);
+      }
     }
-    if (map.keys.size() != key_count_) return IndexError_Mismatch;
+    if (iter->status() != 0) return iter->status();
+    if (ordinal != source.iterated_count) return IndexError_Mismatch;
   }
+  if (!map.scan_keys && map.keys.size() != key_count_)
+    return IndexError_Mismatch;
   return 0;
 }
 
@@ -463,6 +485,7 @@ class MergedProviderIndexHolder::OrdinalReader final
 
   void reset() override {
     block_ = {};
+    positioned_ = nullptr;
     scanner_.reset();
     source_batch_ = nullptr;
     source_reader_.reset();
@@ -504,10 +527,33 @@ class MergedProviderIndexHolder::OrdinalReader final
   }
 
   int read_iterator_rank(size_t rank, const void **data) {
-    if (!scanner_ || rank < scanner_rank_) {
+    const auto &source = owner_->sources_[source_index_];
+    if (!scanner_ || (!source.positioned && rank < scanner_rank_)) {
       scanner_ = provider_->create_iterator();
       if (!scanner_) return IndexError_Runtime;
+      positioned_ = dynamic_cast<PositionedIndexIterator *>(scanner_.get());
+      if (source.positioned && !positioned_) return IndexError_Mismatch;
       scanner_rank_ = 0;
+    }
+    if (positioned_ && rank != scanner_rank_) {
+      const auto key = std::make_pair(source_index_, rank);
+      auto upper =
+          std::upper_bound(map_->runs.begin(), map_->runs.end(), key,
+                           [](const auto &wanted, const OrdinalMap::Run &run) {
+                             return wanted < run.source_rank;
+                           });
+      uint64_t position = source.first_position;
+      size_t first = 0;
+      if (upper != map_->runs.begin()) {
+        const auto &run = *std::prev(upper);
+        if (run.source_rank.first == source_index_) {
+          position = run.position;
+          first = run.source_rank.second;
+        }
+      }
+      const int ret = positioned_->seek(position + (rank - first), rank);
+      if (ret != 0) return ret;
+      scanner_rank_ = rank;
     }
     while (scanner_rank_ < rank && scanner_->is_valid()) {
       if (scanner_->status() != 0) return scanner_->status();
@@ -527,6 +573,7 @@ class MergedProviderIndexHolder::OrdinalReader final
 
   int fail(int status) {
     block_ = {};
+    positioned_ = nullptr;
     scanner_.reset();
     if (source_reader_) source_reader_->reset();
     scratch_ = {};
@@ -541,6 +588,7 @@ class MergedProviderIndexHolder::OrdinalReader final
   OrdinalAccessHolder::Reader::Pointer source_reader_;
   OrdinalAccessHolder::BatchReader *source_batch_{nullptr};
   IndexHolder::Iterator::Pointer scanner_;
+  PositionedIndexIterator *positioned_{nullptr};
   size_t scanner_rank_{0};
   IndexStorage::MemoryBlock block_{};
   ailego::BudgetedStringWorkspace scratch_;
@@ -807,6 +855,8 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     }
 
     const size_t source_begin = count_;
+    auto *positioned = dynamic_cast<PositionedIndexIterator *>(iter.get());
+    source.positioned = positioned != nullptr;
     source.consecutive_keys = prefer_ordinal_reads_;
     size_t ordinal = 0;
     bool data_validated = false;
@@ -829,7 +879,10 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         return this->status();
       }
 
-      if (ordinal == 0) source.first_key = key;
+      if (ordinal == 0) {
+        source.first_key = key;
+        if (positioned) source.first_position = positioned->position();
+      }
       if (key < ordinal || key - ordinal != source.first_key) {
         source.consecutive_keys = false;
       }

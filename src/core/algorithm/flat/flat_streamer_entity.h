@@ -34,6 +34,7 @@
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
 #include <zvec/turbo/batch_topk.h>
+#include "utility/positioned_index_iterator.h"
 #include "flat_index_format.h"
 #include "flat_utility.h"
 
@@ -401,7 +402,8 @@ class FlatStreamerEntity {
 
   /*! Iterator of all the linear list
    */
-  class Iterator : public IndexProvider::Iterator {
+  class Iterator : public IndexProvider::Iterator,
+                   public PositionedIndexIterator {
    public:
     //! Constructor
     Iterator(const FlatStreamerEntity::Pointer &entity)
@@ -424,6 +426,13 @@ class FlatStreamerEntity {
     int status() const override {
       return status_;
     }
+    uint64_t position() const override {
+      const uint64_t row =
+          uint64_t{block_index_} * entity_->block_vector_count() +
+          block_vector_index_;
+      return (uint64_t{segment_id_} << 32) | row;
+    }
+    int seek(uint64_t position, size_t rank) override;
     //! Retrieve primary key
     uint64_t key() const override {
       if (entity_->storage_->vec_buffer_pool()) return key_;
