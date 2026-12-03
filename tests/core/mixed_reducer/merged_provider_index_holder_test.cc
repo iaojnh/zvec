@@ -803,6 +803,8 @@ TEST(MergedProviderIndexHolderTest,
   MixedStreamerReducer reducer;
   ailego::Params params;
   params.set(PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS, 1);
+  params.set(PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
+             std::vector<uint8_t>{0});
   ASSERT_EQ(0, reducer.init(params));
   reducer.set_thread_pool(&pool);
   ASSERT_EQ(0, reducer.set_target_streamer_wiht_info(
@@ -854,6 +856,8 @@ TEST(MergedProviderIndexHolderTest, PlainTurboFp32KeepsOrdinalReads) {
   MixedStreamerReducer reducer;
   ailego::Params params;
   params.set(PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS, 1);
+  params.set(PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
+             std::vector<uint8_t>{0});
   ASSERT_EQ(0, reducer.init(params));
   reducer.set_thread_pool(&pool);
   ASSERT_EQ(0, reducer.set_target_streamer_wiht_info(
@@ -1961,6 +1965,24 @@ TEST(MergedProviderIndexHolderTest, MixedSourcesBatchOnlyCapableProviders) {
       *out = std::make_unique<R>(this);
       return 0;
     }
+    int create_ordinal_reader_with_state(Reader::Pointer *out,
+                                         ReaderState::Pointer *state) override {
+      class State final : public ReaderState {
+       public:
+        bool release() override {
+          return false;
+        }
+      };
+      if (!*state) {
+        *state = std::make_shared<State>();
+        ++states_created;
+      }
+      ++state_uses;
+      return create_ordinal_reader(out);
+    }
+
+    size_t states_created{};
+    size_t state_uses{};
     size_t multirow_reads{};
     size_t readers{};
   };
@@ -2005,6 +2027,8 @@ TEST(MergedProviderIndexHolderTest, MixedSourcesBatchOnlyCapableProviders) {
   EXPECT_EQ(0u, native->readers);
   EXPECT_EQ(0u, lifetime->live_count);
   EXPECT_EQ(1u, lifetime->peak_live_count);
+  EXPECT_EQ(1u, native->states_created);
+  EXPECT_GE(native->state_uses, 4u);
 }
 
 TEST(MergedProviderIndexHolderTest, MissingKnownKeyDoesNotReadAnotherRow) {

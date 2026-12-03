@@ -46,6 +46,9 @@ class IVFIndexProvider : public IndexProvider, public OrdinalAccessHolder {
   }
 
   int create_ordinal_reader(OrdinalAccessHolder::Reader::Pointer *out) override;
+  int create_ordinal_reader_with_state(
+      OrdinalAccessHolder::Reader::Pointer *out,
+      OrdinalAccessHolder::ReaderState::Pointer *state) override;
 
   //! Retrieve count of vectors
   size_t count() const override {

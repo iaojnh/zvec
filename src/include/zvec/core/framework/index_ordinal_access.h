@@ -50,11 +50,28 @@ class OrdinalAccessHolder {
                            uint64_t *keys, void *rows, size_t row_bytes) = 0;
   };
 
+  // Optional shared metadata for readers created from the same immutable
+  // source during one operation. Each reader still owns its read buffers.
+  class ReaderState {
+   public:
+    using Pointer = std::shared_ptr<ReaderState>;
+    virtual ~ReaderState() = default;
+    // Return true when this releases resident metadata with no active readers.
+    virtual bool release() = 0;
+  };
+
   virtual ~OrdinalAccessHolder() = default;
 
   // Errors leave reader unchanged. NotImplemented must consume no source data;
   // other errors are not a request to fall back to materialization.
   virtual int create_ordinal_reader(Reader::Pointer *reader) = 0;
+
+  // Populate state on first use. Readers may subsequently be created by
+  // another provider on the same source. Preserve both outputs on error.
+  virtual int create_ordinal_reader_with_state(Reader::Pointer *reader,
+                                               ReaderState::Pointer *) {
+    return create_ordinal_reader(reader);
+  }
 };
 
 }  // namespace zvec::core

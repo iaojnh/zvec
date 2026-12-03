@@ -98,7 +98,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
                         "Source provider returned a null vector");
     }
 
-    if (!source.need_revert) {
+    if (native_segment_ || !source.need_revert) {
       data_ = source_data;
       data_prepared_ = true;
       return data_;
@@ -156,8 +156,12 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
 
       const auto &source = owner_->sources_[source_index_];
       if (!source_iter_) {
-        native_segment_ =
-            source.native_batches && output_key_ < source.output_end;
+        if (source.snapshot_rows && output_key_ == source.output_end) {
+          ++source_index_;
+          continue;
+        }
+        native_segment_ = (source.snapshot_rows || source.native_batches) &&
+                          output_key_ < source.output_end;
         source_count_ = native_segment_ ? source.output_end - output_key_
                                         : source.iterated_count;
         if (native_segment_) {
@@ -375,12 +379,21 @@ class MergedProviderIndexHolder::OrdinalReader final
 
     const auto &source = owner_->sources_[source_index_];
     const size_t rank = ordinal - source_begin_;
+    if (source.snapshot_rows) {
+      *data = source.snapshot_rows->data() + rank * owner_->element_size();
+      *key = ordinal;
+      return 0;
+    }
     const void *raw = nullptr;
     int ret;
     if (source_reader_) {
       uint64_t ignored_key;
-      ret =
-          source_reader_->read(source.iterator_rank(rank), &ignored_key, &raw);
+      const size_t source_rank = source.iterator_rank(rank);
+      ret = source_reader_->read(source_rank, &ignored_key, &raw);
+      if (ret == IndexError_NoMemory && release_source_states()) {
+        // A different source's directory may have kept this row from fitting.
+        ret = source_reader_->read(source_rank, &ignored_key, &raw);
+      }
     } else if (!source.consecutive_keys && map_->scan_keys) {
       ret = read_iterator_rank(source.iterator_rank(rank), &raw);
     } else {
@@ -491,14 +504,16 @@ class MergedProviderIndexHolder::OrdinalReader final
     source_reader_.reset();
     provider_.reset();
     scratch_ = {};
+    source_index_ = std::numeric_limits<size_t>::max();
   }
 
  private:
   int select_source(size_t ordinal) {
     if (owner_->status() != 0) return owner_->status();
     if (owner_->canceled()) return IndexError_Canceled;
-    if (provider_ && ordinal >= source_begin_ &&
-        ordinal < owner_->sources_[source_index_].output_end)
+    if (source_index_ < owner_->sources_.size() && ordinal >= source_begin_ &&
+        ordinal < owner_->sources_[source_index_].output_end &&
+        (provider_ || owner_->sources_[source_index_].snapshot_rows))
       return 0;
     reset();
     auto &sources = owner_->sources_;
@@ -508,12 +523,15 @@ class MergedProviderIndexHolder::OrdinalReader final
     if (it == sources.end()) return IndexError_OutOfRange;
     source_index_ = it - sources.begin();
     source_begin_ = source_index_ ? sources[source_index_ - 1].output_end : 0;
+    if (it->snapshot_rows) return 0;
     auto provider = owner_->acquire_provider(source_index_, true);
     if (!provider) return owner_->status();
     if (it->native_ordinals) {
       auto *access = dynamic_cast<OrdinalAccessHolder *>(provider.get());
       if (!access) return IndexError_Mismatch;
-      const int ret = access->create_ordinal_reader(&source_reader_);
+      auto state = it->ordinal_state;
+      const int ret =
+          access->create_ordinal_reader_with_state(&source_reader_, &state);
       if (ret != 0)
         return ret == IndexError_NotImplemented ? IndexError_Mismatch : ret;
       if (!source_reader_) return IndexError_Runtime;
@@ -571,14 +589,29 @@ class MergedProviderIndexHolder::OrdinalReader final
     return scanner_->status();
   }
 
+  bool release_source_states() {
+    bool reclaimed = false;
+    for (const auto &source : owner_->sources_) {
+      if (source.ordinal_state && source.ordinal_state->release()) {
+        reclaimed = true;
+      }
+    }
+    return reclaimed;
+  }
+
   int fail(int status) {
     block_ = {};
     positioned_ = nullptr;
     scanner_.reset();
     if (source_reader_) source_reader_->reset();
     scratch_ = {};
-    // The owner can retry a later dump when transient read pressure clears.
-    if (status != IndexError_NoMemory) owner_->set_status(status);
+    // Free shared optional metadata too before falling back to individual
+    // rows. The source remembers this fallback across reader recreation.
+    if (status == IndexError_NoMemory) {
+      release_source_states();
+    } else {
+      owner_->set_status(status);
+    }
     return status;
   }
 
@@ -592,7 +625,7 @@ class MergedProviderIndexHolder::OrdinalReader final
   size_t scanner_rank_{0};
   IndexStorage::MemoryBlock block_{};
   ailego::BudgetedStringWorkspace scratch_;
-  size_t source_index_{0};
+  size_t source_index_{std::numeric_limits<size_t>::max()};
   size_t source_begin_{0};
 };
 
@@ -692,7 +725,7 @@ int MergedProviderIndexHolder::create_ordinal_reader(
   }
   // Builders on the ordinary path retain their established conversion policy.
   for (const auto &source : sources_) {
-    if (source.need_revert && !prefer_ordinal_reads_) {
+    if (source.need_revert && !source.snapshot_rows && !prefer_ordinal_reads_) {
       return IndexError_NotImplemented;
     }
   }
@@ -725,9 +758,11 @@ int MergedProviderIndexHolder::retain_stable_data(
   if (!lifetime || !initialized_) return IndexError_InvalidArgument;
   if (status() != 0) return status();
   // Batched iterators reuse their window as they advance.
-  if (native_iteration_ || native_batches_) return IndexError_NotImplemented;
+  if (native_batches_) return IndexError_NotImplemented;
   for (const auto &source : sources_) {
-    if (source.need_revert) return IndexError_NotImplemented;
+    if (!source.snapshot_rows && (native_iteration_ || source.need_revert)) {
+      return IndexError_NotImplemented;
+    }
   }
   auto owners =
       std::make_shared<ailego::BudgetedVector<std::shared_ptr<const void>>>();
@@ -736,6 +771,10 @@ int MergedProviderIndexHolder::retain_stable_data(
     if (canceled()) {
       set_status(IndexError_Canceled);
       return status();
+    }
+    if (const auto &rows = sources_[i].snapshot_rows) {
+      owners->emplace_back(rows);
+      continue;
     }
     auto provider = acquire_provider(i, true);
     if (!provider) return status();
@@ -805,18 +844,19 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     if (!provider) {
       return this->status();
     }
-    source.native_ordinals = false;
+    source.native_ordinals = source.snapshot_required;
     source.native_batches = false;
     // A mapped provider can lend a stable row directly to graph builders.
     // Keep using that iterator even if the provider also offers an ordinal API.
-    if (prefer_ordinal_reads_) {
+    if (prefer_ordinal_reads_ && !source.snapshot_required) {
       if (auto *access = dynamic_cast<OrdinalAccessHolder *>(provider.get())) {
         std::shared_ptr<const void> lifetime;
         int ret = source.need_revert ? IndexError_NotImplemented
                                      : RetainProviderData(provider, &lifetime);
         if (ret == IndexError_NotImplemented) {
           OrdinalAccessHolder::Reader::Pointer reader;
-          ret = access->create_ordinal_reader(&reader);
+          ret = access->create_ordinal_reader_with_state(&reader,
+                                                         &source.ordinal_state);
           if (ret == 0 && !reader) ret = IndexError_Runtime;
           source.native_ordinals = ret == 0;
           auto *batch =
@@ -840,10 +880,23 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
 
     source.logical_id_base = logical_id_base;
     source.keep_bits.clear();
-    if (has_filter_) {
+    const bool keep_filter_map = has_filter_ && !source.snapshot_required;
+    if (keep_filter_map) {
       const size_t provider_count = source.provider_count;
       source.keep_bits.reserve(provider_count / kBitsPerWord +
                                (provider_count % kBitsPerWord != 0));
+    }
+
+    std::shared_ptr<ailego::BudgetedVector<char>> snapshot;
+    if (source.snapshot_required) {
+      snapshot = std::make_shared<ailego::BudgetedVector<char>>();
+      if (!has_filter_) {
+        if (source.provider_count > snapshot->max_size() / element_size()) {
+          set_status(IndexError_Overflow);
+          return status();
+        }
+        snapshot->reserve(source.provider_count * element_size());
+      }
     }
 
     auto iter = provider->create_iterator();
@@ -860,6 +913,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     source.consecutive_keys = prefer_ordinal_reads_;
     size_t ordinal = 0;
     bool data_validated = false;
+    ailego::BudgetedStringWorkspace decoded;
     for (; iter->is_valid(); iter->next(), ++ordinal) {
       if (iter->status() != 0) {
         this->set_status(iter->status());
@@ -887,11 +941,11 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         source.consecutive_keys = false;
       }
       bool keep_item = !has_filter_ || !filter(source.logical_id_base + key);
-      if (has_filter_) {
+      if (keep_filter_map) {
         AppendBit(&source.keep_bits, ordinal, keep_item);
       }
       if (keep_item) {
-        if (!data_validated) {
+        if (!data_validated || snapshot) {
           const void *source_data = iter->data();
           if (iter->status() != 0) {
             this->set_status(iter->status());
@@ -904,28 +958,22 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
             return this->status();
           }
           if (source.need_revert) {
-            ailego::BudgetedStringWorkspace decoded;
-            decoded.reserve(element_size());
-            auto &reverted = decoded.value;
-            int ret = source.quantizer
-                          ? source.quantizer->dequantize(
-                                source_data, source.provider_meta, &reverted)
-                          : source.reformer->revert(
-                                source_data, source.provider_meta, &reverted);
+            int ret = DecodeRow(source, source_data, element_size(), decoded);
             if (ret != 0) {
               LOG_ERROR("Failed to decode source vector, source=%zu ret=%d",
                         source_index, ret);
               this->set_status(ret);
               return this->status();
             }
-            if (reverted.size() != this->element_size()) {
-              LOG_ERROR(
-                  "Reverted vector size does not match output meta, "
-                  "source=%zu expected=%zu actual=%zu",
-                  source_index, this->element_size(), reverted.size());
-              this->set_status(IndexError_Mismatch);
-              return this->status();
+            source_data = decoded.value.data();
+          }
+          if (snapshot) {
+            if (element_size() > snapshot->max_size() - snapshot->size()) {
+              set_status(IndexError_Overflow);
+              return status();
             }
+            const auto *bytes = static_cast<const char *>(source_data);
+            snapshot->insert(snapshot->end(), bytes, bytes + element_size());
           }
           data_validated = true;
         }
@@ -937,7 +985,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       } else {
         ++filtered_count_;
       }
-      if (prefer_ordinal_reads_ && has_filter_ &&
+      if (prefer_ordinal_reads_ && keep_filter_map &&
           ordinal % kRankGroupSize == kRankGroupSize - 1)
         source.kept_per_group.push_back(count_ - source_begin);
     }
@@ -947,8 +995,16 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     }
     source.iterated_count = ordinal;
     source.output_end = count_;
+    source.snapshot_rows = std::move(snapshot);
+    if (source.snapshot_rows) {
+      iter.reset();
+      provider.reset();
+      source.owner.reset();
+      source.reformer.reset();
+      source.quantizer.reset();
+    }
     const size_t retained = count_ - source_begin;
-    if (prefer_ordinal_reads_ && has_filter_) {
+    if (prefer_ordinal_reads_ && keep_filter_map) {
       if (retained == ordinal || retained == 0) {
         decltype(source.kept_per_group)().swap(source.kept_per_group);
       } else if (ordinal % kRankGroupSize != 0) {

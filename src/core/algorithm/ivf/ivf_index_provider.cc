@@ -5,14 +5,84 @@
 #include "ivf_utility.h"
 
 namespace zvec::core {
+namespace {
+
+using ListEnds = ailego::BudgetedVector<uint32_t>;
+
+class OrdinalReaderState final : public OrdinalAccessHolder::ReaderState {
+ public:
+  explicit OrdinalReaderState(bool allow_batch_retry)
+      : allow_batch_retry_(allow_batch_retry) {}
+
+  int list_ends(const IVFEntity &entity, bool retry,
+                std::shared_ptr<const ListEnds> *out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!ends_) {
+      if (use_direct_rows_ && !(allow_batch_retry_ && retry))
+        return IndexError_NoMemory;
+      const int status = load(entity);
+      if (status != 0) {
+        if (status == IndexError_NoMemory) use_direct_rows_ = true;
+        return status;
+      }
+      use_direct_rows_ = false;
+    }
+    *out = ends_;
+    return 0;
+  }
+
+  bool release() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool reclaimed = ends_ && ends_.use_count() == 1;
+    ends_.reset();
+    use_direct_rows_ = true;
+    return reclaimed;
+  }
+
+ private:
+  int load(const IVFEntity &entity) try {
+    const size_t block_rows = entity.block_vector_count();
+    const size_t total = entity.vector_count();
+    if (!block_rows) return IndexError_InvalidFormat;
+    // Empty lists in older indexes can have id_offset == 0. Only nonempty
+    // lists participate in the directory. Store one 32-bit end per list.
+    auto ends =
+        std::allocate_shared<ListEnds>(ailego::BudgetedAllocator<ListEnds>{});
+    size_t next = 0;
+    for (size_t i = 0; i < entity.inverted_list_count(); ++i) {
+      InvertedListMeta list;
+      int ret = entity.read_list_meta(i, &list);
+      if (ret != 0) return ret;
+      if (!list.vector_count) continue;
+      if (list.id_offset != next || list.vector_count > total - next ||
+          list.block_count != 1 + (list.vector_count - 1) / block_rows)
+        return IndexError_InvalidFormat;
+      next += list.vector_count;
+      ends->push_back(static_cast<uint32_t>(next));
+    }
+    if (next != total) return IndexError_InvalidFormat;
+    ends_ = std::move(ends);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
+  std::mutex mutex_;
+  std::shared_ptr<const ListEnds> ends_;
+  const bool allow_batch_retry_;
+  bool use_direct_rows_{false};
+};
+
+}  // namespace
 
 class IVFIndexProvider::OrdinalReader final
     : public OrdinalAccessHolder::BatchReader {
  public:
   OrdinalReader(IVFEntity::Pointer entity, std::shared_ptr<std::mutex> mutex,
-                size_t row_bytes)
+                std::shared_ptr<OrdinalReaderState> state, size_t row_bytes)
       : entity_(std::move(entity)),
         mutex_(std::move(mutex)),
+        state_(std::move(state)),
         width_(row_bytes) {}
 
   int read(size_t ordinal, uint64_t *key, const void **data) override try {
@@ -28,7 +98,7 @@ class IVFIndexProvider::OrdinalReader final
     }
     const auto rank = static_cast<uint32_t>(ordinal);
     if (!direct_rows_) {
-      int ret = read_windows(1, &rank, key, row_.data());
+      int ret = read_windows(1, &rank, key, row_.data(), false);
       if (ret != IndexError_NoMemory) {
         if (ret == 0) *data = row_.data();
         return ret;
@@ -64,7 +134,8 @@ class IVFIndexProvider::OrdinalReader final
 
     // Segment implementations may reuse scratch between reads on one entity.
     std::lock_guard<std::mutex> lock(*mutex_);
-    return read_windows(count, ordinals, keys, static_cast<uint8_t *>(rows));
+    return read_windows(count, ordinals, keys, static_cast<uint8_t *>(rows),
+                        true);
   }
 
   void reset() override {
@@ -93,7 +164,7 @@ class IVFIndexProvider::OrdinalReader final
     blocks_ = {};
     decltype(mapping_)().swap(mapping_);
     decltype(key_cache_)().swap(key_cache_);
-    decltype(list_ends_)().swap(list_ends_);
+    if (state_) state_->release();
     decltype(packed_)().swap(packed_);
     mapping_base_ = keys_base_ = packed_offset_ = SIZE_MAX;
     run_blocks_ = 0;
@@ -102,15 +173,16 @@ class IVFIndexProvider::OrdinalReader final
   // Keep scalar reads on the direct path after a rejected window. An explicit
   // batch can retry the window and restore it for subsequent scalar reads.
   int read_windows(size_t count, const uint32_t *ordinals, uint64_t *keys,
-                   uint8_t *out) try {
+                   uint8_t *out, bool retry_directory) try {
     const size_t stride =
         std::max<size_t>(width_, entity_->meta().element_size());
     const size_t window =
         std::min(kWindow, std::max<size_t>(1, kReadBytes / stride));
     for (size_t offset = 0; offset < count;) {
       const size_t n = std::min(window, count - offset);
-      int ret = read_window(n, ordinals + offset,
-                            keys ? keys + offset : nullptr, out);
+      int ret =
+          read_window(n, ordinals + offset, keys ? keys + offset : nullptr, out,
+                      retry_directory);
       if (ret != 0) {
         if (ret == IndexError_NoMemory) release_windows();
         return ret;
@@ -132,13 +204,19 @@ class IVFIndexProvider::OrdinalReader final
   }
 
   int read_window(size_t count, const uint32_t *ordinals, uint64_t *keys,
-                  uint8_t *rows) {
+                  uint8_t *rows, bool retry_directory) {
     std::array<Request, kWindow> requests;
     const size_t total = entity_->vector_count();
     for (size_t i = 0; i < count; ++i) {
       if (ordinals[i] >= total) return IndexError_OutOfRange;
       requests[i] = {ordinals[i], static_cast<uint32_t>(i)};
     }
+    std::shared_ptr<const ListEnds> list_ends;
+    if (state_) {
+      const int ret = state_->list_ends(*entity_, retry_directory, &list_ends);
+      if (ret != 0) return ret;
+    }
+
     sort_requests(requests.data(), count);
     for (size_t i = 0; i < count; ++i) {
       auto &id = requests[i].id;
@@ -174,16 +252,12 @@ class IVFIndexProvider::OrdinalReader final
 
     if (entity_->has_orignal_feature())
       return read_row_runs(requests.data(), count, rows, 0, 0, true);
-    if (list_ends_.empty()) {
-      int ret = load_list_ends();
-      if (ret != 0) return ret;
-    }
     size_t prefetched_until = 0;
     for (size_t i = 0; i < count;) {
       const size_t id = requests[i].id;
-      auto list = std::upper_bound(list_ends_.begin(), list_ends_.end(), id);
-      if (list == list_ends_.end()) return IndexError_InvalidFormat;
-      size_t first = list == list_ends_.begin() ? 0 : list[-1];
+      auto list = std::upper_bound(list_ends->begin(), list_ends->end(), id);
+      if (list == list_ends->end()) return IndexError_InvalidFormat;
+      size_t first = list == list_ends->begin() ? 0 : list[-1];
       size_t block_begin = id - (id - first) % entity_->block_vector_count();
       size_t n = std::min(entity_->block_vector_count(), *list - block_begin);
       size_t end = i + 1;
@@ -215,30 +289,6 @@ class IVFIndexProvider::OrdinalReader final
       if (ret != 0) return ret;
       i = end;
     }
-    return 0;
-  }
-
-  int load_list_ends() {
-    const size_t block_rows = entity_->block_vector_count();
-    const size_t total = entity_->vector_count();
-    if (!block_rows) return IndexError_InvalidFormat;
-    // Empty lists in older indexes can have id_offset == 0. Only nonempty
-    // lists participate in the directory. Store one 32-bit end per list.
-    ailego::BudgetedVector<uint32_t> ends;
-    size_t next = 0;
-    for (size_t i = 0; i < entity_->inverted_list_count(); ++i) {
-      InvertedListMeta list;
-      int ret = entity_->read_list_meta(i, &list);
-      if (ret != 0) return ret;
-      if (!list.vector_count) continue;
-      if (list.id_offset != next || list.vector_count > total - next ||
-          list.block_count != 1 + (list.vector_count - 1) / block_rows)
-        return IndexError_InvalidFormat;
-      next += list.vector_count;
-      ends.push_back(static_cast<uint32_t>(next));
-    }
-    if (next != total) return IndexError_InvalidFormat;
-    list_ends_.swap(ends);
     return 0;
   }
 
@@ -441,9 +491,10 @@ class IVFIndexProvider::OrdinalReader final
 
   IVFEntity::Pointer entity_;
   std::shared_ptr<std::mutex> mutex_;
+  std::shared_ptr<OrdinalReaderState> state_;
   size_t width_;
   bool direct_rows_{false};
-  ailego::BudgetedVector<uint32_t> list_ends_, mapping_;
+  ailego::BudgetedVector<uint32_t> mapping_;
   ailego::BudgetedVector<uint64_t> key_cache_;
   size_t mapping_base_{SIZE_MAX}, keys_base_{SIZE_MAX};
   std::array<CachedBlock, 16> blocks_;
@@ -455,12 +506,30 @@ class IVFIndexProvider::OrdinalReader final
 };
 
 int IVFIndexProvider::create_ordinal_reader(
-    OrdinalAccessHolder::Reader::Pointer *out) try {
+    OrdinalAccessHolder::Reader::Pointer *out) {
+  return create_ordinal_reader_with_state(out, nullptr);
+}
+
+int IVFIndexProvider::create_ordinal_reader_with_state(
+    OrdinalAccessHolder::Reader::Pointer *out,
+    OrdinalAccessHolder::ReaderState::Pointer *state) try {
   if (!out) return IndexError_InvalidArgument;
   if (typeid(*this) != typeid(IVFIndexProvider) ||
       !entity_->has_key_order_mapping())
     return IndexError_NotImplemented;
-  *out = std::make_unique<OrdinalReader>(entity_, read_mutex_, element_size());
+  std::shared_ptr<OrdinalReaderState> directory_state;
+  if (!entity_->has_orignal_feature()) {
+    if (state && *state) {
+      directory_state = std::dynamic_pointer_cast<OrdinalReaderState>(*state);
+      if (!directory_state) return IndexError_Mismatch;
+    } else {
+      directory_state = std::make_shared<OrdinalReaderState>(state == nullptr);
+    }
+  }
+  auto reader = std::make_unique<OrdinalReader>(
+      entity_, read_mutex_, directory_state, element_size());
+  if (state) *state = std::move(directory_state);
+  *out = std::move(reader);
   return 0;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;

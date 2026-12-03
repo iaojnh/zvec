@@ -344,7 +344,7 @@ core::IndexStreamer::Pointer Index::index_searcher() {
 }
 
 core::IndexProvider::Pointer Index::create_index_provider() const {
-  if (pending_quantizer_training_ || !streamer_) return nullptr;
+  if (!is_open_ || pending_quantizer_training_ || !streamer_) return nullptr;
   return streamer_->create_provider();
 }
 
@@ -1767,7 +1767,26 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         static_cast<uint32_t>(local_thread_pool->count());
   }
 
+  const bool reads_during_dump =
+      builder_ && (builder_->name() == "IVFBuilder" ||
+                   builder_->name() == "DiskAnnBuilder");
+  std::vector<uint8_t> snapshot_sources;
+  if (reads_during_dump) {
+    snapshot_sources.reserve(indexes.size());
+    for (const auto &index : indexes) {
+      // Trained IVF and DiskANN indexes reject updates and merges. Other
+      // writable sources may change before the target retries its dump.
+      const bool sealed = index->is_trained_ &&
+                          (index->param_.index_type == IndexType::kIVF ||
+                           index->param_.index_type == IndexType::kDiskAnn);
+      snapshot_sources.push_back(!index->is_read_only_ && !sealed);
+    }
+  }
   ailego::Params reducer_params;
+  if (reads_during_dump) {
+    reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
+                       snapshot_sources);
+  }
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_ENABLE_PK_REWRITE,
                      true);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
@@ -1860,12 +1879,11 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_Runtime;
   }
 
-  const bool reads_during_dump =
-      builder_ && (builder_->name() == "IVFBuilder" ||
-                   builder_->name() == "DiskAnnBuilder");
-  for (const auto &index : indexes) {
-    auto source =
-        reads_during_dump ? index->borrow_merge_source() : index->streamer_;
+  for (size_t i = 0; i < indexes.size(); ++i) {
+    const auto &index = indexes[i];
+    auto source = reads_during_dump && !snapshot_sources[i]
+                      ? index->borrow_merge_source()
+                      : index->streamer_;
     if (reducer->feed_streamer_with_reformer(source, index->reformer_,
                                              index->turbo_quantizer_) != 0) {
       LOG_ERROR("Failed to feed streamer");

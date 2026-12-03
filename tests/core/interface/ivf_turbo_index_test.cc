@@ -243,6 +243,7 @@ void MergeWithUnavailableTempDirectory(
 TEST(IVFBuildInput, BufferPoolMergesFilteredColumnPostingsWithoutTempFiles) {
   using Row = std::array<ailego::Float16, 128>;
   constexpr uint32_t kSourceRows = 193;
+  constexpr uint32_t kLists = 16;
   const auto storage = StorageOptions::StorageType::kBufferPool;
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   const auto old_capacity = pool.capacity();
@@ -260,7 +261,7 @@ TEST(IVFBuildInput, BufferPoolMergesFilteredColumnPostingsWithoutTempFiles) {
                          .with_dimension(128)
                          .with_data_type(DataType::DT_FP16)
                          .with_metric_type(MetricType::kL2sq)
-                         .with_n_list(2)
+                         .with_n_list(kLists)
                          .with_n_iters(2)
                          .build();
   IndexFilter filter;
@@ -272,12 +273,12 @@ TEST(IVFBuildInput, BufferPoolMergesFilteredColumnPostingsWithoutTempFiles) {
     ASSERT_NE(nullptr, source);
     ASSERT_EQ(0, source->open(paths[source_number], {storage, true}));
     for (uint32_t i = 0; i < kSourceRows; ++i) {
-      // Alternate the nearest centroid so physical posting order differs from
-      // key order. An odd row count also forces at least one partial block.
+      // Interleave clusters in key order. Both sources contribute to the
+      // target lists, so dumping visits each source repeatedly.
       const uint32_t key = 3 * i + 1;
       Row row;
       for (size_t j = 0; j < row.size(); ++j) {
-        const float centre = i % 2 == 0 ? -16.0f : 16.0f;
+        const float centre = 4.0f * static_cast<float>(i % kLists);
         row[j] = ailego::Float16(centre + static_cast<float>(source_number) +
                                  static_cast<float>(i + j) / 256.0f);
       }
@@ -295,6 +296,7 @@ TEST(IVFBuildInput, BufferPoolMergesFilteredColumnPostingsWithoutTempFiles) {
       ASSERT_EQ(0, layout.load(stored));
       ASSERT_EQ(core::IndexMeta::MO_COLUMN, layout.meta().major_order());
       ASSERT_EQ(kSourceRows, layout.vector_count());
+      ASSERT_EQ(kLists, layout.inverted_list_count());
       ASSERT_GT(layout.block_vector_count(), 1u);
       ASSERT_NE(0u, kSourceRows % layout.block_vector_count());
     }
@@ -307,6 +309,8 @@ TEST(IVFBuildInput, BufferPoolMergesFilteredColumnPostingsWithoutTempFiles) {
   ASSERT_EQ(0, target->open(paths.back(), {storage, true}));
   ASSERT_NO_FATAL_FAILURE(MergeWithUnavailableTempDirectory(
       target.get(), sources, filter, paths.front()));
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, target->open(paths.back(), {storage, false, true}));
   ASSERT_EQ(expected.size(), target->get_doc_count());
   for (uint32_t id = 0; id < expected.size(); ++id) {
     VectorDataBuffer row;
