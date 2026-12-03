@@ -1977,7 +1977,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
                      true);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
                      effective_write_concurrency);
-  reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_SPOOL_VECTORS,
+  reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
                      storage_ && (storage_->name() == "BufferStorage" ||
                                   storage_->name() == "BufferReadStorage" ||
                                   storage_->name() == "ChunkReadStorage"));

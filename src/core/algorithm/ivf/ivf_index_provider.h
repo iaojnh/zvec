@@ -32,7 +32,7 @@ namespace core {
 
 /*! IVF IndexProvider
  */
-class IVFIndexProvider : public IndexProvider {
+class IVFIndexProvider : public IndexProvider, public OrdinalAccessHolder {
  public:
   IVFIndexProvider(const IndexMeta &meta, const IVFEntity::Pointer &entity,
                    const std::string &owner)
@@ -47,6 +47,8 @@ class IVFIndexProvider : public IndexProvider {
     return Iterator::Pointer(new (std::nothrow) SortedIterator(
         entity_, read_mutex_, element_size()));
   }
+
+  int create_ordinal_reader(OrdinalAccessHolder::Reader::Pointer *out) override;
 
   //! Retrieve count of vectors
   size_t count() const override {
@@ -109,6 +111,8 @@ class IVFIndexProvider : public IndexProvider {
   }
 
  private:
+  class OrdinalReader;
+
   struct ThreadResultBuffer {
     std::thread::id thread;
     ailego::BudgetedStringWorkspace data;

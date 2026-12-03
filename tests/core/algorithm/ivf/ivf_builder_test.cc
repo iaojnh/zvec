@@ -481,7 +481,7 @@ class OrdinalTestHolder : public IndexHolder, public OrdinalAccessHolder {
     ++iterations;
     return delegate_->create_iterator();
   }
-  class OrdinalReader : public OrdinalAccessHolder::Reader {
+  class OrdinalReader : public OrdinalAccessHolder::BatchReader {
    public:
     explicit OrdinalReader(OrdinalTestHolder *owner) : owner_(owner) {}
     int read(size_t id, uint64_t *key, const void **data) override {
@@ -510,6 +510,25 @@ class OrdinalTestHolder : public IndexHolder, public OrdinalAccessHolder {
       }
       return 0;
     }
+    bool supports_batch() const override {
+      return owner_->batch_status != IndexError_NotImplemented;
+    }
+    int read_batch(size_t count, const uint32_t *ordinals, uint64_t *keys,
+                   void *rows, size_t row_bytes) override {
+      if (owner_->batch_status != 0) return owner_->batch_status;
+      if (row_bytes != owner_->element_size()) return IndexError_Mismatch;
+      owner_->largest_batch = std::max(owner_->largest_batch, count);
+      for (size_t i = 0; i < count; ++i) {
+        const void *data = nullptr;
+        uint64_t key = 0;
+        int ret = read(ordinals[i], &key, &data);
+        if (ret != 0) return ret;
+        if (!data) return IndexError_ReadData;
+        if (keys) keys[i] = key;
+        std::memcpy(static_cast<char *>(rows) + i * row_bytes, data, row_bytes);
+      }
+      return 0;
+    }
     void reset() override {
       ++owner_->resets;
       buffer_.clear();
@@ -532,6 +551,8 @@ class OrdinalTestHolder : public IndexHolder, public OrdinalAccessHolder {
   size_t reader_creations{0}, iterations{0}, reads{0}, resets{0},
       extra_count{0};
   int create_error{0}, read_error{0};
+  int batch_status{IndexError_NotImplemented};
+  size_t largest_batch{0};
   bool null_reader{false}, null_data{false}, aligned_data{false};
 
  private:
@@ -867,12 +888,14 @@ TEST_F(IVFBuilderTest, OrdinalSourceIsReadAtDumpAndRetainedForRepeatedDumps) {
       source.reset();
       EXPECT_FALSE(weak.expired());
       for (size_t pass = 1; pass <= 2; ++pass) {
+        weak.lock()->batch_status = pass == 1 ? 0 : int(IndexError_NoMemory);
         const std::string path = "ivf_ordinal_source.index";
         auto dumper = IndexFactory::CreateDumper("FileDumper");
         ASSERT_EQ(0, dumper->create(path));
         ASSERT_EQ(0, builder.dump(dumper));
         ASSERT_EQ(0, dumper->close());
         EXPECT_EQ(103u * pass * (store_original ? 2 : 1), weak.lock()->reads);
+        EXPECT_GT(weak.lock()->largest_batch, 1u);
         EXPECT_EQ(pass, weak.lock()->resets);
         auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
         ASSERT_EQ(0, storage->init(Params()));
@@ -919,6 +942,16 @@ TEST_F(IVFBuilderTest, OrdinalSourceErrorsAreNotMaterializedOrSilentlyDumped) {
   ASSERT_EQ(0, dumper->create("ordinal_error"));
   EXPECT_EQ(IndexError_Runtime, builder.dump(dumper));
   EXPECT_EQ(1u, source->resets);
+  EXPECT_EQ(0u, builder.stats().dumped_count());
+  ASSERT_EQ(0, dumper->close());
+
+  source->read_error = 0;
+  source->batch_status = IndexError_Canceled;
+  const auto reads_before = source->reads;
+  ASSERT_EQ(0, dumper->create("ordinal_batch_error"));
+  EXPECT_EQ(IndexError_Canceled, builder.dump(dumper));
+  EXPECT_EQ(reads_before, source->reads);
+  EXPECT_EQ(2u, source->resets);
   EXPECT_EQ(0u, builder.stats().dumped_count());
   ASSERT_EQ(0, dumper->close());
 }
