@@ -200,6 +200,24 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
   // Only an unsupported capability may fall back. Real read/validation errors
   // must propagate, rather than retrying an already consumed holder.
   if (result == IndexError_NotImplemented) {
+    auto collect_features = [&holder](auto &destination) -> int {
+      auto iter = holder->create_iterator();
+      if (!iter) {
+        return IndexError_Runtime;
+      }
+      for (; iter->is_valid(); iter->next()) {
+        const void *data = iter->data();
+        if (const int status = iter->status(); status != 0) {
+          return status;
+        }
+        if (!data) {
+          return IndexError_ReadData;
+        }
+        destination.emplace(data);
+      }
+      return iter->status();
+    };
+
     IndexFeatures::Pointer features;
     if (train_sample_count > 0) {
       LOG_INFO(
@@ -214,9 +232,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
                                ? train_sample_count
                                : holder->count();
       sampler->reserve(pre_reserve);
-      for (auto iter = holder->create_iterator(); iter && iter->is_valid();
-           iter->next()) {
-        sampler->emplace(iter->data());
+      if (const int status = collect_features(*sampler); status != 0) {
+        return status;
       }
       features = sampler;
     } else {
@@ -231,11 +248,9 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
       if (holder->count() != static_cast<size_t>(-1)) {
         no_sampler->reserve(holder->count());
       }
-      for (auto iter = holder->create_iterator(); iter && iter->is_valid();
-           iter->next()) {
-        no_sampler->emplace(iter->data());
+      if (const int status = collect_features(*no_sampler); status != 0) {
+        return status;
       }
-
       features = no_sampler;
     }
 

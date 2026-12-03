@@ -1756,13 +1756,13 @@ TEST(PqInt8Quantizer, StreamingSamplePreservesLegacyOrder) {
     }
   }
   std::vector<uint8_t> actual;
-  ASSERT_TRUE(turbo::CollectPqTrainingSamples(input, kLimit,
-                                              kDim * sizeof(float), &actual));
+  ASSERT_EQ(0, turbo::CollectPqTrainingSamples(input, kLimit,
+                                               kDim * sizeof(float), &actual));
   ASSERT_EQ(kLimit * kDim * sizeof(float), actual.size());
   EXPECT_EQ(0, std::memcmp(shuffled.data(), actual.data(), actual.size()));
   // Below the limit every vector stays in input order.
-  ASSERT_TRUE(turbo::CollectPqTrainingSamples(input, kCount + 1,
-                                              kDim * sizeof(float), &actual));
+  ASSERT_EQ(0, turbo::CollectPqTrainingSamples(input, kCount + 1,
+                                               kDim * sizeof(float), &actual));
   auto iter = input->create_iterator();
   for (size_t i = 0; i < kCount; ++i, iter->next()) {
     EXPECT_EQ(
