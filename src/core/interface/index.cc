@@ -30,6 +30,9 @@
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "utility/utility_params.h"
+#if DISKANN_SUPPORTED
+#include "algorithm/diskann/diskann_builder.h"
+#endif
 
 namespace zvec::core_interface {
 
@@ -2046,6 +2049,19 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       snapshot_sources.push_back(!index->is_read_only_ && !sealed);
     }
   }
+  bool borrow_sources = reads_during_dump;
+#if DISKANN_SUPPORTED
+  if (std::find(snapshot_sources.begin(), snapshot_sources.end(), 1) !=
+      snapshot_sources.end()) {
+    auto *diskann = dynamic_cast<core::DiskAnnBuilder *>(builder_.get());
+    if (diskann && diskann->retain_merge_graph_input()) {
+      // The buffered graph already copies the complete merge input. Keep
+      // that snapshot for dump and avoid copying mutable rows twice.
+      std::fill(snapshot_sources.begin(), snapshot_sources.end(), 0);
+      borrow_sources = false;
+    }
+  }
+#endif
   ailego::Params reducer_params;
   if (reads_during_dump) {
     reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
@@ -2145,7 +2161,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
 
   for (size_t i = 0; i < indexes.size(); ++i) {
     const auto &index = indexes[i];
-    auto source = reads_during_dump && !snapshot_sources[i]
+    auto source = borrow_sources && !snapshot_sources[i]
                       ? index->borrow_merge_source()
                       : index->streamer_;
     if (reducer->feed_streamer_with_reformer(source, index->reformer_,

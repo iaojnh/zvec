@@ -65,6 +65,10 @@ class DiskAnnBuilder : public IndexBuilder {
     return entity_.buffered_build();
   }
 
+  // A mutable merge source can change before a failed dump is retried.
+  // Buffered builds already own the graph's exact input bytes on disk.
+  bool retain_merge_graph_input();
+
   int do_norm(const void *data_ptr, std::string *norm_data);
 
  private:
@@ -108,6 +112,7 @@ class DiskAnnBuilder : public IndexBuilder {
   uint32_t list_size_{kDefaultListSize};
   double memory_limit_{0.0};
   bool memory_limit_set_{false};
+  bool retain_merge_graph_input_{false};
   uint32_t code_size_{0};
   uint32_t build_thread_count_{0};
   uint32_t max_train_sample_count_{kDefaultMaxTrainSampleCount};

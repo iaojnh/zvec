@@ -152,6 +152,12 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params,
   return 0;
 }
 
+bool DiskAnnBuilder::retain_merge_graph_input() {
+  if (!buffered_build()) return false;
+  retain_merge_graph_input_ = true;
+  return true;
+}
+
 int DiskAnnBuilder::cleanup() {
   holder_.reset();
   algo_.reset();
@@ -167,6 +173,7 @@ int DiskAnnBuilder::cleanup() {
   list_size_ = kDefaultListSize;
   memory_limit_ = 0.0;
   memory_limit_set_ = false;
+  retain_merge_graph_input_ = false;
   code_size_ = 0;
   build_thread_count_ = 0;
   max_train_sample_count_ = kDefaultMaxTrainSampleCount;
@@ -787,10 +794,10 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   ret = entity_.compact_neighbors();
   if (ret != 0) return ret;
 
-  // All graph workers have joined. Subsequent stages consume holder_, so
-  // release the vector copy or borrowed view before allocating PQ buffers.
+  // Release graph vectors before allocating PQ buffers unless a mutable
+  // merge needs those same staged bytes to retry its final dump.
   algo_.reset();
-  entity_.release_vectors();
+  if (!retain_merge_graph_input_) entity_.release_vectors();
   LOG_INFO("Start to generate quantized data");
   ret = generate_quantized_data(threads);
   if (ailego_unlikely(ret != 0)) {
@@ -826,7 +833,7 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
 
-  ret = entity_.dump(holder_, raw_meta_, dumper);
+  ret = entity_.dump(holder_, raw_meta_, dumper, retain_merge_graph_input_);
   if (ret != 0) {
     LOG_ERROR("Index dump failed, ret: %d", ret);
     return ret;

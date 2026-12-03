@@ -1038,10 +1038,15 @@ int DiskAnnBuilderEntity::dump_entrypoint_segment(
 }
 
 int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
-                               const IndexDumper::Pointer &dumper) try {
+                               const IndexDumper::Pointer &dumper,
+                               bool use_staged_vectors) try {
   if (!holder || holder->count() != this->doc_cnt() ||
       holder->element_size() != meta_.element_size()) {
     return IndexError_Mismatch;
+  }
+  if (use_staged_vectors &&
+      (!buffered_state_ || !buffered_state_->vectors_sealed)) {
+    return IndexError_NoReady;
   }
   uint64_t doc_cnt = holder->count();
   const uint32_t max_observed_degree =
@@ -1087,17 +1092,29 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
 
   // no need to write first sector
   OrdinalAccessHolder::Reader::Pointer reader;
-  if (auto *source = dynamic_cast<OrdinalAccessHolder *>(holder.get())) {
-    ret = source->create_ordinal_reader(&reader);
-    if (ret != 0 && ret != IndexError_NotImplemented) return ret;
-    if (ret == 0 && !reader) return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (!use_staged_vectors) {
+    if (auto *source = dynamic_cast<OrdinalAccessHolder *>(holder.get())) {
+      ret = source->create_ordinal_reader(&reader);
+      if (ret != 0 && ret != IndexError_NotImplemented) return ret;
+      if (ret == 0 && !reader) return IndexError_Runtime;
+    }
+    if (!reader) {
+      iter = holder->create_iterator();
+      if (!iter) return IndexError_Runtime;
+    }
   }
-  auto iter = reader ? nullptr : holder->create_iterator();
-  if (!reader && !iter) return IndexError_Runtime;
   AILEGO_DEFER([&]() {
     if (reader) reader->reset();
   });
   auto read_vector = [&](size_t id, void *output) -> int {
+    if (use_staged_vectors) {
+      IndexStorage::MemoryBlock block;
+      const int result = this->read_vector(id, block);
+      if (result != 0) return result;
+      std::memcpy(output, block.data(), meta.element_size());
+      return 0;
+    }
     uint64_t key = 0;
     const void *data = nullptr;
     if (reader) {

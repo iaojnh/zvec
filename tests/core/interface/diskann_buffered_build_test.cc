@@ -443,6 +443,58 @@ TEST_F(DiskAnnBufferedBuildTest, FailedDumpRetainsScratchAndRetryCleansIt) {
   }
 }
 
+TEST_F(DiskAnnBufferedBuildTest, MutableMergeDumpRetryUsesBuiltVectors) {
+  constexpr uint32_t dimension = 32;
+  using Storage = StorageOptions::StorageType;
+  const auto values = BuildValues(kDocCount, dimension);
+  const auto flat = FlatIndexParamBuilder()
+                        .with_dimension(dimension)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_data_type(DataType::DT_FP32)
+                        .build();
+  for (bool fp16 : {false, true}) {
+    SCOPED_TRACE(fp16);
+    const auto suffix = fp16 ? "fp16" : "fp32";
+    const auto source_path = directory_ / (std::string("mutable-") + suffix);
+    const auto output = directory_ / (std::string("blocked-") + suffix);
+    ASSERT_TRUE(std::filesystem::create_directory(output));
+    const auto target_param = BuildParam(fp16, dimension);
+    auto source = IndexFactory::CreateAndInitIndex(*flat);
+    auto inspected = std::make_shared<InspectableBufferedDiskAnn>();
+    Index::Pointer target = inspected;
+    ASSERT_NE(source, nullptr);
+    ASSERT_EQ(0, inspected->initialize(*target_param));
+    ASSERT_EQ(0,
+              source->open(source_path.string(), {Storage::kBufferPool, true}));
+    ASSERT_EQ(0, target->open(output.string(), {Storage::kBufferPool, true}));
+    ASSERT_NO_FATAL_FAILURE(add_all(source, values, dimension));
+
+    ASSERT_NE(0, target->merge({source}, {}, {2, nullptr}));
+    ASSERT_NE(inspected->builder(), nullptr);
+    EXPECT_EQ(kDocCount, inspected->builder()->stats().built_count());
+    const auto scratch = scratch_directories();
+    ASSERT_EQ(1u, scratch.size());
+    EXPECT_TRUE(std::filesystem::exists(scratch[0] / "vectors"));
+
+    const std::vector<float> changed(dimension, 42.0f);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{changed.data()}}, 2));
+    ASSERT_EQ(0,
+              source->add(VectorData{DenseVector{changed.data()}}, kDocCount));
+    EXPECT_EQ(kDocCount + 1u, source->get_doc_count());
+    ASSERT_EQ(0, source->close());
+    source.reset();
+
+    ASSERT_TRUE(std::filesystem::remove(output));
+    ASSERT_EQ(0, target->train());
+    EXPECT_TRUE(scratch_directories().empty());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(
+        0, target->open(output.string(), {Storage::kBufferPool, false, true}));
+    ASSERT_NO_FATAL_FAILURE(fetch_all(target, values, dimension, fp16));
+    ASSERT_EQ(0, target->close());
+  }
+}
+
 TEST_F(DiskAnnBufferedBuildTest, AbandonedFailedDumpCleansOwnedScratchOnly) {
   constexpr uint32_t kDimension = 32;
   const auto output = directory_ / "abandoned.index";

@@ -68,7 +68,7 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
            double memory_limit, uint32_t build_threads);
 
   int dump(IndexHolder::Pointer holder, IndexMeta &meta,
-           const IndexDumper::Pointer &dumper);
+           const IndexDumper::Pointer &dumper, bool use_staged_vectors = false);
 
   int64_t dump_segment(const IndexDumper::Pointer &dumper,
                        const std::string &segment_id, const void *data,
@@ -99,8 +99,8 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   int prepare_codes(size_t bytes);
   int append_codes(const void *data, size_t bytes);
 
-  // Graph construction is the only consumer of these vectors. PQ encoding
-  // and dump read the retained source holder instead.
+  // After graph construction, only mutable-merge dump retries may need the
+  // staged vectors. PQ encoding reads the source holder during the build.
   void release_vectors();
 
   // After staging, vector bytes are immutable throughout graph construction.
