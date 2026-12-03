@@ -45,6 +45,7 @@
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
+#include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_holder.h>
@@ -3121,10 +3122,10 @@ TEST(IndexInterfaceDeathTest, IvfDumpRetrySurvivesCrossProcessFlatWrite) {
     (defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__)))
 namespace {
 
+template <uint32_t kDimension = 512>
 void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
                                          uint32_t row_count, size_t headroom,
                                          bool through_symlink) {
-  constexpr uint32_t kDimension = 512;
   constexpr size_t kBudget = 96UL << 20;
   constexpr rlim_t kWriteLimit = 4096;
   const auto bp = StorageOptions::StorageType::kBufferPool;
@@ -3200,11 +3201,38 @@ void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
       ASSERT_EQ(0, getrlimit(RLIMIT_FSIZE, &original_limit));
       struct rlimit limit = original_limit;
       limit.rlim_cur = kWriteLimit;
-      ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &limit));
       auto restore_limit = zvec::ailego::ScopeGuard::Make(
           [&] { EXPECT_EQ(0, setrlimit(RLIMIT_FSIZE, &original_limit)); });
-      // The file header fits under the limit, but writing the vectors fails.
+      // Arm the process-wide limit at IVF dump entry, after BP training and
+      // list assignment have finished using their private workspace files.
+      class DumpLimit final : public zvec::ailego::Logger {
+       public:
+        explicit DumpLimit(const struct rlimit &limit) : limit_(limit) {}
+        int init(const zvec::ailego::Params &) override {
+          return 0;
+        }
+        int cleanup() override {
+          return 0;
+        }
+        void log(int, const char *, int, const char *format, va_list) override {
+          if (std::strcmp(format, "Begin IVFBuilder::dump") == 0) {
+            result = setrlimit(RLIMIT_FSIZE, &limit_);
+          }
+        }
+        int result{-1};
+
+       private:
+        struct rlimit limit_;
+      };
+      auto fault = std::make_shared<DumpLimit>(limit);
+      auto previous = zvec::ailego::LoggerBroker::Register(fault);
+      zvec::ailego::LoggerBroker::SetLevel(zvec::ailego::Logger::LEVEL_INFO);
+      auto restore_logger = zvec::ailego::ScopeGuard::Make([&] {
+        zvec::ailego::LoggerBroker::Register(std::move(previous));
+        zvec::ailego::LoggerBroker::SetLevel(zvec::ailego::Logger::LEVEL_WARN);
+      });
       ASSERT_EQ(zvec::core::IndexError_WriteData, target->merge({source}, {}));
+      ASSERT_EQ(0, fault->result);
       check_pending_output();
       ASSERT_EQ(zvec::core::IndexError_WriteData, target->train());
       check_pending_output();
@@ -3259,10 +3287,11 @@ TEST(IndexInterfaceDeathTest, IvfMergeRetriesAfterShortWrite) {
 }
 
 TEST(IndexInterfaceDeathTest, IvfMergeRetriesAfterShortWriteBelowOutputSize) {
-  CheckIvfMergeRetriesAfterShortWrite("ivf_merge_retry_short_write_budget",
-                                      8193,
-                                      /*headroom=*/14UL << 20,
-                                      /*through_symlink=*/false);
+  // Keep the key table below its paging threshold so the fault targets only
+  // the final IVF file. The vectors still exceed the available budget.
+  CheckIvfMergeRetriesAfterShortWrite<2048>("ivf_merge_retry_short_write_budget",
+                                            2049, /*headroom=*/14UL << 20,
+                                            /*through_symlink=*/false);
 }
 
 TEST(IndexInterfaceDeathTest, IvfMergeRetriesAfterShortWriteThroughSymlink) {
