@@ -2109,6 +2109,12 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
                                             &streamer_vector_meta_, &reformer_);
       if (ret != 0) return ret;
       streamer_->merge_trained_meta(proxima_index_meta_);
+      // IVF serializes the builder's input metadata into the final file.
+      // Its converter only knows the global scale and bias after training.
+      if (auto *ivf = dynamic_cast<IVFIndex *>(this)) {
+        ret = ivf->reset_builder();
+        if (ret != 0) return ret;
+      }
     }
   }
   if (reducer->set_target_streamer_wiht_info(builder_, streamer_, converter_,

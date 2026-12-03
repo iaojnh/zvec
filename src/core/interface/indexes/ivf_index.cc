@@ -177,15 +177,6 @@ int IVFIndex::load_streamer() {
       loaded.streamer_vector_meta_ = streamer_vector_meta_;
       loaded.converter_ = converter_;
       loaded.reformer_ = reformer_;
-      // Loading another index can replace the rotation held by its reformer.
-      // Keep the previous session's decoder valid for outstanding readers.
-      if (is_open_ && reformer_ && storage != storage_) {
-        loaded.reformer_ =
-            core::IndexFactory::CreateReformer(reformer_->name());
-        if (!loaded.reformer_) return core::IndexError_NoExist;
-        ret = loaded.reformer_->init(proxima_index_meta_.reformer_params());
-        if (ret != 0) return ret;
-      }
     } else {
       loaded.proxima_index_meta_.set_meta(param_.data_type, param_.dimension);
       ret = loaded.parse_metric_name(param_);
@@ -202,6 +193,24 @@ int IVFIndex::load_streamer() {
         persisted.dimension() != loaded.proxima_index_meta_.dimension() ||
         persisted.metric_name() != loaded.proxima_index_meta_.metric_name()) {
       return core::IndexError_Mismatch;
+    }
+    if (!dedicated && !persisted.reformer_name().empty()) {
+      // Decode with the model that encoded this file. Loading its optional
+      // rotation must also leave decoders held by other sessions untouched.
+      loaded.proxima_index_meta_ = persisted;
+      if (!is_open_ || !loaded.reformer_) {
+        loaded.reformer_ =
+            core::IndexFactory::CreateReformer(persisted.reformer_name());
+        if (!loaded.reformer_) return core::IndexError_NoExist;
+        ret = loaded.reformer_->init(persisted.reformer_params());
+        if (ret != 0) return ret;
+      }
+    } else if (!dedicated && !is_open_ &&
+               (persisted.data_type() != input_vector_meta_.data_type() ||
+                persisted.dimension() != input_vector_meta_.dimension())) {
+      // Older files built before global converter training completed can
+      // contain encoded rows without the parameters required to recover them.
+      return core::IndexError_InvalidFormat;
     }
   } else {
     if (persisted.data_type() != input_vector_meta_.data_type() ||
@@ -406,6 +415,11 @@ int IVFIndex::train() try {
     int ret = generate_holder();
     if (ret != 0) {
       return ret;
+    }
+    if (converter_ && !converter_->meta().reformer_name().empty() &&
+        proxima_index_meta_.reformer_name().empty()) {
+      ret = reset_builder();
+      if (ret != 0) return ret;
     }
     ret = builder_->train(holder_);
     if (ret != 0) {
