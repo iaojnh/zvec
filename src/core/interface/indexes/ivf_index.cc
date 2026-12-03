@@ -190,6 +190,21 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
         persisted.metric_name() != loaded.proxima_index_meta_.metric_name()) {
       return core::IndexError_Mismatch;
     }
+    if (!dedicated && !persisted.reformer_name().empty()) {
+      loaded.proxima_index_meta_ = persisted;
+      if (storage != storage_ || !loaded.reformer_) {
+        loaded.reformer_ =
+            core::IndexFactory::CreateReformer(persisted.reformer_name());
+        if (!loaded.reformer_) return core::IndexError_NoExist;
+        ret = loaded.reformer_->init(persisted.reformer_params());
+        if (ret != 0) return ret;
+      }
+    } else if (!dedicated && storage != storage_ &&
+               (persisted.data_type() != input_vector_meta_.data_type() ||
+                persisted.dimension() != input_vector_meta_.dimension())) {
+      // A legacy file can contain encoded rows without a stored decoder.
+      return core::IndexError_InvalidFormat;
+    }
   } else {
     if (persisted.data_type() != input_vector_meta_.data_type() ||
         persisted.dimension() != input_vector_meta_.dimension() ||
@@ -324,6 +339,11 @@ int IVFIndex::train() {
     int ret = generate_holder();
     if (ret != 0) {
       return ret;
+    }
+    if (converter_ && !converter_->meta().reformer_name().empty() &&
+        proxima_index_meta_.reformer_name().empty()) {
+      ret = reset_builder();
+      if (ret != 0) return ret;
     }
     ret = builder_->train(holder_);
     if (ret != 0) {
