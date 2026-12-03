@@ -26,6 +26,7 @@
 #include <sparsehash/dense_hash_set>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/merge_source_file_state.h"
 #include "hnsw_chunk.h"
 #include "hnsw_entity.h"
 #include "hnsw_index_hash.h"
@@ -33,6 +34,8 @@
 
 namespace zvec {
 namespace core {
+
+class ChunkMergeSnapshot;
 
 
 //! Storage mode for HnswStreamerEntity
@@ -104,6 +107,8 @@ class HnswStreamerEntity : public HnswEntity {
                         const VectorSource &source, size_t vector_size);
   size_t packed_chunk_count() const;
   int retain_stable_data(std::shared_ptr<const void> *lifetime) const;
+  int create_merge_source_snapshot(const IndexMeta &meta,
+                                   IndexProvider::Pointer *provider) const;
 
   void update_ep_and_level(node_id_t ep, level_t level) override;
 
@@ -603,10 +608,16 @@ class HnswStreamerEntity : public HnswEntity {
 
  private:
   static constexpr uint64_t kUpperHashMemoryInflateRatio = 2.0f;
+  using MergeFileState = MergeSourceFileState<ChunkMergeSnapshot>;
+  std::mutex &mutation_mutex() const {
+    return merge_file_state_ ? merge_file_state_->mutex : mutex_;
+  }
+  int preserve_merge_snapshot_vector(node_id_t id) const;
+  std::shared_ptr<MergeFileState> merge_file_state_;
 
  protected:
   IndexStreamer::Stats &stats_;
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
   //! Guards upper_neighbor_index_ and upper_neighbor_chunks_ against
   //! concurrent reads (find) and writes (insert/emplace_back).
   //! Shared via shared_ptr so all clones synchronize on the SAME mutex.

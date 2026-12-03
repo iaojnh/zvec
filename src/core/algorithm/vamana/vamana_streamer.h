@@ -16,13 +16,14 @@
 #include <atomic>
 #include <ailego/parallel/lock.h>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/merge_source_snapshot.h"
 #include "vamana_algorithm.h"
 #include "vamana_streamer_entity.h"
 
 namespace zvec {
 namespace core {
 
-class VamanaStreamer : public IndexStreamer {
+class VamanaStreamer : public IndexStreamer, public MergeSourceSnapshot {
  public:
   using ContextPointer = IndexStreamer::Context::Pointer;
 
@@ -34,6 +35,9 @@ class VamanaStreamer : public IndexStreamer {
 
   //! Run the configured-alpha second graph pass exactly once.
   int finalize_build();
+
+  int create_merge_source_snapshot(
+      IndexProvider::Pointer *provider) const override;
 
   void merge_trained_meta(const IndexMeta &meta) override;
 

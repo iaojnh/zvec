@@ -15,6 +15,7 @@
 #include <ailego/utility/memory_helper.h>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_stats.h>
+#include "algorithm/hnsw/chunk_merge_snapshot.h"
 #include "utility/legacy_read_buffer.h"
 
 namespace zvec {
@@ -30,8 +31,26 @@ VamanaStreamerEntity::VamanaStreamerEntity(IndexStreamer::Stats &stats)
 
 VamanaStreamerEntity::~VamanaStreamerEntity() = default;
 
+int VamanaStreamerEntity::create_merge_source_snapshot(
+    const IndexMeta &meta, IndexProvider::Pointer *provider) const try {
+  if (!provider) return IndexError_InvalidArgument;
+  std::lock_guard<std::mutex> lock(mutation_mutex());
+  if (!merge_file_state_ || vector_size() == 0 ||
+      vector_size() != meta.element_size()) {
+    return IndexError_NotImplemented;
+  }
+  std::lock_guard<std::mutex> chunks_lock(node_chunks_mutex_);
+  return ChunkMergeSnapshot::Create(
+      meta, broker_->storage(), node_chunks_,
+      {doc_cnt(), node_size(), node_cnt_per_chunk_}, use_key_info_map_,
+      merge_file_state_, provider);
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
 int VamanaStreamerEntity::cleanup() {
   node_chunks_.clear();
+  merge_file_state_.reset();
   if (keys_map_) {
     keys_map_->clear();
   }
@@ -132,9 +151,13 @@ int VamanaStreamerEntity::add_vector(key_t key, const void *vec,
   Chunk::Pointer node_chunk;
   size_t chunk_offset = static_cast<size_t>(-1);
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
 
   node_id_t local_id = static_cast<node_id_t>(doc_cnt());
+  if (merge_file_state_) {
+    const int ret = merge_file_state_->preserve(local_id);
+    if (ret != 0) return ret;
+  }
   uint32_t chunk_index = node_chunks_.size() - 1U;
   if (chunk_index == static_cast<uint32_t>(-1) ||
       (node_chunks_[chunk_index]->data_size() >=
@@ -202,7 +225,12 @@ int VamanaStreamerEntity::add_vector_with_id(node_id_t id, const void *vec) {
   size_t chunk_offset = static_cast<size_t>(-1);
   key_t key = id;
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
+
+  if (merge_file_state_) {
+    const int ret = merge_file_state_->preserve(id);
+    if (ret != 0) return ret;
+  }
 
   auto func_get_node_chunk_and_offset = [&](node_id_t node_id) -> int {
     uint32_t chunk_idx = node_id >> node_index_mask_bits_;
@@ -341,8 +369,9 @@ void VamanaStreamerEntity::update_entry_point(node_id_t ep) {
 }
 
 int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
-                               uint64_t max_index_size, bool check_crc) {
-  std::lock_guard<std::mutex> lock(mutex_);
+                               uint64_t max_index_size, bool check_crc) try {
+  merge_file_state_ = MergeFileState::Acquire(*stg);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
 
   int ret = broker_->open(std::move(stg), chunk_size_, check_crc);
   if (ailego_unlikely(ret != 0)) {
@@ -413,6 +442,8 @@ int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
 
   stats_.set_loaded_count(doc_cnt());
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
@@ -454,7 +485,7 @@ int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
 
 int VamanaStreamerEntity::close() {
   LOG_DEBUG("close Vamana index");
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   const int header_status = flush_header();
   if (header_status != 0) return header_status;
   // Keep storage alive until every chunk handle has been released.
@@ -472,7 +503,7 @@ int VamanaStreamerEntity::close() {
 
 int VamanaStreamerEntity::flush(uint64_t checkpoint) {
   LOG_INFO("Flush Vamana index, curDocs=%u", doc_cnt());
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   const int header_status = flush_header();
   if (header_status != 0) return header_status;
   return broker_->flush(checkpoint);
@@ -750,7 +781,7 @@ void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
 int VamanaStreamerEntity::ensure_dist_storage() {
   if (dist_loaded_) return 0;
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   if (dist_loaded_) return 0;  // double-check after lock
 
   dist_entry_size_ = static_cast<uint32_t>(max_degree() * sizeof(dist_t));

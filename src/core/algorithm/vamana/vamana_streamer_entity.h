@@ -24,12 +24,14 @@
 #include <zvec/core/framework/index_framework.h>
 #include "algorithm/hnsw/hnsw_chunk.h"
 #include "algorithm/hnsw/hnsw_entity.h"  // MmapMemoryBlock, BufferPoolMemoryBlock, NeighborsT
+#include "utility/merge_source_file_state.h"
 #include "vamana_entity.h"
 #include "vamana_params.h"
 
 namespace zvec {
 namespace core {
 
+class ChunkMergeSnapshot;
 
 // Storage mode for VamanaStreamerEntity
 enum class VamanaStorageMode { kMmap = 0, kBufferPool = 1, kContiguous = 2 };
@@ -108,6 +110,9 @@ class VamanaStreamerEntity : public VamanaEntity {
     }
     return IndexError_InvalidArgument;
   }
+
+  int create_merge_source_snapshot(const IndexMeta &meta,
+                                   IndexProvider::Pointer *provider) const;
 
   int init(size_t max_doc_cnt);
   int flush(uint64_t checkpoint);
@@ -316,7 +321,7 @@ class VamanaStreamerEntity : public VamanaEntity {
 
  protected:
   IndexStreamer::Stats &stats_;
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};
   uint32_t node_index_mask_bits_{0U};
@@ -337,6 +342,12 @@ class VamanaStreamerEntity : public VamanaEntity {
   mutable std::vector<Chunk::Pointer> node_chunks_{};
 
  private:
+  using MergeFileState = MergeSourceFileState<ChunkMergeSnapshot>;
+  std::mutex &mutation_mutex() const {
+    return merge_file_state_ ? merge_file_state_->mutex : mutex_;
+  }
+  std::shared_ptr<MergeFileState> merge_file_state_;
+
   mutable std::vector<Chunk::Pointer> dist_chunks_{};
   bool dist_loaded_{false};
   uint32_t dist_entry_size_{0};  // max_degree * sizeof(dist_t)

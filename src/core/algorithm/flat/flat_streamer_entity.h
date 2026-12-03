@@ -23,6 +23,7 @@
 #include <ailego/parallel/lock.h>
 #include <ailego/utility/memory_helper.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_framework.h>
@@ -33,6 +34,9 @@
 
 namespace zvec {
 namespace core {
+
+template <typename Snapshot>
+class MergeSourceFileState;
 
 //! Reusable request-local buffers for storage-specific Flat search paths.
 struct FlatSearchScratch {
@@ -123,6 +127,7 @@ class FlatStreamerEntity {
 
   // Retain the mmap backing for data read through existing iterators.
   int retain_stable_data(std::shared_ptr<const void> *lifetime) const;
+  int create_merge_source_snapshot(IndexProvider::Pointer *provider) const;
 
   //! Retrieve the linear list count
   size_t linear_list_count() const {
@@ -546,7 +551,12 @@ class FlatStreamerEntity {
   static constexpr size_t kMaxBlockId = std::numeric_limits<uint32_t>::max();
 
   //! Members
-  std::mutex mutex_{};
+  class MergeSnapshotProvider;
+  using MergeSnapshotState = MergeSourceFileState<MergeSnapshotProvider>;
+  std::mutex &mutation_mutex() const;
+
+  mutable std::mutex mutex_{};
+  std::shared_ptr<MergeSnapshotState> merge_snapshot_state_;
   // Protects the segment cache, independently of the serialized add path.
   // Open/close and initial loading require external lifecycle exclusion.
   mutable std::mutex segments_mutex_{};

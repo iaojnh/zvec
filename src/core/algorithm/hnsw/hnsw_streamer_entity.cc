@@ -19,6 +19,7 @@
 #include <ailego/utility/memory_helper.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include "utility/legacy_read_buffer.h"
+#include "chunk_merge_snapshot.h"
 
 // #define DEBUG_PRINT
 
@@ -59,6 +60,26 @@ HnswStreamerEntity::HnswStreamerEntity(IndexStreamer::Stats &stats)
     : stats_(stats) {}
 
 HnswStreamerEntity::~HnswStreamerEntity() = default;
+
+int HnswStreamerEntity::create_merge_source_snapshot(
+    const IndexMeta &meta, IndexProvider::Pointer *provider) const try {
+  if (!provider) return IndexError_InvalidArgument;
+  std::lock_guard<std::mutex> lock(mutation_mutex());
+  if (!merge_file_state_ || vector_size() == 0 ||
+      vector_size() != meta.element_size()) {
+    return IndexError_NotImplemented;
+  }
+  return ChunkMergeSnapshot::Create(
+      meta, broker_->storage(), node_chunks_,
+      {doc_cnt(), node_size(), node_cnt_per_chunk_}, use_key_info_map_,
+      merge_file_state_, provider);
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+int HnswStreamerEntity::preserve_merge_snapshot_vector(node_id_t id) const {
+  return merge_file_state_ ? merge_file_state_->preserve(id) : 0;
+}
 
 int HnswStreamerEntity::retain_stable_data(
     std::shared_ptr<const void> *lifetime) const {
@@ -261,6 +282,7 @@ int HnswStreamerEntity::cleanup() {
   upper_neighbor_chunk_bases_.reset();
   filter_same_key_ = false;
   get_vector_enabled_ = false;
+  merge_file_state_.reset();
   broker_.reset();
 
   return 0;
@@ -612,8 +634,13 @@ void HnswStreamerEntity::protect_search_hotset() {
 }
 
 int HnswStreamerEntity::open(IndexStorage::Pointer stg, uint64_t max_index_size,
-                             bool check_crc) {
-  std::lock_guard<std::mutex> lock(mutex_);
+                             bool check_crc) try {
+  if (stg->name() == "BufferStorage" || stg->name() == "MMapFileStorage") {
+    merge_file_state_ = MergeFileState::Acquire(*stg);
+    if (!merge_file_state_)
+      merge_file_state_ = std::make_shared<MergeFileState>();
+  }
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   bool huge_page = stg->is_huge_page();
   LOG_DEBUG("huge_page: %d", (int)huge_page);
   int ret = broker_->open(std::move(stg), chunk_size_, check_crc);
@@ -702,12 +729,14 @@ int HnswStreamerEntity::open(IndexStorage::Pointer stg, uint64_t max_index_size,
   }
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int HnswStreamerEntity::close() {
   LOG_DEBUG("close index");
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   const int header_status = flush_header();
   if (header_status != 0) return header_status;
   // Keep storage alive until every chunk handle has been released.
@@ -729,7 +758,7 @@ int HnswStreamerEntity::close() {
 int HnswStreamerEntity::flush(uint64_t checkpoint) {
   LOG_INFO("Flush index, curDocs=%u", doc_cnt());
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   const int header_status = flush_header();
   if (header_status != 0) return header_status;
   int ret = broker_->flush(checkpoint);
@@ -817,7 +846,7 @@ int HnswStreamerEntity::add_vector(level_t level, key_t key, const void *vec,
   // 0xFFFFFFFFFFFFFFFF.
   size_t chunk_offset = static_cast<size_t>(-1);
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   // duplicate check
   if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
     LOG_WARN("Try to add duplicate key, ignore it");
@@ -825,6 +854,9 @@ int HnswStreamerEntity::add_vector(level_t level, key_t key, const void *vec,
   }
 
   node_id_t local_id = static_cast<node_id_t>(doc_cnt());
+  // A separately opened handle may also reach this physical slot.
+  const int snapshot_status = preserve_merge_snapshot_vector(local_id);
+  if (snapshot_status != 0) return snapshot_status;
   uint32_t chunk_index = node_chunks_.size() - 1U;
   if (chunk_index == -1U ||
       (node_chunks_[chunk_index]->data_size() >=
@@ -891,13 +923,16 @@ int HnswStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
   size_t chunk_offset = static_cast<size_t>(-1);
   key_t key = id;
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
 
   // duplicate check
   if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
     LOG_WARN("Try to add duplicate key, ignore it");
     return IndexError_Duplicate;
   }
+
+  const int snapshot_status = preserve_merge_snapshot_vector(id);
+  if (snapshot_status != 0) return snapshot_status;
 
   // set node_chunk & chunk_offset if succeed
   auto func_get_node_chunk_and_offset = [&](node_id_t node_id) -> int {
