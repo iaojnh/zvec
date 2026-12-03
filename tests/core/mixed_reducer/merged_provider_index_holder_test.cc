@@ -44,6 +44,13 @@ namespace {
 
 constexpr size_t kDimension = 2;
 
+struct RestoreTestBudget {
+  ~RestoreTestBudget() {
+    EXPECT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(capacity));
+  }
+  const size_t capacity{ailego::PoolPayloadBudget::get_instance().capacity()};
+};
+
 template <IndexMeta::DataType DT = IndexMeta::DataType::DT_FP32,
           typename T = float>
 IndexProvider::Pointer MakeProvider(
@@ -847,6 +854,55 @@ TEST(MergedProviderIndexHolderTest, ConverterUsesReducerThreadPool) {
   EXPECT_TRUE(builder->build_used_expected_pool);
 }
 
+TEST(MergedProviderIndexHolderTest,
+     SourceErrorDuringConversionStopsBeforeBuilderTraining) {
+  class Converter final : public ThreadRecordingConverter {
+   public:
+    using ThreadRecordingConverter::ThreadRecordingConverter;
+    int train(IndexHolder::Pointer input, IndexThreads::Pointer) override {
+      auto iter = input->create_iterator();
+      EXPECT_NE(nullptr, iter);
+      for (; iter && iter->is_valid(); iter->next()) {
+        EXPECT_NE(nullptr, iter->data());
+        ++rows_seen;
+      }
+      return 0;
+    }
+    size_t rows_seen{0};
+  };
+
+  RestoreTestBudget restore;
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+  auto failure = std::make_shared<IteratorReadFailure>();
+  failure->operation = IteratorFailureOperation::kData;
+  failure->ordinal = 1;
+  auto source = MakeFailingIteratorStreamer(failure, 3);
+  ailego::ThreadPool pool(1, false);
+  for (bool prefer_ordinal_reads : {false, true}) {
+    SCOPED_TRACE(prefer_ordinal_reads);
+    auto builder = std::make_shared<RetainingTestBuilder>("IVFBuilder");
+    auto converter = std::make_shared<Converter>(source->meta(), &pool);
+    MixedStreamerReducer reducer;
+    ailego::Params params;
+    params.set(PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS, 1);
+    params.set(PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
+               std::vector<uint8_t>{0});
+    params.set(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
+               prefer_ordinal_reads);
+    ASSERT_EQ(0, reducer.init(params));
+    reducer.set_thread_pool(&pool);
+    ASSERT_EQ(0, reducer.set_target_streamer_wiht_info(
+                     builder, source, converter, nullptr,
+                     IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension)));
+    ASSERT_EQ(0, reducer.feed_streamer_with_reformer(source, nullptr));
+    EXPECT_EQ(IndexError_ReadData, reducer.reduce({}));
+    // Optimized input rejects the failed row during validity checks. The
+    // ordinary path keeps its existing placeholder for the same failure.
+    EXPECT_EQ(prefer_ordinal_reads ? 1u : 2u, converter->rows_seen);
+    EXPECT_EQ(0u, builder->train_calls);
+  }
+}
+
 TEST(MergedProviderIndexHolderTest, PlainTurboFp32KeepsOrdinalReads) {
   auto source = MakeStreamer({{0, 0.0F}, {1, 1.0F}});
   auto quantizer = std::make_shared<turbo::Fp32Quantizer>();
@@ -1513,14 +1569,6 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
   EXPECT_EQ(0u, lifetime->live_count);
 }
 
-
-struct RestoreTestBudget {
-  ~RestoreTestBudget() {
-    EXPECT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(capacity));
-  }
-  const size_t capacity{ailego::PoolPayloadBudget::get_instance().capacity()};
-};
-
 TEST(MergedProviderIndexHolderTest, UnpublishedScratchPoolSkipsCloseLogging) {
   class CloseLogCounter final : public ailego::Logger {
    public:
@@ -1920,73 +1968,80 @@ TEST(MergedProviderIndexHolderTest, StableSourceRowsKeepTheirAddresses) {
   }
 }
 
-TEST(MergedProviderIndexHolderTest, MixedSourcesBatchOnlyCapableProviders) {
-  class BatchProvider final : public CountingProvider, public OrdinalAccessHolder {
-   public:
-    BatchProvider()
-        : CountingProvider(
-              MakeProvider({{2, 20.0F}, {6, 21.0F}, {10, 22.0F}, {14, 23.0F}}),
-              std::make_shared<ProviderLifetimeStats>()) {}
-    static uint64_t key_at(size_t rank) {
-      return 2 + rank * 4;
-    }
-    int create_ordinal_reader(Reader::Pointer *out) override {
-      class R final : public BatchReader {
-       public:
-        explicit R(BatchProvider *owner) : owner_(owner) {
-          ++owner_->readers;
-        }
-        ~R() override { --owner_->readers; }
-        void reset() override {}
-        int read(size_t rank, uint64_t *key, const void **data) override {
-          if (rank >= owner_->count()) return IndexError_OutOfRange;
-          *key = key_at(rank);
-          *data = owner_->get_vector(*key);
-          return 0;
-        }
-        int read_batch(size_t count, const uint32_t *ranks, uint64_t *keys,
-                       void *rows, size_t bytes) override {
-          if (bytes != owner_->element_size()) return IndexError_Mismatch;
-          if (count > 1) ++owner_->multirow_reads;
-          for (size_t i = 0; i < count; ++i) {
-            const void *data = nullptr;
-            uint64_t key = 0;
-            const int ret = read(ranks[i], &key, &data);
-            if (ret != 0) return ret;
-            if (keys) keys[i] = key;
-            std::memcpy(static_cast<char *>(rows) + i * bytes, data, bytes);
-          }
-          return 0;
-        }
-
-       private:
-        BatchProvider *owner_;
-      };
-      *out = std::make_unique<R>(this);
-      return 0;
-    }
-    int create_ordinal_reader_with_state(Reader::Pointer *out,
-                                         ReaderState::Pointer *state) override {
-      class State final : public ReaderState {
-       public:
-        bool release() override {
-          return false;
-        }
-      };
-      if (!*state) {
-        *state = std::make_shared<State>();
-        ++states_created;
+class BatchProvider final : public CountingProvider,
+                            public OrdinalAccessHolder {
+ public:
+  BatchProvider()
+      : CountingProvider(
+            MakeProvider({{2, 20.0F}, {6, 21.0F}, {10, 22.0F}, {14, 23.0F}}),
+            std::make_shared<ProviderLifetimeStats>()) {}
+  static uint64_t key_at(size_t rank) {
+    return 2 + rank * 4;
+  }
+  int create_ordinal_reader(Reader::Pointer *out) override {
+    class R final : public BatchReader {
+     public:
+      explicit R(BatchProvider *owner) : owner_(owner) {
+        ++owner_->readers;
       }
-      ++state_uses;
-      return create_ordinal_reader(out);
+      ~R() override { --owner_->readers; }
+      void reset() override {}
+      bool supports_batch() const override {
+        return owner_->batch_supported;
+      }
+      int read(size_t rank, uint64_t *key, const void **data) override {
+        if (rank >= owner_->count()) return IndexError_OutOfRange;
+        if (rank == owner_->failing_rank) return IndexError_ReadData;
+        *key = key_at(rank);
+        *data = owner_->get_vector(*key);
+        return 0;
+      }
+      int read_batch(size_t count, const uint32_t *ranks, uint64_t *keys,
+                     void *rows, size_t bytes) override {
+        if (bytes != owner_->element_size()) return IndexError_Mismatch;
+        if (count > 1) ++owner_->multirow_reads;
+        for (size_t i = 0; i < count; ++i) {
+          const void *data = nullptr;
+          uint64_t key = 0;
+          const int ret = read(ranks[i], &key, &data);
+          if (ret != 0) return ret;
+          if (keys) keys[i] = key;
+          std::memcpy(static_cast<char *>(rows) + i * bytes, data, bytes);
+        }
+        return 0;
+      }
+
+     private:
+      BatchProvider *owner_;
+    };
+    *out = std::make_unique<R>(this);
+    return 0;
+  }
+  int create_ordinal_reader_with_state(Reader::Pointer *out,
+                                       ReaderState::Pointer *state) override {
+    class State final : public ReaderState {
+     public:
+      bool release() override {
+        return false;
+      }
+    };
+    if (!*state) {
+      *state = std::make_shared<State>();
+      ++states_created;
     }
+    ++state_uses;
+    return create_ordinal_reader(out);
+  }
 
-    size_t states_created{};
-    size_t state_uses{};
-    size_t multirow_reads{};
-    size_t readers{};
-  };
+  bool batch_supported{true};
+  size_t failing_rank{std::numeric_limits<size_t>::max()};
+  size_t states_created{};
+  size_t state_uses{};
+  size_t multirow_reads{};
+  size_t readers{};
+};
 
+TEST(MergedProviderIndexHolderTest, MixedSourcesBatchOnlyCapableProviders) {
   auto native = std::make_shared<BatchProvider>();
   auto lifetime = std::make_shared<ProviderLifetimeStats>();
   auto generic = MakeSource(
@@ -2029,6 +2084,70 @@ TEST(MergedProviderIndexHolderTest, MixedSourcesBatchOnlyCapableProviders) {
   EXPECT_EQ(1u, lifetime->peak_live_count);
   EXPECT_EQ(1u, native->states_created);
   EXPECT_GE(native->state_uses, 4u);
+}
+
+TEST(MergedProviderIndexHolderTest, NativeIteratorRejectsUnreadableRow) {
+  for (bool batched : {false, true}) {
+    for (bool mixed : {false, true}) {
+      if (mixed && !batched) continue;
+      SCOPED_TRACE(batched);
+      SCOPED_TRACE(mixed);
+      auto provider = std::make_shared<BatchProvider>();
+      provider->batch_supported = batched;
+      auto native =
+          MakeSource(std::make_shared<FixedProviderStreamer>(provider));
+      std::vector<MergedProviderIndexHolder::Source> sources;
+      if (mixed) sources.push_back(MakeSource(MakeStreamer({{0, 10.0F}})));
+      sources.push_back(native);
+      MergedProviderIndexHolder holder(native.provider_meta, std::move(sources),
+                                       {}, /*prefer_ordinal_reads=*/true);
+      ASSERT_EQ(0, holder.init({}));
+      // Read-only planning succeeds. The first vector in the native segment
+      // cannot be read when training later opens its cursor.
+      provider->failing_rank = 0;
+      auto iter = holder.create_iterator();
+      ASSERT_NE(nullptr, iter);
+      if (mixed) {
+        ASSERT_TRUE(iter->is_valid());
+        ASSERT_NE(nullptr, iter->data());
+        iter->next();
+      }
+      EXPECT_FALSE(iter->is_valid());
+      EXPECT_EQ(IndexError_ReadData, iter->status());
+      EXPECT_EQ(IndexError_ReadData, holder.status());
+      if (!mixed) {
+        auto retry = holder.create_iterator();
+        ASSERT_NE(nullptr, retry);
+        EXPECT_FALSE(retry->is_valid());
+        EXPECT_EQ(IndexError_ReadData, retry->status());
+      }
+    }
+  }
+}
+
+TEST(MergedProviderIndexHolderTest, NativeIteratorRetainsValidatedRow) {
+  for (bool mixed : {false, true}) {
+    SCOPED_TRACE(mixed);
+    auto native = MakeSource(std::make_shared<FixedProviderStreamer>(
+        std::make_shared<BatchProvider>()));
+    std::vector<MergedProviderIndexHolder::Source> sources;
+    if (mixed) sources.push_back(MakeSource(MakeStreamer({{0, 10.0F}})));
+    sources.push_back(native);
+    MergedProviderIndexHolder holder(native.provider_meta, std::move(sources),
+                                     {}, /*prefer_ordinal_reads=*/true);
+    std::atomic<bool> stop{false};
+    ASSERT_EQ(0, holder.init({}, &stop));
+    auto iter = holder.create_iterator();
+    ASSERT_NE(nullptr, iter);
+    if (mixed) iter->next();
+    ASSERT_TRUE(iter->is_valid());
+    stop = true;
+    const auto *row = static_cast<const float *>(iter->data());
+    ASSERT_NE(nullptr, row);
+    EXPECT_FLOAT_EQ(20.0F, row[0]);
+    EXPECT_FALSE(iter->is_valid());
+    EXPECT_EQ(IndexError_Canceled, iter->status());
+  }
 }
 
 TEST(MergedProviderIndexHolderTest, MissingKnownKeyDoesNotReadAnotherRow) {

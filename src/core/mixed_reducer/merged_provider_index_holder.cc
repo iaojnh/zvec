@@ -107,7 +107,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     this->seek_to_kept();
   }
 
-  const void *data() const override try {
+  const void *data() const override {
     // Consumers may read one record more than once before next(). Keep the
     // failure placeholder stable too, even though fail() invalidates us.
     if (data_prepared_) {
@@ -116,33 +116,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     if (!this->is_valid()) {
       return nullptr;
     }
-    if (owner_->canceled()) {
-      return this->fail(IndexError_Canceled, "Read vector canceled");
-    }
-
-    const auto &source = owner_->sources_[source_index_];
-    const void *source_data = source_iter_->data();
-    if (source_iter_->status() != 0) {
-      return this->fail(source_iter_->status(), "Failed to read source vector");
-    }
-    if (source_data == nullptr) {
-      return this->fail(IndexError_Runtime,
-                        "Source provider returned a null vector");
-    }
-
-    if (native_segment_ || !source.need_revert) {
-      data_ = source_data;
-      data_prepared_ = true;
-      return data_;
-    }
-
-    int ret = DecodeRow(source, source_data, owner_->element_size(), reverted_);
-    if (ret != 0) return this->fail(ret, "Failed to revert source vector");
-    data_ = reverted_.value.data();
-    data_prepared_ = true;
-    return data_;
-  } catch (const std::bad_alloc &) {
-    return fail(IndexError_NoMemory, "Failed to allocate decoded vector");
+    return data_prepared_ ? data_ : prepare_data();
   }
 
   bool is_valid() const override {
@@ -150,8 +124,16 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
         !source_iter_) {
       return false;
     }
-    const bool valid = source_iter_->is_valid();
-    return this->status() == 0 && valid;
+    if (!source_iter_->is_valid() || this->status() != 0) return false;
+    if (data_prepared_) return true;
+    if (native_segment_) {
+      data_ = source_iter_->data();
+      data_prepared_ = true;
+      return true;
+    }
+    // The BP path can exhaust its workspace while reading or decoding a row.
+    // Resolve those errors before declaring the row valid for training.
+    return !owner_->prefer_ordinal_reads_ || prepare_data() != nullptr;
   }
 
   int status() const override {
@@ -179,6 +161,34 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   }
 
  private:
+  const void *prepare_data() const try {
+    if (owner_->canceled()) {
+      return this->fail(IndexError_Canceled, "Read vector canceled");
+    }
+
+    const auto &source = owner_->sources_[source_index_];
+    const void *source_data = source_iter_->data();
+    if (source_iter_->status() != 0) {
+      return this->fail(source_iter_->status(), "Failed to read source vector");
+    }
+    if (source_data == nullptr) {
+      return this->fail(IndexError_Runtime,
+                        "Source provider returned a null vector");
+    }
+
+    if (source.need_revert) {
+      int ret =
+          DecodeRow(source, source_data, owner_->element_size(), reverted_);
+      if (ret != 0) return this->fail(ret, "Failed to revert source vector");
+      source_data = reverted_.value.data();
+    }
+    data_ = source_data;
+    data_prepared_ = true;
+    return data_;
+  } catch (const std::bad_alloc &) {
+    return fail(IndexError_NoMemory, "Failed to allocate decoded vector");
+  }
+
   void seek_to_kept() {
     while (owner_->status() == 0 && source_index_ < owner_->sources_.size()) {
       if (owner_->canceled()) {
@@ -256,6 +266,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     LOG_ERROR("%s, source=%zu ordinal=%zu ret=%d", message, source_index_,
               source_ordinal_, status);
     owner_->set_status(status);
+    if (owner_->prefer_ordinal_reads_) return nullptr;
 
     // Existing IndexHolder consumers expect a valid pointer after data(). Give
     // them one safe value for the current call; the shared status makes all
@@ -671,12 +682,37 @@ class MergedProviderIndexHolder::OrdinalIterator final
         ordinal_(begin),
         end_(end) {}
 
-  const void *data() const override try {
-    if (!is_valid()) return nullptr;
+  const void *data() const override {
+    return read_current();
+  }
+  uint64_t key() const override {
+    return ordinal_;
+  }
+  bool is_valid() const override {
+    // Training consumers can use data() immediately after is_valid().
+    // Resolve fallible source reads before exposing the current row.
+    return status() == 0 && ordinal_ < end_ && read_current() != nullptr;
+  }
+  int status() const override {
+    if (owner_->canceled()) owner_->set_status(IndexError_Canceled);
+    return owner_->status();
+  }
+  void next() override {
+    if (status() == 0 && ordinal_ < end_) {
+      ++ordinal_;
+      single_row_ = nullptr;
+    }
+  }
+
+ private:
+  const void *read_current() const try {
+    // The fetched row remains valid until next(), even if another iterator
+    // reports an error after this iterator has exposed it.
     if (single_row_) return single_row_;
     if (ordinal_ < window_end_) {
       return rows_.data() + (ordinal_ - window_begin_) * owner_->element_size();
     }
+    if (status() != 0 || ordinal_ >= end_) return nullptr;
     constexpr size_t kMaxRows = 256;
     const size_t bytes = owner_->element_size();
     const size_t n =
@@ -713,22 +749,7 @@ class MergedProviderIndexHolder::OrdinalIterator final
     owner_->set_status(IndexError_NoMemory);
     return nullptr;
   }
-  uint64_t key() const override {
-    return ordinal_;
-  }
-  bool is_valid() const override {
-    return status() == 0 && ordinal_ < end_;
-  }
-  int status() const override {
-    if (owner_->canceled()) owner_->set_status(IndexError_Canceled);
-    return owner_->status();
-  }
-  void next() override {
-    if (is_valid()) ++ordinal_;
-    single_row_ = nullptr;
-  }
 
- private:
   MergedProviderIndexHolder *owner_;
   mutable OrdinalReader reader_;
   mutable ailego::BudgetedVector<char> rows_;
@@ -1075,16 +1096,13 @@ bool MergedProviderIndexHolder::multipass() const {
 
 IndexHolder::Iterator::Pointer
 MergedProviderIndexHolder::create_iterator() try {
-  if (!initialized_ || this->status() != 0) {
-    return IndexHolder::Iterator::Pointer();
-  }
+  if (!initialized_) return nullptr;
   if (native_iteration_) {
-    if (const int ret = prepare_ordinal_map(); ret != 0) {
-      set_status(ret);
-      return nullptr;
-    }
+    // All retained rows have native access, so a key map is unnecessary.
+    // After an error a new cursor exposes the sticky status as an empty pass.
     return create_native_iterator(0, count_);
   }
+  if (status() != 0 && !prefer_ordinal_reads_) return nullptr;
   auto result =
       IndexHolder::Iterator::Pointer(new (std::nothrow) Iterator(this));
   if (!result) set_status(IndexError_NoMemory);
