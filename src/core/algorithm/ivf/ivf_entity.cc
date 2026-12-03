@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_entity.h"
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <ailego/pattern/scope_guard.h>
 #include <core/quantizer/distance_quantizer.h>
 #include <core/quantizer/quantizer_params.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include "metric/metric_params.h"
 #include "ivf_utility.h"
 namespace zvec {
@@ -830,7 +833,92 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) {
   return 0;
 }
 
+class IVFEntity::StableVectorLease {
+ public:
+  explicit StableVectorLease(const IndexStorage::Pointer &storage)
+      : storage_(storage) {}
+
+  const void *find(size_t id, size_t row_size) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const size_t block_id = id / kRowsPerBlock;
+    const size_t row = id % kRowsPerBlock;
+    if (block_id >= blocks_.size() || !blocks_[block_id]) return nullptr;
+    const auto &block = *blocks_[block_id];
+    if ((block.present & (uint32_t{1} << row)) == 0) return nullptr;
+    return block.data.data() + row * row_size;
+  }
+
+  template <typename Copy>
+  void *store(size_t id, size_t row_size, size_t count, const Copy &copy) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (blocks_.empty()) {
+      blocks_.resize((count - 1) / kRowsPerBlock + 1);
+    }
+    const size_t block_id = id / kRowsPerBlock;
+    const size_t row = id % kRowsPerBlock;
+    auto &block = blocks_[block_id];
+    if (!block) {
+      const size_t rows =
+          std::min(kRowsPerBlock, count - block_id * kRowsPerBlock);
+      block = std::make_unique<Block>(rows, row_size);
+    }
+    auto *out = block->data.data() + row * row_size;
+    const uint32_t bit = uint32_t{1} << row;
+    if ((block->present & bit) == 0) {
+      copy(out);
+      block->present |= bit;
+    }
+    return out;
+  }
+
+ private:
+  static constexpr size_t kRowsPerBlock = 32;
+
+  struct Block {
+    Block(size_t rows, size_t row_size) {
+      if (row_size > std::numeric_limits<size_t>::max() / rows) {
+        throw std::bad_alloc();
+      }
+      data.resize(rows * row_size);
+    }
+
+    ailego::BudgetedVector<uint8_t> data;
+    uint32_t present{0};
+  };
+
+  // Row-major results point into this mapping. Transposed results are kept
+  // in fixed-size blocks so that inserting more rows cannot move them.
+  const IndexStorage::Pointer storage_;
+  mutable std::mutex mutex_;
+  ailego::BudgetedVector<std::unique_ptr<Block>> blocks_;
+};
+
+class IVFEntity::StableVectors {
+ public:
+  std::shared_ptr<StableVectorLease> retain(
+      const IndexStorage::Pointer &storage) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto lease = active_.lock();
+    if (!lease) {
+      lease = std::make_shared<StableVectorLease>(storage);
+      active_ = lease;
+    }
+    return lease;
+  }
+
+  std::shared_ptr<StableVectorLease> current() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_.lock();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::weak_ptr<StableVectorLease> active_;
+};
+
 int IVFEntity::load(const IndexStorage::Pointer &container) {
+  stable_vectors_.reset();
+  features_.reset();
   block_scanner_.reset();
   scan_blocks_.reset();
   scan_list_offsets_.reset();
@@ -952,6 +1040,11 @@ int IVFEntity::load(const IndexStorage::Pointer &container) {
                     : 4u))) {
     LOG_ERROR("Packed IVF requires original vectors for fetch and merge");
     return IndexError_InvalidFormat;
+  }
+
+  if (container->name() == "MMapFileReadStorage" &&
+      (features_ || !quantizer_)) {
+    stable_vectors_ = std::make_shared<StableVectors>();
   }
 
   LOG_DEBUG(
@@ -1730,8 +1823,44 @@ int IVFEntity::get_vector(size_t id, IndexStorage::MemoryBlock &block) const {
   return read_posting_vector(id, block);
 }
 
-int IVFEntity::read_posting_vector(size_t id,
-                                   IndexStorage::MemoryBlock &block) const {
+int IVFEntity::retain_stable_vectors(
+    size_t element_size, std::shared_ptr<const void> *lifetime) try {
+  if (!lifetime || element_size == 0) return IndexError_InvalidArgument;
+  if (!stable_vectors_) return IndexError_NotImplemented;
+  if (vector_count() != 0 &&
+      element_size != (features_ ? features_->data_size() / vector_count()
+                                 : meta_.element_size())) {
+    return IndexError_Mismatch;
+  }
+  *lifetime = stable_vectors_->retain(container_);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+int IVFEntity::get_stable_vector(size_t id, size_t element_size,
+                                 IndexStorage::MemoryBlock &block) const try {
+  auto lease = stable_vectors_ ? stable_vectors_->current() : nullptr;
+  if (!lease) return IndexError_NotImplemented;
+  if (id >= vector_count()) return IndexError_InvalidArgument;
+
+  const size_t row_size = features_ ? features_->data_size() / vector_count()
+                                    : meta_.element_size();
+  if (element_size != row_size) return IndexError_Mismatch;
+  IndexStorage::MemoryBlock row;
+  const int ret = features_ ? get_vector(id, row)
+                            : read_posting_vector(id, row, lease.get());
+  if (ret != 0) return ret;
+  if (!row.data()) return IndexError_ReadData;
+  block = IndexStorage::MemoryBlock::MakeSharedView(
+      const_cast<void *>(row.data()), std::move(lease));
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+int IVFEntity::read_posting_vector(size_t id, IndexStorage::MemoryBlock &block,
+                                   StableVectorLease *lease) const {
   if (id >= vector_count()) {
     return IndexError_InvalidArgument;
   }
@@ -1744,7 +1873,13 @@ int IVFEntity::read_posting_vector(size_t id,
   const auto loc = *static_cast<const InvertedVecLocation *>(data_block.data());
   data_block.reset();
   if (loc.column_major) {
-    vector_.resize(meta_.element_size());
+    const size_t row_size = meta_.element_size();
+    if (lease) {
+      if (const void *data = lease->find(id, row_size)) {
+        block.reset(const_cast<void *>(data));
+        return 0;
+      }
+    }
     auto unit_size = IndexMeta::AlignSizeof(meta_.data_type());
     size_t cols = meta_.element_size() / unit_size;
     size_t step = block_vector_count() * unit_size;
@@ -1755,13 +1890,19 @@ int IVFEntity::read_posting_vector(size_t id,
                 static_cast<size_t>(loc.offset), rd_size);
       return IndexError_ReadData;
     }
-    for (size_t c = 0; c < cols; ++c) {
-      vector_.replace(
-          c * unit_size, unit_size,
-          reinterpret_cast<const char *>(vector_block.data()) + c * step,
-          unit_size);
+    const auto *columns = static_cast<const uint8_t *>(vector_block.data());
+    auto transpose_row = [&](uint8_t *row) {
+      for (size_t c = 0; c < cols; ++c) {
+        std::memcpy(row + c * unit_size, columns + c * step, unit_size);
+      }
+    };
+    if (lease) {
+      block.reset(lease->store(id, row_size, vector_count(), transpose_row));
+    } else {
+      vector_.resize(row_size);
+      transpose_row(reinterpret_cast<uint8_t *>(vector_.data()));
+      block.reset(vector_.data());
     }
-    block.reset(vector_.data());
     return 0;
   } else {
     if (inverted_->read(loc.offset, block, meta_.element_size()) !=
@@ -1889,6 +2030,9 @@ IVFEntity::Pointer IVFEntity::clone(const IVFEntity::Pointer &entity) const {
   entity->packed_query_ = {};
   entity->header_ = this->header_;
   entity->container_ = this->container_;
+  // Providers cloned from this loaded index must share the active lease with
+  // the provider that acquired it. Merge can recreate a provider to iterate.
+  entity->stable_vectors_ = this->stable_vectors_;
 
   entity->inverted_ = inverted;
   entity->inverted_meta_ = inverted_meta;

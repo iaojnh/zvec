@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <zvec/core/framework/index_searcher.h>
+#include "utility/stable_vector_holder.h"
 #include "ivf_entity.h"
 
 namespace zvec {
@@ -29,7 +30,7 @@ namespace core {
 
 /*! IVF IndexProvider
  */
-class IVFIndexProvider : public IndexProvider {
+class IVFIndexProvider : public IndexProvider, public StableVectorHolder {
  public:
   IVFIndexProvider(const IndexMeta &meta, const IVFEntity::Pointer &entity,
                    const std::string &owner)
@@ -43,6 +44,10 @@ class IVFIndexProvider : public IndexProvider {
   Iterator::Pointer create_iterator() override {
     return Iterator::Pointer(new (std::nothrow) SortedIterator(
         entity_, read_mutex_, element_size()));
+  }
+
+  int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
+    return entity_->retain_stable_vectors(element_size(), lifetime);
   }
 
   //! Retrieve count of vectors
@@ -193,10 +198,9 @@ class IVFIndexProvider : public IndexProvider {
     }
 
     //! Retrieve pointer of data
-    // Concurrent reads of the current position are supported. The owned bytes
-    // stay immutable until next(); finish using them before
-    // advancing/destroying the iterator. Other iterators and provider reads
-    // cannot invalidate them.
+    // Without a stable lease, the current row is owned by this iterator and
+    // remains valid until next() or destruction. A retained row belongs to the
+    // shared lease instead.
     const void *data() const override {
       std::lock_guard<std::mutex> lock(*read_mutex_);
       size_t local_id = current_local_id();
@@ -204,15 +208,22 @@ class IVFIndexProvider : public IndexProvider {
         return nullptr;
       }
       if (!vector_loaded_) {
-        IndexStorage::MemoryBlock data;
-        if (entity_->get_vector(local_id, data) != 0 ||
-            !CopyVector(entity_, data.data(), element_size_, &vector_)) {
-          status_ = IndexError_ReadData;
+        const int ret =
+            entity_->get_stable_vector(local_id, element_size_, stable_vector_);
+        if (ret == IndexError_NotImplemented) {
+          IndexStorage::MemoryBlock data;
+          if (entity_->get_vector(local_id, data) != 0 ||
+              !CopyVector(entity_, data.data(), element_size_, &vector_)) {
+            status_ = IndexError_ReadData;
+            return nullptr;
+          }
+        } else if (ret != 0) {
+          status_ = ret;
           return nullptr;
         }
         vector_loaded_ = true;
       }
-      return vector_.data();
+      return stable_vector_.data() ? stable_vector_.data() : vector_.data();
     }
 
     //! Test if the iterator is valid
@@ -247,6 +258,7 @@ class IVFIndexProvider : public IndexProvider {
       if (status_ == 0 && pos_ < count_) {
         ++pos_;
         vector_loaded_ = false;
+        stable_vector_.reset();
         vector_.clear();
       }
     }
@@ -303,6 +315,7 @@ class IVFIndexProvider : public IndexProvider {
     IVFEntity::Pointer entity_;
     std::shared_ptr<std::mutex> read_mutex_;
     size_t element_size_;
+    mutable IndexStorage::MemoryBlock stable_vector_;
     mutable std::string vector_;
     mutable bool vector_loaded_{false};
     bool use_mapping_{false};

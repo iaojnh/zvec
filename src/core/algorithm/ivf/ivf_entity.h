@@ -265,6 +265,11 @@ class IVFEntity {
   //! Retrieve vector by local id
   int get_vector(size_t id, IndexStorage::MemoryBlock &block) const;
 
+  int retain_stable_vectors(size_t element_size,
+                            std::shared_ptr<const void> *lifetime);
+  int get_stable_vector(size_t id, size_t element_size,
+                        IndexStorage::MemoryBlock &block) const;
+
   //! Retrieve vector by primary key
   int get_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block) const;
 
@@ -430,8 +435,12 @@ class IVFEntity {
 
   size_t posting_read_size(size_t offset, size_t blocks, size_t items) const;
 
+  class StableVectorLease;
+  class StableVectors;
+
   //! Unlike fetch, distance evaluation must not read retained original vectors.
-  int read_posting_vector(size_t id, IndexStorage::MemoryBlock &block) const;
+  int read_posting_vector(size_t id, IndexStorage::MemoryBlock &block,
+                          StableVectorLease *lease = nullptr) const;
 
   //! Distinguish missing keys from storage read failures.
   int key_to_id(uint64_t key, uint32_t *id) const;
@@ -493,6 +502,7 @@ class IVFEntity {
   // Non-owning view into query_encoding_; both belong to this context.
   std::string_view packed_query_{};
   IndexStorage::Pointer container_{};
+  std::shared_ptr<StableVectors> stable_vectors_;
   IndexStorage::Segment::Pointer inverted_{};
   IndexStorage::Segment::Pointer inverted_meta_{};
   IndexStorage::Segment::Pointer keys_{};

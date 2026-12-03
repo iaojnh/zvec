@@ -14,12 +14,15 @@
 
 #include "ivf_index_provider.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/io/file.h>
 #include "ivf_test_segment_storage.h"
 
 using namespace zvec::core;
@@ -106,12 +109,14 @@ class TestSegment : public IndexStorage::Segment {
 struct MappingProvider {
   explicit MappingProvider(bool column_major = false)
       : mapping(std::make_shared<TestSegment<uint32_t>>(kVectorCount)),
+        storage(std::make_shared<test::TestSegmentStorage>()),
         entity(std::make_shared<IVFEntity>()) {
     // IVFEntity contains a header with a flexible array member, so MSVC
     // cannot use it as a base class. Load a real entity through its public
     // storage interface instead of subclassing it to populate its fields.
-    auto storage = std::make_shared<test::TestSegmentStorage>();
     IndexMeta meta(IndexMeta::DataType::DT_FP32, kDimension);
+    meta.set_major_order(column_major ? IndexMeta::MO_COLUMN
+                                      : IndexMeta::MO_ROW);
     std::string serialized_meta;
     meta.serialize(&serialized_meta);
 
@@ -172,6 +177,7 @@ struct MappingProvider {
 
   int load_status{IndexError_Runtime};
   std::shared_ptr<TestSegment<uint32_t>> mapping;
+  std::shared_ptr<test::TestSegmentStorage> storage;
   IVFEntity::Pointer entity;
   IndexProvider::Pointer provider;
 };
@@ -306,4 +312,84 @@ TEST(IVFIndexProviderTest, ColumnMajorReadsDoNotOverwriteIteratorData) {
     EXPECT_FLOAT_EQ(1.0f, data[column]);
   }
   EXPECT_EQ(data, first->data());
+}
+
+TEST(IVFIndexProviderTest, MappedLeaseKeepsRowsFromClonedProvidersAlive) {
+  for (bool column_major : {false, true}) {
+    SCOPED_TRACE(column_major);
+    const std::string path =
+        column_major ? "ivf_provider_columns.index" : "ivf_provider_rows.index";
+    const auto cleanup = zvec::ailego::ScopeGuard::Make(
+        [&] { zvec::ailego::File::RemovePath(path); });
+    MappingProvider fixture(column_major);
+    ASSERT_EQ(0, fixture.load_status);
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(path));
+    for (const auto &[name, segment] : fixture.storage->segments) {
+      const size_t size = segment->data_size();
+      constexpr size_t kAlignment = 32;
+      const size_t padding = (kAlignment - size % kAlignment) % kAlignment;
+      std::vector<uint8_t> bytes(size + padding);
+      ASSERT_EQ(size, segment->fetch(0, bytes.data(), size));
+      ASSERT_EQ(bytes.size(), dumper->write(bytes.data(), bytes.size()));
+      ASSERT_EQ(0, dumper->append(name, size, padding, 0));
+    }
+    ASSERT_EQ(0, dumper->close());
+
+    auto mapping = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_NE(nullptr, mapping);
+    ASSERT_EQ(0, mapping->init(zvec::ailego::Params()));
+    ASSERT_EQ(0, mapping->open(path, false));
+    auto entity = std::make_shared<IVFEntity>();
+    ASSERT_EQ(0, entity->load(mapping));
+    auto token_provider = std::make_unique<IVFIndexProvider>(
+        entity->meta(), entity->clone(), "MappedProviderTest");
+    std::shared_ptr<const void> lease;
+    ASSERT_EQ(0, token_provider->retain_stable_data(&lease));
+    ASSERT_NE(nullptr, lease);
+    token_provider.reset();
+
+    auto reader = std::make_unique<IVFIndexProvider>(
+        entity->meta(), entity->clone(), "MappedProviderTest");
+    auto iterator = reader->create_iterator();
+    ASSERT_NE(nullptr, iterator);
+    constexpr size_t kRetainedCount = 97;
+    std::array<const float *, kRetainedCount> rows{};
+    for (size_t i = 0; i < rows.size(); ++i, iterator->next()) {
+      ASSERT_TRUE(iterator->is_valid());
+      ASSERT_EQ(i + 1, iterator->key());
+      rows[i] = static_cast<const float *>(iterator->data());
+      ASSERT_NE(nullptr, rows[i]);
+    }
+    auto reread = reader->create_iterator();
+    ASSERT_NE(nullptr, reread);
+    ASSERT_EQ(rows.front(), reread->data());
+    if (!column_major) {
+      IndexStorage::MemoryBlock original;
+      ASSERT_EQ(0, entity->get_vector(kVectorCount - 1, original));
+      EXPECT_EQ(original.data(), rows.front());
+    }
+    reread.reset();
+    iterator.reset();
+    reader.reset();
+    entity.reset();
+    mapping.reset();
+
+    for (size_t i = 0; i < rows.size(); ++i) {
+      for (size_t dimension = 0; dimension < kDimension; ++dimension) {
+        EXPECT_FLOAT_EQ(static_cast<float>(i + 1), rows[i][dimension]);
+      }
+    }
+  }
+}
+
+TEST(IVFIndexProviderTest, NonMappedSourceDoesNotOfferAStableLease) {
+  MappingProvider fixture(true);
+  ASSERT_EQ(0, fixture.load_status);
+  auto *provider = dynamic_cast<StableVectorHolder *>(fixture.provider.get());
+  ASSERT_NE(nullptr, provider);
+  std::shared_ptr<const void> lease = fixture.entity;
+  EXPECT_EQ(IndexError_NotImplemented, provider->retain_stable_data(&lease));
+  EXPECT_EQ(fixture.entity.get(), lease.get());
 }
