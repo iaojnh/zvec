@@ -504,6 +504,46 @@ bool ReadListDocField(const arrow::ListArray &array, int64_t row,
   return true;
 }
 
+// The result owns both slices. Source chunks need to stay pinned only during
+// these two passes, including when the same row is selected more than once.
+arrow::Result<std::shared_ptr<arrow::Array>> GatherNonNullStrings(
+    const arrow::ChunkedArray &column, detail::SelectedRowsPlan &plan,
+    arrow::MemoryPool *pool) {
+  ARROW_RETURN_NOT_OK(plan.prepare(column));
+  int64_t data_bytes = 0;
+  ARROW_RETURN_NOT_OK(plan.visit<arrow::StringArray>(
+      column, [&](const arrow::StringArray &values, int64_t row, int) {
+        data_bytes += values.value_length(row);
+        if (data_bytes > std::numeric_limits<int32_t>::max())
+          return arrow::Status::CapacityError("Selected strings are too large");
+        return arrow::Status::OK();
+      }));
+  const int64_t count = static_cast<int64_t>(plan.size());
+  const int64_t offset_bytes = (count + 1) * sizeof(int32_t);
+  const int64_t data_start = (offset_bytes + 63) & ~int64_t{63};
+  ARROW_ASSIGN_OR_RAISE(auto allocation,
+                        arrow::AllocateBuffer(data_start + data_bytes, pool));
+  std::shared_ptr<arrow::Buffer> backing = std::move(allocation);
+  auto *offsets = reinterpret_cast<int32_t *>(backing->mutable_data());
+  auto *bytes = backing->mutable_data() + data_start;
+  std::memset(backing->mutable_data() + offset_bytes, 0,
+              data_start - offset_bytes);
+  int32_t offset = 0;
+  *offsets++ = 0;
+  ARROW_RETURN_NOT_OK(plan.visit<arrow::StringArray>(
+      column, [&](const arrow::StringArray &values, int64_t row, int) {
+        const auto value = values.GetView(row);
+        if (!value.empty())
+          std::memcpy(bytes + offset, value.data(), value.size());
+        offset += static_cast<int32_t>(value.size());
+        *offsets++ = offset;
+        return arrow::Status::OK();
+      }));
+  return std::make_shared<arrow::StringArray>(
+      count, arrow::SliceBuffer(backing, 0, offset_bytes),
+      arrow::SliceBuffer(backing, data_start, data_bytes), nullptr, 0);
+}
+
 template <typename ArrayType, typename BuilderType>
 arrow::Status AppendTypedRows(const arrow::ChunkedArray &column,
                               const detail::SelectedRowsPlan &plan,
@@ -956,6 +996,16 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
     // arrays directly instead of cloning their entire Arrow metadata trees.
     // Only the selected, budgeted copies escape; a miss keeps the fallback.
     const arrow::ChunkedArray source(std::move(chunks), field->type());
+    if (source.type()->id() == arrow::Type::STRING &&
+        source.null_count() == 0) {
+      auto gathered = GatherNonNullStrings(source, plan, pool);
+      if (gathered.ok()) {
+        arrays.push_back(std::move(*gathered));
+        fields.push_back(field);
+        continue;
+      }
+      if (!gathered.status().IsOutOfMemory()) return nullptr;
+    }
     auto builder = arrow::MakeBuilder(field->type(), pool);
     if (!builder.ok() || !(*builder)->Reserve(row_count).ok() ||
         !AppendSelectedRows(source, plan, builder->get()).ok())

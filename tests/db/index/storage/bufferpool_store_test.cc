@@ -251,6 +251,12 @@ TEST_F(BufferPoolStoreTest, ResidentGatherReleasesPinsOnAllocationRefusal) {
   ASSERT_NE(result, nullptr);
   ASSERT_TRUE(result->ValidateFull().ok());
   EXPECT_TRUE(result->Equals(**expected));
+  // Gathering non-null strings should admit one backing for offsets and data.
+  ASSERT_EQ(1, result->column(0)->num_chunks());
+  const auto &buffers = result->column(0)->chunk(0)->data()->buffers;
+  ASSERT_EQ(3u, buffers.size());
+  ASSERT_NE(nullptr, buffers[1]->parent());
+  EXPECT_EQ(buffers[1]->parent(), buffers[2]->parent());
   expected = TablePtr{};
   blocks.clear();
   store.reset();

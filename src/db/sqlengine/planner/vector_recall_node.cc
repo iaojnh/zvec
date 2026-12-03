@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "db/sqlengine/planner/vector_recall_node.h"
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -90,6 +91,7 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
       }
       state.vector_result_ = vector_ret.value();
       state.iter_ = state.vector_result_->create_iterator();
+      state.rows_remaining_ = state.vector_result_->count();
     }
 
     // check if there is any data
@@ -227,38 +229,54 @@ Result<IndexResults::Ptr> VectorRecallNode::prepare() {
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 VectorRecallNode::State::collect_batch() {
-  // collect a batch
+  const size_t capacity = std::min<size_t>(self_->batch_size_, rows_remaining_);
+  if (capacity == 0)
+    return arrow::Status::Invalid(
+        "Vector result count does not match iterator");
+
+  auto *pool = self_->segment_->query_memory_pool();
+  ARROW_ASSIGN_OR_RAISE(auto score_data,
+                        arrow::AllocateBuffer(capacity * sizeof(float), pool));
+  auto *score_values = reinterpret_cast<float *>(score_data->mutable_data());
+  arrow::StringBuilder group_id_builder(pool);
+  arrow::Int32Builder rows(pool);
   ailego::MemoryReservation indices_memory;
   std::vector<int> indices;
-  try {
-    ailego::ReserveVectorCapacity(indices, indices_memory, self_->batch_size_);
-  } catch (const std::bad_alloc &) {
-    return arrow::Status::OutOfMemory("Vector recall row batch exceeds budget");
+  if (self_->rank_only_) {
+    ARROW_RETURN_NOT_OK(rows.Reserve(capacity));
+  } else {
+    try {
+      ailego::ReserveVectorCapacity(indices, indices_memory, capacity);
+    } catch (const std::bad_alloc &) {
+      return arrow::Status::OutOfMemory(
+          "Vector recall row batch exceeds budget");
+    }
   }
-  auto *pool = self_->segment_->query_memory_pool();
-  arrow::FloatBuilder builder(pool);
-  arrow::StringBuilder group_id_builder(pool);
-  for (int i = 0; iter_->valid() && i < self_->batch_size_;
-       i++, iter_->next()) {
-    indices.push_back(iter_->doc_id());
-    ARROW_RETURN_NOT_OK(builder.Append(iter_->score()));
+
+  size_t count = 0;
+  for (; count < capacity && iter_->valid(); ++count, iter_->next()) {
+    if (self_->rank_only_) {
+      rows.UnsafeAppend(iter_->doc_id());
+    } else {
+      indices.push_back(iter_->doc_id());
+    }
+    score_values[count] = iter_->score();
     if (self_->query_info_->group_by()) {
       ARROW_RETURN_NOT_OK(group_id_builder.Append(iter_->group_id()));
     }
   }
+  rows_remaining_ -= count;
+  auto scores =
+      std::make_shared<arrow::FloatArray>(count, std::move(score_data));
   if (self_->rank_only_) {
-    arrow::Int32Builder rows(pool);
-    ARROW_RETURN_NOT_OK(rows.AppendValues(indices.data(), indices.size()));
     ARROW_ASSIGN_OR_RAISE(auto row_array, rows.Finish());
-    ARROW_ASSIGN_OR_RAISE(auto scores, builder.Finish());
     std::vector<std::shared_ptr<arrow::Array>> columns{std::move(row_array),
                                                        std::move(scores)};
     if (self_->query_info_->group_by()) {
       ARROW_ASSIGN_OR_RAISE(auto group_ids, group_id_builder.Finish());
       columns.push_back(std::move(group_ids));
     }
-    return arrow::RecordBatch::Make(self_->schema_, indices.size(),
-                                    std::move(columns));
+    return arrow::RecordBatch::Make(self_->schema_, count, std::move(columns));
   }
   ARROW_ASSIGN_OR_RAISE(
       auto table, internal::fetch_table(*self_->segment_,
@@ -267,15 +285,10 @@ VectorRecallNode::State::collect_batch() {
   if (!batch.ok()) {
     return batch.status();
   }
-  auto score_array = builder.Finish();
-  if (!score_array.ok()) {
-    return score_array.status();
-  }
   auto record_batch = std::move(batch.ValueUnsafe());
   ARROW_ASSIGN_OR_RAISE(
-      record_batch,
-      record_batch->AddColumn(record_batch->num_columns(), FIELD_SCORE,
-                              score_array.MoveValueUnsafe()));
+      record_batch, record_batch->AddColumn(record_batch->num_columns(),
+                                            FIELD_SCORE, std::move(scores)));
 
   if (self_->query_info_->is_include_vector()) {
     for (auto &field : self_->query_info_->selected_vector_fields()) {

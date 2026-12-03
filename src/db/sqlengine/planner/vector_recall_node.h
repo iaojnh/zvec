@@ -55,6 +55,7 @@ class VectorRecallNode : public std::enable_shared_from_this<VectorRecallNode> {
     VectorRecallNode::Ptr self_;
     IndexResults::Ptr vector_result_;
     IndexResults::IteratorUPtr iter_;
+    size_t rows_remaining_{0};
   };
 
   Segment::Ptr segment_;

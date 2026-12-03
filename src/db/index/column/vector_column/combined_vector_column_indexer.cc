@@ -65,11 +65,16 @@ size_t PayloadBytes(const ResultDoc &doc) {
               : doc.reverted_sparse_values.capacity() + 1);
 }
 
+bool BetterDocument(MetricType metric, const core::IndexDocument &a,
+                    const core::IndexDocument &b) {
+  if (a.score() == b.score()) return a.key() < b.key();
+  return IsBetterScore(metric, a.score(), b.score());
+}
+
 void TrimDocs(ResultDocs &docs, MetricType metric, size_t topk,
               size_t *payload_bytes) {
   const auto better = [metric](const ResultDoc &a, const ResultDoc &b) {
-    if (a.doc.score() == b.doc.score()) return a.doc.key() < b.doc.key();
-    return IsBetterScore(metric, a.doc.score(), b.doc.score());
+    return BetterDocument(metric, a.doc, b.doc);
   };
   const size_t keep = std::min(topk, docs.size());
   std::partial_sort(docs.begin(), docs.begin() + keep, docs.end(), better);
@@ -462,6 +467,20 @@ Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
     VectorIndexResults *vector_index_results =
         dynamic_cast<VectorIndexResults *>(index_results.get());
     if (vector_index_results != nullptr) {
+      if (indexers_.size() == 1 &&
+          vector_index_results->reverted_vector_list().empty() &&
+          vector_index_results->reverted_sparse_values_list().empty()) {
+        // The sole block starts at segment row zero. Its owned documents can
+        // be ranked in place when there are no parallel payloads to reorder.
+        auto &docs = vector_index_results->docs();
+        const auto keep = std::min<size_t>(query_params.topk, docs.size());
+        std::partial_sort(docs.begin(), docs.begin() + keep, docs.end(),
+                          [this](const auto &a, const auto &b) {
+                            return BetterDocument(metric_type_, a, b);
+                          });
+        docs.resize(keep);
+        return index_results;
+      }
       vector_results.add_block(block_offsets_[i], vector_index_results,
                                metric_type_, query_params.topk);
     }
