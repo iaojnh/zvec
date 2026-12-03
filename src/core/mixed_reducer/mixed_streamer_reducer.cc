@@ -27,6 +27,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include "mixed_reducer/merged_provider_index_holder.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/merge_source_snapshot.h"
 
 namespace zvec {
 namespace core {
@@ -752,6 +753,10 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
                                  target_builder_->name() == "DiskAnnBuilder";
   const bool accepts_provider_input =
       reads_during_dump || target_builder_->name() == "IvfRabitqBuilder";
+  const bool prefer_ordinal_input =
+      accepts_provider_input &&
+      params_.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT) &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0;
   std::vector<uint8_t> snapshot_sources;
   if (params_.get(PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
                   &snapshot_sources) &&
@@ -771,6 +776,20 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
     // a later dump. Core reducer callers without that information copy rows.
     source.snapshot_required =
         reads_during_dump && (snapshot_sources.empty() || snapshot_sources[i]);
+    // The public caller retains the open session for a version-capable source.
+    if (source.snapshot_required && prefer_ordinal_input &&
+        !snapshot_sources.empty()) {
+      if (const auto *versioned =
+              dynamic_cast<const MergeSourceSnapshot *>(source.owner.get())) {
+        const int ret =
+            versioned->create_merge_source_snapshot(&source.version);
+        if (ret != 0 && ret != IndexError_NotImplemented) return ret;
+        if (ret == 0) {
+          if (!source.version) return IndexError_Runtime;
+          source.snapshot_required = false;
+        }
+      }
+    }
     source.reformer = source_streamers_reformers_[i];
     source.quantizer = source_streamers_quantizers_[i];
     const auto &meta = streamers_[i]->meta();
@@ -794,9 +813,7 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
 
   auto holder = std::make_shared<MergedProviderIndexHolder>(
       original_query_meta_, std::move(sources), std::move(source_memory),
-      params_.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT) &&
-          ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
-          accepts_provider_input);
+      prefer_ordinal_input);
   int ret = holder->init(filter, stop_flag_);
   if (ret != 0) {
     LOG_ERROR("Failed to initialize merged provider holder, ret=%d", ret);

@@ -29,6 +29,7 @@
 #include "ailego/pattern/defer.h"
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/merge_source_snapshot.h"
 #include "utility/utility_params.h"
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_builder.h"
@@ -1003,6 +1004,7 @@ int Index::close() {
 
   const bool abandon_build =
       !is_trained_ && (pending_quantizer_training_ || buffered_input_ ||
+                       pending_merge_output_ ||
                        param_.index_type == IndexType::kIVF ||
                        param_.index_type == IndexType::kIVFRabitq ||
                        param_.index_type == IndexType::kDiskAnn);
@@ -1030,6 +1032,7 @@ int Index::close() {
     if (reformer_) reformer_->unload();
     if (buffered_input_) buffered_input_->clear();
     buffered_input_.reset();
+    pending_merge_output_.reset();
     const int cleanup_ret = streamer_ ? streamer_->cleanup() : 0;
     const int close_ret = storage_->close();
     is_open_ = false;
@@ -2067,14 +2070,18 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
                        snapshot_sources);
   }
+  const bool prefer_ordinal_input =
+      storage_ &&
+      (storage_->name() == "BufferStorage" ||
+       storage_->name() == "BufferReadStorage" ||
+       storage_->name() == "ChunkReadStorage") &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0;
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_ENABLE_PK_REWRITE,
                      true);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
                      effective_write_concurrency);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
-                     storage_ && (storage_->name() == "BufferStorage" ||
-                                  storage_->name() == "BufferReadStorage" ||
-                                  storage_->name() == "ChunkReadStorage"));
+                     prefer_ordinal_input);
   if (reducer->init(reducer_params) != 0) {
     LOG_ERROR("Failed to init reducer");
     return core::IndexError_Runtime;
@@ -2161,7 +2168,10 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
 
   for (size_t i = 0; i < indexes.size(); ++i) {
     const auto &index = indexes[i];
-    auto source = borrow_sources && !snapshot_sources[i]
+    const bool versioned =
+        prefer_ordinal_input &&
+        dynamic_cast<const core::MergeSourceSnapshot *>(index->streamer_.get());
+    auto source = borrow_sources && (!snapshot_sources[i] || versioned)
                       ? index->borrow_merge_source()
                       : index->streamer_;
     if (reducer->feed_streamer_with_reformer(source, index->reformer_,

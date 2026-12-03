@@ -16,13 +16,14 @@
 #include <ailego/parallel/lock.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_provider.h>
+#include "utility/merge_source_snapshot.h"
 #include "hnsw_algorithm.h"
 #include "hnsw_streamer_entity.h"
 
 namespace zvec {
 namespace core {
 
-class HnswStreamer : public IndexStreamer {
+class HnswStreamer : public IndexStreamer, public MergeSourceSnapshot {
  public:
   // Internal bulk-build mode: source vectors already have meta()'s stored
   // encoding. Keep the source immutable and alive through dump_with_vectors().
@@ -38,6 +39,9 @@ class HnswStreamer : public IndexStreamer {
 
   HnswStreamer(const HnswStreamer &streamer) = delete;
   HnswStreamer &operator=(const HnswStreamer &streamer) = delete;
+
+  int create_merge_source_snapshot(
+      IndexProvider::Pointer *provider) const override;
 
   void merge_trained_meta(const IndexMeta &meta) override;
 

@@ -18,6 +18,7 @@
 #include <ailego/parallel/lock.h>
 #include <zvec/core/framework/index_streamer.h>
 #include <zvec/core/interface/vector_source.h>
+#include "utility/merge_source_snapshot.h"
 #include "flat_streamer_entity.h"
 #include "flat_utility.h"
 
@@ -27,7 +28,7 @@ namespace core {
 /*! Flat Streamer
  */
 template <size_t BATCH_SIZE>
-class FlatStreamer : public IndexStreamer {
+class FlatStreamer : public IndexStreamer, public MergeSourceSnapshot {
  public:
   using ContextPointer = IndexStreamer::Context::UPointer;
 
@@ -55,6 +56,8 @@ class FlatStreamer : public IndexStreamer {
 
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
+  int create_merge_source_snapshot(
+      IndexProvider::Pointer *provider) const override;
 
   //! Add a vector into index
   int add_impl(uint64_t pkey, const void *query, const IndexQueryMeta &qmeta,

@@ -1021,6 +1021,12 @@ IndexProvider::Pointer HnswStreamer::create_provider() const {
                                                  std::move(lifetime)));
 }
 
+int HnswStreamer::create_merge_source_snapshot(
+    IndexProvider::Pointer *provider) const {
+  if (state_ != STATE_OPENED || !entity_) return IndexError_NoReady;
+  return entity_->create_merge_source_snapshot(meta_, provider);
+}
+
 int HnswStreamer::update_context(HnswContext *ctx) const try {
   const HnswEntity::Pointer entity = entity_->clone();
   if (!entity) {

@@ -242,8 +242,6 @@ int IVFRabitqIndex::train() try {
     if (ret != 0) return ret;
     build_stage_ = BuildStage::kBuilt;
     holder_.reset();
-    buffered_input_.reset();
-    doc_cache_.reset();
     converter_.reset();
   }
 
@@ -276,6 +274,8 @@ int IVFRabitqIndex::train() try {
 
   is_trained_ = true;
   converter_.reset();
+  buffered_input_.reset();
+  doc_cache_.reset();
   return 0;
 #endif  // RABITQ_SUPPORTED
 } catch (const std::bad_alloc &) {
@@ -307,8 +307,6 @@ int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,
   is_trained_ = false;
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
-  buffered_input_.reset();
-  doc_cache_.reset();
   return train();
 #endif  // RABITQ_SUPPORTED
 } catch (const std::bad_alloc &) {

@@ -41,6 +41,9 @@
 namespace zvec {
 namespace core {
 
+template <typename Snapshot>
+class MergeSourceFileState;
+
 //! Reusable request-local buffers for storage-specific Flat search paths.
 struct FlatSearchScratch {
   ailego::BudgetedVector<const void *> vector_ptrs{};
@@ -155,6 +158,7 @@ class FlatStreamerEntity {
 
   // Retain the mmap backing for data read through existing iterators.
   int retain_stable_data(std::shared_ptr<const void> *lifetime) const;
+  int create_merge_source_snapshot(IndexProvider::Pointer *provider) const;
 
   //! Retrieve the linear list count
   size_t linear_list_count() const {
@@ -683,7 +687,12 @@ class FlatStreamerEntity {
   static constexpr size_t kMaxBlockId = std::numeric_limits<uint32_t>::max();
 
   //! Members
-  std::mutex mutex_{};
+  class MergeSnapshotProvider;
+  using MergeSnapshotState = MergeSourceFileState<MergeSnapshotProvider>;
+  std::mutex &mutation_mutex() const;
+
+  mutable std::mutex mutex_{};
+  std::shared_ptr<MergeSnapshotState> merge_snapshot_state_;
   // Protects the append-only segment directory and positional prefixes.
   // Loaded reads share the lock; reserve, publication and lazy fill exclude
   // other readers, independently of the serialized add path.

@@ -608,6 +608,12 @@ IndexProvider::Pointer VamanaStreamer::create_provider() const {
       new VamanaIndexProvider(meta_, entity, "VamanaStreamer"));
 }
 
+int VamanaStreamer::create_merge_source_snapshot(
+    IndexProvider::Pointer *provider) const {
+  if (state_ != STATE_OPENED || !entity_) return IndexError_NoReady;
+  return entity_->create_merge_source_snapshot(meta_, provider);
+}
+
 int VamanaStreamer::update_context(VamanaContext *ctx) const try {
   const VamanaEntity::Pointer entity = entity_->clone();
   if (!entity) {

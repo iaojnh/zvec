@@ -15,9 +15,11 @@
 #include "flat_streamer_entity.h"
 #include <array>
 #include <cstdint>
+#include <map>
 #include <numeric>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/merge_source_file_state.h"
 #include "utility/reusable_read_scratch.h"
 #include "flat_utility.h"
 
@@ -253,6 +255,9 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
   storage_ = storage;
   published_count_.store(meta_.header.total_vector_count,
                          std::memory_order_release);
+  if (!use_external_vector_) {
+    merge_snapshot_state_ = MergeSnapshotState::Acquire(*storage);
+  }
 
   //! Create the distance calculator
   if (!quantizer_) {
@@ -302,6 +307,7 @@ int FlatStreamerEntity::close() {
   directory_generation_.store(0, std::memory_order_release);
   published_count_.store(0, std::memory_order_release);
   segments_.clear();
+  merge_snapshot_state_.reset();
   storage_.reset();
   key_info_map_lock_.reset();
   key_info_map_.clear();
@@ -327,7 +333,7 @@ int FlatStreamerEntity::close() {
 }
 
 int FlatStreamerEntity::flush_linear_meta() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   if (!storage_ || !meta_dirty_) {
     return 0;
   }
@@ -372,7 +378,7 @@ int FlatStreamerEntity::flush(uint64_t checkpoint) {
 }
 
 int FlatStreamerEntity::add(uint64_t key, const void *vec, size_t size) try {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   if (filter_same_key_ && key != kInvalidKey) {
     VectorLocation existing{};
     std::shared_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
@@ -740,6 +746,7 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
   entity->use_external_vector_ = this->use_external_vector_;
   entity->index_meta_ = this->index_meta_;
   entity->storage_ = this->storage_;
+  entity->merge_snapshot_state_ = this->merge_snapshot_state_;
   // entity->reformer_ = this->reformer_;
   entity->segments_ = std::move(segments);
   entity->meta_ = this->meta_;
@@ -763,6 +770,269 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
 } catch (const std::bad_alloc &) {
   if (propagate_oom) throw;
   return nullptr;
+}
+
+class FlatStreamerEntity::MergeSnapshotProvider final
+    : public IndexProvider,
+      public std::enable_shared_from_this<MergeSnapshotProvider> {
+  // Segment views use their originating storage, which stays alive even if
+  // a reopened writer is the last caller holding this snapshot.
+  std::shared_ptr<MergeSnapshotState> state_;
+  IndexStorage::Pointer storage_;
+
+ public:
+  struct Row {
+    uint64_t key;
+    // The common physical order also permits a binary search on writes.
+    uint64_t address;
+  };
+
+  explicit MergeSnapshotProvider(const FlatStreamerEntity &entity)
+      : state_(entity.merge_snapshot_state_),
+        storage_(entity.storage_),
+        dimension_(entity.index_meta_.dimension()),
+        data_type_(entity.index_meta_.data_type()),
+        element_size_(entity.index_meta_.element_size()) {}
+
+  size_t count() const override {
+    return rows.size();
+  }
+  size_t dimension() const override {
+    return dimension_;
+  }
+  IndexMeta::DataType data_type() const override {
+    return data_type_;
+  }
+  size_t element_size() const override {
+    return element_size_;
+  }
+
+  const std::string &owner_class() const override {
+    static const std::string name("FlatMergeSnapshotProvider");
+    return name;
+  }
+
+  const IndexStorage::Pointer &storage() const {
+    return storage_;
+  }
+
+  IndexHolder::Iterator::Pointer create_iterator() override {
+    return std::make_unique<Iterator>(shared_from_this());
+  }
+
+  const void *get_vector(uint64_t key) const override {
+    static thread_local LegacyReadBuffer buffer;
+    IndexStorage::MemoryBlock block;
+    return get_vector(key, block) == 0 ? buffer.assign(block, element_size())
+                                       : nullptr;
+  }
+
+  int get_vector(uint64_t key,
+                 IndexStorage::MemoryBlock &block) const override {
+    size_t first = 0;
+    size_t last = count();
+    while (first < last) {
+      const size_t middle = first + (last - first) / 2;
+      if (rows[key_position(middle)].key < key) {
+        first = middle + 1;
+      } else {
+        last = middle;
+      }
+    }
+    if (first == count() || rows[key_position(first)].key != key) {
+      block.reset();
+      return IndexError_NoExist;
+    }
+    return read_row(key_position(first), block);
+  }
+
+  int prepare_keys() {
+    auto by_key = [](const Row &a, const Row &b) { return a.key < b.key; };
+    if (!std::is_sorted(rows.begin(), rows.end(), by_key)) {
+      key_order_.resize(rows.size());
+      std::iota(key_order_.begin(), key_order_.end(), uint32_t{0});
+      std::sort(
+          key_order_.begin(), key_order_.end(),
+          [&](uint32_t a, uint32_t b) { return by_key(rows[a], rows[b]); });
+    }
+    // Ambiguous keys still use the ordinary copy-based merge path.
+    for (size_t i = 1; i < rows.size(); ++i) {
+      if (rows[key_position(i - 1)].key == rows[key_position(i)].key) {
+        return IndexError_NotImplemented;
+      }
+    }
+    return 0;
+  }
+
+  // Called under the backing file's lock, before the writer changes the row.
+  int preserve(uint64_t address,
+               std::shared_ptr<IndexStorage::MemoryBlock> *copy) {
+    auto it = std::lower_bound(
+        rows.begin(), rows.end(), address,
+        [](const Row &row, uint64_t value) { return row.address < value; });
+    if (it == rows.end() || it->address != address) return 0;
+    const size_t position = it - rows.begin();
+    if (preimages_.find(position) != preimages_.end()) return 0;
+    if (!*copy) {
+      auto original = std::allocate_shared<IndexStorage::MemoryBlock>(
+          ailego::BudgetedAllocator<IndexStorage::MemoryBlock>{});
+      int ret = fetch_row(address, *original);
+      if (ret != 0) return ret;
+      *copy = std::move(original);
+    }
+    preimages_.emplace(position, *copy);
+    return 0;
+  }
+
+  static uint64_t row_address(uint32_t segment, uint32_t offset) {
+    return (uint64_t{segment} << 32) | offset;
+  }
+
+  ailego::BudgetedVector<Row> rows;
+  ailego::BudgetedVector<IndexStorage::Segment::Pointer> segments;
+
+ private:
+  class Iterator final : public IndexHolder::Iterator {
+   public:
+    explicit Iterator(std::shared_ptr<MergeSnapshotProvider> snapshot)
+        : snapshot_(std::move(snapshot)) {}
+
+    const void *data() const override {
+      if (!is_valid()) return nullptr;
+      if (!ready_) {
+        status_ = snapshot_->read_row(position_, block_);
+        ready_ = true;
+      }
+      return status_ == 0 ? block_.data() : nullptr;
+    }
+
+    bool is_valid() const override {
+      return status_ == 0 && position_ < snapshot_->count();
+    }
+
+    int status() const override {
+      return status_;
+    }
+    uint64_t key() const override {
+      return snapshot_->rows[position_].key;
+    }
+
+    void next() override {
+      ++position_;
+      ready_ = false;
+    }
+
+   private:
+    std::shared_ptr<MergeSnapshotProvider> snapshot_;
+    size_t position_{0};
+    mutable IndexStorage::MemoryBlock block_;
+    mutable bool ready_{false};
+    mutable int status_{0};
+  };
+
+  size_t key_position(size_t index) const {
+    return key_order_.empty() ? index : key_order_[index];
+  }
+
+  int read_row(size_t position, IndexStorage::MemoryBlock &block) const try {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    auto it = preimages_.find(position);
+    if (it != preimages_.end()) {
+      const auto &old = it->second;
+      block = IndexStorage::MemoryBlock::MakeSharedView(old->data_, old);
+      return 0;
+    }
+    return fetch_row(rows[position].address, block);
+  } catch (const std::bad_alloc &) {
+    block.reset();
+    return IndexError_NoMemory;
+  }
+
+  int fetch_row(uint64_t address, IndexStorage::MemoryBlock &block) const {
+    const auto &segment = segments[(address >> 32) - 1];
+    // A writable mmap view is not stable after unlocking, and a Buffer Pool
+    // page may be evicted. Own one row through the caller's consumption.
+    if (!block.can_reuse_scratch(element_size(), AILEGO_CACHE_LINE_SIZE)) {
+      block = IndexStorage::MemoryBlock::AllocateOwned(element_size(),
+                                                       AILEGO_CACHE_LINE_SIZE);
+    }
+    if (segment->fetch(static_cast<uint32_t>(address), block.data_,
+                       element_size()) != element_size()) {
+      block.reset();
+      return segment->read_error();
+    }
+    block.scratch_size_ = element_size();
+    return 0;
+  }
+
+  using Preimage = std::shared_ptr<IndexStorage::MemoryBlock>;
+  const size_t dimension_;
+  const IndexMeta::DataType data_type_;
+  const size_t element_size_;
+  ailego::BudgetedVector<uint32_t> key_order_;
+  std::map<size_t, Preimage, std::less<size_t>,
+           ailego::BudgetedAllocator<std::pair<const size_t, Preimage>>>
+      preimages_;
+};
+
+int FlatStreamerEntity::create_merge_source_snapshot(
+    IndexProvider::Pointer *provider) const try {
+  if (!provider) return IndexError_InvalidArgument;
+  std::lock_guard<std::mutex> lock(mutation_mutex());
+  if (!merge_snapshot_state_) return IndexError_NotImplemented;
+
+  auto snapshot = std::allocate_shared<MergeSnapshotProvider>(
+      ailego::BudgetedAllocator<MergeSnapshotProvider>{}, *this);
+  snapshot->rows.reserve(vector_count());
+  snapshot->segments.reserve(meta_.segment_count);
+  const size_t block_size = linear_block_size();
+  if (!block_size) return IndexError_InvalidFormat;
+  ailego::BudgetedVector<uint64_t> keys(block_vector_count());
+  for (size_t segment_id = 1; segment_id <= meta_.segment_count; ++segment_id) {
+    auto segment = get_segment(segment_id);
+    if (!segment) return IndexError_ReadData;
+    snapshot->segments.push_back(segment);
+    const size_t blocks = segment->data_size() / block_size;
+    for (size_t block = 0; block < blocks; ++block) {
+      BlockHeader header;
+      if (segment->fetch(get_block_header_offset(block), &header,
+                         sizeof(header)) != sizeof(header)) {
+        return segment->read_error();
+      }
+      if (!header.vector_count) continue;
+      if (header.column_major || header.vector_count > keys.size() ||
+          header.vector_count > vector_count() - snapshot->rows.size()) {
+        return IndexError_NotImplemented;
+      }
+      const size_t bytes = header.vector_count * sizeof(keys[0]);
+      if (segment->fetch(get_block_key_offset(block, 0), keys.data(), bytes) !=
+          bytes) {
+        return segment->read_error();
+      }
+      for (size_t row = 0; row < header.vector_count; ++row) {
+        const size_t offset = get_block_vector_offset(block, row);
+        if (keys[row] == kInvalidKey ||
+            offset > std::numeric_limits<uint32_t>::max()) {
+          return IndexError_NotImplemented;
+        }
+        snapshot->rows.push_back({keys[row], MergeSnapshotProvider::row_address(
+                                                 segment_id, offset)});
+      }
+    }
+  }
+  if (snapshot->count() != vector_count()) return IndexError_NotImplemented;
+  const int ret = snapshot->prepare_keys();
+  if (ret != 0) return ret;
+
+  merge_snapshot_state_->register_snapshot(snapshot);
+  *provider = std::move(snapshot);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+std::mutex &FlatStreamerEntity::mutation_mutex() const {
+  return merge_snapshot_state_ ? merge_snapshot_state_->mutex : mutex_;
 }
 
 int FlatStreamerEntity::get_vector_by_position(
@@ -1832,8 +2102,9 @@ int FlatStreamerEntity::load_storage(IndexStorage::Pointer storage) {
 }
 
 int FlatStreamerEntity::alloc_segment() {
-  // add()/add_vector_with_id() serialize allocation with mutex_. Keep the
-  // cache lock out of storage allocation, which may wait for reader pins.
+  // add()/add_vector_with_id() serialize allocation with the mutation lock.
+  // Keep the cache lock out of storage allocation, which may wait for reader
+  // pins.
   size_t index;
   {
     std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
@@ -2081,7 +2352,7 @@ int FlatStreamerEntity::prepare_add_vector_with_id(
   if (!query || !out || *out || use_external_vector_ ||
       size != index_meta_.element_size())
     return IndexError_InvalidArgument;
-  std::unique_lock<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutation_mutex());
   if (id < vector_count()) return IndexError_Duplicate;
   if (!use_key_info_map_ &&
       has_nonpositional_rows_.load(std::memory_order_acquire) &&
@@ -2102,7 +2373,7 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
     int ret = add(id, query, size);
     return ret == IndexError_Duplicate ? 0 : ret;
   }
-  std::unique_lock<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutation_mutex());
 
   if (size != static_cast<size_t>(index_meta_.element_size())) {
     LOG_ERROR("Failed to add, mismatch size %u vs elemsize %u", size,
@@ -2123,6 +2394,12 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
     VectorLocation vector_loc{};
     size_t key_off = 0;
     if (!locate_position(id, &vector_loc, &key_off)) return IndexError_ReadData;
+    if (merge_snapshot_state_) {
+      const int ret =
+          merge_snapshot_state_->preserve(MergeSnapshotProvider::row_address(
+              vector_loc.segment_id, vector_loc.offset));
+      if (ret != 0) return ret;
+    }
     auto segment = this->get_segment(vector_loc.segment_id);
     if (!segment) return IndexError_WriteData;
     uint64_t old_key = kInvalidKey;

@@ -39,6 +39,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_version.h>
+#include "merge_source_file_state.h"
 #include "resident_read_scope.h"
 #include "reusable_read_scratch.h"
 #include "utility_params.h"
@@ -118,7 +119,7 @@ inline void bs_store_relaxed(uint64_t *p, uint64_t v) {
 
 /*! Buffer Storage
  */
-class BufferStorage : public IndexStorage {
+class BufferStorage : public IndexStorage, public FileBackedStorage {
   struct DirectoryGeneration {
     std::atomic<bool> active{true};
   };
@@ -1492,6 +1493,11 @@ class BufferStorage : public IndexStorage {
 
   std::string file_path() const override {
     return file_name_;
+  }
+
+  ailego::File::Identity shared_file_identity() const override {
+    return buffer_pool_ ? FileIdentity(buffer_pool_->file_descriptor())
+                        : ailego::File::Identity{};
   }
 
   //! Initialize storage

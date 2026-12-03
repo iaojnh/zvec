@@ -18,6 +18,7 @@
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_stats.h>
+#include "algorithm/hnsw/chunk_merge_snapshot.h"
 #include "utility/legacy_read_buffer.h"
 #include "utility/resident_read_scope.h"
 
@@ -34,9 +35,28 @@ VamanaStreamerEntity::VamanaStreamerEntity(IndexStreamer::Stats &stats)
 
 VamanaStreamerEntity::~VamanaStreamerEntity() = default;
 
+int VamanaStreamerEntity::create_merge_source_snapshot(
+    const IndexMeta &meta, IndexProvider::Pointer *provider) const try {
+  if (!provider) return IndexError_InvalidArgument;
+  std::lock_guard<std::mutex> lock(mutation_mutex());
+  if (failed_build()) return IndexError_NoReady;
+  if (!merge_file_state_ || vector_size() == 0 ||
+      vector_size() != meta.element_size()) {
+    return IndexError_NotImplemented;
+  }
+  std::lock_guard<std::mutex> chunks_lock(node_chunks_mutex_);
+  return ChunkMergeSnapshot::Create(
+      meta, broker_->storage(), node_chunks_,
+      {doc_cnt(), node_size(), node_cnt_per_chunk_}, use_key_info_map_,
+      merge_file_state_, provider);
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
 int VamanaStreamerEntity::cleanup() {
   failed_build_.store(false);
   decltype(node_chunks_)().swap(node_chunks_);
+  merge_file_state_.reset();
   if (keys_map_) {
     keys_map_.reset();
   }
@@ -170,11 +190,15 @@ int VamanaStreamerEntity::append_vector(key_t key, const void *vec,
   Chunk::Pointer node_chunk;
   size_t chunk_offset = static_cast<size_t>(-1);
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
 
   const node_id_t old_count = doc_cnt();
   const node_id_t local_id =
       requested == kInvalidNodeId ? old_count : requested;
+  if (merge_file_state_) {
+    const int ret = merge_file_state_->preserve(local_id);
+    if (ret != 0) return ret;
+  }
   auto locate = [&](node_id_t node) -> int {
     const uint32_t index = node >> node_index_mask_bits_;
     if (index == node_chunks_.size()) {
@@ -360,8 +384,9 @@ void VamanaStreamerEntity::update_entry_point(node_id_t ep) {
 }
 
 int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
-                               uint64_t max_index_size, bool check_crc) {
-  std::lock_guard<std::mutex> lock(mutex_);
+                               uint64_t max_index_size, bool check_crc) try {
+  merge_file_state_ = MergeFileState::Acquire(*stg);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   failed_build_.store(false);
   if (!keys_map_) {
     keys_map_ = std::make_shared<HashMap<key_t, node_id_t>>();
@@ -439,6 +464,8 @@ int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
 
   stats_.set_loaded_count(doc_cnt());
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
@@ -481,7 +508,7 @@ int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
 
 int VamanaStreamerEntity::close() {
   LOG_DEBUG("close Vamana index");
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   const int header_status = flush_header();
   if (header_status != 0) return header_status;
   const int close_status = broker_->close();
@@ -497,7 +524,7 @@ int VamanaStreamerEntity::close() {
 
 int VamanaStreamerEntity::flush(uint64_t checkpoint) {
   LOG_INFO("Flush Vamana index, curDocs=%u", doc_cnt());
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   const int ret = flush_header();
   return ret != 0 ? ret : broker_->flush(checkpoint);
 }
@@ -785,7 +812,7 @@ int VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
 int VamanaStreamerEntity::ensure_dist_storage() {
   if (dist_loaded_) return 0;
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   if (dist_loaded_) return 0;  // double-check after lock
 
   dist_entry_size_ = static_cast<uint32_t>(max_degree() * sizeof(dist_t));

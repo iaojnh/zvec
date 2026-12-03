@@ -293,6 +293,13 @@ IndexProvider::Pointer FlatStreamer<BATCH_SIZE>::create_provider() const {
 }
 
 template <size_t BATCH_SIZE>
+int FlatStreamer<BATCH_SIZE>::create_merge_source_snapshot(
+    IndexProvider::Pointer *provider) const {
+  if (state_ != STATE_OPENED || !entity_) return IndexError_NoReady;
+  return entity_->create_merge_source_snapshot(provider);
+}
+
+template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::add_impl(uint64_t pkey, const void *query,
                                        const IndexQueryMeta &qmeta,
                                        Context::UPointer &context) try {
