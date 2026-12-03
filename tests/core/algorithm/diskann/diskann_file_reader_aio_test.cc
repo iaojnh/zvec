@@ -918,6 +918,51 @@ TEST(DiskAnnLinuxAioTest, FailedRingCompletionRetriesUndeliveredReads) {
                           [](uint8_t value) { return value == 0; }));
 }
 
+TEST(DiskAnnLinuxAioTest, BufferPlanRetriesOnlyUnreportedRingReads) {
+  const size_t page = ailego::kVectorPageSize;
+  TemporaryFile file;
+  ASSERT_GE(file.fd(), 0);
+  std::vector<uint8_t> source(5 * page);
+  for (size_t i = 0; i < source.size(); ++i) source[i] = 1 + i / page;
+  ASSERT_EQ(static_cast<ssize_t>(source.size()),
+            ::pwrite(file.fd(), source.data(), source.size(), 0));
+
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto old_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(4UL << 20));
+  const auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_capacity)); });
+  auto pool = std::make_shared<ailego::VecBufferPool>(file.path(), false);
+  ASSERT_EQ(0, pool->init());
+  BufferPoolAlignedFileReader reader(pool);
+  ASSERT_EQ(0, reader.open_from_pool(file.path()));
+  IoBackend backend;
+  backend.type = ailego::IOBackendType::kIoUring;
+  ailego::IoUringStagingTestPeer ring(backend.ring, file.fd());
+  IOContext ctx = &backend;
+  std::unique_ptr<void, decltype(&std::free)> storage(
+      allocate_aligned(3 * page), &std::free);
+  ASSERT_NE(nullptr, storage);
+  auto *out = static_cast<uint8_t *>(storage.get());
+  PendingBatch batch;
+  {
+    std::vector<AlignedRead> requests{{0, page, out},
+                                      {2 * page, page, out + page},
+                                      {4 * page, page, out + 2 * page}};
+    ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 3 * page));
+    ASSERT_TRUE(batch.has_async_requests());
+  }
+  std::vector<uint32_t> completed;
+  ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
+  EXPECT_EQ((std::vector<uint32_t>{1}), completed);
+  ASSERT_EQ(2, reader.get_completed(batch, ctx, 1, completed));
+  EXPECT_EQ((std::vector<uint32_t>{0, 2}), completed);
+  EXPECT_EQ(0, std::memcmp(out, source.data(), page));
+  EXPECT_TRUE(std::all_of(out + page, out + 2 * page,
+                          [](uint8_t value) { return value == 0x37; }));
+  EXPECT_EQ(0, std::memcmp(out + 2 * page, source.data() + 4 * page, page));
+}
+
 TEST(DiskAnnLinuxAioTest, DrainsPartialSubmissionBeforePreadFallback) {
   TemporaryFile file;
   ASSERT_GE(file.fd(), 0);
