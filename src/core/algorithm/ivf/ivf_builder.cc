@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <limits>
 #include <ailego/pattern/defer.h>
+#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
@@ -886,43 +887,83 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
 
   //! Dump inverted vectors
   ivf_dumper->enable_block_scan(turbo_quantizer_);
-  std::vector<uint32_t> dumped_ids;
-  std::function<void(uint32_t)> record_dumped_id = [&](uint32_t) {};
-  if (store_original_features_) {
-    dumped_ids.reserve(stats_.built_count());
-    record_dumped_id = [&](uint32_t id) { dumped_ids.emplace_back(id); };
-  }
-  if (turbo_quantizer_) {
-    std::string code(turbo_quantizer_->quantized_datapoint_vector_length(),
-                     '\0');
-    for (size_t i = 0; i < labels_.size(); ++i) {
-      for (auto id : labels_[i]) {
-        uint64_t key = 0;
-        const void *data = nullptr;
-        ret = read_vector(id, &key, &data);
-        ivf_check_error_code(ret);
-        turbo_quantizer_->quantize_data(data, &code[0]);
-        record_dumped_id(id);
-        ret = ivf_dumper->dump_inverted_vector(i, key, code.data());
-        ivf_check_error_code(ret);
+  // Read a window in target posting order. A layout-aware source can group
+  // requests by physical block and return rows in the original request order.
+  constexpr size_t kMaxReadRows = 1024;
+  constexpr size_t kReadBudget = 256 * 1024;
+  const size_t row_bytes = meta_.element_size();
+  size_t batch_rows = 0;
+  ailego::BudgetedMappedBuffer workspace;
+  uint64_t *batch_keys = nullptr;
+  auto *batch_reader =
+      dynamic_cast<OrdinalAccessHolder::BatchReader *>(source_reader_.get());
+  if (batch_reader && batch_reader->supports_batch() && row_bytes > 0 &&
+      row_bytes <= kReadBudget) {
+    batch_rows =
+        std::min<size_t>({kMaxReadRows, stats_.built_count(),
+                          kReadBudget / (row_bytes + sizeof(uint64_t))});
+    while (batch_rows > 1) {
+      const size_t key_offset =
+          ailego_align(batch_rows * row_bytes, alignof(uint64_t));
+      if (workspace.try_resize(key_offset + batch_rows * sizeof(uint64_t))) {
+        batch_keys =
+            reinterpret_cast<uint64_t *>(workspace.data() + key_offset);
+        break;
       }
+      batch_rows /= 2;
     }
-  } else if (quantizers_.size() == 0) {
-    //! No quantizer for inverted vectors
-    for (size_t i = 0; i < centroid_index_->centroids_count(); ++i) {
-      ailego_assert_with(i < labels_.size(), "Index Overflow");
-      for (size_t j = 0; j < labels_[i].size(); ++j) {
-        auto id = labels_[i][j];
-        record_dumped_id(id);
-        uint64_t key = 0;
-        const void *data = nullptr;
-        ret = read_vector(id, &key, &data);
-        ivf_check_error_code(ret);
-        ret = ivf_dumper->dump_inverted_vector(i, key, data);
-        ivf_check_error_code(ret);
+  }
+  auto visit_rows = [&](const std::vector<uint32_t> &ids, auto consume) -> int {
+    size_t first = 0;
+    while (first < ids.size()) {
+      if (batch_keys) {
+        const size_t count = std::min(batch_rows, ids.size() - first);
+        int status = batch_reader->read_batch(
+            count, ids.data() + first, batch_keys, workspace.data(), row_bytes);
+        if (status == 0) {
+          for (size_t i = 0; i < count; ++i) {
+            status = consume(batch_keys[i], workspace.data() + i * row_bytes);
+            if (status != 0) return status;
+          }
+          first += count;
+          continue;
+        }
+        if (status != IndexError_NotImplemented &&
+            status != IndexError_NoMemory) {
+          return status;
+        }
+        // Drop the optional window before retrying individual reads.
+        batch_keys = nullptr;
+        workspace.clear();
       }
+      uint64_t key = 0;
+      const void *data = nullptr;
+      int status = read_vector(ids[first], &key, &data);
+      if (status != 0) return status;
+      status = consume(key, data);
+      if (status != 0) return status;
+      ++first;
+    }
+    return 0;
+  };
+  std::vector<uint32_t> converted_ids;
+  if (turbo_quantizer_ || quantizers_.empty()) {
+    std::string code;
+    if (turbo_quantizer_) {
+      code.resize(turbo_quantizer_->quantized_datapoint_vector_length());
+    }
+    for (size_t i = 0; i < labels_.size(); ++i) {
+      ret = visit_rows(labels_[i], [&](uint64_t key, const void *data) {
+        if (turbo_quantizer_) {
+          turbo_quantizer_->quantize_data(data, &code[0]);
+          data = code.data();
+        }
+        return ivf_dumper->dump_inverted_vector(i, key, data);
+      });
+      ivf_check_error_code(ret);
     }
   } else {
+    if (store_original_features_) converted_ids.reserve(stats_.built_count());
     for (size_t i = 0; i < centroid_index_->centroids_count(); ++i) {
       ailego_assert_with(i < labels_.size(), "Index Overflow");
       auto holder =
@@ -947,7 +988,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
         if (!data) {
           return IndexError_ReadData;
         }
-        record_dumped_id(id);
+        if (store_original_features_) converted_ids.push_back(id);
         ret = ivf_dumper->dump_inverted_vector(i, holder_->key(id), data);
         ivf_check_error_code(ret);
       }
@@ -975,12 +1016,16 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
   ivf_check_with_msg(ret, "Failed to dump CentroidIndex");
 
   if (store_original_features_) {
-    for (size_t i = 0; i < dumped_ids.size(); ++i) {
-      uint64_t key = 0;
-      const void *data = nullptr;
-      ret = read_vector(dumped_ids[i], &key, &data);
-      ivf_check_error_code(ret);
-      ret = ivf_dumper->dump_original_vector(data, meta_.element_size());
+    auto dump_feature = [&](uint64_t, const void *data) {
+      return ivf_dumper->dump_original_vector(data, row_bytes);
+    };
+    if (turbo_quantizer_ || quantizers_.empty()) {
+      for (const auto &label : labels_) {
+        ret = visit_rows(label, dump_feature);
+        ivf_check_error_code(ret);
+      }
+    } else {
+      ret = visit_rows(converted_ids, dump_feature);
       ivf_check_error_code(ret);
     }
   }

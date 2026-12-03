@@ -1715,6 +1715,102 @@ int IVFEntity::key_normalize_value(uint32_t id, float *value) const {
   return IndexError_InvalidFormat;
 }
 
+int IVFEntity::read_mapped_ids(size_t first, size_t count,
+                               uint32_t *ids) const {
+  if (!mapping_ || first > vector_count() || count > vector_count() - first)
+    return IndexError_OutOfRange;
+  const size_t bytes = count * sizeof(*ids);
+  return mapping_->fetch(first * sizeof(*ids), ids, bytes) == bytes
+             ? 0
+             : mapping_->read_error();
+}
+
+int IVFEntity::read_local_keys(size_t first, size_t count,
+                               uint64_t *keys) const {
+  if (first > vector_count() || count > vector_count() - first)
+    return IndexError_OutOfRange;
+  const size_t bytes = count * sizeof(*keys);
+  return keys_->fetch(first * sizeof(*keys), keys, bytes) == bytes
+             ? 0
+             : keys_->read_error();
+}
+
+int IVFEntity::read_list_meta(size_t list, InvertedListMeta *meta) const {
+  if (list >= inverted_list_count()) return IndexError_OutOfRange;
+  return inverted_meta_->fetch(list * sizeof(*meta), meta, sizeof(*meta)) ==
+                 sizeof(*meta)
+             ? 0
+             : inverted_meta_->read_error();
+}
+
+int IVFEntity::read_original_rows(size_t id, size_t count, size_t row_bytes,
+                                  IndexStorage::MemoryBlock &data) const {
+  if (!features_ || !count || id >= vector_count() ||
+      count > vector_count() - id || !row_bytes ||
+      features_->data_size() / vector_count() != row_bytes) {
+    return IndexError_InvalidFormat;
+  }
+  const size_t bytes = count * row_bytes;
+  return features_->read(id * row_bytes, data, bytes) == bytes
+             ? 0
+             : features_->read_error();
+}
+
+int IVFEntity::fetch_local_row(size_t id, void *out, size_t row_bytes) const {
+  if (id >= vector_count() || !out || !row_bytes)
+    return IndexError_InvalidArgument;
+  if (features_) {
+    if (features_->data_size() / vector_count() != row_bytes)
+      return IndexError_Mismatch;
+    return features_->fetch(id * row_bytes, out, row_bytes) == row_bytes
+               ? 0
+               : features_->read_error();
+  }
+  if (row_bytes != meta_.element_size()) return IndexError_Mismatch;
+  InvertedVecLocation location(0, false);
+  int ret = posting_location(id, &location);
+  if (ret != 0) return ret;
+  if (!location.column_major)
+    return inverted_->fetch(location.offset, out, row_bytes) == row_bytes
+               ? 0
+               : inverted_->read_error();
+  const size_t unit = IndexMeta::AlignSizeof(meta_.data_type());
+  if (!unit || row_bytes % unit || !block_vector_count() ||
+      row_bytes > (SIZE_MAX - location.offset) / block_vector_count())
+    return IndexError_InvalidFormat;
+  auto *dest = static_cast<uint8_t *>(out);
+  for (size_t pos = 0; pos < row_bytes; pos += unit) {
+    if (inverted_->fetch(location.offset + pos * block_vector_count(),
+                         dest + pos, unit) != unit)
+      return inverted_->read_error();
+  }
+  return 0;
+}
+
+int IVFEntity::posting_location(size_t id,
+                                InvertedVecLocation *location) const {
+  if (id >= vector_count()) return IndexError_OutOfRange;
+  const size_t size = sizeof(*location);
+  return offsets_->fetch(id * size, location, size) == size
+             ? 0
+             : offsets_->read_error();
+}
+
+int IVFEntity::fetch_posting_span(size_t offset, size_t size, void *out) const {
+  if (offset > inverted_->data_size() || size > inverted_->data_size() - offset)
+    return IndexError_InvalidFormat;
+  return inverted_->fetch(offset, out, size) == size ? 0
+                                                     : inverted_->read_error();
+}
+
+int IVFEntity::read_posting_span(size_t offset, size_t size,
+                                 IndexStorage::MemoryBlock &data) const {
+  if (offset > inverted_->data_size() || size > inverted_->data_size() - offset)
+    return IndexError_InvalidFormat;
+  return inverted_->read(offset, data, size) == size ? 0
+                                                     : inverted_->read_error();
+}
+
 int IVFEntity::get_vector(size_t id, IndexStorage::MemoryBlock &block) const {
   if (features_) {
     size_t element_size = features_->data_size() / vector_count();

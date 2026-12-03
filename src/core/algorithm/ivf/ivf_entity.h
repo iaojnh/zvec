@@ -262,6 +262,27 @@ class IVFEntity {
            sizeof(uint32_t);
   }
 
+  //! Native ordinal reads report storage admission and I/O errors separately.
+  int read_mapped_ids(size_t first, size_t count, uint32_t *ids) const;
+  int read_local_keys(size_t first, size_t count, uint64_t *keys) const;
+  int read_list_meta(size_t list, InvertedListMeta *meta) const;
+
+  //! Read contiguous retained originals in local-id order.
+  int read_original_rows(size_t id, size_t count, size_t row_bytes,
+                         IndexStorage::MemoryBlock &data) const;
+
+  //! Copy one row directly when a batch spanning storage pages cannot fit.
+  int fetch_local_row(size_t id, void *out, size_t row_bytes) const;
+
+  int posting_location(size_t id, InvertedVecLocation *location) const;
+
+  //! Copy a posting span into an admitted, reusable caller buffer.
+  int fetch_posting_span(size_t offset, size_t size, void *out) const;
+
+  //! Read a span from the serialized posting, without retaining entity scratch.
+  int read_posting_span(size_t offset, size_t size,
+                        IndexStorage::MemoryBlock &data) const;
+
   //! Retrieve vector by local id
   int get_vector(size_t id, IndexStorage::MemoryBlock &block) const;
 

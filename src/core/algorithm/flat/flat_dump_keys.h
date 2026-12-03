@@ -21,8 +21,8 @@
 
 namespace zvec::core {
 
-// Collect once while writing features; dump keys in input order, then sort
-// (key, ordinal) records in the same paged file and emit the legacy uint32 map.
+// Collect keys in feature order. Consecutive ordinal keys, as used by IVF
+// centroids, can emit both segments directly without a paged sort.
 class FlatDumpKeys {
  public:
   int append(uint64_t key) try {
@@ -35,12 +35,22 @@ class FlatDumpKeys {
       ++count_;
       return 0;
     }
+    if (ordinal_keys_ && key == count_) {
+      ++count_;
+      return 0;
+    }
     const KeyOrderRecord record{key, static_cast<uint32_t>(count_), 0};
     int ret = records_.resize((count_ + 1) * sizeof(record));
     if (ret != 0) return ret;
+    if (ordinal_keys_ && count_ != 0) {
+      ret = materialize_ordinal_prefix();
+      if (ret != 0) return ret;
+    }
     ret = records_.write(count_ * sizeof(record), &record, sizeof(record));
-    if (ret == 0) ++count_;
-    return ret;
+    if (ret != 0) return ret;
+    ordinal_keys_ = false;
+    ++count_;
+    return 0;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
   }
@@ -63,18 +73,17 @@ class FlatDumpKeys {
       std::sort(mapping_.begin(), mapping_.end(), [&](uint32_t a, uint32_t b) {
         return keys_[a] != keys_[b] ? keys_[a] < keys_[b] : a < b;
       });
-      return write_values<uint32_t>(
-          dumper, name, [](const auto &record) { return record.id; });
+    } else if (!ordinal_keys_) {
+      int ret = records_.resize(2 * count_ * sizeof(KeyOrderRecord));
+      if (ret != 0) return ret;
+      ret = SortPagedRecords<KeyOrderRecord>(
+          &records_,
+          [](const auto &a, const auto &b) {
+            return a.key != b.key ? a.key < b.key : a.id < b.id;
+          },
+          count_);
+      if (ret != 0) return ret;
     }
-    int ret = records_.resize(2 * count_ * sizeof(KeyOrderRecord));
-    if (ret != 0) return ret;
-    ret = SortPagedRecords<KeyOrderRecord>(
-        &records_,
-        [](const auto &a, const auto &b) {
-          return a.key != b.key ? a.key < b.key : a.id < b.id;
-        },
-        count_);
-    if (ret != 0) return ret;
     return write_values<uint32_t>(dumper, name,
                                   [](const auto &record) { return record.id; });
   } catch (const std::bad_alloc &) {
@@ -82,6 +91,23 @@ class FlatDumpKeys {
   }
 
  private:
+  // The first non-ordinal key makes earlier rows part of the general sort.
+  int materialize_ordinal_prefix() {
+    std::array<KeyOrderRecord, 1024> records{};
+    for (size_t first = 0; first < count_; first += records.size()) {
+      const size_t n = std::min(records.size(), count_ - first);
+      for (size_t i = 0; i < n; ++i) {
+        const auto id = static_cast<uint32_t>(first + i);
+        records[i] = {id, id, 0};
+      }
+      const int ret =
+          records_.write(first * sizeof(KeyOrderRecord), records.data(),
+                         n * sizeof(KeyOrderRecord));
+      if (ret != 0) return ret;
+    }
+    return 0;
+  }
+
   template <typename T, typename Extract>
   int write_values(IndexDumper *dumper, const std::string &name,
                    Extract extract) const {
@@ -90,7 +116,9 @@ class FlatDumpKeys {
     std::array<T, 1024> values{};
     for (size_t first = 0; first < count_; first += records.size()) {
       size_t n = std::min(records.size(), count_ - first);
-      if (paged_) {
+      if (paged_ && ordinal_keys_) {
+        std::iota(values.begin(), values.begin() + n, static_cast<T>(first));
+      } else if (paged_) {
         int ret = records_.read(first * sizeof(KeyOrderRecord), records.data(),
                                 n * sizeof(KeyOrderRecord));
         if (ret != 0) return ret;
@@ -116,6 +144,7 @@ class FlatDumpKeys {
 
   AppendableBuildBuffer records_;
   size_t count_{0};
+  bool ordinal_keys_{true};
   const bool paged_{ailego::MemoryLimitPool::get_instance().capacity() != 0};
   // Preserve the compact 8-byte keys + 4-byte mapping when no pool exists.
   std::vector<uint64_t> keys_;

@@ -35,6 +35,21 @@ class OrdinalAccessHolder {
     virtual void reset() = 0;
   };
 
+  // Optional extension for sources that can group reads by physical block.
+  // A reader combining several sources may have to use scalar reads instead.
+  class BatchReader : public Reader {
+   public:
+    virtual bool supports_batch() const {
+      return true;
+    }
+
+    // Copy rows in request order and copy their keys when keys is non-null.
+    // row_bytes must equal the holder's element size. Reads may be regrouped.
+    // Discard outputs on error. NotImplemented permits scalar reads.
+    virtual int read_batch(size_t count, const uint32_t *ordinals,
+                           uint64_t *keys, void *rows, size_t row_bytes) = 0;
+  };
+
   virtual ~OrdinalAccessHolder() = default;
 
   // Errors leave reader unchanged. NotImplemented must consume no source data;

@@ -36,8 +36,7 @@ class Quantizer;
 namespace core {
 
 /*! A multi-pass holder that presents multiple source providers as one dense
- *  sequence. Budgeted rebuilds may spool decoded vectors once in pageable
- *  temporary storage; ordinary callers continue borrowing source providers.
+ *  sequence. Ordinal readers fetch source rows on demand.
  */
 class MergedProviderIndexHolder final : public IndexHolder,
                                         public OrdinalAccessHolder,
@@ -61,12 +60,22 @@ class MergedProviderIndexHolder final : public IndexHolder,
     size_t provider_count{0};
     size_t iterated_count{0};
     ailego::BudgetedVector<uint64_t> keep_bits{};
+    // Exclusive merged end. Native readers address the unfiltered iterator
+    // rank.
+    size_t output_end{0};
+    bool native_ordinals{false};
+    bool native_batches{false};
+    bool consecutive_keys{false};
+    uint64_t first_key{0};
+    size_t key_offset{0};
+    ailego::BudgetedVector<size_t> kept_per_group{};
+    size_t iterator_rank(size_t retained_rank) const;
   };
 
   MergedProviderIndexHolder(IndexQueryMeta output_meta,
                             std::vector<Source> sources,
                             ailego::MemoryReservation source_memory = {},
-                            bool spool_vectors = false);
+                            bool prefer_ordinal_reads = false);
 
   //! Scan source keys once, cache the filter decisions and calculate count.
   int init(const IndexFilter &filter, std::atomic<bool> *stop_flag = nullptr);
@@ -91,10 +100,13 @@ class MergedProviderIndexHolder final : public IndexHolder,
  private:
   class Iterator;
   class OrdinalReader;
-  class SpoolIterator;
+  class OrdinalIterator;
   struct OrdinalMap;
 
   int prepare_ordinal_map();
+  int build_ordinal_map(OrdinalMap &map);
+  IndexHolder::Iterator::Pointer create_native_iterator(size_t begin,
+                                                        size_t end);
 
   IndexProvider::Pointer acquire_provider(size_t source_index,
                                           bool validate_planned_count);
@@ -109,8 +121,11 @@ class MergedProviderIndexHolder final : public IndexHolder,
   size_t filtered_count_{0};
   bool has_filter_{false};
   bool initialized_{false};
-  bool spool_vectors_{false};
-  // One immutable, optionally paged key map shared by all worker readers.
+  bool prefer_ordinal_reads_{false};
+  bool native_iteration_{false};
+  bool native_batches_{false};
+  // Only sources without native ordinal access or consecutive keys need a map.
+  size_t key_count_{0};
   std::mutex ordinal_mutex_;
   std::shared_ptr<OrdinalMap> ordinal_map_;
   std::atomic<int> status_{0};
