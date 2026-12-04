@@ -138,6 +138,11 @@ class FlatSearcherContext : public IndexSearcher::Context {
     group_results_.resize(size);
   }
 
+  void clear_group_results() {
+    group_topk_heaps_.clear();
+    decltype(group_results_)().swap(group_results_);
+  }
+
   void topk_to_group_result(uint32_t idx) {
     ailego_assert_with(idx < group_results_.size(), "invalid idx");
 
@@ -205,12 +210,12 @@ class FlatSearcherContext : public IndexSearcher::Context {
     row_topk_.release();
     matrix_scratch_ = {};
     decltype(row_query_buffer_)().swap(row_query_buffer_);
-    group_topk_heaps_.clear();
-    decltype(group_results_)().swap(group_results_);
+    clear_group_results();
   }
 
   //! Reset the context
   void reset(const FlatSearcher<BATCH_SIZE> *owner) {
+    clear_group_results();
     matrix_scratch_ = {};
     magic_ = owner->magic();
     feature_size_ = owner->meta().element_size();
@@ -1411,7 +1416,11 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_key_rows(
     const void *query, const std::vector<uint64_t> *p_keys,
     const IndexQueryMeta &qmeta, uint32_t count) {
   const bool grouped = this->group_by_search();
-  if (grouped) this->reset_group_results(count);
+  if (grouped) {
+    this->reset_group_results(count);
+  } else {
+    this->clear_group_results();
+  }
   int provider_status = 0;
   auto provider = owner_->create_provider(provider_status);
   if (!provider) return provider_status;

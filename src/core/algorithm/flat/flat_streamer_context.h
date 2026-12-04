@@ -14,7 +14,7 @@
 
 #pragma once
 #include <zvec/ailego/buffer/budgeted_buffer.h>
-#include "utility/group_key.h"
+#include "utility/group_topk_heap.h"
 #include "flat_streamer.h"
 
 namespace zvec {
@@ -109,9 +109,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
   inline uint32_t group_num() const {
     return group_num_;
   }
-  using GroupHeaps =
-      std::map<GroupKey, TopkHeap, std::less<>,
-               ailego::BudgetedAllocator<std::pair<const GroupKey, TopkHeap>>>;
+  using GroupHeaps = GroupTopkMap<key_t, dist_t>;
   inline GroupHeaps &group_topk_heaps() {
     return group_topk_heaps_;
   }
@@ -203,15 +201,17 @@ class FlatStreamerContext : public IndexStreamer::Context {
         if (score > this->threshold()) {
           break;
         }
-        node_id_t id = group_topk_list[i]->second[j].first;
+        const key_t key = group_topk_list[i]->second[j].first;
+        const auto index = static_cast<node_id_t>(key);
         if (fetch_vector_) {
           IndexStorage::MemoryBlock block;
-          int ret = owner_->get_vector_by_key(id, block);
+          int ret = owner_->get_vector_by_key(key, block);
           if (ret != 0) throw FlatStreamerEntity::ReadError{ret};
-          group_results_[idx][i].mutable_docs()->emplace_back(id, score, id,
+          group_results_[idx][i].mutable_docs()->emplace_back(key, score, index,
                                                               std::move(block));
         } else {
-          group_results_[idx][i].mutable_docs()->emplace_back(id, score, id);
+          group_results_[idx][i].mutable_docs()->emplace_back(key, score,
+                                                              index);
         }
       }
     }
