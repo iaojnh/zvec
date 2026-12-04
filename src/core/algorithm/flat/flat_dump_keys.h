@@ -29,10 +29,18 @@ namespace zvec::core {
 // segments directly without a paged sort.
 class FlatDumpKeys {
  public:
-  explicit FlatDumpKeys(bool paged, const IndexDumper *dumper = nullptr)
-      : scratch_dumper_(dumper), paged_(paged) {}
+  explicit FlatDumpKeys(bool paged, const IndexDumper *dumper = nullptr,
+                        size_t expected_count = 0)
+      : scratch_dumper_(dumper),
+        expected_count_(expected_count),
+        paged_(paged) {}
 
   int append(uint64_t key) {
+    return append(key, [](size_t &) { return 0; });
+  }
+
+  template <typename CountLiveKeys>
+  int append(uint64_t key, CountLiveKeys count_live_keys) {
     if (count_ >= std::numeric_limits<uint32_t>::max() ||
         count_ >=
             std::numeric_limits<size_t>::max() / (2 * sizeof(KeyOrderRecord)))
@@ -47,17 +55,23 @@ class FlatDumpKeys {
       return 0;
     }
     const KeyOrderRecord record{key, static_cast<uint32_t>(count_), 0};
-    if (disk_backed_ || !try_append_in_memory(record, memory_limit_)) {
-      const int ret = append_to_disk(record);
-      if (ret != 0) {
-        if (disk_backed_ ||
-            !try_append_in_memory(record, memory_records_.max_size())) {
-          return ret;
-        }
-        // The first spill did not consume any in-memory records. Keep them
-        // in budgeted memory and retry spilling only if that budget runs out.
-        memory_limit_ = memory_records_.max_size();
+    bool fits = !disk_backed_;
+    if (fits && ordinal_keys_ && expected_count_ > count_) {
+      // Check the full workspace at the first non-ordinal key, before
+      // retaining keys that would compete with scratch if we need to spill.
+      fits = reserve_memory(expected_count_);
+      if (!fits) {
+        size_t live_count = 0;
+        const int ret = count_live_keys(live_count);
+        if (ret != 0) return ret;
+        // The row count can include holes that never enter the export.
+        fits = live_count > count_ && live_count != expected_count_ &&
+               reserve_memory(live_count);
       }
+    }
+    if (!fits || !try_append_in_memory(record)) {
+      const int ret = append_to_disk(record);
+      if (ret != 0) return ret;
     }
     ordinal_keys_ = false;
     ++count_;
@@ -100,21 +114,26 @@ class FlatDumpKeys {
   }
 
   bool reserve_memory(size_t count) try {
+    if (count > memory_records_.max_size()) return false;
     memory_records_.reserve(count);
     return true;
   } catch (const std::bad_alloc &) {
     return false;
   }
 
-  bool try_append_in_memory(const KeyOrderRecord &record, size_t limit) {
+  bool try_append_in_memory(const KeyOrderRecord &record) {
     const size_t needed = count_ + 1;
+    const size_t limit = memory_records_.max_size();
     if (needed > limit) return false;
     const size_t capacity = memory_records_.capacity();
     if (needed > capacity) {
       const size_t grown = std::min(limit, std::max(needed, 2 * capacity));
-      if (!reserve_memory(grown) &&
-          (grown == needed || !reserve_memory(needed))) {
-        return false;
+      if (!reserve_memory(grown)) {
+        // Admission accounts for both allocations during growth. Try a
+        // smaller geometric step before moving the records to disk.
+        const size_t smaller =
+            std::min(grown, std::max(needed, capacity + capacity / 4));
+        if (smaller == grown || !reserve_memory(smaller)) return false;
       }
     }
     if (ordinal_keys_) {
@@ -134,8 +153,8 @@ class FlatDumpKeys {
       return ret == 0 ? records_.write(offset, &record, sizeof(record)) : ret;
     }
 
-    // Publish scratch only after it holds every record. A failed migration
-    // releases its segments, file and budget before the in-memory retry.
+    // Publish scratch only after it holds every record. On failure the
+    // temporary file is removed and its memory is released.
     AppendableBuildBuffer scratch;
     const auto directory =
         scratch_dumper_ ? scratch_dumper_->scratch_directory() : std::string{};
@@ -214,8 +233,8 @@ class FlatDumpKeys {
   AppendableBuildBuffer records_;
   ailego::BudgetedVector<KeyOrderRecord> memory_records_;
   const IndexDumper *scratch_dumper_;
+  const size_t expected_count_;
   size_t count_{0};
-  size_t memory_limit_{64 * 1024 / sizeof(KeyOrderRecord)};
   bool disk_backed_{false};
   bool ordinal_keys_{true};
   const bool paged_;

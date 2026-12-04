@@ -38,7 +38,7 @@ class FlatStreamerDumper {
     FlatDumpKeys keys(
         owner_->entity().uses_buffer_pool() &&
             ailego::MemoryLimitPool::get_instance().capacity() != 0,
-        dumper.get());
+        dumper.get(), owner_->entity().vector_count());
     if (owner_->meta().major_order() == IndexMeta::MO_COLUMN) {
       int error_code = this->write_column_index(dumper.get(), &keys);
       if (error_code != 0) {
@@ -79,6 +79,17 @@ class FlatStreamerDumper {
   }
 
  private:
+  int append_key(FlatDumpKeys &keys, uint64_t key) {
+    return keys.append(key, [this](size_t &count) -> int {
+      auto iter = owner_->entity().creater_iterator();
+      if (!iter) return IndexError_Runtime;
+      for (; iter->is_valid(); iter->next()) {
+        if (iter->key() != kInvalidKey) ++count;
+      }
+      return iter->status();
+    });
+  }
+
   int write_column_index(IndexDumper *dumper, FlatDumpKeys *keys) {
     switch (IndexMeta::AlignSizeof(owner_->meta().data_type())) {
       case 2:
@@ -116,7 +127,7 @@ class FlatStreamerDumper {
       if (iter->status() != 0) return iter->status();
       if (!data) return IndexError_ReadData;
       block1.append(reinterpret_cast<const char *>(data), element_size);
-      int key_ret = keys->append(key);
+      int key_ret = append_key(*keys, key);
       if (key_ret != 0) return key_ret;
 
       if (block1.size() == block_size) {
@@ -184,7 +195,7 @@ class FlatStreamerDumper {
         return IndexError_WriteData;
       }
       dump_size_ += element_size;
-      int key_ret = keys->append(key);
+      int key_ret = append_key(*keys, key);
       if (key_ret != 0) return key_ret;
     }
 
