@@ -44,6 +44,7 @@
 #include "merge_source_file_state.h"
 #include "resident_read_scope.h"
 #include "reusable_read_scratch.h"
+#include "rollback_file.h"
 #include "utility_params.h"
 
 #if defined(_MSC_VER)
@@ -1519,6 +1520,25 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
                                           target.filename());
   }
 
+  bool create_rollback_file(RollbackFile *scratch) const override {
+    if (!buffer_pool_) return false;
+#if !defined(_WIN32)
+    if (rollback_parent_.is_open() &&
+        (staged_file_ || rollback_parent_.matches(
+                             FileIdentity(buffer_pool_->file_descriptor())))) {
+      return scratch->create(rollback_parent_);
+    }
+#endif
+    // If the file has been moved to a different directory, discover that
+    // directory from the open file rather than reusing the original spelling.
+    const auto path = ailego::FileHelper::PathFromUtf8(resolved_file_path());
+#if !defined(_WIN32)
+    // A long or unnamed file can still use the directory verified at open.
+    if (path.empty()) return scratch->create(rollback_parent_);
+#endif
+    return scratch->create(path.parent_path());
+  }
+
   ailego::File::Identity shared_file_identity() const override {
     return buffer_pool_ ? FileIdentity(buffer_pool_->file_descriptor())
                         : ailego::File::Identity{};
@@ -1594,6 +1614,9 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
     }
     file_name_.swap(candidate.file_name_);
     staged_file_.swap(candidate.staged_file_);
+#if !defined(_WIN32)
+    rollback_parent_.swap(candidate.rollback_parent_);
+#endif
     buffer_pool_.swap(candidate.buffer_pool_);
     buffer_pool_handle_.swap(candidate.buffer_pool_handle_);
     segments_.swap(candidate.segments_);
@@ -1730,6 +1753,13 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
         LOG_ERROR("Index file was replaced during creation %s", path.c_str());
         return IndexError_OpenFile;
       }
+#if !defined(_WIN32)
+      if (writable) {
+        rollback_parent_.open_for_file(
+            io_path, FileIdentity(candidate_pool->file_descriptor()),
+            staged_file_ ? path : std::string{});
+      }
+#endif
       auto candidate_handle =
           std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
       auto generation = std::allocate_shared<DirectoryGeneration>(
@@ -2355,6 +2385,9 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
     buffer_pool_handle_.reset();
     buffer_pool_.reset();
     staged_file_.reset();
+#if !defined(_WIN32)
+    rollback_parent_.reset();
+#endif
     cache_enabled_ = false;
     prepared_writes_.reset();
     refreshed_during_writeback_ = false;
@@ -2794,6 +2827,9 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
   // buffer manager
   std::string file_name_;
   std::unique_ptr<ailego::StagedPath> staged_file_;
+#if !defined(_WIN32)
+  RollbackDirectory rollback_parent_;
+#endif
   using SegmentMap =
       std::unordered_map<std::string_view, SegmentState,
                          std::hash<std::string_view>,

@@ -237,6 +237,19 @@ bool File::create_exclusive(const char *path) {
   return true;
 }
 
+bool File::create_exclusive_at(int directory, const char *name) {
+  ailego_false_if_false(native_handle_ == File::InvalidHandle && name);
+  int fd;
+  do {
+    fd = ::openat(directory, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+                  S_IRUSR | S_IWUSR);
+  } while (fd == -1 && errno == EINTR);
+  ailego_false_if_lt_zero(fd);
+  read_only_ = false;
+  native_handle_ = fd;
+  return true;
+}
+
 bool File::open(const char *path, bool rdonly, bool direct) {
   ailego_false_if_false(native_handle_ == File::InvalidHandle && path);
 
@@ -549,6 +562,20 @@ bool File::create_exclusive(const char *path) {
   ailego_false_if_false(file_handle != INVALID_HANDLE_VALUE);
   read_only_ = false;
   native_handle_ = file_handle;
+  return true;
+}
+
+bool File::create_delete_on_close(const char *path) {
+  ailego_false_if_false(native_handle_ == File::InvalidHandle && path);
+  const auto wpath = FileHelper::Utf8ToWide(path);
+  ailego_false_if_false(Utf8PathOk(path, wpath));
+  const HANDLE handle =
+      ::CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  ailego_false_if_false(handle != INVALID_HANDLE_VALUE);
+  read_only_ = false;
+  native_handle_ = handle;
   return true;
 }
 
