@@ -19,11 +19,13 @@
 #include "flat/flat_index_format.h"
 #include "flat/flat_utility.h"
 #include "tests/test_util.h"
+#include "utility/temporary_buffer_storage.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #include <limits.h>
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -643,9 +645,7 @@ TEST_F(FlatStreamerTest, TestLinearSearchMMap) {
 namespace {
 
 template <typename Func>
-void WithInvalidTemporaryDirectory(const std::string &path, Func run) {
-  const auto blocked = std::filesystem::absolute(path);
-  ASSERT_TRUE(std::ofstream(blocked).good());
+void WithTemporaryDirectory(const std::filesystem::path &path, Func run) {
 #ifdef _WIN32
   static constexpr char kTempEnv[] = "TMP";
   auto set_temp = [](const char *value) {
@@ -662,11 +662,20 @@ void WithInvalidTemporaryDirectory(const std::string &path, Func run) {
   const std::string saved = had_previous ? previous : "";
   auto restore_temp = ScopeGuard::Make(
       [&] { EXPECT_EQ(0, set_temp(had_previous ? saved.c_str() : nullptr)); });
-  ASSERT_EQ(0, set_temp(blocked.string().c_str()));
-  std::error_code error;
-  std::filesystem::temp_directory_path(error);
-  ASSERT_TRUE(error);
+  ASSERT_EQ(0, set_temp(path.string().c_str()));
   run();
+}
+
+template <typename Func>
+void WithInvalidTemporaryDirectory(const std::string &path, Func run) {
+  const auto blocked = std::filesystem::absolute(path);
+  ASSERT_TRUE(std::ofstream(blocked).good());
+  WithTemporaryDirectory(blocked, [&] {
+    std::error_code error;
+    std::filesystem::temp_directory_path(error);
+    ASSERT_TRUE(error);
+    run();
+  });
 }
 
 template <typename Func>
@@ -1207,11 +1216,13 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
   for (uint32_t i = 0; i < kSpillThreshold; ++i)
     ASSERT_NO_FATAL_FAILURE(add_row(i));
 
-  const auto check_dump = [&](uint32_t count, bool memory) {
+  enum class ScratchFailure { kDirectory, kDescriptors, kGrowth };
+  const auto check_dump = [&](uint32_t count, ScratchFailure failure) {
     SCOPED_TRACE(count);
-    SCOPED_TRACE(memory);
-    const auto output =
-        dir_ + (memory ? "memory-dump" : "file-dump") + std::to_string(count);
+    SCOPED_TRACE(static_cast<int>(failure));
+    const bool memory = failure != ScratchFailure::kDescriptors;
+    const auto output = dir_ + "dump-" + std::to_string(count) + "-" +
+                        std::to_string(static_cast<int>(failure));
     const auto remove_memory = ScopeGuard::Make([&] {
       if (memory) IndexMemory::Instance()->remove(output);
     });
@@ -1219,12 +1230,12 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
         IndexFactory::CreateDumper(memory ? "MemoryDumper" : "FileDumper");
     ASSERT_NE(nullptr, dumper);
     ASSERT_EQ(0, dumper->create(output));
-    if (memory) {
+    if (failure == ScratchFailure::kDirectory) {
       ASSERT_NO_FATAL_FAILURE(WithInvalidTemporaryDirectory(
           dir_ + "not-a-directory",
           [&] { ASSERT_EQ(0, streamer->dump(dumper)); }));
-    } else {
 #if !defined(_WIN32)
+    } else if (failure == ScratchFailure::kDescriptors) {
       struct rlimit saved_limit {};
       ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &saved_limit));
       const auto restore_limit = ScopeGuard::Make(
@@ -1237,6 +1248,37 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
       ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &no_spare));
       probe.close();
       ASSERT_EQ(0, streamer->dump(dumper));
+    } else {
+      ASSERT_EQ(0, streamer->flush(0));
+      const auto scratch = std::filesystem::absolute(dir_ + "scratch");
+      ASSERT_TRUE(std::filesystem::create_directory(scratch));
+      ASSERT_NO_FATAL_FAILURE(WithTemporaryDirectory(scratch, [&] {
+        struct rlimit saved_limit {};
+        ASSERT_EQ(0, getrlimit(RLIMIT_FSIZE, &saved_limit));
+        struct sigaction ignored {
+        }, saved_handler{};
+        ignored.sa_handler = SIG_IGN;
+        sigemptyset(&ignored.sa_mask);
+        ASSERT_EQ(0, sigaction(SIGXFSZ, &ignored, &saved_handler));
+        const auto restore = ScopeGuard::Make([&] {
+          EXPECT_EQ(0, setrlimit(RLIMIT_FSIZE, &saved_limit));
+          EXPECT_EQ(0, sigaction(SIGXFSZ, &saved_handler, nullptr));
+        });
+        constexpr size_t kChunkSize = 1UL << 20;
+        const struct rlimit limit {
+          256UL << 10, saved_limit.rlim_max
+        };
+        ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &limit));
+        // Verify initial scratch creation fits and the first growth fails.
+        TemporaryBufferStorage::Pointer probe;
+        ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(
+                         FileHelper::PathToUtf8(scratch / "probe"), &probe));
+        ASSERT_EQ(IndexError_Runtime,
+                  probe->storage()->append("chunk0", kChunkSize));
+        probe.reset();
+        ASSERT_EQ(0, streamer->dump(dumper));
+        EXPECT_TRUE(std::filesystem::is_empty(scratch));
+      }));
 #endif
     }
     ASSERT_EQ(0, dumper->close());
@@ -1282,9 +1324,11 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
   for (const uint32_t count : {kSpillThreshold, kSpillThreshold + 1}) {
     if (count > kSpillThreshold)
       ASSERT_NO_FATAL_FAILURE(add_row(kSpillThreshold));
-    ASSERT_NO_FATAL_FAILURE(check_dump(count, true));
+    ASSERT_NO_FATAL_FAILURE(check_dump(count, ScratchFailure::kDirectory));
 #if !defined(_WIN32)
-    ASSERT_NO_FATAL_FAILURE(check_dump(count, false));
+    ASSERT_NO_FATAL_FAILURE(check_dump(count, ScratchFailure::kDescriptors));
+    if (count > kSpillThreshold)
+      ASSERT_NO_FATAL_FAILURE(check_dump(count, ScratchFailure::kGrowth));
 #endif
   }
   ASSERT_EQ(0, streamer->close());

@@ -899,6 +899,20 @@ int FlatContiguousStreamerEntity::build_contiguous_memory() {
   }
   if (!storage->position_to_key.empty()) {
     copy_key_positions(storage->key_to_position);
+    // Full scans traverse physical rows. Keep only the rows selected by the
+    // rebuilt key directory, plus implicit positional keys when ID mapping
+    // is disabled.
+    auto &keys = storage->position_to_key;
+    if (use_key_info_map()) {
+      std::fill(keys.begin(), keys.end(), kInvalidKey);
+    } else {
+      for (size_t id = 0; id < keys.size(); ++id) {
+        if (keys[id] != id) keys[id] = kInvalidKey;
+      }
+    }
+    for (const auto &[key, position] : storage->key_to_position) {
+      if (position < keys.size()) keys[position] = key;
+    }
   }
 
   std::atomic_store_explicit(

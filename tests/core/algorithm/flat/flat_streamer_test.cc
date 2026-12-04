@@ -1942,6 +1942,32 @@ TEST_F(FlatStreamerTest, DefaultKeyMapKeepsPositionalOverwritesAfterReopen) {
     context = streamer->create_context();
     ASSERT_NE(nullptr, context);
     ASSERT_NO_FATAL_FAILURE(check_reads());
+    if (contiguous) {
+      auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+      ASSERT_NE(nullptr, flat);
+      const auto *entity =
+          dynamic_cast<const FlatContiguousStreamerEntity *>(&flat->entity());
+      ASSERT_NE(nullptr, entity);
+      ASSERT_TRUE(entity->is_contiguous());
+      std::array<float, dim> old_row;
+      old_row.fill(11.0f);
+      context->set_topk(2);
+      for (const auto key : keys) {
+        context->set_filter(
+            [key](uint64_t candidate) { return candidate != key; });
+        const std::vector<std::vector<uint64_t>> candidates{{key}};
+        ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(
+                         old_row.data(), candidates, qmeta, context));
+        ASSERT_EQ(1u, context->result().size());
+        const float candidate_score = context->result()[0].score();
+        EXPECT_FLOAT_EQ(121.0f * dim, candidate_score);
+
+        ASSERT_EQ(0, streamer->search_bf_impl(old_row.data(), qmeta, context));
+        ASSERT_EQ(1u, context->result().size());
+        EXPECT_EQ(key, context->result()[0].key());
+        EXPECT_FLOAT_EQ(candidate_score, context->result()[0].score());
+      }
+    }
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
   }
