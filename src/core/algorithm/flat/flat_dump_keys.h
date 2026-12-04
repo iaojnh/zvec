@@ -30,9 +30,11 @@ class FlatDumpKeys {
  public:
   explicit FlatDumpKeys(
       bool paged = ailego::MemoryLimitPool::get_instance().capacity() != 0,
-      const IndexDumper *dumper = nullptr, size_t expected_count = 0)
+      const IndexDumper *dumper = nullptr, size_t expected_count = 0,
+      size_t source_read_bytes = 0)
       : scratch_dumper_(dumper),
         expected_count_(expected_count),
+        source_read_bytes_(source_read_bytes),
         paged_(paged) {}
 
   int append(uint64_t key) {
@@ -118,7 +120,15 @@ class FlatDumpKeys {
   }
 
   bool reserve_memory(size_t count) try {
+    if (count <= memory_records_.capacity()) return true;
     if (count > memory_records_.max_size()) return false;
+    // Admit the key array together with the source read workspace. Release
+    // the temporary charge before the iterator reads or counts another row.
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    using Pending = ailego::MemoryLimitPool::PendingAllocation;
+    Pending source_read(pool, Pending::Kind::kWorkspace);
+    if (pool.capacity() && !source_read.reserve(source_read_bytes_))
+      return false;
     memory_records_.reserve(count);
     return true;
   } catch (const std::bad_alloc &) {
@@ -234,6 +244,7 @@ class FlatDumpKeys {
   ailego::BudgetedVector<KeyOrderRecord> memory_records_;
   const IndexDumper *scratch_dumper_;
   const size_t expected_count_;
+  const size_t source_read_bytes_;
   size_t count_{0};
   bool disk_backed_{false};
   bool ordinal_keys_{true};
