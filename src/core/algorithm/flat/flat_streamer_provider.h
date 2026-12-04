@@ -31,10 +31,8 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
  public:
   //! Constructor
   FlatStreamerProvider(const FlatStreamer<BATCH_SIZE> *owner) {
-    feature_size_ = owner->meta().element_size();
     total_vector_count_ = owner->entity().vector_count();
     owner_ = owner;
-    block_buffer_.resize(BATCH_SIZE * feature_size_);
   }
 
   //! Create a new iterator
@@ -101,10 +99,7 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
  private:
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
-  IndexStorage::Segment::Pointer features_segment_{};
-  uint32_t feature_size_{0};
   uint32_t total_vector_count_{0};
-  mutable std::vector<uint8_t> block_buffer_{};
 };
 
 }  // namespace core

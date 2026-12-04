@@ -23,6 +23,7 @@
 #include <ailego/parallel/lock.h>
 #include <ailego/utility/memory_helper.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_framework.h>
@@ -112,9 +113,6 @@ class FlatStreamerEntity {
   int search_bf(const void *query, const IndexFilter &filter,
                 IndexDocumentHeap *heap,
                 IndexContext::Stats *context_stats) const;
-
-  //! Clone the entity
-  virtual FlatStreamerEntity::Pointer clone() const;
 
   //! Retrieve the total vectors in the index
   size_t vector_count() const {
@@ -326,45 +324,62 @@ class FlatStreamerEntity {
   class Iterator : public IndexProvider::Iterator {
    public:
     //! Constructor
-    Iterator(const FlatStreamerEntity::Pointer &entity) : entity_(entity) {
+    explicit Iterator(const FlatStreamerEntity::Pointer &entity)
+        : entity_(entity), remaining_(entity->vector_count()) {
       this->read_next_block();
     }
     //! Retrieve pointer of data
     const void *data() const override {
+      if (!is_valid()) return nullptr;
+      if (entity_->storage_->vec_buffer_pool()) {
+        return data_ ? data_ : read_vector();
+      }
       return reinterpret_cast<const char *>(data_) +
              block_vector_index_ * entity_->index_meta_.element_size();
     }
     //! Test if the iterator is valid
     bool is_valid() const override {
-      return is_valid_;
+      return remaining_ != 0 && status_ == 0;
+    }
+    int status() const override {
+      return status_;
     }
     //! Retrieve primary key
     uint64_t key() const override {
+      if (!is_valid()) return kInvalidKey;
+      if (entity_->storage_->vec_buffer_pool()) return key_;
       return keys_[block_vector_index_];
     }
     //! Next iterator
     void next() override {
+      if (!is_valid() || --remaining_ == 0) return;
       if (++block_vector_index_ == block_vector_count_) {
         ++block_index_;
         this->read_next_block();
+      } else if (entity_->storage_->vec_buffer_pool()) {
+        read_key();
       }
     }
 
    private:
     //! Read next non-empty block
     void read_next_block();
+    void read_key();
+    const void *read_vector() const;
 
     //! Members
-    std::string buffer_{};
     const FlatStreamerEntity::Pointer entity_;
     IndexStorage::MemoryBlock block_;
-    const void *data_{nullptr};
+    mutable ailego::BudgetedVector<char> row_;
+    mutable const void *data_{nullptr};
+    uint64_t key_{0};
     const uint64_t *keys_{nullptr};
     uint32_t segment_id_{1u};  // The first segment is header info
     uint32_t block_index_{0u};
     uint32_t block_vector_index_{0u};
     uint32_t block_vector_count_{0u};
-    bool is_valid_{true};
+    size_t remaining_{0};
+    mutable int status_{0};
   };
 
   //! Retrive storage segment by index
@@ -546,7 +561,7 @@ class FlatStreamerEntity {
   static constexpr size_t kMaxBlockId = std::numeric_limits<uint32_t>::max();
 
   //! Members
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
   // Protects the segment cache, independently of the serialized add path.
   // Open/close and initial loading require external lifecycle exclusion.
   mutable std::mutex segments_mutex_{};

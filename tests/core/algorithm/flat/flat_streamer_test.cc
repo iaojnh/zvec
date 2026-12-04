@@ -14,6 +14,7 @@
 
 #include "algorithm/flat/flat_streamer.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -1542,6 +1543,86 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
     ASSERT_EQ(0, entity.close());
     ASSERT_EQ(0, storage->close());
   }
+}
+
+TEST_F(FlatStreamerTest, BufferPoolIteratorReadsVectorsOnDemand) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_NE(nullptr, storage);
+  Params params;
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, storage->init(params));
+  ASSERT_EQ(0, storage->open(dir_ + "iterator", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+
+  constexpr uint32_t row_count = 70;
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::array<float, dim> row{};
+  for (uint32_t id = 0; id < row_count; ++id) {
+    row.front() = static_cast<float>(id);
+    ASSERT_EQ(0, streamer->add_with_id_impl(id, row.data(), qmeta, context));
+  }
+
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  const size_t before = budget.external_used();
+  auto iter = provider->create_iterator();
+  ASSERT_NE(nullptr, iter);
+  for (uint32_t id = 0; id < row_count; ++id, iter->next()) {
+    ASSERT_TRUE(iter->is_valid());
+    ASSERT_EQ(id, iter->key());
+  }
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(0, iter->status());
+  EXPECT_EQ(before, budget.external_used());
+  iter.reset();
+
+  iter = provider->create_iterator();
+  ASSERT_NE(nullptr, iter);
+  for (uint32_t id = 0; id < row_count; ++id, iter->next()) {
+    ASSERT_TRUE(iter->is_valid());
+    const auto *data = static_cast<const float *>(iter->data());
+    ASSERT_NE(nullptr, data);
+    EXPECT_FLOAT_EQ(static_cast<float>(id), data[0]);
+    EXPECT_EQ(data, iter->data());
+    EXPECT_GE(budget.external_used(), before + sizeof(row));
+  }
+  EXPECT_EQ(0, iter->status());
+  iter.reset();
+  EXPECT_EQ(before, budget.external_used());
+}
+
+TEST_F(FlatStreamerTest, BufferPoolProviderDropsFailedBatchResults) {
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(64UL << 20));
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_NE(nullptr, storage);
+  Params params;
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, storage->init(params));
+  ASSERT_EQ(0, storage->open(dir_ + "provider", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  const std::array<float, dim> row{};
+  ASSERT_EQ(0, streamer->add_impl(0, row.data(), qmeta, context));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+
+  const uint64_t keys[] = {0, 1};
+  std::vector<IndexStorage::MemoryBlock> blocks;
+  ASSERT_EQ(0, provider->get_vectors(keys, 1, blocks));
+  ASSERT_EQ(1u, blocks.size());
+  EXPECT_EQ(IndexError_NoExist, provider->get_vectors(keys, 2, blocks));
+  EXPECT_TRUE(blocks.empty());
+  EXPECT_EQ(0, provider->get_vectors(keys, 1, blocks));
 }
 
 TEST_F(FlatStreamerTest, TestFilter) {

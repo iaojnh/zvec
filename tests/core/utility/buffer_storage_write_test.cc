@@ -1733,6 +1733,104 @@ TEST_F(BufferStorageWriteTest, ImmutableBatchReadUsesWritableCache) {
   EXPECT_EQ(0, storage->close());
 }
 
+TEST_F(BufferStorageWriteTest, ResidentMixedBatchNeedsOnlyCrossPageCopies) {
+  auto storage = open_writable();
+  ASSERT_TRUE(storage);
+  const size_t page = ailego::kVectorPageSize;
+  ASSERT_EQ(0, storage->append("mixed_resident", 5 * page));
+  auto segment = storage->get("mixed_resident");
+  ASSERT_TRUE(segment);
+  std::vector<char> payload(5 * page);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>(i % 251);
+  }
+  ASSERT_EQ(payload.size(), segment->write(0, payload.data(), payload.size()));
+
+  const size_t first = (page - segment->data_offset() % page) % page;
+  IndexStorage::MemoryBlock blocks[3];
+  IndexStorage::Segment::BorrowedRead reads[] = {
+      {segment.get(), first, 128, &blocks[0]},
+      {segment.get(), first + page - 32, 128, &blocks[1]},
+      {segment.get(), first + 2 * page - 32, page + 96, &blocks[2]},
+  };
+  auto &memory = ailego::PoolPayloadBudget::get_instance();
+  const size_t slack = page + page / 2;
+  ASSERT_GT(memory.available(), slack);
+  const size_t pressure = memory.available() - slack;
+  ASSERT_TRUE(memory.try_charge_external(pressure));
+  AILEGO_DEFER([&] { memory.release_external(pressure); });
+
+  ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads, 3));
+  EXPECT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, blocks[0].type_);
+  EXPECT_EQ(IndexStorage::MemoryBlock::MBT_SHARED_SCRATCH, blocks[1].type_);
+  EXPECT_EQ(IndexStorage::MemoryBlock::MBT_SHARED_SCRATCH, blocks[2].type_);
+  for (const auto &read : reads) {
+    ASSERT_NE(nullptr, read.block->data());
+    EXPECT_EQ(0, std::memcmp(payload.data() + read.offset, read.block->data(),
+                             read.length));
+    read.block->reset();
+  }
+  // Idle batch scratch can retain its charge until it is reclaimed or closed.
+  EXPECT_LE(memory.available(), slack);
+  EXPECT_EQ(0, storage->close());
+}
+
+TEST_F(BufferStorageWriteTest, ResidentBatchReusesOnlyReleasedScratch) {
+  auto &memory = ailego::PoolPayloadBudget::get_instance();
+  const size_t before_open = memory.external_used();
+  auto storage = open_writable();
+  ASSERT_TRUE(storage);
+  const size_t page = ailego::kVectorPageSize;
+  ASSERT_EQ(0, storage->append("resident_reuse", 4 * page));
+  auto segment = storage->get("resident_reuse");
+  ASSERT_TRUE(segment);
+  std::vector<char> payload(4 * page);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>((i + i / page * 31) % 251);
+  }
+  ASSERT_EQ(payload.size(), segment->write(0, payload.data(), payload.size()));
+  const size_t first = (page - segment->data_offset() % page) % page;
+  const size_t offset = first + page - 32;
+  using Block = IndexStorage::MemoryBlock;
+  Block blocks[2];
+  IndexStorage::Segment::BorrowedRead reads[] = {
+      {segment.get(), offset, 128, &blocks[0]},
+      {segment.get(), offset + page, 128, &blocks[1]},
+  };
+  const size_t before_batch = memory.external_used();
+  ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads, 2));
+  ASSERT_EQ(Block::MBT_SHARED_SCRATCH, blocks[0].type_);
+  const void *address = blocks[0].data();
+  auto live = blocks[0];
+  EXPECT_EQ(address, live.data());
+  blocks[0].reset();
+  blocks[1].reset();
+
+  std::swap(reads[0].offset, reads[1].offset);
+  ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads, 2));
+  EXPECT_NE(address, blocks[0].data());
+  EXPECT_EQ(0, std::memcmp(payload.data() + offset, live.data(), 128));
+  EXPECT_EQ(
+      0, std::memcmp(payload.data() + reads[0].offset, blocks[0].data(), 128));
+  blocks[0].reset();
+  blocks[1].reset();
+  live.reset();
+
+  const size_t idle_used = memory.external_used();
+  EXPECT_GT(idle_used, before_batch);
+  ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads, 2));
+  EXPECT_EQ(address, blocks[0].data());
+  EXPECT_EQ(idle_used, memory.external_used());
+  ASSERT_EQ(0, storage->close());
+  segment.reset();
+  storage.reset();
+  EXPECT_EQ(
+      0, std::memcmp(payload.data() + reads[0].offset, blocks[0].data(), 128));
+  blocks[0].reset();
+  blocks[1].reset();
+  EXPECT_EQ(before_open, memory.external_used());
+}
+
 void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
   constexpr size_t kCount = 65;
   const size_t page = ailego::kVectorPageSize;
@@ -2728,7 +2826,7 @@ TEST_F(BufferStorageWriteTest, BatchScratchResultsSurviveLaterBatches) {
     EXPECT_EQ(0, std::memcmp(payload.data() + offset + 2 * page_size,
                              larger.data(), page_size + 256));
 
-    // The cached arena is thread-local, so another storage shares the cache.
+    // A second storage must own its scratch independently.
     auto other_storage = open_read_only();
     ASSERT_TRUE(other_storage);
     auto other_segment = other_storage->get("seg");
@@ -2744,14 +2842,17 @@ TEST_F(BufferStorageWriteTest, BatchScratchResultsSurviveLaterBatches) {
     EXPECT_EQ(0, std::memcmp(payload.data() + offset + 2 * page_size,
                              larger.data(), page_size + 256));
 
-    // Releasing the final slice returns its budget. Allocator address reuse
-    // is not an API guarantee and must not keep an idle TLS allocation alive.
+    // The first read can use a cold, temporary arena. Repeated warm reads
+    // may retain a bounded lease through storage close.
     auto &memory = ailego::PoolPayloadBudget::get_instance();
     const size_t charged = memory.external_used();
     other.reset();
-    EXPECT_LT(memory.external_used(), charged);
+    EXPECT_LE(memory.external_used(), charged);
     ASSERT_TRUE(other_segment->read_borrowed_batch(cross_storage, 1));
-    EXPECT_EQ(charged, memory.external_used());
+    const size_t warm_charge = memory.external_used();
+    other.reset();
+    ASSERT_TRUE(other_segment->read_borrowed_batch(cross_storage, 1));
+    EXPECT_EQ(warm_charge, memory.external_used());
     ASSERT_EQ(0, other_storage->close());
     ASSERT_EQ(0, storage->close());
     EXPECT_EQ(0, std::memcmp(payload.data() + offset, retained.data(), 128));
