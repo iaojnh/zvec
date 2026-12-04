@@ -18,7 +18,9 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
 #include <thread>
+#include <vector>
 #include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
@@ -26,6 +28,7 @@
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/io/file.h>
+#include "utility/paged_record_sort.h"
 #include "diskann_builder_entity.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
@@ -87,6 +90,27 @@ TEST_F(DiskAnnBuilderEntityBufferTest,
   IndexStorage::MemoryBlock block;
   ASSERT_EQ(0, entity.read_vector(0, block));
   EXPECT_FLOAT_EQ(4.0F, static_cast<const float *>(block.data())[3]);
+}
+
+TEST_F(DiskAnnBuilderEntityBufferTest, PagedKeyMappingSortsAcrossTileBoundary) {
+  constexpr size_t kCount = 4099;
+  auto key = [](size_t id) -> uint64_t { return (id * 29 + 17) % 61; };
+  PagedBuildBuffer mapping;
+  ASSERT_EQ(0, BuildPagedKeyMapping(
+                   kCount,
+                   [&](size_t id, uint64_t *out) {
+                     *out = key(id);
+                     return 0;
+                   },
+                   &mapping));
+  EXPECT_TRUE(mapping.paged());
+  EXPECT_EQ(kCount * sizeof(uint32_t), mapping.size());
+  std::vector<uint32_t> ids(kCount), expected(kCount);
+  ASSERT_EQ(0, mapping.read(0, ids.data(), mapping.size()));
+  std::iota(expected.begin(), expected.end(), 0u);
+  std::stable_sort(expected.begin(), expected.end(),
+                   [&](uint32_t a, uint32_t b) { return key(a) < key(b); });
+  EXPECT_EQ(expected, ids);
 }
 
 }  // namespace
