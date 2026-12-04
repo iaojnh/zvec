@@ -15,6 +15,7 @@
 #include "flat_streamer_entity.h"
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -34,6 +35,15 @@ namespace core {
 // together. Keep its old bytes on disk and transfer them in bounded chunks.
 class FlatOverwriteState {
  public:
+  explicit FlatOverwriteState(const std::string &index_path) {
+    if (index_path.empty()) return;
+    // Resolve the rollback location while opening the index.
+    std::error_code error;
+    const auto path = std::filesystem::absolute(
+        ailego::FileHelper::PathFromUtf8(index_path), error);
+    if (!error) index_path_ = ailego::FileHelper::PathToUtf8(path);
+  }
+
   struct Undo {
     int save(const std::string &index_path,
              const IndexStorage::Segment::Pointer &source, size_t offset,
@@ -150,8 +160,8 @@ class FlatOverwriteState {
       if (pending && pending->changed == 0 && !pending->key_changed)
         pending.reset();
     });
-    const int status = pending->save(storage.file_path(), segment, offset, size,
-                                     key_offset, old_key);
+    const int status =
+        pending->save(index_path_, segment, offset, size, key_offset, old_key);
     if (status != 0) return status;
 
     pending->changed = size;
@@ -189,6 +199,9 @@ class FlatOverwriteState {
   std::shared_mutex mutex;
   std::atomic<uint64_t> revision{0};
   std::optional<Undo> pending;
+
+ private:
+  std::string index_path_;
 };
 
 IndexStorage::MemoryBlock FlatStreamerEntity::acquire_provider_arena(
@@ -408,7 +421,8 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
     const auto pool = storage->vec_buffer_pool();
     if (pool && pool->writable()) {
       overwrite_state_ = std::allocate_shared<FlatOverwriteState>(
-          ailego::BudgetedAllocator<FlatOverwriteState>{});
+          ailego::BudgetedAllocator<FlatOverwriteState>{},
+          storage->file_path());
     }
   }
   key_info_map_.clear();

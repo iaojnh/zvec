@@ -1041,6 +1041,87 @@ TEST_F(FlatStreamerTest, WideOverwriteRestoresBeforeRetry) {
   ASSERT_EQ(0, storage->close());
 }
 
+TEST_F(FlatStreamerTest, WideOverwriteUsesOriginalIndexPathAfterChdir) {
+  namespace fs = std::filesystem;
+  const auto original_directory = fs::current_path();
+  const auto relative_path = fs::path(dir_) / "index" / "data";
+  const auto other_directory = original_directory / dir_ / "other";
+  const auto blocked_parent = other_directory / relative_path.parent_path();
+  ASSERT_TRUE(fs::create_directories(blocked_parent.parent_path()));
+  // A regular file blocks the incorrectly resolved parent for any user.
+  ASSERT_TRUE(std::ofstream(blocked_parent).good());
+
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  const size_t dimension = std::max<size_t>(16384, kVectorPageSize);
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dimension);
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(FileHelper::PathToUtf8(relative_path), true));
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  std::vector<float> row(dimension, 1.0f);
+  ASSERT_EQ(0, streamer->add_with_id_impl(0, row.data(), query_meta, context));
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(FileHelper::PathToUtf8(relative_path), true));
+  ASSERT_EQ(0, streamer->open(storage));
+  context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+
+  for (int i = 0; i < 4; ++i)
+    BlockEvictionQueue::get_instance().reclaim_for_allocation(1UL << 20);
+  const size_t available = budget.available();
+  const size_t working_pages = 2 * kVectorPageSize;
+  ASSERT_GT(available, working_pages);
+  std::fill(row.begin(), row.end(), 7.0f);
+  const auto unavailable_temp = original_directory / dir_ / "not-a-directory";
+  WithInvalidTemporaryDirectory(FileHelper::PathToUtf8(unavailable_temp), [&] {
+    std::string scratch;
+    ASSERT_FALSE(FileHelper::GetTemporaryDirectory(&scratch));
+    const auto restore_directory = ScopeGuard::Make([&] {
+      std::error_code error;
+      fs::current_path(original_directory, error);
+      EXPECT_FALSE(error);
+    });
+    fs::current_path(other_directory);
+    const size_t held = available - working_pages;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+    EXPECT_EQ(0,
+              streamer->add_with_id_impl(0, row.data(), query_meta, context));
+  });
+
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(
+                   FileHelper::PathToUtf8(original_directory / relative_path),
+                   false));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, provider->get_vector(0, block));
+  EXPECT_EQ(0,
+            std::memcmp(row.data(), block.data(), row.size() * sizeof(float)));
+  block.reset();
+  provider.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 #if !defined(_WIN32)
 TEST_F(FlatStreamerTest, WideOverwriteUsesConfiguredScratchOnReadOnlyParent) {
   namespace fs = std::filesystem;
