@@ -74,6 +74,13 @@ class TemporaryBufferStorage {
 
   ~TemporaryBufferStorage() {
     segment_.reset();
+#if !defined(_WIN32)
+    // Clean up through the original directory, including after it is moved.
+    if (directory_fd_ != -1 && file_identity_.valid &&
+        identity_at(directory_fd_, kDataFile) == file_identity_) {
+      ::unlinkat(directory_fd_, kDataFile, 0);
+    }
+#endif
     if (storage_) storage_->close();
     storage_.reset();
     // Only remove the file we created and our empty, exclusively owned
@@ -83,15 +90,15 @@ class TemporaryBufferStorage {
     if (!native_path_.empty()) std::filesystem::remove(native_path_, error);
     if (!directory_.empty()) std::filesystem::remove(directory_, error);
 #else
-    // Resolve these names relative to the parent we opened at creation,
-    // even if that directory has moved. Cleanup also runs during OOM.
     if (parent_fd_ != -1) {
-      if (!relative_path_.empty())
-        ::unlinkat(parent_fd_, relative_path_.c_str(), 0);
-      if (!directory_name_.empty())
+      if (directory_identity_.valid &&
+          identity_at(parent_fd_, directory_name_.c_str()) ==
+              directory_identity_) {
         ::unlinkat(parent_fd_, directory_name_.c_str(), AT_REMOVEDIR);
+      }
       ::close(parent_fd_);
     }
+    if (directory_fd_ != -1) ::close(directory_fd_);
 #endif
   }
 
@@ -142,12 +149,23 @@ class TemporaryBufferStorage {
  private:
   TemporaryBufferStorage() = default;
 
+  static constexpr const char *kDataFile = "data";
+
+#if !defined(_WIN32)
+  static ailego::File::Identity identity_at(int fd, const char *name) {
+    struct stat info{};
+    if (::fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0) return {};
+    return {static_cast<uint64_t>(info.st_dev),
+            static_cast<uint64_t>(info.st_ino), true};
+  }
+#endif
+
   static int CreateImpl(const std::string &prefix, size_t bytes, Pointer *out) {
     if (!out || prefix.empty()) return IndexError_InvalidArgument;
     try {
       Pointer candidate(new TemporaryBufferStorage());
       int ret = candidate->init(prefix, bytes);
-      if (ret == IndexError_OpenFile) {
+      if (ret == IndexError_OpenFile || ret == IndexError_CreateFile) {
         // The output may be writable even when its parent cannot hold scratch.
         candidate.reset();
         std::string fallback_prefix;
@@ -202,14 +220,13 @@ class TemporaryBufferStorage {
       auto name = ".zvec-buffer-build-" + std::to_string(stamp) + "-" +
                   std::to_string(unique);
       auto directory = parent / name;
-      auto native_path = directory / "data";
+      auto native_path = directory / kDataFile;
       std::string path = ailego::FileHelper::PathToUtf8(native_path);
 #if defined(_WIN32)
       const bool created = std::filesystem::create_directory(directory, error);
       if (!created && error && error != std::errc::file_exists)
         return IndexError_OpenFile;
 #else
-      auto relative_path = name + "/data";
       const bool created = ::mkdirat(parent_fd_, name.c_str(), S_IRWXU) == 0;
       if (!created && errno != EEXIST) return IndexError_OpenFile;
 #endif
@@ -219,7 +236,14 @@ class TemporaryBufferStorage {
         native_path_ = std::move(native_path);
 #else
         directory_name_ = std::move(name);
-        relative_path_ = std::move(relative_path);
+        directory_identity_ = identity_at(parent_fd_, directory_name_.c_str());
+        directory_fd_ =
+            ::openat(parent_fd_, directory_name_.c_str(),
+                     kAccess | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (directory_fd_ == -1 ||
+            !(ailego::File::Identify(directory_fd_) == directory_identity_)) {
+          return IndexError_OpenFile;
+        }
 #endif
         path_ = std::move(path);
         break;
@@ -231,7 +255,7 @@ class TemporaryBufferStorage {
     if (!storage_) return IndexError_NoExist;
     int ret = storage_->init(ailego::Params{});
     if (ret != 0) return ret;
-    ret = storage_->open_temporary(path_);
+    ret = storage_->open_temporary(path_, &file_identity_);
     if (ret != 0) return ret;
     if (bytes == 0) return 0;
     ret = storage_->append("data", bytes);
@@ -247,9 +271,11 @@ class TemporaryBufferStorage {
   std::filesystem::path native_path_;
 #else
   int parent_fd_{-1};
+  int directory_fd_{-1};
   std::string directory_name_;
-  std::string relative_path_;
+  ailego::File::Identity directory_identity_;
 #endif
+  ailego::File::Identity file_identity_;
   std::string path_;
   IndexStorage::Pointer storage_;
   IndexStorage::Segment::Pointer segment_;

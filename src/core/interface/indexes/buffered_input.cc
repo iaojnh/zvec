@@ -14,6 +14,7 @@
 
 #include "buffered_input.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <map>
@@ -61,6 +62,7 @@ struct BufferedInput::State {
   core::TemporaryBufferStorage::Pointer file;
   InputVector<core::IndexStorage::Segment::Pointer> segments;
   Map slots;
+  std::atomic<size_t> published_count{0};
   InputVector<Entry> ordinals;
   size_t rows_per_segment{0};
   size_t allocated_slots{0};
@@ -105,7 +107,19 @@ int BufferedInput::add(uint32_t key, const void *data) {
     if (segment == s.segments.size()) {
       // Reserve the segment handle before growing the file. If append/get
       // fails, a retry reuses the same segment name rather than losing rows.
-      s.segments.reserve(segment + 1);
+      if (segment == s.segments.capacity()) {
+        const size_t limit = s.segments.max_size();
+        if (segment == limit) return core::IndexError_NoMemory;
+        const size_t growth =
+            std::min(std::max<size_t>(segment, 1), limit - segment);
+        try {
+          s.segments.reserve(segment + growth);
+        } catch (const std::bad_alloc &) {
+          if (growth == 1) throw;
+          // Spare capacity may exceed the budget even when one handle fits.
+          s.segments.reserve(segment + 1);
+        }
+      }
       const auto name = "input_" + std::to_string(segment);
       auto next = s.file->storage()->get(name);
       if (!next) {
@@ -139,6 +153,9 @@ int BufferedInput::add(uint32_t key, const void *data) {
     s.spare = inserted.second ? std::numeric_limits<size_t>::max() : old;
     s.prepared = false;
     InputVector<State::Entry>().swap(s.ordinals);
+    if (inserted.second) {
+      s.published_count.store(s.slots.size(), std::memory_order_relaxed);
+    }
     return 0;
   } catch (const std::bad_alloc &) {
     return core::IndexError_NoMemory;
@@ -213,9 +230,10 @@ void BufferedInput::clear() {
   s.allocated_slots = 0;
   s.spare = std::numeric_limits<size_t>::max();
   s.prepared = false;
+  s.published_count.store(0, std::memory_order_relaxed);
 }
 size_t BufferedInput::count() const {
-  return state_->slots.size();
+  return state_->published_count.load(std::memory_order_relaxed);
 }
 size_t BufferedInput::dimension() const {
   return state_->meta.dimension();

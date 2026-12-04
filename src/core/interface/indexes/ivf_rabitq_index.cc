@@ -241,8 +241,8 @@ int IVFRabitqIndex::train() try {
     ret = builder_->build(holder_);
     if (ret != 0) return ret;
     build_stage_ = BuildStage::kBuilt;
-    holder_.reset();
-    converter_.reset();
+    // The builder owns the packed output once build completes.
+    release_build_input();
   }
 
   // Dump to file
@@ -275,7 +275,6 @@ int IVFRabitqIndex::train() try {
   is_trained_ = true;
   converter_.reset();
   buffered_input_.reset();
-  doc_cache_.reset();
   return 0;
 #endif  // RABITQ_SUPPORTED
 } catch (const std::bad_alloc &) {
@@ -295,18 +294,22 @@ int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (indexes.empty()) return 0;
   if (is_trained_) return core::IndexError_Unsupported;
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
-  // Retrying merge always consumes its explicit sources again.
+  // Keep the pending output until a replacement merge builds successfully.
   auto builder = core::IndexFactory::CreateBuilder("IvfRabitqBuilder");
   if (!builder) return core::IndexError_NoExist;
   int ret = builder->init(proxima_index_meta_, proxima_index_params_);
   if (ret != 0) return ret;
+  auto previous_builder = std::move(builder_);
   builder_ = std::move(builder);
-  build_stage_ = BuildStage::kCollecting;
   ret = Index::merge(indexes, filter, options);
-  if (ret != 0) return ret;
+  if (ret != 0) {
+    builder_ = std::move(previous_builder);
+    return ret;
+  }
+  previous_builder.reset();
   is_trained_ = false;
   build_stage_ = BuildStage::kBuilt;
-  holder_.reset();
+  release_build_input();
   return train();
 #endif  // RABITQ_SUPPORTED
 } catch (const std::bad_alloc &) {

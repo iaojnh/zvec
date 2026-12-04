@@ -1535,6 +1535,10 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
     ailego::File::Identity created_file;
     bool published = false;
     AILEGO_DEFER([&] {
+      if (temporary_ && !published && options.created_file) {
+        // The scratch owner can remove this file relative to its directory.
+        *options.created_file = created_file;
+      }
       if (!temporary_ && created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
         if (!ailego::File::DeleteIfSame(path, created_file)) {
@@ -2021,9 +2025,12 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
   }
 
  private:
-  int open_temporary(const std::string &path) override {
+  int open_temporary(const std::string &path,
+                     ailego::File::Identity *created_file) override {
     temporary_ = true;
-    return open(path, true);
+    return open_with_options(path,
+                             OpenOptions{/*create_if_missing=*/true,
+                                         /*read_only=*/false, created_file});
   }
 
  public:

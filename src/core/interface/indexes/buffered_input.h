@@ -38,6 +38,7 @@ class BufferedInput final : public core::IndexHolder,
   int flush();
   void clear();
 
+  // Reports committed rows and can run concurrently with add().
   size_t count() const override;
   size_t dimension() const override;
   core::IndexMeta::DataType data_type() const override;

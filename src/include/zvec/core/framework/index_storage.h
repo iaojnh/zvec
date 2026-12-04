@@ -932,7 +932,8 @@ class IndexStorage : public IndexModule {
  private:
   friend class TemporaryBufferStorage;
   // Only the owner of a private scratch directory can open a disposable file.
-  virtual int open_temporary(const std::string &path) {
+  virtual int open_temporary(const std::string &path,
+                             ailego::File::Identity *) {
     return open(path, true);
   }
 };

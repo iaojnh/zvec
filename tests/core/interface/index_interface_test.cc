@@ -13,6 +13,7 @@
 // limitations under the License.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <csignal>
@@ -59,6 +60,7 @@
 #include "algorithm/vamana/vamana_streamer.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "mixed_reducer/mixed_streamer_reducer.h"
+#include "utility/temporary_buffer_storage.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_factory.h"
@@ -432,6 +434,55 @@ TEST(IndexInterface, IvfRabitqSearchIgnoresFetchVector) {
   EXPECT_EQ(0u, result.doc_list_[0].key());
   ASSERT_EQ(0, index->close());
   zvec::test_util::RemoveTestFiles(index_name);
+}
+
+TEST(IndexInterface, IvfRabitqRetainsPendingBuildAfterRejectedMerge) {
+  constexpr uint32_t kDimension = 64;
+  using StorageType = StorageOptions::StorageType;
+  const std::string path = "ivf_rabitq_pending_build.index";
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore_budget = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  auto param = IVFRabitqIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_dimension(kDimension)
+                   .with_n_list(1)
+                   .build();
+  auto query_param = std::make_shared<IVFRabitqQueryParam>();
+  query_param->topk = 2;
+  query_param->nprobe = 1;
+  std::vector<float> vector(kDimension, 1.0f);
+  const VectorData data{DenseVector{vector.data()}};
+
+  for (auto storage : {StorageType::kMMAP, StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    zvec::test_util::RemoveTestFiles(path);
+    auto cleanup = zvec::ailego::ScopeGuard::Make(
+        [&] { zvec::test_util::RemoveTestFiles(path); });
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    ASSERT_TRUE(std::filesystem::create_directory(path));
+    ASSERT_EQ(0, index->open(path, {storage, true}));
+    ASSERT_EQ(0, index->add(data, 2));
+    ASSERT_EQ(zvec::core::IndexError_CreateFile, index->train());
+    ASSERT_EQ(zvec::core::IndexError_InvalidArgument,
+              index->merge({nullptr}, {}, {}));
+    EXPECT_EQ(zvec::core::IndexError_Runtime, index->add(data, 3));
+    ASSERT_TRUE(std::filesystem::remove(path));
+    ASSERT_EQ(0, index->train());
+    ASSERT_EQ(0, index->close());
+    ASSERT_EQ(0, index->open(path, {storage, false, true}));
+    EXPECT_EQ(1u, index->get_doc_count());
+    SearchResult result;
+    ASSERT_EQ(0, index->search(data, query_param, &result));
+    ASSERT_EQ(1u, result.doc_list_.size());
+    EXPECT_EQ(2u, result.doc_list_[0].key());
+    EXPECT_EQ(0, index->close());
+  }
 }
 #endif
 
@@ -3766,7 +3817,204 @@ TEST(IndexInterface, ClosingAfterRenamingOutputParentDiscardsInput) {
   EXPECT_TRUE(fs::is_empty(moved_directory));
   EXPECT_TRUE(fs::is_directory(unrelated_directory));
 }
+
+TEST(IndexInterface, ScratchCleanupPreservesReplacementDirectory) {
+  namespace ailego = zvec::ailego;
+  namespace core = zvec::core;
+  namespace fs = std::filesystem;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const fs::path root = "scratch_cleanup_replacement_directory";
+  zvec::test_util::RemoveTestFiles(root.string());
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root.string()); });
+
+  for (bool with_file : {false, true}) {
+    SCOPED_TRACE(with_file);
+    const auto parent = root / (with_file ? "populated" : "empty");
+    core::TemporaryBufferStorage::Pointer scratch;
+    ASSERT_EQ(0,
+              core::TemporaryBufferStorage::CreateEmpty(
+                  ailego::FileHelper::PathToUtf8(parent / "index"), &scratch));
+    ASSERT_FALSE(fs::is_empty(parent));
+    const auto original = fs::directory_iterator(parent)->path();
+    const auto moved = parent / "moved";
+    fs::rename(original, moved);
+    ASSERT_TRUE(fs::create_directory(original));
+    const auto replacement = original / "data";
+    if (with_file) {
+      ASSERT_TRUE((std::ofstream(replacement) << "replacement").good());
+    }
+
+    scratch.reset();
+    EXPECT_TRUE(fs::is_empty(moved));
+    ASSERT_TRUE(fs::is_directory(original));
+    if (with_file) {
+      EXPECT_EQ("replacement", ReadIndexBytesForTest(replacement.string()));
+    }
+  }
+}
+
+TEST(IndexInterface, ScratchCleanupPreservesReplacementFile) {
+  namespace ailego = zvec::ailego;
+  namespace core = zvec::core;
+  namespace fs = std::filesystem;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const fs::path root = "scratch_cleanup_replacement_file";
+  zvec::test_util::RemoveTestFiles(root.string());
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root.string()); });
+
+  core::TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, core::TemporaryBufferStorage::CreateEmpty(
+                   ailego::FileHelper::PathToUtf8(root / "index"), &scratch));
+  ASSERT_FALSE(fs::is_empty(root));
+  const auto original = fs::directory_iterator(root)->path() / "data";
+  const auto moved = original.parent_path() / "moved";
+  fs::rename(original, moved);
+  ASSERT_TRUE((std::ofstream(original) << "replacement").good());
+
+  scratch.reset();
+  EXPECT_EQ("replacement", ReadIndexBytesForTest(original.string()));
+  EXPECT_TRUE(fs::is_regular_file(moved));
+}
 #endif
+
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+TEST(IndexInterface, ScratchFallsBackWhenOutputPathIsNearLimit) {
+  namespace ailego = zvec::ailego;
+  namespace fs = std::filesystem;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const auto directory = fs::absolute("ivf_scratch_near_path_limit");
+  zvec::test_util::RemoveTestFiles(directory.string());
+  auto cleanup = ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(directory.string()); });
+  ASSERT_TRUE(fs::create_directory(directory));
+  auto output_parent = directory / "output";
+  const auto scratch_directory = directory / "scratch";
+  ASSERT_TRUE(fs::create_directory(output_parent));
+  ASSERT_TRUE(fs::create_directory(scratch_directory));
+  const long path_max = ::pathconf(output_parent.c_str(), _PC_PATH_MAX);
+  ASSERT_GT(path_max, 8);
+  const size_t parent_length = static_cast<size_t>(path_max) - 8;
+  ASSERT_LE(output_parent.native().size() + 2, parent_length);
+  while (output_parent.native().size() < parent_length) {
+    const size_t remaining = parent_length - output_parent.native().size();
+    size_t component_length = std::min(remaining, size_t{128});
+    if (remaining - component_length == 1) --component_length;
+    output_parent /= std::string(component_length - 1, 'x');
+    ASSERT_TRUE(fs::create_directory(output_parent));
+  }
+
+  const auto output = output_parent / "index";
+  const auto path = ailego::FileHelper::PathToUtf8(output);
+  ASSERT_TRUE(std::ofstream(output).good());
+  ASSERT_TRUE(fs::remove(output));
+  EXPECT_TRUE(fs::is_empty(output_parent));
+
+  const char *previous_tmpdir = std::getenv("TMPDIR");
+  const bool had_tmpdir = previous_tmpdir != nullptr;
+  const std::string saved_tmpdir = had_tmpdir ? previous_tmpdir : "";
+  const auto restore_tmpdir = ailego::ScopeGuard::Make([&] {
+    EXPECT_EQ(0, had_tmpdir ? setenv("TMPDIR", saved_tmpdir.c_str(), 1)
+                            : unsetenv("TMPDIR"));
+  });
+  ASSERT_EQ(0, setenv("TMPDIR", scratch_directory.c_str(), 1));
+
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(4)
+                         .with_n_list(1)
+                         .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {bp, true}));
+  const std::array<float, 4> row{1.0F, 2.0F, 3.0F, 4.0F};
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, 0));
+  EXPECT_TRUE(fs::is_empty(output_parent));
+  EXPECT_FALSE(fs::is_empty(scratch_directory));
+  ASSERT_EQ(0, index->train());
+  ASSERT_EQ(0, index->close());
+  EXPECT_TRUE(fs::is_empty(scratch_directory));
+  ASSERT_EQ(0, index->open(path, {bp, false, true}));
+  EXPECT_EQ(1u, index->get_doc_count());
+  ASSERT_EQ(0, index->close());
+}
+#endif
+
+TEST(IndexInterface, CountsDistinctBufferedAddsDuringWrites) {
+  namespace ailego = zvec::ailego;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const std::filesystem::path root = "ivf_buffered_count_during_writes";
+  zvec::test_util::RemoveTestFiles(root.string());
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root.string()); });
+  ASSERT_TRUE(std::filesystem::create_directory(root));
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(4)
+                         .with_n_list(1)
+                         .build();
+  const auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const auto path = ailego::FileHelper::PathToUtf8(root / "index");
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  ASSERT_EQ(0, index->open(path, {bp, true}));
+
+  constexpr uint32_t kCount = 512;
+  std::promise<void> reader_started;
+  std::atomic<bool> writer_finished{false};
+  bool counts_are_monotonic = true;
+  {
+    std::thread reader([&] {
+      uint32_t previous = index->get_doc_count();
+      reader_started.set_value();
+      do {
+        const uint32_t count = index->get_doc_count();
+        counts_are_monotonic &= previous <= count && count <= kCount;
+        previous = count;
+      } while (!writer_finished.load(std::memory_order_acquire));
+    });
+    const auto join_reader = ailego::ScopeGuard::Make([&] {
+      writer_finished.store(true, std::memory_order_release);
+      reader.join();
+    });
+    reader_started.get_future().wait();
+
+    const std::array<float, 4> row{1.0F, 2.0F, 3.0F, 4.0F};
+    const VectorData vector{DenseVector{row.data()}};
+    for (uint32_t key = 0; key < kCount; ++key) {
+      ASSERT_EQ(0, index->add(vector, key));
+      ASSERT_EQ(0, index->add(vector, key));
+    }
+  }
+
+  EXPECT_TRUE(counts_are_monotonic);
+  EXPECT_EQ(kCount, index->get_doc_count());
+  ASSERT_EQ(0, index->close());
+}
 
 TEST(IndexInterface, FailedMergeRetainsAcceptedInputUntilRetryPublishes) {
   namespace ailego = zvec::ailego;
