@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <string>
 #include <utility>
@@ -10,6 +11,7 @@
 #include <ailego/utility/math_helper.h>
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "ailego/pattern/scope_guard.h"
@@ -18,6 +20,8 @@
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 #if !defined(_WIN32)
+#include <sys/resource.h>
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -669,6 +673,7 @@ struct FlatStorageFailure {
   size_t write_length{0};
   size_t write_prefix{0};
   bool fail_restore{false};
+  std::function<void(size_t, size_t)> after_fetch;
 };
 
 class FailingFlatSegment : public IndexStorage::Segment {
@@ -696,7 +701,10 @@ class FailingFlatSegment : public IndexStorage::Segment {
     fail_read_ = length == failure_->length && failure_->remaining != 0 &&
                  --failure_->remaining == 0;
     if (fail_read_) return 0;
-    return segment_->fetch(offset, data, length);
+    const size_t fetched = segment_->fetch(offset, data, length);
+    if (fetched == length && failure_->after_fetch)
+      failure_->after_fetch(offset, length);
+    return fetched;
   }
   size_t read(size_t offset, IndexStorage::MemoryBlock &block,
               size_t length) override {
@@ -805,6 +813,9 @@ class FailingFlatStorage : public IndexStorage {
     failure_->write_length = length;
     failure_->write_prefix = prefix;
     failure_->fail_restore = fail_restore;
+  }
+  void after_fetch(std::function<void(size_t, size_t)> callback) {
+    failure_->after_fetch = std::move(callback);
   }
 
  private:
@@ -975,6 +986,134 @@ TEST_F(FlatStreamerTest, WideOverwriteUsesScratchWhenIndexParentIsReadOnly) {
   ASSERT_EQ(0, provider->get_vector(0, block));
   EXPECT_EQ(0,
             std::memcmp(row.data(), block.data(), row.size() * sizeof(float)));
+  block.reset();
+  provider.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
+TEST_F(FlatStreamerTest, WideOverwriteRetriesAfterShortUndoWrite) {
+  namespace fs = std::filesystem;
+  const auto parent = fs::absolute(dir_ + "index");
+  const auto path = parent / "data";
+  const auto scratch = fs::absolute(dir_ + "scratch");
+  ASSERT_TRUE(fs::create_directories(parent));
+  ASSERT_TRUE(fs::create_directory(scratch));
+  const char *temp = std::getenv("TMPDIR");
+  const std::string saved_temp = temp ? temp : "";
+  const bool had_temp = temp != nullptr;
+  const auto restore_temp = ScopeGuard::Make([&] {
+    EXPECT_EQ(0, had_temp ? setenv("TMPDIR", saved_temp.c_str(), 1)
+                          : unsetenv("TMPDIR"));
+  });
+  ASSERT_EQ(0, setenv("TMPDIR", scratch.c_str(), 1));
+
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+  const size_t dimension = std::max<size_t>(16384, kVectorPageSize);
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dimension);
+  auto backing = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, backing);
+  auto storage = std::make_shared<FailingFlatStorage>(backing);
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path.string(), true));
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  const std::vector<float> original(dimension, 1.0f);
+  const std::vector<float> updated(dimension, 7.0f);
+  ASSERT_EQ(
+      0, streamer->add_with_id_impl(0, original.data(), query_meta, context));
+  ASSERT_EQ(0, streamer->flush(0));
+
+  for (int i = 0; i < 4; ++i)
+    BlockEvictionQueue::get_instance().reclaim_for_allocation(1UL << 20);
+  const size_t available = budget.available();
+  const size_t working_pages = 2 * kVectorPageSize;
+  ASSERT_GT(available, working_pages);
+
+  struct rlimit saved_limit;
+  ASSERT_EQ(0, getrlimit(RLIMIT_FSIZE, &saved_limit));
+  File primary_undo;
+  fs::path primary_undo_path;
+  size_t first_offset = 0;
+  size_t first_length = 0;
+  bool used_fallback = false;
+  int result;
+  {
+    struct sigaction ignore {};
+    struct sigaction saved_action;
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    ASSERT_EQ(0, sigaction(SIGXFSZ, &ignore, &saved_action));
+    const auto restore_limit = ScopeGuard::Make([&] {
+      EXPECT_EQ(0, setrlimit(RLIMIT_FSIZE, &saved_limit));
+      EXPECT_EQ(0, sigaction(SIGXFSZ, &saved_action, nullptr));
+    });
+    const size_t held = available - working_pages;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+
+    // The undo file is already open when the first source chunk is fetched.
+    // Limit only the ensuing write, then lift the limit for the fallback.
+    storage->after_fetch([&](size_t offset, size_t length) {
+      if (used_fallback) return;
+      if (primary_undo.is_valid()) {
+        ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &saved_limit));
+        EXPECT_EQ(first_offset, offset);
+        EXPECT_EQ(first_length, length);
+        EXPECT_FALSE(fs::exists(primary_undo_path.parent_path()));
+        EXPECT_FALSE(fs::is_empty(scratch));
+        used_fallback = true;
+        return;
+      }
+      for (const auto &entry : fs::recursive_directory_iterator(parent)) {
+        if (entry.path() == path || !entry.is_regular_file()) continue;
+        primary_undo_path = entry.path();
+        ASSERT_TRUE(primary_undo.open(primary_undo_path.string(), true));
+        ASSERT_EQ(0, primary_undo.size());
+        first_offset = offset;
+        first_length = length;
+        const struct rlimit limit {
+          static_cast<rlim_t>(length / 2), saved_limit.rlim_max
+        };
+        ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &limit));
+        return;
+      }
+    });
+    result = streamer->add_with_id_impl(0, updated.data(), query_meta, context);
+    storage->after_fetch({});
+  }
+  ASSERT_TRUE(primary_undo.is_valid());
+  EXPECT_GT(primary_undo.size(), 0);
+  EXPECT_EQ(first_length / 2, primary_undo.size());
+  EXPECT_TRUE(used_fallback);
+  EXPECT_TRUE(fs::is_empty(scratch));
+  auto remaining = fs::directory_iterator(parent);
+  ASSERT_NE(fs::directory_iterator{}, remaining);
+  EXPECT_EQ(path, remaining->path());
+  EXPECT_EQ(fs::directory_iterator{}, ++remaining);
+  ASSERT_EQ(0, result);
+
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(path.string(), false));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, provider->get_vector(0, block));
+  EXPECT_EQ(0, std::memcmp(updated.data(), block.data(),
+                           updated.size() * sizeof(float)));
   block.reset();
   provider.reset();
   ASSERT_EQ(0, streamer->close());
