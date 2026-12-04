@@ -133,20 +133,19 @@ class FlatSearcherContext : public IndexSearcher::Context {
     return fetch_vector_;
   }
 
-  inline void resize_group_results(size_t size) {
-    if (group_by_search()) {
-      group_results_.resize(size);
-    }
+  inline void reset_group_results(size_t size) {
+    group_results_.clear();
+    group_results_.resize(size);
   }
 
   void topk_to_group_result(uint32_t idx) {
     ailego_assert_with(idx < group_results_.size(), "invalid idx");
 
-    group_results_[idx].clear();
+    IndexGroupDocumentList result;
 
     auto group_topk_list = SelectGroupHeaps(group_topk_heaps_, group_num());
 
-    group_results_[idx].resize(group_topk_list.size());
+    result.resize(group_topk_list.size());
     int provider_status = 0;
     auto provider =
         fetch_vector_ ? owner_->create_provider(provider_status) : nullptr;
@@ -156,7 +155,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
 
     for (uint32_t i = 0; i < group_topk_list.size(); ++i) {
       const std::string &group_id = group_topk_list[i]->first;
-      group_results_[idx][i].set_group_id(group_id);
+      result[i].set_group_id(group_id);
 
       uint32_t size =
           std::min(group_topk_,
@@ -176,13 +175,14 @@ class FlatSearcherContext : public IndexSearcher::Context {
           const int ret = provider->get_vector(key, block);
           if (ret != 0)
             throw typename FlatSearcher<BATCH_SIZE>::MetadataReadError{ret};
-          group_results_[idx][i].mutable_docs()->emplace_back(key, score, id,
-                                                              std::move(block));
+          result[i].mutable_docs()->emplace_back(key, score, id,
+                                                 std::move(block));
         } else {
-          group_results_[idx][i].mutable_docs()->emplace_back(key, score, id);
+          result[i].mutable_docs()->emplace_back(key, score, id);
         }
       }
     }
+    group_results_[idx].swap(result);
   }
 
   //! Get if group by search
@@ -1360,7 +1360,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
 template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
     const void *query, const IndexQueryMeta &qmeta, uint32_t count) {
-  this->resize_group_results(count);
+  this->reset_group_results(count);
   if (!this->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
@@ -1410,11 +1410,12 @@ template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::search_bf_by_key_rows(
     const void *query, const std::vector<uint64_t> *p_keys,
     const IndexQueryMeta &qmeta, uint32_t count) {
+  const bool grouped = this->group_by_search();
+  if (grouped) this->reset_group_results(count);
   int provider_status = 0;
   auto provider = owner_->create_provider(provider_status);
   if (!provider) return provider_status;
-  if (this->group_by_search()) {
-    this->resize_group_results(count);
+  if (grouped) {
     if (!this->group_by().is_valid()) {
       LOG_ERROR("Invalid group-by function");
       return IndexError_InvalidArgument;

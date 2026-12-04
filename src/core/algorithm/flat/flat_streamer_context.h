@@ -121,10 +121,9 @@ class FlatStreamerContext : public IndexStreamer::Context {
   bool fetch_vector() const override {
     return fetch_vector_;
   }
-  inline void resize_group_results(size_t size) {
-    if (group_by_search()) {
-      group_results_.resize(size);
-    }
+  void reset_group_results(size_t size) {
+    group_results_.clear();
+    group_results_.resize(size);
   }
 
   void topk_to_result(uint32_t idx) {

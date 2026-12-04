@@ -816,7 +816,7 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return IndexError_InvalidArgument;
   }
 
-  bf_context->resize_group_results(count);
+  bf_context->reset_group_results(count);
   if (!bf_context->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
@@ -877,7 +877,7 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_key_rows(
     return IndexError_InvalidArgument;
   }
 
-  bf_context->resize_group_results(count);
+  bf_context->reset_group_results(count);
   if (!bf_context->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;

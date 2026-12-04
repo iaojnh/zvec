@@ -166,6 +166,233 @@ void FlatStreamerTest::TearDown() {
   zvec::test_util::RemoveTestPath(dir_);
 }
 
+class FlatTightBudgetSearchTest : public testing::Test {
+ protected:
+  static constexpr size_t kDimension = 512;
+  static constexpr uint64_t kFirstKey = 10;
+  static constexpr uint64_t kSecondKey = 11;
+  static constexpr size_t kVectorBytes = kDimension * sizeof(float);
+
+  void SetUp() override {
+    zvec::test_util::RemoveTestPath(kDirectory);
+    auto &budget = PoolPayloadBudget::get_instance();
+    previous_capacity_ = budget.capacity();
+    ASSERT_EQ(0, budget.init(64UL << 20));
+  }
+
+  void TearDown() override {
+    if (searcher_) searcher_->unload();
+    searcher_.reset();
+    if (storage_) storage_->close();
+    storage_.reset();
+    EXPECT_EQ(0, PoolPayloadBudget::get_instance().init(previous_capacity_));
+    zvec::test_util::RemoveTestPath(kDirectory);
+  }
+
+  void Open(IndexMeta::MajorOrder order, size_t count) {
+    const std::string path = std::string(kDirectory) + "/index";
+    auto holder =
+        std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDimension);
+    for (size_t i = 0; i < count; ++i) {
+      NumericalVector<float> row(kDimension);
+      std::fill(row.begin(), row.end(), static_cast<float>(i + 1));
+      ASSERT_TRUE(holder->emplace(kFirstKey + i, std::move(row)));
+    }
+    IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+    meta.set_metric("SquaredEuclidean", 0, Params());
+    meta.set_major_order(order);
+    auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, builder);
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, builder->init(meta, {}));
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+    ASSERT_EQ(0, dumper->close());
+    storage_ = IndexFactory::CreateStorage("MMapFileReadStorage");
+    searcher_ = IndexFactory::CreateSearcher("FlatSearcher");
+    ASSERT_NE(nullptr, storage_);
+    ASSERT_NE(nullptr, searcher_);
+    ASSERT_EQ(0, storage_->init({}));
+    ASSERT_EQ(0, storage_->open(path, false));
+    ASSERT_EQ(0, searcher_->init({}));
+    ASSERT_EQ(0, searcher_->load(storage_, nullptr));
+  }
+
+  template <typename Fn>
+  void WithHeadroom(size_t bytes, Fn run) {
+    auto &pool = MemoryLimitPool::get_instance();
+    ASSERT_GT(pool.available(), bytes);
+    MemoryReservation pressure;
+    pressure.add(pool.available() - bytes);
+    ASSERT_EQ(bytes, pool.available());
+    run();
+  }
+
+  static void CheckVector(const IndexDocument &doc, uint64_t key) {
+    EXPECT_EQ(key, doc.key());
+    ASSERT_NE(nullptr, doc.vector());
+    const auto *data = static_cast<const float *>(doc.vector());
+    const auto expected = static_cast<float>(key - kFirstKey + 1);
+    EXPECT_TRUE(std::all_of(data, data + kDimension, [expected](float value) {
+      return value == expected;
+    }));
+  }
+
+  static constexpr const char *kDirectory = "flat_tight_budget_search_test";
+  size_t previous_capacity_{0};
+  IndexStorage::Pointer storage_;
+  IndexSearcher::Pointer searcher_;
+};
+
+TEST_F(FlatTightBudgetSearchTest, ColumnScoringPropagatesVectorReadFailure) {
+  // The default Flat builder and searcher use blocks of 32 rows.
+  ASSERT_NO_FATAL_FAILURE(Open(IndexMeta::MO_COLUMN, 32));
+  auto provider = searcher_->create_provider();
+  ASSERT_NE(nullptr, provider);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  const float query[kDimension]{};
+  const std::vector<std::vector<uint64_t>> keys{{kFirstKey}};
+
+  ASSERT_NO_FATAL_FAILURE(WithHeadroom(1024, [&] {
+    IndexStorage::MemoryBlock block;
+    EXPECT_EQ(IndexError_NoMemory, provider->get_vector(kFirstKey, block));
+    EXPECT_EQ(nullptr, block.data());
+  }));
+  enum class Path { kFullGroup, kCandidateGroup, kCandidate };
+  for (const auto path :
+       {Path::kFullGroup, Path::kCandidateGroup, Path::kCandidate}) {
+    SCOPED_TRACE(static_cast<int>(path));
+    auto context = searcher_->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_topk(1);
+    context->set_fetch_vector(false);
+    if (path != Path::kCandidate) {
+      context->set_group_params(1, 1);
+      context->set_group_by([](uint64_t) { return std::string("group"); });
+    }
+    const auto search = [&] {
+      return path == Path::kFullGroup
+                 ? searcher_->search_impl(query, qmeta, context)
+                 : searcher_->search_bf_by_p_keys_impl(query, keys, qmeta,
+                                                       context);
+    };
+    ASSERT_NO_FATAL_FAILURE(
+        WithHeadroom(1024, [&] { EXPECT_EQ(IndexError_NoMemory, search()); }));
+    ASSERT_EQ(0, search());
+    if (path != Path::kCandidate) ASSERT_EQ(1u, context->group_result().size());
+    const auto &docs = path == Path::kCandidate
+                           ? context->result()
+                           : context->group_result()[0].docs();
+    ASSERT_EQ(1u, docs.size());
+    EXPECT_EQ(kFirstKey, docs[0].key());
+    EXPECT_FLOAT_EQ(kDimension, docs[0].score());
+    EXPECT_EQ(nullptr, docs[0].vector());
+  }
+}
+
+TEST_F(FlatTightBudgetSearchTest, RowGroupFetchReleasesPartialSnapshots) {
+  ASSERT_NO_FATAL_FAILURE(Open(IndexMeta::MO_ROW, 2));
+  ASSERT_NE(nullptr, searcher_->create_provider());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  const float query[kDimension]{};
+  const std::vector<std::vector<uint64_t>> keys{{kFirstKey, kSecondKey}};
+
+  for (bool by_candidates : {false, true}) {
+    SCOPED_TRACE(by_candidates);
+    auto context = searcher_->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_fetch_vector(true);
+    context->set_group_params(1, 1);
+    context->set_group_by([](uint64_t) { return std::string("group"); });
+    const auto search = [&] {
+      return by_candidates ? searcher_->search_bf_by_p_keys_impl(query, keys,
+                                                                 qmeta, context)
+                           : searcher_->search_impl(query, qmeta, context);
+    };
+
+    // Leave space for the grouping metadata and one snapshot.
+    constexpr size_t kSingleSnapshotHeadroom = kVectorBytes + 1536;
+    ASSERT_NO_FATAL_FAILURE(WithHeadroom(kSingleSnapshotHeadroom, [&] {
+      ASSERT_EQ(0, search());
+      ASSERT_EQ(1u, context->group_result().size());
+      ASSERT_EQ(1u, context->group_result()[0].docs().size());
+      CheckVector(context->group_result()[0].docs()[0], kFirstKey);
+    }));
+    context->reset();
+    context->set_group_params(1, 2);
+    ASSERT_NO_FATAL_FAILURE(WithHeadroom(kSingleSnapshotHeadroom, [&] {
+      const auto external = MemoryLimitPool::get_instance().external_used();
+      EXPECT_EQ(IndexError_NoMemory, search());
+      EXPECT_LT(MemoryLimitPool::get_instance().external_used(),
+                external + kVectorBytes);
+    }));
+
+    // Both snapshots fit alongside the grouping workspace. Copying the
+    // first snapshot on document-list growth would need at least 6 KiB.
+    ASSERT_NO_FATAL_FAILURE(WithHeadroom(2 * kVectorBytes + 1536, [&] {
+      ASSERT_EQ(0, search());
+      ASSERT_EQ(1u, context->group_result().size());
+      const auto &docs = context->group_result()[0].docs();
+      ASSERT_EQ(2u, docs.size());
+      CheckVector(docs[0], kFirstKey);
+      CheckVector(docs[1], kSecondKey);
+    }));
+  }
+}
+
+TEST_F(FlatTightBudgetSearchTest, ReusedGroupContextReleasesPreviousBatch) {
+  constexpr size_t kBroadMatches = 6;
+  ASSERT_NO_FATAL_FAILURE(Open(IndexMeta::MO_ROW, kBroadMatches));
+  ASSERT_NE(nullptr, searcher_->create_provider());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  std::vector<uint64_t> all_keys(kBroadMatches);
+  std::iota(all_keys.begin(), all_keys.end(), kFirstKey);
+  const std::vector<std::vector<uint64_t>> candidates{all_keys, all_keys};
+  const auto check_groups = [](const auto &groups, const auto &expected_keys) {
+    ASSERT_EQ(1u, groups.size());
+    const auto &docs = groups[0].docs();
+    ASSERT_EQ(expected_keys.size(), docs.size());
+    std::vector<uint64_t> keys;
+    for (const auto &doc : docs) {
+      keys.push_back(doc.key());
+      CheckVector(doc, doc.key());
+    }
+    std::sort(keys.begin(), keys.end());
+    EXPECT_EQ(expected_keys, keys);
+  };
+  const std::vector<uint64_t> single_key{kFirstKey};
+
+  for (bool by_candidates : {false, true}) {
+    SCOPED_TRACE(by_candidates);
+    auto context = searcher_->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_group_params(1, kBroadMatches);
+    context->set_group_by([](uint64_t) { return std::string("group"); });
+    context->set_fetch_vector(true);
+    context->set_threshold(kDimension * 7.0f);
+    // Seven snapshots and the BP grouping workspace fit. Keeping the six
+    // snapshots from the previous second query would exhaust this budget.
+    ASSERT_NO_FATAL_FAILURE(WithHeadroom(10 * kVectorBytes, [&] {
+      for (size_t narrow : {0u, 1u}) {
+        SCOPED_TRACE(narrow);
+        std::vector<float> queries(2 * kDimension, 3.5f);
+        std::fill_n(queries.data() + narrow * kDimension, kDimension, -1.5f);
+        const int ret =
+            by_candidates
+                ? searcher_->search_bf_by_p_keys_impl(
+                      queries.data(), candidates, qmeta, 2, context)
+                : searcher_->search_impl(queries.data(), qmeta, 2, context);
+        ASSERT_EQ(0, ret);
+        ASSERT_NO_FATAL_FAILURE(
+            check_groups(context->group_result(narrow), single_key));
+        ASSERT_NO_FATAL_FAILURE(
+            check_groups(context->group_result(1 - narrow), all_keys));
+      }
+    }));
+  }
+}
+
 TEST_F(FlatStreamerTest, TestAddVector) {
   IndexStreamer::Pointer streamer =
       IndexFactory::CreateStreamer("FlatStreamer");
@@ -1289,6 +1516,101 @@ TEST_F(FlatStreamerTest, MMapGroupSearchPropagatesVectorSnapshotFailure) {
               std::memcmp(row.data(), docs[0].vector(), meta.element_size()));
     context->reset();
   }
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
+TEST_F(FlatStreamerTest, MMapGroupBatchReleasesPreviousVectorSnapshots) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  constexpr size_t kDimension = 2048;
+  constexpr size_t kRowBytes = kDimension * sizeof(float);
+  constexpr size_t kHeadroom = 3 * kRowBytes + 4096;
+  constexpr uint64_t kFirstKey = 10;
+  constexpr uint64_t kSecondKey = 11;
+  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  const std::array<float, kDimension> first{};
+  std::array<float, kDimension> second;
+  second.fill(1.0f);
+
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, streamer->init(meta, Params()));
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(dir_ + "mmap_group_batch_snapshots", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto write_context = streamer->create_context();
+  ASSERT_NE(nullptr, write_context);
+  ASSERT_EQ(0,
+            streamer->add_impl(kFirstKey, first.data(), qmeta, write_context));
+  ASSERT_EQ(
+      0, streamer->add_impl(kSecondKey, second.data(), qmeta, write_context));
+  write_context.reset();
+
+  std::array<float, 2 * kDimension> first_batch{};
+  std::fill(first_batch.begin() + kDimension, first_batch.end(), 0.25f);
+  std::array<float, 2 * kDimension> second_batch{};
+  std::fill_n(second_batch.begin(), kDimension, 0.25f);
+  const std::vector<std::vector<uint64_t>> first_keys{{kFirstKey},
+                                                      {kFirstKey, kSecondKey}};
+  const std::vector<std::vector<uint64_t>> second_keys{{kFirstKey, kSecondKey},
+                                                       {kFirstKey}};
+
+  for (bool by_candidates : {false, true}) {
+    SCOPED_TRACE(by_candidates);
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_fetch_vector(true);
+    context->set_group_params(1, 2);
+    context->set_group_by([](uint64_t) { return std::string("group"); });
+    if (!by_candidates) context->set_threshold(kDimension * 0.625f);
+
+    // Both batches fit by themselves, including their group metadata. They
+    // cannot fit if query 0 keeps query 1's previous two vector snapshots live.
+    const size_t available = budget.available();
+    ASSERT_GT(available, kHeadroom);
+    const size_t held = available - kHeadroom;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+
+    const auto run = [&](const auto &queries, const auto &keys) {
+      return by_candidates
+                 ? streamer->search_bf_by_p_keys_impl(
+                       queries.data(), keys, qmeta, keys.size(), context)
+                 : streamer->search_bf_impl(queries.data(), qmeta, keys.size(),
+                                            context);
+    };
+    const auto check = [&](const std::vector<std::vector<uint64_t>> &keys) {
+      for (size_t q = 0; q < keys.size(); ++q) {
+        const auto &groups = context->group_result(q);
+        ASSERT_EQ(1U, groups.size());
+        const auto &docs = groups[0].docs();
+        ASSERT_EQ(keys[q].size(), docs.size());
+        for (size_t i = 0; i < docs.size(); ++i) {
+          EXPECT_EQ(keys[q][i], docs[i].key());
+          ASSERT_NE(nullptr, docs[i].vector());
+          const auto &expected = i == 0 ? first : second;
+          EXPECT_EQ(0,
+                    std::memcmp(expected.data(), docs[i].vector(), kRowBytes));
+        }
+      }
+    };
+
+    ASSERT_EQ(0, run(first_batch, first_keys));
+    ASSERT_NO_FATAL_FAILURE(check(first_keys));
+    ASSERT_EQ(0, run(second_batch, second_keys));
+    ASSERT_NO_FATAL_FAILURE(check(second_keys));
+  }
+
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
 }
