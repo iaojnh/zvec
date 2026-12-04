@@ -35,10 +35,13 @@ class FlatStreamerDumper {
   int dump(const IndexDumper::Pointer &dumper) try {
     ailego::ElapsedTime stamp;
 
+    // The iterator already holds its current vector buffer. Leave room
+    // for the next page and, on a cold pool, its slab header.
+    const size_t source_read_bytes = 2 * ailego::kVectorPageSize;
     FlatDumpKeys keys(
         owner_->entity().uses_buffer_pool() &&
             ailego::MemoryLimitPool::get_instance().capacity() != 0,
-        dumper.get(), owner_->entity().vector_count());
+        dumper.get(), owner_->entity().vector_count(), source_read_bytes);
     if (owner_->meta().major_order() == IndexMeta::MO_COLUMN) {
       int error_code = this->write_column_index(dumper.get(), &keys);
       if (error_code != 0) {

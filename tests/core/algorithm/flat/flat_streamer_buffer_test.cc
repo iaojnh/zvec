@@ -733,6 +733,22 @@ void CheckFlatDump(const IndexStorage::Pointer &reader, uint32_t count,
   }
 }
 
+template <typename Func>
+void WithColdFlatDumpBudget(IndexStreamer &streamer, size_t working_memory,
+                            Func run) {
+  ASSERT_EQ(0, streamer.flush(0));
+  auto &queue = BlockEvictionQueue::get_instance();
+  for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(64UL << 20);
+  auto &pool = PoolPayloadBudget::get_instance();
+  const size_t available = pool.available();
+  ASSERT_GT(available, working_memory);
+  const size_t held = available - working_memory;
+  ASSERT_TRUE(pool.try_charge_external(held));
+  const auto release = ScopeGuard::Make([&] { pool.release_external(held); });
+  ASSERT_EQ(working_memory, pool.available());
+  run();
+}
+
 struct FlatStorageFailure {
   size_t length{0};
   size_t remaining{0};
@@ -1247,6 +1263,72 @@ TEST_F(FlatStreamerTest, BufferPoolDumpSpillsToOutputWhenBudgetIsTight) {
   }
 }
 
+TEST_F(FlatStreamerTest, DenseBufferPoolDumpLeavesMemoryForSourceReads) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  constexpr size_t kDimension = 4;
+  constexpr uint32_t kCount = 262144;
+  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, kDimension);
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "dense-source", true));
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+
+  const auto key_at = [](uint32_t i) { return kCount - i; };
+  std::array<float, kDimension> row{};
+  for (uint32_t i = 0; i < kCount; ++i) {
+    row.fill(static_cast<float>(i));
+    ASSERT_EQ(0,
+              streamer->add_impl(key_at(i), row.data(), query_meta, context));
+  }
+
+  const auto check_dump = [&](size_t working_memory, bool in_memory) {
+    SCOPED_TRACE(working_memory);
+    const auto output = dir_ + (in_memory ? "dense-memory-dump" : "dense-dump");
+    const auto remove_memory = ScopeGuard::Make([&] {
+      if (in_memory) IndexMemory::Instance()->remove(output);
+    });
+    auto dumper =
+        IndexFactory::CreateDumper(in_memory ? "MemoryDumper" : "FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(output));
+    const auto dump = [&] { ASSERT_EQ(0, streamer->dump(dumper)); };
+    const auto limit_pool = [&] {
+      WithColdFlatDumpBudget(*streamer, working_memory, dump);
+    };
+    ASSERT_NO_FATAL_FAILURE(
+        WithInvalidTemporaryDirectory(dir_ + "not-a-directory", limit_pool));
+    ASSERT_EQ(0, dumper->close());
+
+    auto reader = IndexFactory::CreateStorage(
+        in_memory ? "MemoryReadStorage" : "MMapFileReadStorage");
+    ASSERT_NE(nullptr, reader);
+    ASSERT_EQ(0, reader->init({}));
+    ASSERT_EQ(0, reader->open(output, false));
+    CheckFlatDump(reader, kCount, kDimension, key_at,
+                  [](uint32_t i) { return kCount - 1 - i; });
+  };
+  constexpr size_t key_bytes = kCount * sizeof(KeyOrderRecord);
+  // All key records fit on their own, with less than one spare page on macOS.
+  ASSERT_NO_FATAL_FAILURE(check_dump(key_bytes + (4UL << 10), false));
+  // With room for source pages, the same dump can run entirely in memory.
+  ASSERT_NO_FATAL_FAILURE(check_dump(key_bytes + 4 * kVectorPageSize, true));
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 TEST_F(FlatStreamerTest, BufferPoolDumpCountsLiveKeysBeforeSpilling) {
   auto &pool = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = pool.capacity();
@@ -1274,38 +1356,39 @@ TEST_F(FlatStreamerTest, BufferPoolDumpCountsLiveKeysBeforeSpilling) {
   row.fill(1.0f);
   ASSERT_EQ(0, streamer->add_with_id_impl(kLastPosition, row.data(), query_meta,
                                           context));
-  ASSERT_EQ(0, streamer->flush(0));
-  auto &queue = BlockEvictionQueue::get_instance();
-  for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(64UL << 20);
+  constexpr size_t key_bytes = (kLastPosition + 1) * sizeof(KeyOrderRecord);
+  const auto check_dump = [&](size_t working_memory) {
+    SCOPED_TRACE(working_memory);
+    const auto output = dir_ + "dump-with-holes";
+    const auto remove_memory =
+        ScopeGuard::Make([&] { IndexMemory::Instance()->remove(output); });
+    auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(output));
+    const auto dump = [&] { ASSERT_EQ(0, streamer->dump(dumper)); };
+    const auto limit_pool = [&] {
+      WithColdFlatDumpBudget(*streamer, working_memory, dump);
+    };
+    ASSERT_NO_FATAL_FAILURE(
+        WithInvalidTemporaryDirectory(dir_ + "not-a-directory", limit_pool));
+    ASSERT_EQ(0, dumper->close());
 
-  const auto output = dir_ + "dump-with-holes";
-  const auto remove_memory =
-      ScopeGuard::Make([&] { IndexMemory::Instance()->remove(output); });
-  auto dumper = IndexFactory::CreateDumper("MemoryDumper");
-  ASSERT_NE(nullptr, dumper);
-  ASSERT_EQ(0, dumper->create(output));
-  ASSERT_NO_FATAL_FAILURE(
-      WithInvalidTemporaryDirectory(dir_ + "not-a-directory", [&] {
-        constexpr size_t working_memory = 512UL << 10;
-        const size_t available = pool.available();
-        ASSERT_GT(available, working_memory);
-        const size_t held = available - working_memory;
-        ASSERT_TRUE(pool.try_charge_external(held));
-        const auto release =
-            ScopeGuard::Make([&] { pool.release_external(held); });
-        ASSERT_EQ(0, streamer->dump(dumper));
-      }));
-  ASSERT_EQ(0, dumper->close());
+    auto reader = IndexFactory::CreateStorage("MemoryReadStorage");
+    ASSERT_NE(nullptr, reader);
+    ASSERT_EQ(0, reader->init({}));
+    ASSERT_EQ(0, reader->open(output, false));
+    CheckFlatDump(
+        reader, 2u, dim, [](uint32_t i) { return kFirstKey - i; },
+        [](uint32_t i) { return 1 - i; });
+  };
+  // The two nearby budgets fall immediately below and above the cost of
+  // reserving a key record for every position, including holes.
+  for (size_t working_memory : {size_t{512UL << 10}, key_bytes - (4UL << 10),
+                                key_bytes + (4UL << 10)}) {
+    check_dump(working_memory);
+  }
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
-
-  auto reader = IndexFactory::CreateStorage("MemoryReadStorage");
-  ASSERT_NE(nullptr, reader);
-  ASSERT_EQ(0, reader->init({}));
-  ASSERT_EQ(0, reader->open(output, false));
-  ASSERT_NO_FATAL_FAILURE(CheckFlatDump(
-      reader, 2u, dim, [](uint32_t i) { return kFirstKey - i; },
-      [](uint32_t i) { return 1 - i; }));
 }
 
 TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
