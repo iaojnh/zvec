@@ -242,11 +242,6 @@ class FlatStreamerEntity {
     return out ? get_key_by_position(id, out) : IndexError_InvalidArgument;
   }
 
-  inline uint64_t key(uint32_t id) const {
-    uint64_t out = kInvalidKey;
-    return get_key(id, &out) == 0 ? out : kInvalidKey;
-  }
-
   inline void row_major_distance(const void *query, const void *feature,
                                  size_t fnum, float *out) const {
     const uint8_t *cur_feature = reinterpret_cast<const uint8_t *>(feature);

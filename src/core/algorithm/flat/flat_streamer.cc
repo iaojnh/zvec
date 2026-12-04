@@ -748,16 +748,19 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return bf_context->group_by()(key);
   };
 
-  auto iterator = entity_->creater_iterator();
-
   for (size_t q = 0; q < count; ++q) {
     bf_context->group_topk_heaps().clear();
     for (node_id_t id = 0; id < entity_->vector_count(); ++id) {
-      uint64_t key = entity_->key(id);
+      uint64_t key;
+      const int key_status = entity_->get_key(id, &key);
+      if (key_status != 0) return key_status;
+      if (key == kInvalidKey) continue;
       if (!bf_context->filter().is_valid() || !bf_context->filter()(key)) {
         dist_t dist = 0;
         IndexStorage::MemoryBlock block;
-        if (entity_->get_vector_by_key(key, block) != 0) continue;
+        const int status = entity_->get_vector_by_key(key, block);
+        if (status == IndexError_NoExist) continue;
+        if (status != 0) return status;
         entity_->row_major_distance(query, block.data(), 1, &dist);
 
         std::string group_id = group_by(key);
