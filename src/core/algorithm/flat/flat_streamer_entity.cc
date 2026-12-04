@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <optional>
 #include <shared_mutex>
@@ -40,10 +41,14 @@ class FlatOverwriteState {
              size_t size, size_t previous_key_offset, uint64_t previous_key) {
       if (size > static_cast<size_t>(std::numeric_limits<ssize_t>::max()))
         return IndexError_Overflow;
-      // Keep the rollback file in a private directory beside the index.
-      if (index_path.empty() || !path.prepare(index_path) ||
-          !file.create_exclusive(path.path().c_str()))
-        return IndexError_OpenFile;
+      if (!open_at(index_path)) {
+        // The index can be writable even when its parent cannot hold scratch.
+        std::error_code error;
+        const auto directory = std::filesystem::temp_directory_path(error);
+        if (error || !open_at(ailego::FileHelper::PathToUtf8(
+                         directory / "zvec-flat-overwrite")))
+          return IndexError_OpenFile;
+      }
       segment = source;
       row_offset = offset;
       key_offset = previous_key_offset;
@@ -60,6 +65,13 @@ class FlatOverwriteState {
       return 0;
     }
 
+    bool open_at(const std::string &destination) {
+      if (destination.empty()) return false;
+      path.emplace();
+      return path->prepare(destination) &&
+             file.create_exclusive(path->path().c_str());
+    }
+
     bool restore() {
       std::array<char, 4096> chunk;
       while (restored < changed) {
@@ -74,7 +86,7 @@ class FlatOverwriteState {
     }
 
     IndexStorage::Segment::Pointer segment;
-    ailego::StagedPath path;
+    std::optional<ailego::StagedPath> path;
     ailego::File file;
     size_t row_offset{0};
     size_t key_offset{0};
