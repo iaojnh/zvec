@@ -28,7 +28,8 @@ namespace zvec::core {
 // segments directly without a paged sort.
 class FlatDumpKeys {
  public:
-  explicit FlatDumpKeys(bool paged) : paged_(paged) {}
+  explicit FlatDumpKeys(bool paged, const IndexDumper *dumper = nullptr)
+      : scratch_dumper_(dumper), paged_(paged) {}
 
   int append(uint64_t key) {
     if (count_ >= std::numeric_limits<uint32_t>::max() ||
@@ -45,14 +46,10 @@ class FlatDumpKeys {
       return 0;
     }
     const KeyOrderRecord record{key, static_cast<uint32_t>(count_), 0};
-    int ret = records_.resize((count_ + 1) * sizeof(record));
-    if (ret != 0) return ret;
-    if (ordinal_keys_ && count_ != 0) {
-      ret = materialize_ordinal_prefix();
+    if (disk_backed_ || !try_append_in_memory(record)) {
+      const int ret = append_to_disk(record);
       if (ret != 0) return ret;
     }
-    ret = records_.write(count_ * sizeof(record), &record, sizeof(record));
-    if (ret != 0) return ret;
     ordinal_keys_ = false;
     ++count_;
     return 0;
@@ -76,22 +73,62 @@ class FlatDumpKeys {
       std::sort(mapping_.begin(), mapping_.end(), [&](uint32_t a, uint32_t b) {
         return keys_[a] != keys_[b] ? keys_[a] < keys_[b] : a < b;
       });
-    } else if (!ordinal_keys_) {
+    } else if (disk_backed_) {
       int ret = records_.resize(2 * count_ * sizeof(KeyOrderRecord));
       if (ret != 0) return ret;
-      ret = SortPagedRecords<KeyOrderRecord>(
-          &records_,
-          [](const auto &a, const auto &b) {
-            return a.key != b.key ? a.key < b.key : a.id < b.id;
-          },
-          count_);
+      ret = SortPagedRecords<KeyOrderRecord>(&records_, key_order, count_);
       if (ret != 0) return ret;
+    } else if (!ordinal_keys_) {
+      std::sort(memory_records_.begin(), memory_records_.end(), key_order);
     }
     return write_values<uint32_t>(dumper, name,
                                   [](const auto &record) { return record.id; });
   }
 
  private:
+  static bool key_order(const KeyOrderRecord &a, const KeyOrderRecord &b) {
+    return a.key != b.key ? a.key < b.key : a.id < b.id;
+  }
+
+  bool try_append_in_memory(const KeyOrderRecord &record) try {
+    constexpr size_t kMaxRecords = 64 * 1024 / sizeof(KeyOrderRecord);
+    if (count_ >= kMaxRecords) return false;
+    if (count_ + 1 > memory_records_.capacity()) {
+      memory_records_.reserve(std::min(
+          kMaxRecords, std::max(count_ + 1, 2 * memory_records_.capacity())));
+    }
+    if (ordinal_keys_) {
+      for (size_t i = 0; i < count_; ++i) {
+        memory_records_.push_back({i, static_cast<uint32_t>(i), 0});
+      }
+    }
+    memory_records_.push_back(record);
+    return true;
+  } catch (const std::bad_alloc &) {
+    return false;
+  }
+
+  int append_to_disk(const KeyOrderRecord &record) {
+    const auto directory = !disk_backed_ && scratch_dumper_
+                               ? scratch_dumper_->scratch_directory()
+                               : std::string{};
+    int ret = records_.resize((count_ + 1) * sizeof(record), directory);
+    if (ret != 0) return ret;
+    if (!disk_backed_) {
+      ret = ordinal_keys_ ? materialize_ordinal_prefix()
+                          : records_.write(0, memory_records_.data(),
+                                           count_ * sizeof(record));
+      if (ret != 0) return ret;
+    }
+    ret = records_.write(count_ * sizeof(record), &record, sizeof(record));
+    if (ret != 0) return ret;
+    if (!disk_backed_) {
+      ailego::BudgetedVector<KeyOrderRecord>{}.swap(memory_records_);
+      disk_backed_ = true;
+    }
+    return 0;
+  }
+
   // The first non-ordinal key makes earlier rows part of the general sort.
   int materialize_ordinal_prefix() {
     std::array<KeyOrderRecord, 1024> records{};
@@ -130,11 +167,14 @@ class FlatDumpKeys {
         const size_t n = std::min(records.size(), count_ - first);
         if (ordinal_keys_) {
           std::iota(values.begin(), values.begin() + n, static_cast<T>(first));
-        } else {
+        } else if (disk_backed_) {
           int ret = records_.read(first * sizeof(KeyOrderRecord),
                                   records.data(), n * sizeof(KeyOrderRecord));
           if (ret != 0) return ret;
           for (size_t i = 0; i < n; ++i) values[i] = extract(records[i]);
+        } else {
+          for (size_t i = 0; i < n; ++i)
+            values[i] = extract(memory_records_[first + i]);
         }
         if (dumper->write(values.data(), n * sizeof(T)) != n * sizeof(T))
           return IndexError_WriteData;
@@ -148,7 +188,10 @@ class FlatDumpKeys {
   }
 
   AppendableBuildBuffer records_;
+  ailego::BudgetedVector<KeyOrderRecord> memory_records_;
+  const IndexDumper *scratch_dumper_;
   size_t count_{0};
+  bool disk_backed_{false};
   bool ordinal_keys_{true};
   const bool paged_;
   // Keep the in-memory layout at 8 bytes per key and 4 bytes per mapping.

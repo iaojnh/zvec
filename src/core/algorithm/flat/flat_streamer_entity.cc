@@ -82,7 +82,7 @@ class FlatOverwriteState {
     bool open_at(const std::string &destination) {
       if (destination.empty()) return false;
       path.emplace();
-      return path->prepare(destination) &&
+      return path->prepare_existing_parent(destination) &&
              file.create_exclusive(path->path().c_str());
     }
 

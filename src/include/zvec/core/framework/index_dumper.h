@@ -56,6 +56,11 @@ class IndexDumper : public IndexModule {
   virtual size_t size() const {
     return 0;
   }
+
+  //! Return a directory for temporary work required to produce this dump.
+  virtual std::string scratch_directory() const {
+    return {};
+  }
 };
 
 /*! Index Segment Dumper
@@ -127,6 +132,10 @@ class IndexSegmentDumper : public IndexDumper {
   //! Retrieve magic number of index
   uint32_t magic() const override {
     return packer_.magic();
+  }
+
+  std::string scratch_directory() const override {
+    return dumper_->scratch_directory();
   }
 
  protected:

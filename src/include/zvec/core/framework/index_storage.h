@@ -913,7 +913,7 @@ class IndexStorage : public IndexModule {
   }
 
  public:
-  //! Return the absolute index path captured at open, if available.
+  //! Return a path whose parent can stage data for the opened index.
   virtual std::string resolved_file_path() const {
     return "";
   }

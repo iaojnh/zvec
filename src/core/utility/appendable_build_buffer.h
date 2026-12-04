@@ -25,14 +25,9 @@ namespace zvec::core {
 // one writable page table; only the segment directory remains on the heap.
 class AppendableBuildBuffer {
  public:
-  int resize(size_t bytes) {
+  int resize(size_t bytes, const std::string &scratch_directory = {}) {
     if (!file_ && bytes != 0) {
-      std::error_code error;
-      const auto directory = std::filesystem::temp_directory_path(error);
-      if (error) return IndexError_OpenFile;
-      const auto prefix =
-          ailego::FileHelper::PathToUtf8(directory / "zvec-flat");
-      const int ret = TemporaryBufferStorage::CreateEmpty(prefix, &file_);
+      const int ret = open_scratch(scratch_directory);
       if (ret != 0) return ret;
     }
     const size_t count = bytes / kChunk + (bytes % kChunk != 0);
@@ -91,6 +86,23 @@ class AppendableBuildBuffer {
   }
 
  private:
+  int open_scratch(const std::string &scratch_directory) {
+    int ret = IndexError_OpenFile;
+    if (!scratch_directory.empty()) {
+      const auto directory =
+          ailego::FileHelper::PathFromUtf8(scratch_directory);
+      ret = TemporaryBufferStorage::CreateEmpty(
+          ailego::FileHelper::PathToUtf8(directory / "zvec-flat"), &file_);
+      if (ret != IndexError_OpenFile && ret != IndexError_CreateFile)
+        return ret;
+    }
+    std::error_code error;
+    const auto directory = std::filesystem::temp_directory_path(error);
+    if (error) return ret;
+    return TemporaryBufferStorage::CreateEmpty(
+        ailego::FileHelper::PathToUtf8(directory / "zvec-flat"), &file_);
+  }
+
   static constexpr size_t kChunk = 1024 * 1024;
   size_t size_{0};
   TemporaryBufferStorage::Pointer file_;
