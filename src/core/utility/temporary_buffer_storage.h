@@ -147,6 +147,14 @@ class TemporaryBufferStorage {
     try {
       Pointer candidate(new TemporaryBufferStorage());
       int ret = candidate->init(prefix, bytes);
+      if (ret == IndexError_OpenFile) {
+        // The output may be writable even when its parent cannot hold scratch.
+        candidate.reset();
+        std::string fallback_prefix;
+        if (DefaultPrefix("zvec-build", &fallback_prefix) != 0) return ret;
+        candidate.reset(new TemporaryBufferStorage());
+        ret = candidate->init(fallback_prefix, bytes);
+      }
       if (ret != 0) return ret;
       *out = std::move(candidate);
       return 0;

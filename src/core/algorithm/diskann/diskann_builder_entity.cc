@@ -14,6 +14,7 @@
 
 #include "diskann_builder_entity.h"
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -29,9 +30,14 @@
 #include "utility/immutable_segment_view.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/paged_record_sort.h"
+#include "utility/temporary_buffer_storage.h"
 #include "diskann_algorithm.h"
 #include "diskann_file_reader.h"
 #include "diskann_util.h"
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 
 namespace zvec {
 namespace core {
@@ -54,7 +60,17 @@ struct DiskAnnBuilderEntity::BufferedBuildState {
 
   int ensure_directory() {
     if (!directory.empty()) return 0;
-    const auto parent = ailego::FileHelper::PathFromUtf8(prefix).parent_path();
+    const int ret = create_directory(prefix);
+    if (ret != IndexError_OpenFile) return ret;
+    std::string fallback;
+    if (TemporaryBufferStorage::DefaultPrefix("zvec-diskann", &fallback) != 0)
+      return ret;
+    return create_directory(fallback);
+  }
+
+  int create_directory(const std::string &scratch_prefix) {
+    const auto parent =
+        ailego::FileHelper::PathFromUtf8(scratch_prefix).parent_path();
     if (!parent.empty() &&
         !ailego::File::MakePath(ailego::FileHelper::PathToUtf8(parent))) {
       LOG_ERROR("Create DiskANN build parent failed: %s",
@@ -66,7 +82,7 @@ struct DiskAnnBuilderEntity::BufferedBuildState {
         std::chrono::steady_clock::now().time_since_epoch().count();
     for (size_t attempt = 0; attempt < 64; ++attempt) {
       auto candidate = ailego::FileHelper::PathFromUtf8(
-          prefix + ".diskann-build-" + std::to_string(stamp) + "-" +
+          scratch_prefix + ".diskann-build-" + std::to_string(stamp) + "-" +
           std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
       // Prepare all potentially allocating paths before owning a directory.
       auto vectors_candidate =
@@ -76,7 +92,13 @@ struct DiskAnnBuilderEntity::BufferedBuildState {
       auto codes_candidate =
           ailego::FileHelper::PathToUtf8(candidate / "codes");
       std::error_code error;
-      if (std::filesystem::create_directory(candidate, error)) {
+#if defined(_WIN32)
+      const bool created = std::filesystem::create_directory(candidate, error);
+#else
+      const bool created = ::mkdir(candidate.c_str(), S_IRWXU) == 0;
+      if (!created) error.assign(errno, std::generic_category());
+#endif
+      if (created) {
         directory = std::move(candidate);
         vector_path = std::move(vectors_candidate);
         graph_path = std::move(graph_candidate);
