@@ -109,9 +109,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
     return fetch_vector_;
   }
   void reset_group_results(size_t size) {
-    for (auto &result : group_results_) {
-      result.clear();
-    }
+    clear_group_results();
     group_results_.resize(size);
   }
 
@@ -251,9 +249,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
     for (auto &it : results_) {
       it.clear();
     }
-    for (auto &it : group_results_) {
-      it.clear();
-    }
+    clear_group_results();
   }
 
   //! Reset the context
@@ -277,6 +273,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
 
   //! Reset all the query results
   void reset_results(size_t qnum) {
+    clear_group_results();
     results_.resize(qnum);
     stats_vec_.resize(qnum);
     for (size_t i = 0; i < qnum; ++i) {
@@ -294,6 +291,12 @@ class FlatStreamerContext : public IndexStreamer::Context {
   }
 
  private:
+  void clear_group_results() {
+    for (auto &result : group_results_) {
+      result.clear();
+    }
+  }
+
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   const VectorSource *vector_source_{nullptr};
   FlatSearchScratch search_scratch_{};
