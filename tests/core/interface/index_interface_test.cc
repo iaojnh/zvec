@@ -3719,6 +3719,55 @@ TEST(IndexInterface, ClosingAfterChangingDirectoryDiscardsInput) {
   EXPECT_TRUE(fs::is_empty(input_dir));
 }
 
+#if !defined(_WIN32)
+TEST(IndexInterface, ClosingAfterRenamingOutputParentDiscardsInput) {
+  namespace fs = std::filesystem;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore_budget = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const fs::path root = "ivf_close_moved_input";
+  zvec::test_util::RemoveTestFiles(root.string());
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root.string()); });
+  const auto input_directory = root / "input";
+  const auto moved_directory = root / "moved";
+  ASSERT_TRUE(fs::create_directories(input_directory));
+
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(4)
+                         .with_n_list(1)
+                         .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  const auto path = zvec::ailego::FileHelper::PathToUtf8(input_directory / "index");
+  ASSERT_EQ(0, index->open(path, {bp, true}));
+  const std::array<float, 4> row{1.0F, 2.0F, 3.0F, 4.0F};
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, 0));
+  ASSERT_FALSE(fs::is_empty(input_directory));
+  const auto scratch_name =
+      fs::directory_iterator(input_directory)->path().filename();
+
+  fs::rename(input_directory, moved_directory);
+  const auto unrelated_directory = input_directory / scratch_name;
+  ASSERT_TRUE(fs::create_directories(unrelated_directory));
+
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, index->fetch(0, &fetched));
+  EXPECT_EQ(
+      std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+      std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  ASSERT_EQ(0, index->close());
+  EXPECT_TRUE(fs::is_empty(moved_directory));
+  EXPECT_TRUE(fs::is_directory(unrelated_directory));
+}
+#endif
+
 TEST(IndexInterface, FailedMergeRetainsAcceptedInputUntilRetryPublishes) {
   namespace ailego = zvec::ailego;
   namespace core = zvec::core;
