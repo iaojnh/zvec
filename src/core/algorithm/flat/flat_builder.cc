@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "flat_builder.h"
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "flat_utility.h"
 
 namespace zvec {
@@ -128,7 +129,7 @@ int FlatBuilder<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) try {
     return IndexError_NoReady;
   }
 
-  FlatDumpKeys keys;
+  FlatDumpKeys keys(ailego::MemoryLimitPool::get_instance().capacity() != 0);
   if (meta_.major_order() == IndexMeta::MO_COLUMN) {
     int error_code = this->write_column_index(dumper.get(), &keys);
     if (error_code != 0) {

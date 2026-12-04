@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "flat_dump_keys.h"
 #include "flat_streamer.h"
 #include "flat_utility.h"
@@ -34,7 +35,8 @@ class FlatStreamerDumper {
   int dump(const IndexDumper::Pointer &dumper) try {
     ailego::ElapsedTime stamp;
 
-    FlatDumpKeys keys;
+    FlatDumpKeys keys(owner_->entity().uses_buffer_pool() &&
+                      ailego::MemoryLimitPool::get_instance().capacity() != 0);
     if (owner_->meta().major_order() == IndexMeta::MO_COLUMN) {
       int error_code = this->write_column_index(dumper.get(), &keys);
       if (error_code != 0) {

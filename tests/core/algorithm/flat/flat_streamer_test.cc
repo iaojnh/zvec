@@ -1594,10 +1594,36 @@ TEST_F(FlatStreamerTest, BufferPoolIteratorReadsVectorsOnDemand) {
     EXPECT_FLOAT_EQ(static_cast<float>(id), data[0]);
     EXPECT_EQ(data, iter->data());
     EXPECT_GE(budget.external_used(), second_iterator_metadata + sizeof(row));
+    EXPECT_LE(budget.external_used(), second_iterator_metadata + 64 * 1024);
   }
   EXPECT_EQ(0, iter->status());
+  EXPECT_EQ(second_iterator_metadata, budget.external_used());
   iter.reset();
   EXPECT_EQ(before, budget.external_used());
+
+  iter = provider->create_iterator();
+  ASSERT_NE(nullptr, iter);
+  ASSERT_NE(nullptr, iter->data());
+  const auto feature_segment = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
+  ASSERT_NE(nullptr, feature_segment);
+  IndexStorage::MemoryBlock resident;
+  // Keep the requested rows resident while forcing the optional window to
+  // give way to the iterator's already admitted single-row buffer.
+  ASSERT_EQ(sizeof(row) * 2,
+            feature_segment->read_immutable(0, resident, sizeof(row) * 2));
+  const size_t single_row_charge = budget.external_used();
+  ASSERT_GT(budget.available(), sizeof(row));
+  const size_t held = budget.available() - sizeof(row);
+  ASSERT_TRUE(budget.try_charge_external(held));
+  iter->next();
+  const auto *second = static_cast<const float *>(iter->data());
+  const size_t read_charge = budget.external_used() - held;
+  budget.release_external(held);
+  ASSERT_NE(nullptr, second);
+  EXPECT_EQ(0, iter->status());
+  EXPECT_EQ(1u, iter->key());
+  EXPECT_FLOAT_EQ(1.0f, second[0]);
+  EXPECT_EQ(single_row_charge, read_charge);
 }
 
 TEST_F(FlatStreamerTest, BufferPoolProviderDropsFailedBatchResults) {
@@ -1695,7 +1721,65 @@ TEST_F(FlatStreamerTest, ProviderTracksKeysAcrossOverwriteAndReopen) {
   }
 }
 
-TEST_F(FlatStreamerTest, BufferPoolAppendStreamsWideUnpublishedRow) {
+TEST_F(FlatStreamerTest, PositionalRowsReplaceEarlierKeyAliases) {
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(64UL << 20));
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    auto storage = IndexFactory::CreateStorage(backend);
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, false);
+    const std::string path = dir_ + backend;
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, storage->init(params));
+    ASSERT_EQ(0, storage->open(path, true));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+    std::array<float, dim> row{};
+    row[0] = 10.0f;
+    const uint64_t keys[] = {2, 40};
+    for (uint64_t key : keys) {
+      ASSERT_EQ(0, streamer->add_impl(key, row.data(), qmeta, context));
+    }
+    row[0] = 22.0f;
+    ASSERT_EQ(0, streamer->add_with_id_impl(2, row.data(), qmeta, context));
+    ASSERT_EQ(0, streamer->add_with_id_impl(41, row.data(), qmeta, context));
+    row[0] = 44.0f;
+    ASSERT_EQ(0, streamer->add_with_id_impl(40, row.data(), qmeta, context));
+
+    const auto check_reads = [&] {
+      auto provider = streamer->create_provider();
+      ASSERT_NE(nullptr, provider);
+      std::vector<IndexStorage::MemoryBlock> batch;
+      ASSERT_EQ(0, provider->get_vectors(keys, 2, batch));
+      ASSERT_EQ(2u, batch.size());
+      const float expected[] = {22.0f, 44.0f};
+      for (size_t i = 0; i < std::size(keys); ++i) {
+        IndexStorage::MemoryBlock by_id, by_key;
+        ASSERT_EQ(0, streamer->get_vector_by_id(keys[i], by_id));
+        ASSERT_EQ(0, provider->get_vector(keys[i], by_key));
+        EXPECT_FLOAT_EQ(expected[i],
+                        static_cast<const float *>(by_id.data())[0]);
+        EXPECT_FLOAT_EQ(expected[i],
+                        static_cast<const float *>(by_key.data())[0]);
+        EXPECT_FLOAT_EQ(expected[i],
+                        static_cast<const float *>(batch[i].data())[0]);
+      }
+    };
+    ASSERT_NO_FATAL_FAILURE(check_reads());
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+    ASSERT_EQ(0, storage->open(path, true));
+    ASSERT_EQ(0, streamer->open(storage));
+    ASSERT_NO_FATAL_FAILURE(check_reads());
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, BufferPoolWideAppendAndOverwriteFitTwoPages) {
   auto &budget = PoolPayloadBudget::get_instance();
   ASSERT_EQ(0, budget.init(64UL << 20));
   constexpr size_t dimension = 16384;
@@ -1706,7 +1790,8 @@ TEST_F(FlatStreamerTest, BufferPoolAppendStreamsWideUnpublishedRow) {
   Params params;
   ASSERT_EQ(0, streamer->init(meta, params));
   ASSERT_EQ(0, storage->init(params));
-  ASSERT_EQ(0, storage->open(dir_ + "wide_append", true));
+  const auto path = dir_ + "wide_writes";
+  ASSERT_EQ(0, storage->open(path, true));
   ASSERT_EQ(0, streamer->open(storage));
   auto context = streamer->create_context();
   ASSERT_NE(nullptr, context);
@@ -1723,9 +1808,13 @@ TEST_F(FlatStreamerTest, BufferPoolAppendStreamsWideUnpublishedRow) {
   const size_t held = available - headroom;
   ASSERT_TRUE(budget.try_charge_external(held));
   row[0] = 2.0f;
-  const int result = streamer->add_impl(1, row.data(), qmeta, context);
+  const int append_result = streamer->add_impl(1, row.data(), qmeta, context);
+  std::fill(row.begin(), row.end(), 3.0f);
+  const int overwrite_result =
+      streamer->add_with_id_impl(1, row.data(), qmeta, context);
   budget.release_external(held);
-  ASSERT_EQ(0, result);
+  ASSERT_EQ(0, append_result);
+  ASSERT_EQ(0, overwrite_result);
 
   auto provider = streamer->create_provider();
   ASSERT_NE(nullptr, provider);
@@ -1734,6 +1823,15 @@ TEST_F(FlatStreamerTest, BufferPoolAppendStreamsWideUnpublishedRow) {
   ASSERT_EQ(0, provider->get_vector(1, block));
   EXPECT_EQ(0,
             std::memcmp(row.data(), block.data(), row.size() * sizeof(float)));
+  block.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, provider->get_vector(1, block));
+  EXPECT_EQ(0,
+            std::memcmp(row.data(), block.data(), row.size() * sizeof(float)));
+  block.reset();
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
 }

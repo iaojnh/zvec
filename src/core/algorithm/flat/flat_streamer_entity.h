@@ -15,9 +15,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 #include <ailego/parallel/lock.h>
@@ -36,6 +38,7 @@ namespace zvec {
 namespace core {
 
 class ReusableReadScratch;
+class FlatOverwriteState;
 
 //! Reusable request-local buffers for storage-specific Flat search paths.
 struct FlatSearchScratch {
@@ -100,16 +103,16 @@ class FlatStreamerEntity {
                                     FlatSearchScratch *scratch) const;
 
   //! Search in a block
-  void search_block(const void *query, const BlockLocation &bl,
-                    const BlockHeader *hd, float norm_val,
-                    IndexDocumentHeap *heap) const;
+  int search_block(const void *query, const BlockLocation &bl,
+                   const BlockHeader *hd, float norm_val,
+                   IndexDocumentHeap *heap) const;
 
   //! Search in a block with filter
-  void search_block(const void *query, const BlockLocation &bl,
-                    const BlockHeader *hd, float norm_val,
-                    const IndexFilter &filter, const DeletionMap *deletion_map,
-                    IndexDocumentHeap *heap,
-                    IndexContext::Stats *context_stats) const;
+  int search_block(const void *query, const BlockLocation &bl,
+                   const BlockHeader *hd, float norm_val,
+                   const IndexFilter &filter, const DeletionMap *deletion_map,
+                   IndexDocumentHeap *heap,
+                   IndexContext::Stats *context_stats) const;
 
   //! Flat Search with filter
   int search_bf(const void *query, const IndexFilter &filter,
@@ -119,6 +122,10 @@ class FlatStreamerEntity {
   //! Retrieve the total vectors in the index
   size_t vector_count() const {
     return published_count_.load(std::memory_order_acquire);
+  }
+
+  bool uses_buffer_pool() const {
+    return storage_ && storage_->vec_buffer_pool();
   }
 
   // Retain the mmap backing for data read through existing iterators.
@@ -302,6 +309,14 @@ class FlatStreamerEntity {
   FlatStreamerEntity &operator=(const FlatStreamerEntity &) = delete;
 
  private:
+  int recover_pending_overwrite();
+
+  std::shared_lock<std::shared_mutex> lock_overwrite_reads(int &status) const;
+
+  int read_block_payload(const BlockLocation &block,
+                         IndexStorage::MemoryBlock &vectors,
+                         IndexStorage::MemoryBlock &keys) const;
+
   int search_batch_rows(const void *query, const IndexFilter &filter,
                         uint32_t *scan_count, IndexDocumentHeap *heap,
                         IndexContext::Stats *context_stats,
@@ -313,17 +328,26 @@ class FlatStreamerEntity {
    public:
     //! Constructor
     explicit Iterator(const FlatStreamerEntity::Pointer &entity)
-        : entity_(entity), remaining_(entity->vector_count()) {
+        : entity_(entity),
+          buffered_(entity->storage_->vec_buffer_pool() != nullptr),
+          element_size_(entity->index_meta_.element_size()),
+          remaining_(entity->vector_count()) {
       this->read_next_block();
     }
     //! Retrieve pointer of data
     const void *data() const override {
       if (!is_valid()) return nullptr;
-      if (entity_->storage_->vec_buffer_pool()) {
-        return data_ ? data_ : read_vector();
+      if (buffered_) {
+        if (data_) return data_;
+        if (block_vector_index_ < window_end_) {
+          data_ = static_cast<const char *>(row_.data()) +
+                  (block_vector_index_ - window_start_) * element_size_;
+          return data_;
+        }
+        return read_vector();
       }
       return reinterpret_cast<const char *>(data_) +
-             block_vector_index_ * entity_->index_meta_.element_size();
+             block_vector_index_ * element_size_;
     }
     //! Test if the iterator is valid
     bool is_valid() const override {
@@ -335,32 +359,50 @@ class FlatStreamerEntity {
     //! Retrieve primary key
     uint64_t key() const override {
       if (!is_valid()) return kInvalidKey;
-      if (entity_->storage_->vec_buffer_pool()) return key_;
-      return keys_[block_vector_index_];
+      return buffered_ ? key_batch_[block_vector_index_ % kKeyBatch]
+                       : keys_[block_vector_index_];
     }
     //! Next iterator
     void next() override {
-      if (!is_valid() || --remaining_ == 0) return;
+      if (!is_valid()) return;
+      if (--remaining_ == 0) {
+        block_.reset();
+        row_ = {};
+        return;
+      }
+      if (buffered_) {
+        consecutive_payload_ = data_ != nullptr;
+        data_ = nullptr;
+      }
       if (++block_vector_index_ == block_vector_count_) {
         ++block_index_;
         this->read_next_block();
-      } else if (entity_->storage_->vec_buffer_pool()) {
-        read_key();
+      } else if (buffered_ && block_vector_index_ % kKeyBatch == 0) {
+        read_key_batch();
       }
     }
 
    private:
     //! Read next non-empty block
     void read_next_block();
-    void read_key();
+    void read_key_batch();
     const void *read_vector() const;
+    bool try_read_payload_window(const IndexStorage::Segment &segment,
+                                 size_t offset, size_t bytes) const;
 
     //! Members
+    static constexpr size_t kKeyBatch = 32;
     const FlatStreamerEntity::Pointer entity_;
+    const bool buffered_;
+    const size_t element_size_;
     IndexStorage::MemoryBlock block_;
-    mutable ailego::BudgetedVector<char> row_;
+    mutable ailego::BudgetedAlignedBuffer row_;
     mutable const void *data_{nullptr};
-    uint64_t key_{0};
+    mutable uint32_t window_start_{0};
+    mutable uint32_t window_end_{0};
+    bool consecutive_payload_{false};
+    mutable bool can_batch_payload_{true};
+    std::array<uint64_t, kKeyBatch> key_batch_;
     const uint64_t *keys_{nullptr};
     uint32_t segment_id_{1u};  // The first segment is header info
     uint32_t block_index_{0u};
@@ -411,6 +453,8 @@ class FlatStreamerEntity {
                        size_t *key_offset = nullptr) const;
 
   int resolve_key_locked(uint64_t key, VectorLocation *location) const;
+  bool locate_row(uint64_t id, VectorLocation *location,
+                  size_t *key_offset) const;
 
   //! Load index from storage
   int load_storage(IndexStorage::Pointer storage);
@@ -526,34 +570,6 @@ class FlatStreamerEntity {
     return 0;
   }
 
-  int get_block_keys(const BlockLocation &block,
-                     IndexStorage::MemoryBlock &keys_block) const {
-    auto segment = this->get_segment(block.segment_id);
-    ailego_assert_with(segment != nullptr, "Index Overflow");
-    size_t off = this->get_block_key_offset(block.block_index, 0);
-    if (segment->read(off, keys_block,
-                      block_vector_count() * sizeof(uint64_t)) !=
-        block_vector_count() * sizeof(uint64_t)) {
-      LOG_ERROR("Failed to read block header, off=%zu", off);
-      return -1;
-    }
-    return 0;
-  }
-
-  int get_block_vectors(const BlockLocation &block,
-                        IndexStorage::MemoryBlock &vector_block) const {
-    auto segment = this->get_segment(block.segment_id);
-    ailego_assert_with(segment != nullptr, "Index Overflow");
-    size_t off = this->get_block_vector_offset(block.block_index, 0);
-    if (segment->read(off, vector_block,
-                      block_vector_count() * index_meta_.element_size()) !=
-        block_vector_count() * index_meta_.element_size()) {
-      LOG_ERROR("Failed to read block header, off=%zu", off);
-      return -1;
-    }
-    return 0;
-  }
-
  private:
   //! Constants
   static constexpr size_t kMaxSegmentId = std::numeric_limits<uint32_t>::max();
@@ -569,6 +585,7 @@ class FlatStreamerEntity {
   alignas(AILEGO_CACHE_LINE_SIZE) IndexMeta index_meta_{};
   bool use_external_vector_{false};
   IndexStorage::Pointer storage_{};
+  std::shared_ptr<FlatOverwriteState> overwrite_state_;
   // Distance callbacks may capture the metric's state (for example MIPS).
   IndexMetric::Pointer metric_{};
   IndexMetric::MatrixDistance row_distance_{}, column_distance_{};
