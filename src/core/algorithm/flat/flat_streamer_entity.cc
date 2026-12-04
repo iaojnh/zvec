@@ -2298,10 +2298,20 @@ int FlatStreamerEntity::load_segment_keys_to_map(BlockLocation block) {
       if (!use_key_info_map_) {
         key_info_map_.try_emplace(key, loc);
       } else {
-        if (use_external_vector_ &&
-            key_info_map_.find(key) == key_info_map_.end())
-          external_keys_.push_back(key);
-        key_info_map_[key] = loc;
+        auto [found, inserted] = key_info_map_.try_emplace(key, loc);
+        if (inserted) {
+          if (use_external_vector_) external_keys_.push_back(key);
+          continue;
+        }
+        // By-ID overwrites publish the row at that ID even if an older row
+        // still stores its key. Keep that binding when replaying stored keys.
+        VectorLocation positional{};
+        const bool keep_positional =
+            !use_external_vector_ && key != first_id + i &&
+            key < meta_.header.total_vector_count &&
+            locate_row_locked(key, &positional, nullptr) &&
+            found->second == positional;
+        if (!keep_positional) found->second = loc;
       }
     }
     block = hd->next;

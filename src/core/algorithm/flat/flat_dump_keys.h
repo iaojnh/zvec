@@ -48,9 +48,18 @@ class FlatDumpKeys {
       return 0;
     }
     const KeyOrderRecord record{key, static_cast<uint32_t>(count_), 0};
-    if (disk_backed_ || !try_append_in_memory(record)) {
+    if (disk_backed_ || !try_append_in_memory(record, memory_limit_)) {
       const int ret = append_to_disk(record);
-      if (ret != 0) return ret;
+      if (ret != 0) {
+        if (disk_backed_ ||
+            (ret != IndexError_OpenFile && ret != IndexError_CreateFile) ||
+            !try_append_in_memory(record, memory_records_.max_size())) {
+          return ret;
+        }
+        // Scratch is unavailable. Keep sorting in budgeted memory while
+        // allocations fit, and retry spilling only if that budget runs out.
+        memory_limit_ = memory_records_.max_size();
+      }
     }
     ordinal_keys_ = false;
     ++count_;
@@ -96,12 +105,23 @@ class FlatDumpKeys {
     return a.key != b.key ? a.key < b.key : a.id < b.id;
   }
 
-  bool try_append_in_memory(const KeyOrderRecord &record) try {
-    constexpr size_t kMaxRecords = 64 * 1024 / sizeof(KeyOrderRecord);
-    if (count_ >= kMaxRecords) return false;
-    if (count_ + 1 > memory_records_.capacity()) {
-      memory_records_.reserve(std::min(
-          kMaxRecords, std::max(count_ + 1, 2 * memory_records_.capacity())));
+  bool reserve_memory(size_t count) try {
+    memory_records_.reserve(count);
+    return true;
+  } catch (const std::bad_alloc &) {
+    return false;
+  }
+
+  bool try_append_in_memory(const KeyOrderRecord &record, size_t limit) {
+    const size_t needed = count_ + 1;
+    if (needed > limit) return false;
+    const size_t capacity = memory_records_.capacity();
+    if (needed > capacity) {
+      const size_t grown = std::min(limit, std::max(needed, 2 * capacity));
+      if (!reserve_memory(grown) &&
+          (grown == needed || !reserve_memory(needed))) {
+        return false;
+      }
     }
     if (ordinal_keys_) {
       for (size_t i = 0; i < count_; ++i) {
@@ -110,8 +130,6 @@ class FlatDumpKeys {
     }
     memory_records_.push_back(record);
     return true;
-  } catch (const std::bad_alloc &) {
-    return false;
   }
 
   int append_to_disk(const KeyOrderRecord &record) {
@@ -193,6 +211,7 @@ class FlatDumpKeys {
   ailego::BudgetedVector<KeyOrderRecord> memory_records_;
   const IndexDumper *scratch_dumper_;
   size_t count_{0};
+  size_t memory_limit_{64 * 1024 / sizeof(KeyOrderRecord)};
   bool disk_backed_{false};
   bool ordinal_keys_{true};
   const bool paged_;

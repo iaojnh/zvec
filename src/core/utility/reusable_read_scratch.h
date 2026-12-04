@@ -148,6 +148,7 @@ class ReusableReadScratch {
       if (!enqueue_locked()) return false;
       first_.backing = std::move(backing);
       first_.capacity = capacity;
+      first_.deep_copy = deep_copy;
       retained_ = capacity;
       allocated_ = 1;
       // Protect the required first result before unlocking or publishing the
@@ -164,7 +165,9 @@ class ReusableReadScratch {
       while (idle) {
         const size_t index = first_slot(idle);
         auto &cached = slot(index);
-        if (cached.fits(bytes, alignment)) {
+        // A single snapshot must not pin an idle batch arena's full charge
+        // while the other results in a scalar fallback still need buffers.
+        if (cached.deep_copy == deep_copy && cached.fits(bytes, alignment)) {
           return borrow(self, index, deep_copy);
         }
         idle &= idle - 1;
@@ -217,6 +220,7 @@ class ReusableReadScratch {
       retained_ = retained_ - previous + bytes;
       cached.backing = std::move(replacement);
       cached.capacity = bytes;
+      cached.deep_copy = deep_copy;
       allocated_ |= uint64_t{1} << index;
       return borrow(self, index, deep_copy);
     }
@@ -370,6 +374,7 @@ class ReusableReadScratch {
       }
       Worker *worker{nullptr};
       size_t index{0}, readers{0}, capacity{0};
+      bool deep_copy{false};
       Block backing;
     };
     struct Overflow {

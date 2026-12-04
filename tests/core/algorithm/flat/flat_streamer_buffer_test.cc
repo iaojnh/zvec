@@ -16,6 +16,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_framework.h>
+#include <zvec/core/framework/index_memory.h>
 #include <zvec/core/framework/index_segment_storage.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "algorithm/flat/flat_streamer_entity.h"
@@ -1999,6 +2000,119 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesMemoryThenOutputScratch) {
                              static_cast<const float *>(block.data())));
     }
   }
+}
+
+TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "source", true));
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  std::array<float, dim> row{};
+  constexpr uint32_t kHighestKey = 8192;
+  constexpr uint32_t kSpillThreshold = 4096;
+  const auto add_row = [&](uint32_t position) {
+    row.fill(static_cast<float>(position));
+    ASSERT_EQ(0, streamer->add_impl(kHighestKey - position, row.data(),
+                                    query_meta, context));
+  };
+  for (uint32_t i = 0; i < kSpillThreshold; ++i)
+    ASSERT_NO_FATAL_FAILURE(add_row(i));
+
+  const auto check_dump = [&](uint32_t count, bool memory) {
+    SCOPED_TRACE(count);
+    SCOPED_TRACE(memory);
+    const auto output =
+        dir_ + (memory ? "memory-dump" : "file-dump") + std::to_string(count);
+    const auto remove_memory = ScopeGuard::Make([&] {
+      if (memory) IndexMemory::Instance()->remove(output);
+    });
+    auto dumper =
+        IndexFactory::CreateDumper(memory ? "MemoryDumper" : "FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(output));
+    if (memory) {
+      ASSERT_NO_FATAL_FAILURE(WithInvalidTemporaryDirectory(
+          dir_ + "not-a-directory",
+          [&] { ASSERT_EQ(0, streamer->dump(dumper)); }));
+    } else {
+#if !defined(_WIN32)
+      struct rlimit saved_limit {};
+      ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &saved_limit));
+      const auto restore_limit = ScopeGuard::Make(
+          [&] { EXPECT_EQ(0, setrlimit(RLIMIT_NOFILE, &saved_limit)); });
+      File probe;
+      ASSERT_TRUE(probe.open("/dev/null", true));
+      const struct rlimit no_spare {
+        static_cast<rlim_t>(probe.native_handle()), saved_limit.rlim_max
+      };
+      ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &no_spare));
+      probe.close();
+      ASSERT_EQ(0, streamer->dump(dumper));
+#endif
+    }
+    ASSERT_EQ(0, dumper->close());
+
+    auto reader = IndexFactory::CreateStorage(memory ? "MemoryReadStorage"
+                                                     : "MMapFileReadStorage");
+    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+    ASSERT_NE(nullptr, reader);
+    ASSERT_NE(nullptr, searcher);
+    ASSERT_EQ(0, reader->init({}));
+    ASSERT_EQ(0, reader->open(output, false));
+    ASSERT_EQ(0, searcher->init({}));
+    ASSERT_EQ(0, searcher->load(reader, nullptr));
+    auto provider = searcher->create_provider();
+    ASSERT_NE(nullptr, provider);
+    EXPECT_EQ(count, provider->count());
+
+    auto keys = reader->get(FLAT_SEGMENT_KEYS_SEG_ID);
+    auto mapping = reader->get(FLAT_SEGMENT_MAPPING_SEG_ID);
+    ASSERT_NE(nullptr, keys);
+    ASSERT_NE(nullptr, mapping);
+    IndexStorage::MemoryBlock key_data, mapping_data;
+    const size_t key_bytes = count * sizeof(uint64_t);
+    const size_t mapping_bytes = count * sizeof(uint32_t);
+    ASSERT_EQ(key_bytes, keys->read(0, key_data, key_bytes));
+    ASSERT_EQ(mapping_bytes, mapping->read(0, mapping_data, mapping_bytes));
+    ASSERT_NE(nullptr, key_data.data());
+    ASSERT_NE(nullptr, mapping_data.data());
+    const auto *stored_keys = static_cast<const uint64_t *>(key_data.data());
+    const auto *positions = static_cast<const uint32_t *>(mapping_data.data());
+    for (uint32_t i = 0; i < count; ++i) {
+      EXPECT_EQ(kHighestKey - i, stored_keys[i]);
+      EXPECT_EQ(count - 1 - i, positions[i]);
+      IndexStorage::MemoryBlock block;
+      ASSERT_EQ(0, provider->get_vector(kHighestKey - i, block));
+      ASSERT_NE(nullptr, block.data());
+      row.fill(static_cast<float>(i));
+      EXPECT_TRUE(std::equal(row.begin(), row.end(),
+                             static_cast<const float *>(block.data())));
+    }
+  };
+
+  for (const uint32_t count : {kSpillThreshold, kSpillThreshold + 1}) {
+    if (count > kSpillThreshold)
+      ASSERT_NO_FATAL_FAILURE(add_row(kSpillThreshold));
+    ASSERT_NO_FATAL_FAILURE(check_dump(count, true));
+#if !defined(_WIN32)
+    ASSERT_NO_FATAL_FAILURE(check_dump(count, false));
+#endif
+  }
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
 }
 
 #if defined(__GNUC__) || defined(__GNUG__)

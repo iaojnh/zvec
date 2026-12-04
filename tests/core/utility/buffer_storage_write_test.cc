@@ -1957,6 +1957,86 @@ TEST_F(BufferStorageWriteTest, MixedBatchFallsBackWhenOptionalArenaDoesNotFit) {
   check_resident_batch_budget(true);
 }
 
+TEST_F(BufferStorageWriteTest, MixedBatchReleasesSpeculativeCopyArena) {
+  constexpr size_t kResidentCount = 32;
+  constexpr size_t kLength = 2UL << 10;
+  constexpr size_t kSlack = 96UL << 10;
+  const size_t page = ailego::kVectorPageSize;
+  const size_t resident_pages = 2 * kResidentCount;
+  std::vector<char> payload((resident_pages + 2) * page);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>((i / page * 31 + i) % 251);
+  }
+  {
+    auto storage = open_writable();
+    ASSERT_TRUE(storage);
+    ASSERT_EQ(0, storage->append("seg", payload.size()));
+    auto segment = storage->get("seg");
+    ASSERT_TRUE(segment);
+    ASSERT_EQ(payload.size(),
+              segment->write(0, payload.data(), payload.size()));
+    ASSERT_EQ(0, storage->close());
+  }
+
+  enum class PreviousBatch { kNone, kReleased, kLive };
+  for (const auto previous :
+       {PreviousBatch::kNone, PreviousBatch::kReleased, PreviousBatch::kLive}) {
+    SCOPED_TRACE(static_cast<int>(previous));
+    auto storage = open_writable();
+    ASSERT_TRUE(storage);
+    auto segment = storage->get("seg");
+    ASSERT_TRUE(segment);
+    const size_t first = (page - segment->data_offset() % page) % page;
+    std::vector<IndexStorage::MemoryBlock> pins(resident_pages);
+    for (size_t i = 0; i < resident_pages; ++i) {
+      ASSERT_EQ(1U,
+                segment->read_borrowed_immutable(first + i * page, pins[i], 1));
+      ASSERT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, pins[i].type_);
+    }
+    const size_t cold = first + resident_pages * page;
+    const auto cold_page = (segment->data_offset() + cold) / page;
+    ASSERT_FALSE(storage->vec_buffer_pool()->is_page_resident(cold_page));
+
+    const size_t count = kResidentCount + 1;
+    std::vector<IndexStorage::MemoryBlock> blocks(count);
+    std::vector<IndexStorage::Segment::BorrowedRead> reads;
+    reads.reserve(count);
+    for (size_t i = 0; i < kResidentCount; ++i) {
+      const size_t offset = first + (2 * i + 1) * page - kLength / 2;
+      reads.emplace_back(segment.get(), offset, kLength, &blocks[i]);
+    }
+    reads.emplace_back(segment.get(), cold, kLength, &blocks.back());
+
+    auto &memory = ailego::PoolPayloadBudget::get_instance();
+    ASSERT_GT(memory.available(), kSlack);
+    const size_t pressure = memory.available() - kSlack;
+    ASSERT_TRUE(memory.try_charge_external(pressure));
+    {
+      AILEGO_DEFER([&] { memory.release_external(pressure); });
+      const auto read_and_check = [&](size_t size) {
+        ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads.data(), size))
+            << "read error=" << segment->read_error();
+        for (size_t i = 0; i < size; ++i) {
+          const auto &read = reads[i];
+          ASSERT_NE(nullptr, read.block->data());
+          EXPECT_EQ(0, std::memcmp(payload.data() + read.offset,
+                                   read.block->data(), read.length));
+        }
+      };
+      if (previous != PreviousBatch::kNone) {
+        ASSERT_NO_FATAL_FAILURE(read_and_check(kResidentCount));
+        if (previous == PreviousBatch::kReleased) {
+          for (auto &block : blocks) block.reset();
+        }
+      }
+      ASSERT_NO_FATAL_FAILURE(read_and_check(count));
+    }
+    blocks.clear();
+    pins.clear();
+    EXPECT_EQ(0, storage->close());
+  }
+}
+
 TEST_F(BufferStorageWriteTest, ReadOnlyBatchFallsBackWhenPinsExceedBudget) {
   constexpr size_t kSegmentBytes = 68UL * 1024UL * 1024UL;
   {

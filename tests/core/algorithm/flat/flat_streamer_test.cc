@@ -1359,6 +1359,91 @@ TEST_F(FlatStreamerTest, BatchSnapshotsFitWithoutArenaPadding) {
   }
 }
 
+TEST_F(FlatStreamerTest, PositionalOverwriteWinsOnKeyMapReopen) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::array<float, dim> old_row, replacement;
+  old_row.fill(11.0f);
+  replacement.fill(22.0f);
+  constexpr uint64_t key = 0;
+
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    for (const uint32_t alias_position : {1u, 32u}) {
+      SCOPED_TRACE(backend);
+      SCOPED_TRACE(alias_position);
+      const bool contiguous = std::strcmp(backend, "MMapFileStorage") == 0;
+      Params params;
+      params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, contiguous);
+      const auto path = dir_ + backend + std::to_string(alias_position);
+      auto storage = IndexFactory::CreateStorage(backend);
+      auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+      ASSERT_NE(nullptr, storage);
+      ASSERT_NE(nullptr, streamer);
+      ASSERT_EQ(0, storage->init(params));
+      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+      ASSERT_EQ(0, storage->open(path, true));
+      ASSERT_EQ(0, streamer->open(storage));
+      auto context = streamer->create_context();
+      ASSERT_NE(nullptr, context);
+
+      // Slot 1 shares the overwritten row's block. Slot 32 is in the
+      // next block of the same segment.
+      for (uint32_t i = 0; i <= alias_position; ++i) {
+        ASSERT_EQ(0, streamer->add_impl(i == alias_position ? key : 100 + i,
+                                        old_row.data(), qmeta, context));
+      }
+      ASSERT_EQ(0, streamer->add_with_id_impl(key, replacement.data(), qmeta,
+                                              context));
+
+      auto check_reads = [&] {
+        auto provider = streamer->create_provider();
+        ASSERT_NE(nullptr, provider);
+        IndexStorage::MemoryBlock row;
+        ASSERT_EQ(0, provider->get_vector(key, row));
+        ASSERT_NE(nullptr, row.data());
+        EXPECT_TRUE(std::equal(replacement.begin(), replacement.end(),
+                               static_cast<const float *>(row.data())));
+        IndexProvider::VectorBlocks batch;
+        ASSERT_EQ(0, provider->get_vectors(&key, 1, batch));
+        ASSERT_EQ(1u, batch.size());
+        ASSERT_NE(nullptr, batch[0].data());
+        EXPECT_TRUE(std::equal(replacement.begin(), replacement.end(),
+                               static_cast<const float *>(batch[0].data())));
+        auto query = streamer->create_context();
+        ASSERT_NE(nullptr, query);
+        query->set_topk(1);
+        ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(replacement.data(),
+                                                        {{key}}, qmeta, query));
+        ASSERT_EQ(1u, query->result().size());
+        EXPECT_EQ(key, query->result()[0].key());
+        EXPECT_FLOAT_EQ(0.0f, query->result()[0].score());
+      };
+      ASSERT_NO_FATAL_FAILURE(check_reads());
+      ASSERT_EQ(0, streamer->close());
+      ASSERT_EQ(0, storage->close());
+
+      ASSERT_EQ(0, storage->open(path, false));
+      ASSERT_EQ(0, streamer->open(storage));
+      if (contiguous) {
+        const auto *flat =
+            dynamic_cast<const FlatStreamer<32> *>(streamer.get());
+        ASSERT_NE(nullptr, flat);
+        const auto *entity =
+            dynamic_cast<const FlatContiguousStreamerEntity *>(&flat->entity());
+        ASSERT_NE(nullptr, entity);
+        ASSERT_TRUE(entity->is_contiguous());
+      }
+      ASSERT_NO_FATAL_FAILURE(check_reads());
+      ASSERT_EQ(0, streamer->close());
+      ASSERT_EQ(0, storage->close());
+    }
+  }
+}
+
 TEST_F(FlatStreamerTest, FirstPreparedCommitNeedsNoFurtherBudget) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto capacity = pool.capacity();
