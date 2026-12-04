@@ -2887,7 +2887,7 @@ TEST(IndexInterface, IvfDumpRetryUsesSnapshotOfWritableFlat) {
 }
 
 TEST(IndexInterface, IvfDumpRetrySurvivesWritableFlatSameFileReopen) {
-  constexpr uint32_t kDimension = 512;
+  static constexpr uint32_t kDimension = 512;
   constexpr uint32_t kRowCount = 32;
   const auto bp = StorageOptions::StorageType::kBufferPool;
   const auto mmap = StorageOptions::StorageType::kMMAP;
@@ -2983,7 +2983,7 @@ TEST(IndexInterface, IvfDumpRetrySurvivesWritableFlatSameFileReopen) {
 
 #if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__)
 TEST(IndexInterfaceDeathTest, IvfDumpRetrySurvivesCrossProcessFlatWrite) {
-  constexpr uint32_t kDimension = 512;
+  static constexpr uint32_t kDimension = 512;
   constexpr uint32_t kRowCount = 32;
   constexpr const char *kWriterFlag = "ZVEC_TEST_FLAT_RETRY_WRITER";
   const bool is_writer = std::getenv(kWriterFlag) != nullptr;
@@ -3357,7 +3357,7 @@ TEST(IndexInterfaceDeathTest, IvfMergeRetriesWithUnremovablePartialFile) {
 #endif
 
 TEST(IndexInterface, IvfMergeFromWritableFlatFitsBelowSourceSize) {
-  constexpr uint32_t kDimension = 512;
+  static constexpr uint32_t kDimension = 512;
   constexpr uint32_t kRowCount = 8193;
   constexpr uint32_t kSparseStride = 31;
   constexpr size_t kBudget = 96UL << 20;
@@ -3469,7 +3469,7 @@ namespace {
 void CheckIvfMergeFromWritableGraphFitsBelowSourceSize(
     const BaseIndexParam &source_param, const std::string &root,
     StorageOptions::StorageType source_storage) {
-  constexpr uint32_t kDimension = 512;
+  static constexpr uint32_t kDimension = 512;
   constexpr uint32_t kRowCount = 8193;
   constexpr size_t kBudget = 96UL << 20;
   constexpr size_t kHeadroom = 14UL << 20;
@@ -3595,6 +3595,49 @@ TEST(IndexInterface, IvfMergeFromWritableVamanaFitsBelowSourceSize) {
         *vamana, "ivf_merge_writable_vamana_under_budget", storage);
     ASSERT_FALSE(HasFatalFailure());
   }
+}
+
+TEST(IndexInterface, ClosingAfterChangingDirectoryDiscardsInput) {
+  namespace fs = std::filesystem;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore_budget = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const auto original = fs::current_path();
+  const auto root = original / "ivf_close_relative_input";
+  const auto input_dir = root / "input";
+  const auto other_dir = root / "other";
+  fs::remove_all(root);
+  auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
+    std::error_code error;
+    fs::current_path(original, error);
+    EXPECT_FALSE(error);
+    fs::remove_all(root, error);
+    EXPECT_FALSE(error);
+  });
+  ASSERT_TRUE(fs::create_directories(input_dir));
+  ASSERT_TRUE(fs::create_directory(other_dir));
+  fs::current_path(input_dir);
+
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(4)
+                         .with_n_list(1)
+                         .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  ASSERT_EQ(0, index->open("output", {bp, true}));
+  const std::array<float, 4> row{1, 2, 3, 4};
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, 0));
+  ASSERT_FALSE(fs::is_empty(input_dir));
+
+  fs::current_path(other_dir);
+  ASSERT_EQ(0, index->close());
+  EXPECT_TRUE(fs::is_empty(input_dir));
 }
 
 TEST(IndexInterface, FailedMergeRetainsAcceptedInputUntilRetryPublishes) {
