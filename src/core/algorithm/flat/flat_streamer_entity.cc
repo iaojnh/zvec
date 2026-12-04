@@ -40,27 +40,39 @@ class FlatOverwriteState {
              size_t size, size_t previous_key_offset, uint64_t previous_key) {
       if (size > static_cast<size_t>(std::numeric_limits<ssize_t>::max()))
         return IndexError_Overflow;
-      if (!open_at(index_path)) {
-        // The index can be writable even when its parent cannot hold scratch.
-        std::string directory;
-        if (!ailego::FileHelper::GetTemporaryDirectory(&directory))
-          return IndexError_OpenFile;
-        const auto fallback =
-            ailego::FileHelper::PathFromUtf8(directory) / "zvec-flat-overwrite";
-        if (!open_at(ailego::FileHelper::PathToUtf8(fallback)))
-          return IndexError_OpenFile;
-      }
       segment = source;
       row_offset = offset;
       key_offset = previous_key_offset;
       old_key = previous_key;
+
+      bool destination_failed = false;
+      const int status = save_at(index_path, size, destination_failed);
+      if (!destination_failed) return status;
+
+      file.close();
+      path.reset();
+      std::string directory;
+      if (!ailego::FileHelper::GetTemporaryDirectory(&directory)) return status;
+      const auto fallback =
+          ailego::FileHelper::PathFromUtf8(directory) / "zvec-flat-overwrite";
+      return save_at(ailego::FileHelper::PathToUtf8(fallback), size,
+                     destination_failed);
+    }
+
+    int save_at(const std::string &destination, size_t size,
+                bool &destination_failed) {
+      destination_failed = !open_at(destination);
+      if (destination_failed) return IndexError_OpenFile;
+
       std::array<char, 4096> chunk;
       for (size_t saved = 0; saved < size;) {
         const size_t bytes = std::min(chunk.size(), size - saved);
-        if (segment->fetch(offset + saved, chunk.data(), bytes) != bytes)
+        if (segment->fetch(row_offset + saved, chunk.data(), bytes) != bytes)
           return segment->read_error();
-        if (file.write(saved, chunk.data(), bytes) != bytes)
+        if (file.write(saved, chunk.data(), bytes) != bytes) {
+          destination_failed = true;
           return IndexError_WriteData;
+        }
         saved += bytes;
       }
       return 0;
