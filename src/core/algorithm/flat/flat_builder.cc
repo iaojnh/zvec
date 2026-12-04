@@ -128,7 +128,8 @@ int FlatBuilder<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) try {
     return IndexError_NoReady;
   }
 
-  FlatDumpKeys keys;
+  FlatDumpKeys keys(
+      meta_.builder_params().get_as_bool(PARAM_FLAT_PAGED_KEY_SORT));
   if (meta_.major_order() == IndexMeta::MO_COLUMN) {
     int error_code = this->write_column_index(dumper.get(), &keys);
     if (error_code != 0) {

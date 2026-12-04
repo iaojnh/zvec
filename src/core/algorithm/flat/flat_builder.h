@@ -37,6 +37,10 @@ class FlatBuilder : public IndexBuilder {
   int init(const IndexMeta &meta, const ailego::Params &params,
            const std::shared_ptr<zvec::turbo::Quantizer> &quantizer) override;
 
+  bool needs_two_pass_holder() const override {
+    return false;
+  }
+
   //! Cleanup the builder
   int cleanup() override {
     holder_ = nullptr;

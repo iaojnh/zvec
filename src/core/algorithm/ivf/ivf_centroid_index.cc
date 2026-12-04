@@ -14,6 +14,7 @@
 #include "ivf_centroid_index.h"
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_framework.h>
+#include "flat/flat_utility.h"
 #include "metric/metric_params.h"
 #include "quantizer/distance_quantizer.h"
 
@@ -422,7 +423,8 @@ IndexHolder::Pointer IVFCentroidIndex::quantize_holder(
 }
 
 int IVFCentroidIndex::build_index(IndexHolder::Pointer holder,
-                                  const IndexDumper::Pointer &dumper) {
+                                  const IndexDumper::Pointer &dumper,
+                                  bool paged) {
   IndexBuilder::Pointer builder = IndexFactory::CreateBuilder(builder_class_);
   if (!builder) {
     LOG_ERROR("Failed to create builder %s", builder_class_.c_str());
@@ -449,7 +451,9 @@ int IVFCentroidIndex::build_index(IndexHolder::Pointer holder,
   }
 
   const auto name = builder_class_.c_str();
-  int ret = builder->init(meta_, builder_params_);
+  auto params = builder_params_;
+  if (paged) params.set(PARAM_FLAT_PAGED_KEY_SORT, true);
+  int ret = builder->init(meta_, params);
   ivf_check_with_msg(ret, "%s init failed, ret=%d", name, ret);
 
   // if (IsHcBuilder(builder_class_) && quantizer_class_.empty()) {
@@ -537,7 +541,7 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list) {
     LOG_ERROR("IndexDumper create path %s failed", path_.c_str());
     return ret;
   }
-  ret = this->build_index(std::move(holder), dumper);
+  ret = this->build_index(std::move(holder), dumper, paged);
   ivf_check_error_code(ret);
 
   if (paged) {

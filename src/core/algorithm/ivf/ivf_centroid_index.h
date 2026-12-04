@@ -232,7 +232,7 @@ class IVFCentroidIndex {
   };
 
   int build_index(IndexHolder::Pointer holder,
-                  const IndexDumper::Pointer &dumper);
+                  const IndexDumper::Pointer &dumper, bool paged);
 
   bool reserve_inline_dump(const IndexHolder &holder);
 

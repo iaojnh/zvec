@@ -25,6 +25,10 @@ namespace zvec::core {
 // centroids, can emit both segments directly without a paged sort.
 class FlatDumpKeys {
  public:
+  explicit FlatDumpKeys(
+      bool paged = ailego::MemoryLimitPool::get_instance().capacity() != 0)
+      : paged_(paged) {}
+
   int append(uint64_t key) try {
     if (count_ >= std::numeric_limits<uint32_t>::max() ||
         count_ >=
@@ -145,8 +149,8 @@ class FlatDumpKeys {
   AppendableBuildBuffer records_;
   size_t count_{0};
   bool ordinal_keys_{true};
-  const bool paged_{ailego::MemoryLimitPool::get_instance().capacity() != 0};
-  // Preserve the compact 8-byte keys + 4-byte mapping when no pool exists.
+  const bool paged_;
+  // Keep the in-memory layout at 8 bytes per key and 4 bytes per mapping.
   std::vector<uint64_t> keys_;
   std::vector<uint32_t> mapping_;
 };

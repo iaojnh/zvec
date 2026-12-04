@@ -1,4 +1,7 @@
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <string>
@@ -698,16 +701,47 @@ TEST_F(FlatStreamerTest, TestLinearSearchMMap) {
 
 namespace {
 
+template <typename Func>
+void WithInvalidTemporaryDirectory(const std::string &path, Func run) {
+  const auto blocked = std::filesystem::absolute(path);
+  ASSERT_TRUE(std::ofstream(blocked).good());
+#ifdef _WIN32
+  static constexpr char kTempEnv[] = "TMP";
+  auto set_temp = [](const char *value) {
+    return _putenv_s(kTempEnv, value ? value : "");
+  };
+#else
+  static constexpr char kTempEnv[] = "TMPDIR";
+  auto set_temp = [](const char *value) {
+    return value ? setenv(kTempEnv, value, 1) : unsetenv(kTempEnv);
+  };
+#endif
+  const char *previous = std::getenv(kTempEnv);
+  const bool had_previous = previous != nullptr;
+  const std::string saved = had_previous ? previous : "";
+  auto restore_temp = ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, set_temp(had_previous ? saved.c_str() : nullptr)); });
+  ASSERT_EQ(0, set_temp(blocked.string().c_str()));
+  std::error_code error;
+  std::filesystem::temp_directory_path(error);
+  ASSERT_TRUE(error);
+  run();
+}
+
 struct FlatStorageFailure {
   size_t remaining_writes{0};
   size_t failure_count{0};
   size_t remaining_fetches{0};
   size_t fetch_count{0};
+  size_t overwrite_length{0};
+  size_t overwrite_prefix{0};
+  bool fail_restore{false};
 };
 
 class FailingFlatSegment : public IndexStorage::Segment {
  public:
-  FailingFlatSegment(Pointer segment, std::shared_ptr<FlatStorageFailure> failure)
+  FailingFlatSegment(Pointer segment,
+                     std::shared_ptr<FlatStorageFailure> failure)
       : segment_(std::move(segment)), failure_(std::move(failure)) {}
 
   size_t data_size() const override {
@@ -738,11 +772,27 @@ class FailingFlatSegment : public IndexStorage::Segment {
     return fail_read_ ? IndexError_NoMemory : segment_->read_error();
   }
   size_t write(size_t offset, const void *data, size_t length) override {
+    write_error_ = 0;
+    if (failure_->overwrite_length != 0 &&
+        length == failure_->overwrite_length) {
+      failure_->overwrite_length = 0;
+      write_error_ = IndexError_NoMemory;
+      return segment_->write(offset, data, failure_->overwrite_prefix);
+    }
+    if (failure_->overwrite_length == 0 && failure_->fail_restore) {
+      failure_->fail_restore = false;
+      write_error_ = IndexError_NoMemory;
+      return 0;
+    }
     if (failure_->remaining_writes != 0 && --failure_->remaining_writes == 0) {
       ++failure_->failure_count;
+      write_error_ = IndexError_WriteData;
       return 0;
     }
     return segment_->write(offset, data, length);
+  }
+  int write_error() const override {
+    return write_error_ != 0 ? write_error_ : segment_->write_error();
   }
   size_t resize(size_t size) override {
     return segment_->resize(size);
@@ -760,6 +810,7 @@ class FailingFlatSegment : public IndexStorage::Segment {
   Pointer segment_;
   std::shared_ptr<FlatStorageFailure> failure_;
   mutable bool fail_read_{false};
+  int write_error_{0};
 };
 
 class FailingFlatStorage : public IndexStorage {
@@ -808,6 +859,14 @@ class FailingFlatStorage : public IndexStorage {
   }
   std::shared_ptr<VecBufferPool> vec_buffer_pool() const override {
     return storage_->vec_buffer_pool();
+  }
+  std::string file_path() const override {
+    return storage_->file_path();
+  }
+  void fail_overwrite(size_t length, size_t prefix, bool fail_restore) {
+    failure_->overwrite_length = length;
+    failure_->overwrite_prefix = prefix;
+    failure_->fail_restore = fail_restore;
   }
   void fail_write(size_t ordinal) {
     failure_->remaining_writes = ordinal;
@@ -871,6 +930,93 @@ class FlatStreamerStorageFailureTest : public ::testing::Test {
   std::shared_ptr<FailingFlatStorage> storage_;
   std::shared_ptr<FlatStreamerEntity> entity_;
 };
+
+TEST_F(FlatStreamerTest, WideOverwriteRestoresBeforeRetry) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  const size_t dimension = std::max<size_t>(16384, kVectorPageSize);
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dimension);
+  auto backing = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, backing);
+  auto storage = std::make_shared<FailingFlatStorage>(backing);
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  const auto path = dir_ + "wide-overwrite";
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  const std::vector<float> original(dimension, 1.0f);
+  const std::vector<float> updated(dimension, 7.0f);
+  ASSERT_EQ(
+      0, streamer->add_with_id_impl(0, original.data(), query_meta, context));
+  ASSERT_EQ(0, streamer->flush(0));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+
+  const auto overwrite_with_two_pages = [&](int expected) {
+    for (int i = 0; i < 4; ++i)
+      BlockEvictionQueue::get_instance().reclaim_for_allocation(1UL << 20);
+    const size_t available = budget.available();
+    const size_t working_pages = 2 * kVectorPageSize;
+    ASSERT_GT(available, working_pages);
+    const size_t held = available - working_pages;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+    EXPECT_EQ(expected, streamer->add_with_id_impl(0, updated.data(),
+                                                   query_meta, context));
+  };
+
+  const size_t bytes = original.size() * sizeof(float);
+  storage->fail_overwrite(bytes, kVectorPageSize, false);
+  overwrite_with_two_pages(IndexError_NoMemory);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, provider->get_vector(0, block));
+  EXPECT_EQ(0, std::memcmp(original.data(), block.data(), bytes));
+  block.reset();
+
+  // A failed restore must never allow a read of the partially replaced row.
+  storage->fail_overwrite(bytes, kVectorPageSize, true);
+  overwrite_with_two_pages(IndexError_WriteData);
+  EXPECT_EQ(IndexError_WriteData, provider->get_vector(0, block));
+  EXPECT_EQ(nullptr, block.data());
+  const uint64_t key = 0;
+  std::vector<IndexStorage::MemoryBlock> blocks;
+  EXPECT_EQ(IndexError_WriteData, provider->get_vectors(&key, 1, blocks));
+  EXPECT_TRUE(blocks.empty());
+  auto iter = provider->create_iterator();
+  ASSERT_NE(nullptr, iter);
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(IndexError_WriteData, iter->status());
+  iter.reset();
+  context->set_topk(1);
+  EXPECT_EQ(IndexError_WriteData,
+            streamer->search_impl(updated.data(), query_meta, context));
+
+  WithInvalidTemporaryDirectory(dir_ + "not-a-directory",
+                                [&] { overwrite_with_two_pages(0); });
+  ASSERT_EQ(0, provider->get_vector(0, block));
+  EXPECT_EQ(0, std::memcmp(updated.data(), block.data(), bytes));
+  block.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, provider->get_vector(0, block));
+  EXPECT_EQ(0, std::memcmp(updated.data(), block.data(), bytes));
+  block.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
 
 TEST_F(FlatStreamerStorageFailureTest, PropagatesShortWritesAndRetriesSameId) {
   constexpr uint32_t id = 3;

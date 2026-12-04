@@ -44,6 +44,8 @@ static const std::string PARAM_FLAT_READ_BLOCK_SIZE(
 static const std::string PARAM_FLAT_USE_ID_MAP("proxima.flat.use_id_map");
 static const std::string PARAM_FLAT_USE_CONTIGUOUS_MEMORY(
     "proxima.flat.use_contiguous_memory");
+static const std::string PARAM_FLAT_PAGED_KEY_SORT(
+    "proxima.flat.paged_key_sort");
 
 //! Determines if a number is equal to two to the power of n.
 template <size_t K>

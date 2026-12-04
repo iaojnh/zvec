@@ -34,8 +34,6 @@
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/encoding/json/mod_json.h>
-#include <zvec/ailego/buffer/memory_reservation.h>
-#include "ailego/pattern/defer.h"
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "ailego/pattern/defer.h"
@@ -1026,6 +1024,71 @@ TEST_F(FlatStreamerTest, ProviderBatchFollowsStreamerAcrossReopen) {
   scalar.reset();
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, second->close());
+}
+
+TEST_F(FlatStreamerTest, BufferPoolIteratorKeepsKeysAndVectorsConsistent) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "iterator-overwrite", true));
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  std::array<float, dim> row;
+  for (uint64_t key : {0u, 42u}) {
+    row.fill(static_cast<float>(key));
+    ASSERT_EQ(0, streamer->add_impl(key, row.data(), query_meta, context));
+  }
+
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  auto prefetched = provider->create_iterator();
+  auto observed = provider->create_iterator();
+  auto cached = provider->create_iterator();
+  for (auto *iter : {prefetched.get(), observed.get(), cached.get()}) {
+    ASSERT_NE(nullptr, iter);
+    iter->next();
+    ASSERT_TRUE(iter->is_valid());
+  }
+  ASSERT_EQ(42u, observed->key());
+  const auto *old_data = static_cast<const float *>(cached->data());
+  ASSERT_NE(nullptr, old_data);
+  EXPECT_FLOAT_EQ(42.0f, old_data[0]);
+
+  row.fill(1.0f);
+  ASSERT_EQ(0, streamer->add_with_id_impl(1, row.data(), query_meta, context));
+  EXPECT_EQ(1u, prefetched->key());
+  const auto *new_data = static_cast<const float *>(prefetched->data());
+  ASSERT_NE(nullptr, new_data);
+  EXPECT_TRUE(std::equal(row.begin(), row.end(), new_data));
+  EXPECT_EQ(0, prefetched->status());
+
+  EXPECT_EQ(nullptr, observed->data());
+  EXPECT_EQ(IndexError_NoReady, observed->status());
+  EXPECT_FALSE(observed->is_valid());
+  EXPECT_EQ(old_data, cached->data());
+  EXPECT_EQ(42u, cached->key());
+  EXPECT_TRUE(std::all_of(old_data, old_data + dim,
+                          [](float value) { return value == 42.0f; }));
+  EXPECT_EQ(0, cached->status());
+
+  auto fresh = provider->create_iterator();
+  ASSERT_NE(nullptr, fresh);
+  fresh->next();
+  ASSERT_TRUE(fresh->is_valid());
+  EXPECT_EQ(1u, fresh->key());
+  const auto *fresh_data = static_cast<const float *>(fresh->data());
+  ASSERT_NE(nullptr, fresh_data);
+  EXPECT_TRUE(std::equal(row.begin(), row.end(), fresh_data));
 }
 
 TEST_F(FlatStreamerTest, BatchSnapshotsFitWithoutArenaPadding) {

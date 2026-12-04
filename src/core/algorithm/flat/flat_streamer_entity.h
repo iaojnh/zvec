@@ -41,6 +41,8 @@
 namespace zvec {
 namespace core {
 
+class FlatOverwriteState;
+
 template <typename Snapshot>
 class MergeSourceFileState;
 
@@ -399,6 +401,14 @@ class FlatStreamerEntity {
   FlatStreamerEntity &operator=(const FlatStreamerEntity &) = delete;
 
  private:
+  int recover_pending_overwrite();
+
+  std::shared_lock<std::shared_mutex> lock_overwrite_reads(int &status) const;
+
+  int read_block_payload(const BlockLocation &block,
+                         IndexStorage::MemoryBlock &vectors,
+                         IndexStorage::MemoryBlock &keys) const;
+
   int search_batch_rows(const void *query, const IndexFilter &filter,
                         uint32_t *scan_count, IndexCandidateHeap *heap,
                         IndexContext::Stats *context_stats,
@@ -410,14 +420,11 @@ class FlatStreamerEntity {
                    public PositionedIndexIterator {
    public:
     //! Constructor
-    Iterator(const FlatStreamerEntity::Pointer &entity)
-        : entity_(entity), remaining_(entity->vector_count()) {
-      this->read_next_block();
-    }
+    explicit Iterator(const FlatStreamerEntity::Pointer &entity);
     //! Retrieve pointer of data
     const void *data() const override {
       if (!is_valid()) return nullptr;
-      if (entity_->storage_->vec_buffer_pool()) {
+      if (buffered_) {
         return data_ ? data_ : read_vector();
       }
       return reinterpret_cast<const char *>(data_) +
@@ -439,8 +446,16 @@ class FlatStreamerEntity {
     int seek(uint64_t position, size_t rank) override;
     //! Retrieve primary key
     uint64_t key() const override {
-      if (entity_->storage_->vec_buffer_pool()) return key_;
-      return keys_[block_vector_index_];
+      if (!is_valid()) return kInvalidKey;
+      if (!buffered_) return keys_[block_vector_index_];
+      if (overwrite_revision_) {
+        if (!key_observed_ && !data_ && !key_is_current()) {
+          read_key();
+          if (status_ != 0) return kInvalidKey;
+        }
+        key_observed_ = true;
+      }
+      return key_;
     }
     //! Next iterator
     void next() override {
@@ -448,24 +463,40 @@ class FlatStreamerEntity {
       if (++block_vector_index_ == block_vector_count_) {
         ++block_index_;
         this->read_next_block();
-      } else if (entity_->storage_->vec_buffer_pool()) {
-        read_key();
+      } else if (buffered_) {
+        reset_row();
       }
     }
 
    private:
     //! Read next non-empty block
     void read_next_block();
-    void read_key();
+    void reset_row();
+    void read_key() const;
+    void fetch_key() const;
     const void *read_vector() const;
+
+    uint64_t overwrite_revision() const {
+      return overwrite_revision_
+                 ? overwrite_revision_->load(std::memory_order_acquire)
+                 : 0;
+    }
+
+    bool key_is_current() const {
+      return key_revision_ == overwrite_revision();
+    }
 
     //! Members
     std::string buffer_{};
     mutable std::vector<char, ailego::BudgetedAllocator<char>> row_;
-    uint64_t key_{0};
+    mutable uint64_t key_{0};
     const FlatStreamerEntity::Pointer entity_;
+    const bool buffered_;
+    const std::atomic<uint64_t> *const overwrite_revision_;
     IndexStorage::MemoryBlock block_;
     mutable const void *data_{nullptr};
+    mutable bool key_observed_{false};
+    mutable uint64_t key_revision_{0};
     const uint64_t *keys_{nullptr};
     uint32_t segment_id_{1u};  // The first segment is header info
     uint32_t block_index_{0u};
@@ -693,6 +724,7 @@ class FlatStreamerEntity {
 
   mutable std::mutex mutex_{};
   std::shared_ptr<MergeSnapshotState> merge_snapshot_state_;
+  std::shared_ptr<FlatOverwriteState> overwrite_state_;
   // Protects the append-only segment directory and positional prefixes.
   // Loaded reads share the lock; reserve, publication and lazy fill exclude
   // other readers, independently of the serialized add path.
