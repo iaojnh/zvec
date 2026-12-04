@@ -271,6 +271,7 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
   if (bf_context->group_by_search()) {
     return bf_context->group_by_search_impl(query, qmeta, 1);
   } else {
+    bf_context->clear_group_results();
     return (column_major_order_ ? bf_context->search_column(query, qmeta)
                                 : bf_context->search_row(query, qmeta));
   }
@@ -304,6 +305,7 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
   if (bf_context->group_by_search()) {
     return bf_context->group_by_search_impl(query, qmeta, count);
   } else {
+    bf_context->clear_group_results();
     return (column_major_order_ ? bf_context->search_column(query, qmeta, count)
                                 : bf_context->search_row(query, qmeta, count));
   }

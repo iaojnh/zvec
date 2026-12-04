@@ -112,6 +112,13 @@ class FlatSearcherContext : public IndexSearcher::Context {
     return fetch_vector_;
   }
 
+  void clear_group_results() {
+    for (auto &result : group_results_) {
+      result.clear();
+    }
+    group_topk_heaps_.clear();
+  }
+
   void reset_group_results(size_t size) {
     group_results_.clear();
     group_results_.resize(size);
@@ -198,10 +205,16 @@ class FlatSearcherContext : public IndexSearcher::Context {
     group_topk_heaps_.clear();
   }
 
-  void reset() override {}
+  void reset() override {
+    for (auto &heap : result_heaps_) {
+      heap.clear();
+    }
+    clear_group_results();
+  }
 
   //! Reset the context
   void reset(const FlatSearcher<BATCH_SIZE> *owner) {
+    this->reset();
     magic_ = owner->magic();
     feature_size_ = owner->meta().element_size();
 
@@ -1361,6 +1374,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
       query = static_cast<const char *>(query) + qmeta.element_size();
     }
   } else {
+    clear_group_results();
     auto provider = owner_->create_flat_provider();
     if (!provider) return IndexError_NoReady;
     result_heaps_.resize(count);

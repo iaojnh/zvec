@@ -396,4 +396,83 @@ TEST_F(FlatSearcherBudgetTest, GroupBatchReleasesPreviousSnapshots) {
   }
 }
 
+TEST_F(FlatSearcherBudgetTest, OrdinarySearchReleasesGroupedVectorSnapshots) {
+  ASSERT_NO_FATAL_FAILURE(open_index(true, 32));
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  const std::vector<float> queries(2 * kDimension, 1.0f);
+  const std::vector<std::vector<uint64_t>> candidates{{kFirstKey}};
+  enum class SearchMode { kCandidates, kFull, kBatch };
+
+  for (const auto mode :
+       {SearchMode::kCandidates, SearchMode::kFull, SearchMode::kBatch}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    auto context = searcher_->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_topk(1);
+    context->set_group_params(1, 1);
+    context->set_group_by([](uint64_t) { return std::string("group"); });
+    context->set_fetch_vector(true);
+
+    ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes, [&] {
+      const size_t external_before = budget().external_used();
+      ASSERT_EQ(0, searcher_->search_bf_by_p_keys_impl(
+                       queries.data(), candidates, qmeta, context));
+      ASSERT_NO_FATAL_FAILURE(check_group(context->group_result(), 1));
+      ASSERT_EQ(external_before + kRowBytes, budget().external_used());
+
+      context->set_group_params(0, 0);
+      switch (mode) {
+        case SearchMode::kCandidates:
+          ASSERT_EQ(0, searcher_->search_bf_by_p_keys_impl(
+                           queries.data(), candidates, qmeta, context));
+          break;
+        case SearchMode::kFull:
+          ASSERT_EQ(0, searcher_->search_impl(queries.data(), qmeta, context));
+          break;
+        case SearchMode::kBatch:
+          ASSERT_EQ(0,
+                    searcher_->search_impl(queries.data(), qmeta, 2, context));
+          break;
+      }
+      EXPECT_EQ(external_before, budget().external_used());
+      EXPECT_TRUE(context->group_result().empty());
+      const size_t count = mode == SearchMode::kBatch ? 2 : 1;
+      for (size_t q = 0; q < count; ++q) {
+        ASSERT_EQ(1U, context->result(q).size());
+        EXPECT_EQ(kFirstKey, context->result(q)[0].key());
+        EXPECT_FLOAT_EQ(0.0f, context->result(q)[0].score());
+      }
+      context->reset();
+      for (size_t q = 0; q < count; ++q) {
+        EXPECT_TRUE(context->result(q).empty());
+      }
+    }));
+  }
+}
+
+TEST_F(FlatSearcherBudgetTest, ResetReleasesGroupedVectorSnapshots) {
+  ASSERT_NO_FATAL_FAILURE(open_index(true, 32));
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  const std::vector<float> query(kDimension, 1.0f);
+  const std::vector<std::vector<uint64_t>> candidates{{kFirstKey}};
+  auto context = searcher_->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_group_params(1, 1);
+  context->set_group_by([](uint64_t) { return std::string("group"); });
+  context->set_fetch_vector(true);
+
+  ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes, [&] {
+    const size_t external_before = budget().external_used();
+    for (size_t attempt = 0; attempt < 2; ++attempt) {
+      ASSERT_EQ(0, searcher_->search_bf_by_p_keys_impl(query.data(), candidates,
+                                                       qmeta, context));
+      ASSERT_NO_FATAL_FAILURE(check_group(context->group_result(), 1));
+      ASSERT_EQ(external_before + kRowBytes, budget().external_used());
+      context->reset();
+      EXPECT_EQ(external_before, budget().external_used());
+      EXPECT_TRUE(context->group_result().empty());
+    }
+  }));
+}
+
 }  // namespace
