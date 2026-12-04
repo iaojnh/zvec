@@ -13,19 +13,43 @@
 // limitations under the License.
 #pragma once
 
+#include <algorithm>
 #include <limits>
+#include <optional>
 #include <type_traits>
+#include <vector>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
 #include "paged_build_buffer.h"
 
 namespace zvec::core {
 
+template <typename T>
+class PagedSortWorkspaceAllocator : public ailego::BudgetedAllocator<T> {
+ public:
+  template <typename U>
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  struct rebind {
+    using other = PagedSortWorkspaceAllocator<U>;
+  };
+
+  PagedSortWorkspaceAllocator() = default;
+  template <typename U>
+  PagedSortWorkspaceAllocator(const PagedSortWorkspaceAllocator<U> &) {}
+
+  T *allocate(size_t count) {
+    using Pending = ailego::MemoryLimitPool::PendingAllocation;
+    return this->allocate_with_policy(count, Pending::Kind::kExternal);
+  }
+};
+
 // External merge sort for fixed-width scratch records. Only three bounded
-// tiles are on the heap; the runs and merge output share the process pool.
+// tiles are on the heap. Adaptive callers use the same scratch file for merge
+// output and reduce the tile size until the workspace fits.
 // Equal records retain input order across merge passes.
 // With an explicit count, records must reserve space for twice that many
 // records. Merge passes use the second half of the same file, avoiding a
 // second page table. The sorted result always ends at offset zero.
-template <typename T, typename Compare, typename Buffer>
+template <typename T, bool kAdaptive = false, typename Compare, typename Buffer>
 int SortPagedRecords(Buffer *records, Compare less,
                      size_t count = std::numeric_limits<size_t>::max()) try {
   static_assert(std::is_trivially_copyable<T>::value,
@@ -37,31 +61,65 @@ int SortPagedRecords(Buffer *records, Compare less,
     if (count > records->size() / sizeof(T) / 2)
       return IndexError_InvalidArgument;
   } else {
+    if constexpr (kAdaptive) return IndexError_InvalidArgument;
     count = records->size() / sizeof(T);
   }
   if (count < 2) return 0;
-  const size_t tile =
-      records->paged() ? std::max<size_t>(1, 64 * 1024 / sizeof(T)) : count;
-  ailego::BudgetedVector<T> left(std::min(tile, count));
+  const size_t max_tile = std::max<size_t>(1, 64 * 1024 / sizeof(T));
+  size_t tile = std::min(count, max_tile);
+  ailego::BudgetedVector<T> left_tile;
+  std::vector<T, PagedSortWorkspaceAllocator<T>> workspace;
+  T *left = nullptr;
+  if constexpr (kAdaptive) {
+    for (;;) {
+      const bool merge = tile < count;
+      try {
+        workspace.resize(merge ? 3 * tile : tile);
+        break;
+      } catch (const std::bad_alloc &) {
+        if (tile == 1) return IndexError_NoMemory;
+        tile = std::max<size_t>(1, tile / (merge ? 2 : 3));
+      }
+    }
+    left = workspace.data();
+  } else {
+    tile = records->paged() ? tile : count;
+    left_tile.resize(tile);
+    left = left_tile.data();
+  }
   for (size_t first = 0; first < count; first += tile) {
     const size_t n = std::min(tile, count - first);
-    int ret = records->read(first * sizeof(T), left.data(), n * sizeof(T));
+    int ret = records->read(first * sizeof(T), left, n * sizeof(T));
     if (ret != 0) return ret;
-    std::sort(left.begin(), left.begin() + n, less);
-    ret = records->write(first * sizeof(T), left.data(), n * sizeof(T));
+    std::sort(left, left + n, less);
+    ret = records->write(first * sizeof(T), left, n * sizeof(T));
     if (ret != 0) return ret;
   }
   if (count <= tile) return 0;
-  Buffer separate_output;
-  auto *output = shared_scratch ? records : &separate_output;
+  std::optional<Buffer> separate_output;
+  auto *output = records;
   int ret = 0;
-  if (!shared_scratch) {
-    ret = output->init(records->size());
-    if (ret != 0) return ret;
+  if constexpr (!kAdaptive) {
+    if (!shared_scratch) {
+      output = &separate_output.emplace();
+      ret = output->init(records->size());
+      if (ret != 0) return ret;
+    }
   }
   size_t input_base = 0;
   size_t output_base = shared_scratch ? count * sizeof(T) : 0;
-  ailego::BudgetedVector<T> right(left.size()), merged(left.size());
+  ailego::BudgetedVector<T> right_tile, merged_tile;
+  T *right = nullptr;
+  T *merged = nullptr;
+  if constexpr (kAdaptive) {
+    right = left + tile;
+    merged = right + tile;
+  } else {
+    right_tile.resize(tile);
+    merged_tile.resize(tile);
+    right = right_tile.data();
+    merged = merged_tile.data();
+  }
   for (size_t width = tile; width < count;) {
     for (size_t first = 0; first < count;) {
       const size_t middle = first + std::min(width, count - first);
@@ -71,16 +129,15 @@ int SortPagedRecords(Buffer *records, Compare less,
       while (l < middle || r < end || li < ln || ri < rn) {
         if (li == ln && l < middle) {
           ln = std::min(tile, middle - l);
-          ret = records->read(input_base + l * sizeof(T), left.data(),
-                              ln * sizeof(T));
+          ret = records->read(input_base + l * sizeof(T), left, ln * sizeof(T));
           if (ret != 0) return ret;
           l += ln;
           li = 0;
         }
         if (ri == rn && r < end) {
           rn = std::min(tile, end - r);
-          ret = records->read(input_base + r * sizeof(T), right.data(),
-                              rn * sizeof(T));
+          ret =
+              records->read(input_base + r * sizeof(T), right, rn * sizeof(T));
           if (ret != 0) return ret;
           r += rn;
           ri = 0;
@@ -90,8 +147,8 @@ int SortPagedRecords(Buffer *records, Compare less,
         } else {
           merged[pending++] = right[ri++];
         }
-        if (pending == merged.size()) {
-          ret = output->write(output_base + written * sizeof(T), merged.data(),
+        if (pending == tile) {
+          ret = output->write(output_base + written * sizeof(T), merged,
                               pending * sizeof(T));
           if (ret != 0) return ret;
           written += pending;
@@ -99,7 +156,7 @@ int SortPagedRecords(Buffer *records, Compare less,
         }
       }
       if (pending) {
-        ret = output->write(output_base + written * sizeof(T), merged.data(),
+        ret = output->write(output_base + written * sizeof(T), merged,
                             pending * sizeof(T));
         if (ret != 0) return ret;
       }
@@ -107,16 +164,16 @@ int SortPagedRecords(Buffer *records, Compare less,
     }
     if (shared_scratch)
       std::swap(input_base, output_base);
-    else
+    else if constexpr (!kAdaptive)
       std::swap(*records, *output);
     width = width > count / 2 ? count : width * 2;
   }
   if (input_base != 0) {
     for (size_t first = 0; first < count; first += tile) {
       const size_t bytes = std::min(tile, count - first) * sizeof(T);
-      ret = records->read(input_base + first * sizeof(T), left.data(), bytes);
+      ret = records->read(input_base + first * sizeof(T), left, bytes);
       if (ret != 0) return ret;
-      ret = records->write(first * sizeof(T), left.data(), bytes);
+      ret = records->write(first * sizeof(T), left, bytes);
       if (ret != 0) return ret;
     }
   }

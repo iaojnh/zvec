@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
+#include <chrono>
 #include <limits>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/io/file.h>
+#include "ailego/pattern/scope_guard.h"
 #if !defined(_WIN64) && !defined(_WIN32)
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -949,6 +952,62 @@ bool File::MemoryUnlock(void *addr, size_t len) {
 }
 
 #endif
+
+bool File::create_temporary(const std::string &directory) {
+  if (is_valid() || directory.empty()) return false;
+  const auto parent = FileHelper::PathFromUtf8(directory);
+  static std::atomic<uint64_t> sequence{0};
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto scratch_name = [stamp] {
+    const auto suffix = sequence.fetch_add(1, std::memory_order_relaxed);
+    return ".zvec-scratch-" + std::to_string(stamp) + "-" +
+           std::to_string(suffix);
+  };
+#if defined(_WIN32) || defined(_WIN64)
+  for (unsigned attempt = 0; attempt < 64; ++attempt) {
+    const auto path = FileHelper::PathToUtf8(parent / scratch_name());
+    if (create_delete_on_close(path.c_str())) return true;
+    const auto error = ::GetLastError();
+    if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS)
+      return false;
+  }
+  return false;
+#else
+#if defined(O_SEARCH)
+  constexpr int access = O_SEARCH;
+#elif defined(O_PATH)
+  constexpr int access = O_PATH;
+#else
+  constexpr int access = O_RDONLY;
+#endif
+  const auto create_at = [&](int descriptor,
+                             const std::filesystem::path &path) {
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+      const auto name = path / scratch_name();
+      if (create_unlinked_at(descriptor, name.c_str(),
+                             path.empty() ? "." : path.c_str())) {
+        return true;
+      }
+      if (errno != EEXIST) return false;
+    }
+    return false;
+  };
+  const int parent_fd = OpenSafely(parent.c_str(), access | O_DIRECTORY);
+  if (parent_fd != -1) {
+    const auto close_parent = ScopeGuard::Make([&] { CloseSafely(parent_fd); });
+    if (create_at(parent_fd, {})) return true;
+    if (errno != EMFILE && errno != ENFILE) return false;
+  } else if (errno != EMFILE && errno != ENFILE) {
+    return false;
+  }
+  // A pathname is only needed until unlink, so creation can proceed with
+  // just one free descriptor when the directory is still reachable.
+  std::error_code error;
+  const auto absolute = std::filesystem::absolute(parent, error);
+  return !error && create_at(AT_FDCWD, absolute);
+#endif
+}
 
 bool File::MemoryLock(void *addr, size_t len) {
   const size_t reserved = addr ? ReserveMappedPages(addr, len) : 0;

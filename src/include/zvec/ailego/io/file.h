@@ -109,6 +109,9 @@ class ZVEC_AILEGO_API File {
   //! Create an empty file only when the path is unused.
   bool create_exclusive(const char *path);
 
+  //! Create an empty private file whose storage lasts until close.
+  bool create_temporary(const std::string &directory);
+
 #if defined(_WIN32) || defined(_WIN64)
   //! Create an exclusive file whose lifetime is tied to its handle.
   bool create_delete_on_close(const char *path);

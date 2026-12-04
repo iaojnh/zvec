@@ -18,8 +18,7 @@
 #include <numeric>
 #include <type_traits>
 #include <vector>
-#include "utility/appendable_build_buffer.h"
-#include "utility/paged_record_sort.h"
+#include "flat_key_spill.h"
 #include "flat_utility.h"
 
 namespace zvec::core {
@@ -87,7 +86,11 @@ class FlatDumpKeys {
   }
 
   int write_keys(IndexDumper *dumper,
-                 const std::string &name = FLAT_SEGMENT_KEYS_SEG_ID) const {
+                 const std::string &name = FLAT_SEGMENT_KEYS_SEG_ID) {
+    if (disk_backed_) {
+      const int ret = records_.finish_append();
+      if (ret != 0) return ret;
+    }
     return write_values<uint64_t>(
         dumper, name, [](const auto &record) { return record.key; });
   }
@@ -101,9 +104,12 @@ class FlatDumpKeys {
         return keys_[a] != keys_[b] ? keys_[a] < keys_[b] : a < b;
       });
     } else if (disk_backed_) {
-      int ret = records_.resize(2 * count_ * sizeof(KeyOrderRecord));
+      int ret = records_.finish_append();
       if (ret != 0) return ret;
-      ret = SortPagedRecords<KeyOrderRecord>(&records_, key_order, count_);
+      ret = records_.resize(2 * count_ * sizeof(KeyOrderRecord));
+      if (ret != 0) return ret;
+      ret =
+          SortPagedRecords<KeyOrderRecord, true>(&records_, key_order, count_);
       if (ret != 0) return ret;
     } else if (!ordinal_keys_) {
       std::sort(memory_records_.begin(), memory_records_.end(), key_order);
@@ -160,24 +166,19 @@ class FlatDumpKeys {
   }
 
   int append_to_disk(const KeyOrderRecord &record) try {
-    const size_t offset = count_ * sizeof(record);
-    const size_t size = offset + sizeof(record);
-    if (disk_backed_) {
-      const int ret = records_.resize(size);
-      return ret == 0 ? records_.write(offset, &record, sizeof(record)) : ret;
-    }
+    if (disk_backed_) return records_.append(record);
 
     // Publish scratch only after it holds every record. On failure the
     // temporary file is removed and its memory is released.
-    AppendableBuildBuffer scratch;
+    FlatKeySpill scratch;
     const auto directory =
         scratch_dumper_ ? scratch_dumper_->scratch_directory() : std::string{};
-    int ret = scratch.resize(size, directory);
+    int ret = scratch.open(directory);
     if (ret != 0) return ret;
     ret = ordinal_keys_ ? materialize_ordinal_prefix(scratch)
-                        : scratch.write(0, memory_records_.data(), offset);
+                        : scratch.append(memory_records_.data(), count_);
     if (ret != 0) return ret;
-    ret = scratch.write(offset, &record, sizeof(record));
+    ret = scratch.append(&record, 1);
     if (ret != 0) return ret;
     records_ = std::move(scratch);
     ailego::BudgetedVector<KeyOrderRecord>{}.swap(memory_records_);
@@ -188,7 +189,7 @@ class FlatDumpKeys {
   }
 
   // The first non-ordinal key makes earlier rows part of the general sort.
-  int materialize_ordinal_prefix(AppendableBuildBuffer &scratch) const {
+  int materialize_ordinal_prefix(FlatKeySpill &scratch) const {
     std::array<KeyOrderRecord, 1024> records{};
     for (size_t first = 0; first < count_; first += records.size()) {
       const size_t n = std::min(records.size(), count_ - first);
@@ -196,8 +197,7 @@ class FlatDumpKeys {
         const auto id = static_cast<uint32_t>(first + i);
         records[i] = {id, id, 0};
       }
-      const int ret = scratch.write(first * sizeof(KeyOrderRecord),
-                                    records.data(), n * sizeof(KeyOrderRecord));
+      const int ret = scratch.append(records.data(), n);
       if (ret != 0) return ret;
     }
     return 0;
@@ -205,7 +205,7 @@ class FlatDumpKeys {
 
   template <typename T, typename Extract>
   int write_values(IndexDumper *dumper, const std::string &name,
-                   Extract extract) const {
+                   Extract extract) {
     if (!dumper) return IndexError_InvalidArgument;
     std::array<KeyOrderRecord, 1024> records{};
     std::array<T, 1024> values{};
@@ -240,7 +240,7 @@ class FlatDumpKeys {
     return dumper->append(name, bytes, padding_size, 0);
   }
 
-  AppendableBuildBuffer records_;
+  FlatKeySpill records_;
   ailego::BudgetedVector<KeyOrderRecord> memory_records_;
   const IndexDumper *scratch_dumper_;
   const size_t expected_count_;

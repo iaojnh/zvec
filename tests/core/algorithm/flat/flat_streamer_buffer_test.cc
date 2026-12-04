@@ -2087,6 +2087,64 @@ TEST_F(FlatStreamerTest, BufferPoolDumpSpillsToOutputWhenBudgetIsTight) {
   }
 }
 
+TEST_F(FlatStreamerTest, BufferPoolDumpSpillsWithSmallWorkspace) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  constexpr size_t kDimension = 16;
+  constexpr uint32_t kCount = 16384;
+  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, kDimension);
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "small-workspace-source", true));
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+
+  const auto key_at = [](uint32_t i) { return kCount - i; };
+  std::array<float, kDimension> row{};
+  for (uint32_t i = 0; i < kCount; ++i) {
+    row.fill(static_cast<float>(i));
+    ASSERT_EQ(0,
+              streamer->add_impl(key_at(i), row.data(), query_meta, context));
+  }
+
+  const auto output_directory = std::filesystem::path(dir_) / "small-workspace";
+  const auto output = FileHelper::PathToUtf8(output_directory / "dump");
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(output));
+  constexpr size_t kWorkingMemory = 176UL << 10;
+  ASSERT_NO_FATAL_FAILURE(
+      WithInvalidTemporaryDirectory(dir_ + "not-a-directory", [&] {
+        WithColdFlatDumpBudget(*streamer, kWorkingMemory, [&] {
+          ASSERT_EQ(0, streamer->dump(dumper));
+          ASSERT_EQ(0, dumper->close());
+        });
+      }));
+  EXPECT_EQ(1,
+            std::distance(std::filesystem::directory_iterator(output_directory),
+                          std::filesystem::directory_iterator{}));
+
+  auto reader = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(0, reader->init({}));
+  ASSERT_EQ(0, reader->open(output, false));
+  CheckFlatDump(reader, kCount, kDimension, key_at,
+                [](uint32_t i) { return kCount - 1 - i; });
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 TEST_F(FlatStreamerTest, DenseBufferPoolDumpLeavesMemoryForSourceReads) {
   auto &pool = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = pool.capacity();
