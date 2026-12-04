@@ -45,12 +45,10 @@ class RollbackDirectory {
 };
 #endif
 
-// Owns the exact scratch file used by an overwrite, including any private
-// directory. Recovery and cleanup remain valid if a parent directory moves.
+// Owns an overwrite's scratch file. Closing it releases the saved bytes.
 class RollbackFile {
  public:
   RollbackFile() = default;
-  ~RollbackFile();
   RollbackFile(const RollbackFile &) = delete;
   RollbackFile &operator=(const RollbackFile &) = delete;
 
@@ -66,12 +64,6 @@ class RollbackFile {
 
  private:
   ailego::File file_;
-#if !defined(_WIN32)
-  int parent_fd_{-1};
-  int directory_fd_{-1};
-  std::string directory_name_;
-  ailego::File::Identity directory_identity_;
-#endif
 };
 
 }  // namespace zvec::core
