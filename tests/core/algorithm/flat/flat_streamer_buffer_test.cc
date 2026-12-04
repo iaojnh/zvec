@@ -18,6 +18,7 @@
 #include <zvec/core/framework/index_streamer.h>
 #include "ailego/pattern/scope_guard.h"
 #include "flat/flat_index_format.h"
+#include "tests/core/file_descriptor_limit_test_helper.h"
 #include "tests/test_util.h"
 #include "utility/rollback_file.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
@@ -697,28 +698,6 @@ void WithTwoAvailableBufferPages(Func run) {
   run();
 }
 
-#if !defined(_WIN32)
-template <typename Func>
-void WithTwoSpareFileDescriptors(Func run) {
-  struct rlimit saved_limit {};
-  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &saved_limit));
-  const auto restore_limit = ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, setrlimit(RLIMIT_NOFILE, &saved_limit)); });
-  // Reserve the two lowest unused descriptors to locate the soft limit.
-  File first;
-  File second;
-  ASSERT_TRUE(first.open("/dev/null", true));
-  ASSERT_TRUE(second.open("/dev/null", true));
-  const struct rlimit limit {
-    static_cast<rlim_t>(second.native_handle()) + 1, saved_limit.rlim_max
-  };
-  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &limit));
-  first.close();
-  second.close();
-  run();
-}
-#endif
-
 struct FlatStorageFailure {
   size_t length{0};
   size_t remaining{0};
@@ -1076,7 +1055,7 @@ void FlatStreamerTest::verify_wide_overwrite_location(
     };
 #if !defined(_WIN32)
     if (location == OverwriteLocation::kTwoSpareDescriptors) {
-      WithTwoSpareFileDescriptors(overwrite);
+      zvec::test_util::WithSpareFileDescriptors<2>(overwrite);
       return;
     }
 #endif
@@ -1296,7 +1275,7 @@ TEST_F(FlatStreamerTest, OpensExistingIndexViaShortPathFromDeepDirectory) {
   }
 }
 
-TEST_F(FlatStreamerTest, WideOverwriteUsesScratchWhenIndexParentIsReadOnly) {
+TEST_F(FlatStreamerTest, WideOverwriteUsesScratchWithOneSpareFileDescriptor) {
   if (geteuid() == 0) GTEST_SKIP() << "Requires directory permissions";
   namespace fs = std::filesystem;
   const auto parent = fs::absolute(dir_ + "protected-index");
@@ -1348,20 +1327,15 @@ TEST_F(FlatStreamerTest, WideOverwriteUsesScratchWhenIndexParentIsReadOnly) {
   ASSERT_FALSE(fs::create_directory(parent / "probe", error));
   ASSERT_EQ(std::errc::permission_denied, error);
 
-  for (int i = 0; i < 4; ++i)
-    BlockEvictionQueue::get_instance().reclaim_for_allocation(1UL << 20);
-  const size_t available = budget.available();
-  const size_t working_pages = 2 * kVectorPageSize;
-  ASSERT_GT(available, working_pages);
   std::fill(row.begin(), row.end(), 7.0f);
-  {
-    const size_t held = available - working_pages;
-    ASSERT_TRUE(budget.try_charge_external(held));
-    const auto release =
-        ScopeGuard::Make([&] { budget.release_external(held); });
-    ASSERT_EQ(0,
-              streamer->add_with_id_impl(0, row.data(), query_meta, context));
-  }
+  WithTwoAvailableBufferPages([&] {
+    zvec::test_util::WithSpareFileDescriptors<1>([&] {
+      EXPECT_EQ(0,
+                streamer->add_with_id_impl(0, row.data(), query_meta, context));
+      File probe;
+      EXPECT_TRUE(probe.open("/dev/null", true));
+    });
+  });
   EXPECT_TRUE(fs::is_empty(scratch));
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());

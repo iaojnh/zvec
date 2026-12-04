@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cinttypes>
 #include <cstring>
 #include <limits>
@@ -26,6 +27,7 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1489,10 +1491,10 @@ class BufferStorage : public IndexStorage {
   bool create_rollback_file(RollbackFile *scratch) const override {
     if (!buffer_pool_) return false;
 #if !defined(_WIN32)
-    if (rollback_directory_.is_open() &&
-        (staged_file_ || rollback_directory_.matches(
-                             FileIdentity(buffer_pool_->file_descriptor())))) {
-      return scratch->create(rollback_directory_);
+    if ((staged_file_ || rollback_directory_.matches(
+                             FileIdentity(buffer_pool_->file_descriptor()))) &&
+        scratch->create(rollback_directory_)) {
+      return true;
     }
 #endif
     // If the file has been moved to a different directory, discover that
@@ -1700,44 +1702,58 @@ class BufferStorage : public IndexStorage {
 
     const auto &io_path = staged_file_ ? staged_file_->path() : path;
     ailego::File locked_file;
-    if (writable && !locked_file.open(io_path.c_str(), false, false)) {
-      return IndexError_OpenFile;
+    if (writable) {
+      while (!locked_file.open(io_path.c_str(), false, false)) {
+#if !defined(_WIN32)
+        if (RollbackDirectory::release_cached_descriptor(errno)) continue;
+#endif
+        return IndexError_OpenFile;
+      }
     }
     IndexFileWriteLock file_lock(locked_file.native_handle());
     if (writable) {
       const int status = file_lock.try_lock();
       if (status != 0) return status;
     }
-    try {
-      auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
-          io_path, writable, staged_file_ != nullptr);
-      if (temporary_) candidate_pool->discard_on_close();
-      const auto identity = FileIdentity(candidate_pool->file_descriptor());
-      if ((created_file->valid && !(identity == *created_file)) ||
-          (writable && !(identity == locked_file.identity()))) {
-        LOG_ERROR("Index file was replaced during open %s", path.c_str());
+    for (;;) {
+      try {
+        auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
+            io_path, writable, staged_file_ != nullptr);
+        if (temporary_) candidate_pool->discard_on_close();
+        const auto identity = FileIdentity(candidate_pool->file_descriptor());
+        if ((created_file->valid && !(identity == *created_file)) ||
+            (writable && !(identity == locked_file.identity()))) {
+          LOG_ERROR("Index file was replaced during open %s", path.c_str());
+          return IndexError_OpenFile;
+        }
+#if !defined(_WIN32)
+        if (writable) {
+          rollback_directory_.open_for_file(
+              io_path, identity, staged_file_ ? path : std::string{});
+        }
+#endif
+        auto candidate_handle =
+            std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
+        auto generation = std::allocate_shared<DirectoryGeneration>(
+            ailego::BudgetedAllocator<DirectoryGeneration>{});
+        buffer_pool_ = std::move(candidate_pool);
+        buffer_pool_handle_ = std::move(candidate_handle);
+        directory_generation_ = std::move(generation);
+        break;
+      } catch (const std::bad_alloc &) {
+        LOG_ERROR("Out of memory opening BufferStorage: %s", path.c_str());
+        return IndexError_NoMemory;
+      } catch (const std::runtime_error &error) {
+#if !defined(_WIN32)
+        const auto *cause = dynamic_cast<const std::system_error *>(&error);
+        if (cause &&
+            RollbackDirectory::release_cached_descriptor(cause->code().value()))
+          continue;
+#endif
+        LOG_ERROR("Failed to open BufferStorage file %s: %s", path.c_str(),
+                  error.what());
         return IndexError_OpenFile;
       }
-#if !defined(_WIN32)
-      if (writable) {
-        rollback_directory_.open_for_file(io_path, identity,
-                                          staged_file_ ? path : std::string{});
-      }
-#endif
-      auto candidate_handle =
-          std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
-      auto generation = std::allocate_shared<DirectoryGeneration>(
-          ailego::BudgetedAllocator<DirectoryGeneration>{});
-      buffer_pool_ = std::move(candidate_pool);
-      buffer_pool_handle_ = std::move(candidate_handle);
-      directory_generation_ = std::move(generation);
-    } catch (const std::bad_alloc &) {
-      LOG_ERROR("Out of memory opening BufferStorage: %s", path.c_str());
-      return IndexError_NoMemory;
-    } catch (const std::runtime_error &error) {
-      LOG_ERROR("Failed to open BufferStorage file %s: %s", path.c_str(),
-                error.what());
-      return IndexError_OpenFile;
     }
     int ret;
     try {

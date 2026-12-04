@@ -271,14 +271,17 @@ bool File::create_exclusive(const char *path) {
   return true;
 }
 
-bool File::create_unlinked_at(int directory, const char *name) {
+bool File::create_unlinked_at(int directory, const char *name,
+                              const char *directory_path) {
   ailego_false_if_false(native_handle_ == File::InvalidHandle && name);
   int fd = -1;
 #if defined(O_TMPFILE)
   do {
-    fd = ::openat(directory, ".", O_RDWR | O_TMPFILE | O_EXCL | O_CLOEXEC,
-                  S_IRUSR | S_IWUSR);
+    fd = ::openat(directory, directory_path,
+                  O_RDWR | O_TMPFILE | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
   } while (fd == -1 && errno == EINTR);
+#else
+  (void)directory_path;
 #endif
   if (fd == -1) {
     do {
