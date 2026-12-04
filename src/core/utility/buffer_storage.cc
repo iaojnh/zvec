@@ -73,12 +73,16 @@ inline bool AlignBufferSize(size_t size, size_t *aligned_size,
   return true;
 }
 
-ailego::File::Identity FileIdentity(int fd) {
+ailego::File::NativeHandle BackingFileHandle(int fd) {
 #if defined(_MSC_VER)
-  return ailego::File::Identify(reinterpret_cast<HANDLE>(_get_osfhandle(fd)));
+  return reinterpret_cast<HANDLE>(_get_osfhandle(fd));
 #else
-  return ailego::File::Identify(fd);
+  return fd;
 #endif
+}
+
+ailego::File::Identity FileIdentity(int fd) {
+  return ailego::File::Identify(BackingFileHandle(fd));
 }
 
 // C++17-compatible atomic access to serialized uint64_t fields.
@@ -1498,7 +1502,21 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
   }
 
   std::string resolved_file_path() const override {
-    return resolved_file_name_;
+    if (!buffer_pool_) return {};
+    const auto handle = BackingFileHandle(buffer_pool_->file_descriptor());
+    std::string path;
+    if (!ailego::FileHelper::GetFilePath(handle, &path) ||
+        !(ailego::File::IdentifyPath(path) == ailego::File::Identify(handle))) {
+      return {};
+    }
+    const auto target = ailego::FileHelper::PathFromUtf8(path);
+    if (!target.is_absolute()) return {};
+    if (!staged_file_) return path;
+
+    // Until publication the descriptor points inside a private sibling.
+    // Keep rollback scratch beside it so publishing can remove that sibling.
+    return ailego::FileHelper::PathToUtf8(target.parent_path().parent_path() /
+                                          target.filename());
   }
 
   ailego::File::Identity shared_file_identity() const override {
@@ -1539,14 +1557,6 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
     int ret = flush_index_locked();
     if (ret != 0) return ret;
     candidate.file_name_ = path;
-    std::string resolved_path;
-    if (!path.empty()) {
-      std::error_code error;
-      const auto absolute_path = std::filesystem::absolute(
-          ailego::FileHelper::PathFromUtf8(path), error);
-      if (!error) resolved_path = ailego::FileHelper::PathToUtf8(absolute_path);
-    }
-    const auto &open_path = resolved_path.empty() ? path : resolved_path;
     ailego::File::Identity created_file;
     bool published = false;
     AILEGO_DEFER([&] {
@@ -1556,12 +1566,12 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
       }
       if (!temporary_ && created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
-        if (!ailego::File::DeleteIfSame(open_path, created_file)) {
+        if (!ailego::File::DeleteIfSame(path, created_file)) {
           LOG_ERROR("Failed to remove incomplete index file %s", path.c_str());
         }
       }
     });
-    ret = candidate.open_unpublished(open_path, options, &created_file);
+    ret = candidate.open_unpublished(path, options, &created_file);
     if (ret != 0) return ret;
     if (!options.defer_publication) {
       const bool staged = static_cast<bool>(candidate.staged_file_);
@@ -1609,7 +1619,6 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
                          std::memory_order_relaxed);
       candidate.index_dirty_.store(previous_dirty, std::memory_order_relaxed);
     }
-    resolved_file_name_ = std::move(resolved_path);
     published = true;
     if (options.created_file) *options.created_file = created_file;
     return 0;
@@ -2341,7 +2350,6 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
     read_scratch_.clear();
     invalidate_directory();
     file_name_.clear();
-    resolved_file_name_.clear();
     segments_.reset();
     decltype(meta_chains_)().swap(meta_chains_);
     buffer_pool_handle_.reset();
@@ -2785,7 +2793,6 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
 
   // buffer manager
   std::string file_name_;
-  std::string resolved_file_name_;
   std::unique_ptr<ailego::StagedPath> staged_file_;
   using SegmentMap =
       std::unordered_map<std::string_view, SegmentState,

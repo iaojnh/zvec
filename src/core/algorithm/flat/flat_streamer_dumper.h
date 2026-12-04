@@ -35,8 +35,10 @@ class FlatStreamerDumper {
   int dump(const IndexDumper::Pointer &dumper) try {
     ailego::ElapsedTime stamp;
 
-    FlatDumpKeys keys(owner_->entity().uses_buffer_pool() &&
-                      ailego::MemoryLimitPool::get_instance().capacity() != 0);
+    FlatDumpKeys keys(
+        owner_->entity().uses_buffer_pool() &&
+            ailego::MemoryLimitPool::get_instance().capacity() != 0,
+        dumper.get());
     if (owner_->meta().major_order() == IndexMeta::MO_COLUMN) {
       int error_code = this->write_column_index(dumper.get(), &keys);
       if (error_code != 0) {

@@ -39,7 +39,7 @@ class AppendableBuildBuffer {
     return ret;
   }
 
-  int resize(size_t bytes) try {
+  int resize(size_t bytes, const std::string &scratch_directory = {}) try {
     if (!size_ && !file_ && memory_.empty()) {
       paged_ = ailego::MemoryLimitPool::get_instance().capacity() != 0;
     }
@@ -48,9 +48,16 @@ class AppendableBuildBuffer {
     } else if (bytes) {
       if (!file_) {
         std::string prefix;
-        int ret = TemporaryBufferStorage::DefaultPrefix("zvec-append", &prefix);
-        if (ret != 0) return ret;
-        ret = TemporaryBufferStorage::CreateEmpty(prefix, &file_);
+        if (scratch_directory.empty()) {
+          const int ret =
+              TemporaryBufferStorage::DefaultPrefix("zvec-append", &prefix);
+          if (ret != 0) return ret;
+        } else {
+          prefix = ailego::FileHelper::PathToUtf8(
+              ailego::FileHelper::PathFromUtf8(scratch_directory) /
+              "zvec-append");
+        }
+        const int ret = TemporaryBufferStorage::CreateEmpty(prefix, &file_);
         if (ret != 0) return ret;
       }
       const size_t count = bytes / kChunk + (bytes % kChunk != 0);

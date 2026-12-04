@@ -938,7 +938,7 @@ class IndexStorage : public IndexModule {
   }
 
  public:
-  //! Return the absolute index path captured at open, if available.
+  //! Return the current index location for sibling scratch, if available.
   virtual std::string resolved_file_path() const {
     return "";
   }

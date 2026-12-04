@@ -310,13 +310,13 @@ bool FileHelper::GetSelfPath(std::string *path) {
 bool FileHelper::GetFilePath(NativeHandle handle, std::string *path) {
 #if defined(_WIN32) || defined(_WIN64)
   DWORD need = GetFinalPathNameByHandleW(static_cast<HANDLE>(handle), nullptr,
-                                         0, FILE_NAME_OPENED);
+                                         0, FILE_NAME_NORMALIZED);
   if (need == 0) {
     return false;
   }
   std::wstring wbuf(static_cast<size_t>(need) + 1, L'\0');
   DWORD got = GetFinalPathNameByHandleW(
-      static_cast<HANDLE>(handle), wbuf.data(), need + 1, FILE_NAME_OPENED);
+      static_cast<HANDLE>(handle), wbuf.data(), need + 1, FILE_NAME_NORMALIZED);
   if (got == 0 || got > need) {
     return false;
   }
@@ -328,6 +328,7 @@ bool FileHelper::GetFilePath(NativeHandle handle, std::string *path) {
   char src[32];
   snprintf(src, sizeof(src), "/proc/self/fd/%d", handle);
   ssize_t len = readlink(src, buf, PATH_MAX);
+  if (len == PATH_MAX) return false;
 #else
   char buf[PATH_MAX];
   size_t len = 0;
@@ -455,11 +456,21 @@ bool StagedPath::supported() {
 }
 
 bool StagedPath::prepare(const std::string &destination) {
-  return prepare(destination, false);
+  return prepare(destination, ParentMode::Create);
+}
+
+bool StagedPath::prepare_existing_parent(const std::string &destination) {
+  return prepare(destination, ParentMode::Existing);
 }
 
 bool StagedPath::prepare(const std::string &destination,
                          bool defer_parent_creation) {
+  return prepare(destination, defer_parent_creation ? ParentMode::Defer
+                                                    : ParentMode::Create);
+}
+
+bool StagedPath::prepare(const std::string &destination,
+                         ParentMode parent_mode) {
   ClearFsError();
   if (!directory_.empty() || !supported()) return false;
   std::error_code absolute_error;
@@ -479,7 +490,7 @@ bool StagedPath::prepare(const std::string &destination,
   }
   auto parent = target.parent_path();
   if (parent.empty()) parent = ".";
-  if (defer_parent_creation) {
+  if (parent_mode == ParentMode::Defer) {
     std::error_code error;
     while (!fs::is_directory(parent, error)) {
       // Walk only past blocked or absent path components. An inaccessible
@@ -493,7 +504,7 @@ bool StagedPath::prepare(const std::string &destination,
       if (ancestor.empty() || ancestor == parent) return false;
       parent = ancestor;
     }
-  } else if (!MakePathImpl(parent)) {
+  } else if (parent_mode == ParentMode::Create && !MakePathImpl(parent)) {
     return false;
   }
   destination_ = FileHelper::PathToUtf8(target);
@@ -530,7 +541,7 @@ bool StagedPath::prepare(const std::string &destination,
       native_directory_.swap(native_directory);
       native_path_.swap(native_path);
 #endif
-      defer_parent_creation_ = defer_parent_creation;
+      defer_parent_creation_ = parent_mode == ParentMode::Defer;
       return true;
     }
   }

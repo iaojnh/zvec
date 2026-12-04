@@ -36,6 +36,8 @@ class ZVEC_AILEGO_API StagedPath {
 
   static bool supported();
   bool prepare(const std::string &destination);
+  // The destination's parent must already exist.
+  bool prepare_existing_parent(const std::string &destination);
   // A pending result can be staged at an existing ancestor if the requested
   // parent is temporarily blocked. Recreate the parent when publishing.
   bool prepare(const std::string &destination, bool defer_parent_creation);
@@ -46,6 +48,9 @@ class ZVEC_AILEGO_API StagedPath {
   }
 
  private:
+  enum class ParentMode { Create, Defer, Existing };
+  bool prepare(const std::string &destination, ParentMode parent_mode);
+
   std::string destination_;
   std::string directory_;
   std::string path_;

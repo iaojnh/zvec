@@ -146,6 +146,16 @@ struct FileDumper : public IndexDumper, public FileDumpRecovery {
     return pending_output_ ? pending_output_->size() : file_.size();
   }
 
+  std::string scratch_directory() const override {
+    std::string path;
+    if (!file_.is_valid() ||
+        !ailego::FileHelper::GetFilePath(file_.native_handle(), &path)) {
+      return {};
+    }
+    return ailego::FileHelper::PathToUtf8(
+        ailego::FileHelper::PathFromUtf8(path).parent_path());
+  }
+
  protected:
   //! Close index file
   bool close_index() {

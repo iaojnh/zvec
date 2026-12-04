@@ -1570,6 +1570,16 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
 }
 
 TEST(MergedProviderIndexHolderTest, UnpublishedScratchPoolSkipsCloseLogging) {
+  class ScratchAdmissionDumper final : public IndexSegmentDumper {
+   public:
+    using IndexSegmentDumper::IndexSegmentDumper;
+    std::string scratch_directory() const override {
+      scratch_requested = true;
+      return IndexSegmentDumper::scratch_directory();
+    }
+    mutable bool scratch_requested{false};
+  };
+
   class CloseLogCounter final : public ailego::Logger {
    public:
     int init(const ailego::Params &) override {
@@ -1634,18 +1644,21 @@ TEST(MergedProviderIndexHolderTest, UnpublishedScratchPoolSkipsCloseLogging) {
   ASSERT_NE(nullptr, context);
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
   const std::array<float, dimension> row{};
-  // Non-ordinal keys exercise admission of the temporary sort workspace.
-  for (uint64_t id = 0; id < 24; ++id)
+  // A non-ordinal stream larger than the 64 KiB in-memory sort limit
+  // exercises admission of the temporary sort workspace.
+  for (uint64_t id = 0; id < 8192; ++id)
     ASSERT_EQ(0, streamer->add_impl(id * 2, row.data(), qmeta, context));
   {
-    auto dumper = IndexFactory::CreateDumper("FileDumper");
-    ASSERT_NE(nullptr, dumper);
-    ASSERT_EQ(0, dumper->create(failed_path));
+    auto file = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, file);
+    ASSERT_EQ(0, file->create(failed_path));
+    auto dumper = std::make_shared<ScratchAdmissionDumper>(file, "scratch");
     ailego::MemoryReservation pressure;
     constexpr size_t available = 128UL << 10;
     ASSERT_GT(pool.available(), available);
     pressure.add(pool.available() - available);
     EXPECT_EQ(IndexError_NoMemory, streamer->dump(dumper));
+    EXPECT_TRUE(dumper->scratch_requested);
   }
   {
     auto dumper = IndexFactory::CreateDumper("FileDumper");
