@@ -16,13 +16,35 @@
 #include <algorithm>
 #include <cstdint>
 #include <type_traits>
+#include <vector>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_error.h>
 
 namespace zvec::core {
 
+// A failed large tile causes an immediate retry with a smaller one. Reclaim
+// resident pages if possible, without waiting for a larger tile to fit.
+template <typename T>
+class PagedSortWorkspaceAllocator : public ailego::BudgetedAllocator<T> {
+ public:
+  template <typename U>
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  struct rebind {
+    using other = PagedSortWorkspaceAllocator<U>;
+  };
+
+  PagedSortWorkspaceAllocator() = default;
+  template <typename U>
+  PagedSortWorkspaceAllocator(const PagedSortWorkspaceAllocator<U> &) {}
+
+  T *allocate(size_t n) {
+    using Pending = ailego::MemoryLimitPool::PendingAllocation;
+    return this->allocate_with_policy(n, Pending::Kind::kExternal);
+  }
+};
+
 // External merge sort for fixed-width scratch records. Only three bounded
-// tiles are on the heap; the runs and merge output share the process pool.
+// tiles are on the heap; the runs and merge output share the same file.
 // Reserve room for twice the record count so both sets of runs use one file.
 // The sorted records always start at offset zero.
 template <typename T, typename Compare, typename Buffer>
@@ -33,21 +55,33 @@ int SortPagedRecords(Buffer *records, Compare less, size_t count) {
     return IndexError_InvalidArgument;
   }
   if (count < 2) return 0;
-  const size_t tile = std::max<size_t>(1, 64 * 1024 / sizeof(T));
-  ailego::BudgetedVector<T> left(std::min(tile, count));
+  size_t tile = std::min(count, std::max<size_t>(1, 64 * 1024 / sizeof(T)));
+  std::vector<T, PagedSortWorkspaceAllocator<T>> workspace;
+  for (;;) {
+    const bool merge = tile < count;
+    try {
+      workspace.resize(merge ? 3 * tile : tile);
+      break;
+    } catch (const std::bad_alloc &) {
+      if (tile == 1) return IndexError_NoMemory;
+      tile = std::max<size_t>(1, tile / (merge ? 2 : 3));
+    }
+  }
+  T *left = workspace.data();
   for (size_t first = 0; first < count; first += tile) {
     const size_t n = std::min(tile, count - first);
-    int ret = records->read(first * sizeof(T), left.data(), n * sizeof(T));
+    int ret = records->read(first * sizeof(T), left, n * sizeof(T));
     if (ret != 0) return ret;
-    std::sort(left.begin(), left.begin() + n, less);
-    ret = records->write(first * sizeof(T), left.data(), n * sizeof(T));
+    std::sort(left, left + n, less);
+    ret = records->write(first * sizeof(T), left, n * sizeof(T));
     if (ret != 0) return ret;
   }
   if (count <= tile) return 0;
   size_t input_base = 0;
   size_t output_base = count * sizeof(T);
   int ret = 0;
-  ailego::BudgetedVector<T> right(left.size()), merged(left.size());
+  T *right = left + tile;
+  T *merged = right + tile;
   for (size_t width = tile; width < count;) {
     for (size_t first = 0; first < count;) {
       const size_t middle = first + std::min(width, count - first);
@@ -60,7 +94,7 @@ int SortPagedRecords(Buffer *records, Compare less, size_t count) {
              left_index < left_count || right_index < right_count) {
         if (left_index == left_count && left_offset < middle) {
           left_count = std::min(tile, middle - left_offset);
-          ret = records->read(input_base + left_offset * sizeof(T), left.data(),
+          ret = records->read(input_base + left_offset * sizeof(T), left,
                               left_count * sizeof(T));
           if (ret != 0) return ret;
           left_offset += left_count;
@@ -68,8 +102,8 @@ int SortPagedRecords(Buffer *records, Compare less, size_t count) {
         }
         if (right_index == right_count && right_offset < end) {
           right_count = std::min(tile, end - right_offset);
-          ret = records->read(input_base + right_offset * sizeof(T),
-                              right.data(), right_count * sizeof(T));
+          ret = records->read(input_base + right_offset * sizeof(T), right,
+                              right_count * sizeof(T));
           if (ret != 0) return ret;
           right_offset += right_count;
           right_index = 0;
@@ -81,8 +115,8 @@ int SortPagedRecords(Buffer *records, Compare less, size_t count) {
         } else {
           merged[pending++] = right[right_index++];
         }
-        if (pending == merged.size()) {
-          ret = records->write(output_base + written * sizeof(T), merged.data(),
+        if (pending == tile) {
+          ret = records->write(output_base + written * sizeof(T), merged,
                                pending * sizeof(T));
           if (ret != 0) return ret;
           written += pending;
@@ -90,7 +124,7 @@ int SortPagedRecords(Buffer *records, Compare less, size_t count) {
         }
       }
       if (pending) {
-        ret = records->write(output_base + written * sizeof(T), merged.data(),
+        ret = records->write(output_base + written * sizeof(T), merged,
                              pending * sizeof(T));
         if (ret != 0) return ret;
       }
@@ -102,9 +136,9 @@ int SortPagedRecords(Buffer *records, Compare less, size_t count) {
   if (input_base != 0) {
     for (size_t first = 0; first < count; first += tile) {
       const size_t bytes = std::min(tile, count - first) * sizeof(T);
-      ret = records->read(input_base + first * sizeof(T), left.data(), bytes);
+      ret = records->read(input_base + first * sizeof(T), left, bytes);
       if (ret != 0) return ret;
-      ret = records->write(first * sizeof(T), left.data(), bytes);
+      ret = records->write(first * sizeof(T), left, bytes);
       if (ret != 0) return ret;
     }
   }

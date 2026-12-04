@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
+#include <chrono>
 #include <limits>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/io/file.h>
+#include "ailego/pattern/scope_guard.h"
 #if !defined(_WIN64) && !defined(_WIN32)
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -951,6 +954,79 @@ bool File::MemoryUnlock(void *addr, size_t len) {
 }
 
 #endif
+
+bool File::create_temporary(const std::string &directory) {
+  if (is_valid() || directory.empty()) return false;
+  const auto parent = FileHelper::PathFromUtf8(directory);
+#if !defined(_WIN32) && !defined(_WIN64)
+#if defined(O_TMPFILE)
+  int temporary;
+  do {
+    temporary = ::open(parent.c_str(), O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC,
+                       S_IRUSR | S_IWUSR);
+  } while (temporary == -1 && errno == EINTR);
+  if (temporary != -1) {
+    read_only_ = false;
+    native_handle_ = temporary;
+    return true;
+  }
+#endif
+#if defined(O_SEARCH)
+  constexpr int access = O_SEARCH;
+#elif defined(O_PATH)
+  constexpr int access = O_PATH;
+#else
+  constexpr int access = O_RDONLY;
+#endif
+  const int parent_fd = OpenSafely(parent.c_str(), access | O_DIRECTORY);
+  if (parent_fd == -1) return false;
+  const auto close_parent = ScopeGuard::Make([&] { CloseSafely(parent_fd); });
+#endif
+  static std::atomic<uint64_t> sequence{0};
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  for (unsigned attempt = 0; attempt < 64; ++attempt) {
+    const auto suffix = sequence.fetch_add(1, std::memory_order_relaxed);
+    const auto name =
+        ".zvec-scratch-" + std::to_string(stamp) + "-" + std::to_string(suffix);
+#if defined(_WIN32) || defined(_WIN64)
+    const auto path = parent / name;
+    const auto handle = ::CreateFileW(
+        path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_DELETE,
+        nullptr, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+      const auto error = ::GetLastError();
+      if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) continue;
+      return false;
+    }
+#else
+    int handle;
+    do {
+      handle =
+          ::openat(parent_fd, name.c_str(),
+                   O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    } while (handle == -1 && errno == EINTR);
+    if (handle == -1) {
+      if (errno == EEXIST) continue;
+      return false;
+    }
+    // Keep the name local to this call. Later I/O and cleanup only need the
+    // file descriptor, including when the parent directory moves.
+    int removed;
+    do {
+      removed = ::unlinkat(parent_fd, name.c_str(), 0);
+    } while (removed == -1 && errno == EINTR);
+    if (removed != 0) {
+      CloseSafely(handle);
+      return false;
+    }
+#endif
+    read_only_ = false;
+    native_handle_ = handle;
+    return true;
+  }
+  return false;
+}
 
 bool File::MemoryLock(void *addr, size_t len) {
   const size_t reserved = addr ? ReserveMappedPages(addr, len) : 0;
