@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <zvec/ailego/io/file.h>
 
 namespace zvec::core {
@@ -21,7 +22,7 @@ namespace zvec::core {
 #if !defined(_WIN32)
 class RollbackDirectory {
  public:
-  RollbackDirectory() = default;
+  RollbackDirectory();
   ~RollbackDirectory();
   RollbackDirectory(const RollbackDirectory &) = delete;
   RollbackDirectory &operator=(const RollbackDirectory &) = delete;
@@ -32,21 +33,22 @@ class RollbackDirectory {
                      const ailego::File::Identity &index,
                      const std::string &final_path);
   bool matches(const ailego::File::Identity &index) const;
-  bool is_open() const {
-    return fd_ != -1;
-  }
+  // Give required storage I/O priority over cached rollback directories.
+  static bool release_cached_descriptor(int error);
   void swap(RollbackDirectory &other) noexcept;
   void reset() noexcept;
 
  private:
   friend class RollbackFile;
+  mutable std::mutex mutex_;
   int fd_{-1};
   std::string entry_;
+  RollbackDirectory *previous_{nullptr};
+  RollbackDirectory *next_{nullptr};
 };
 #endif
 
-// Owns rollback scratch through its data handle until overwrite or recovery
-// completes.
+// Owns an overwrite's scratch file. Closing it releases the saved bytes.
 class RollbackFile {
  public:
   RollbackFile() = default;
@@ -64,6 +66,9 @@ class RollbackFile {
   }
 
  private:
+#if !defined(_WIN32)
+  bool create_at(int descriptor, const std::filesystem::path &directory);
+#endif
   ailego::File file_;
 };
 

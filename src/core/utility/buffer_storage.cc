@@ -27,6 +27,7 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1523,14 +1524,14 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
   bool create_rollback_file(RollbackFile *scratch) const override {
     if (!buffer_pool_) return false;
 #if !defined(_WIN32)
-    if (rollback_parent_.is_open() &&
-        (staged_file_ || rollback_parent_.matches(
-                             FileIdentity(buffer_pool_->file_descriptor())))) {
-      return scratch->create(rollback_parent_);
+    if ((staged_file_ || rollback_parent_.matches(
+                             FileIdentity(buffer_pool_->file_descriptor()))) &&
+        scratch->create(rollback_parent_)) {
+      return true;
     }
 #endif
-    // If the file has been moved to a different directory, discover that
-    // directory from the open file rather than reusing the original spelling.
+    // If the cached descriptor was released or the file moved to a different
+    // directory, discover the current path from the open file.
     const auto path = ailego::FileHelper::PathFromUtf8(resolved_file_path());
 #if !defined(_WIN32)
     // A long or unnamed file can still use the directory verified at open.
@@ -1744,8 +1745,23 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
 
     try {
       const auto &io_path = staged_file_ ? staged_file_->path() : path;
+#if !defined(_WIN32)
+      std::shared_ptr<ailego::VecBufferPool> candidate_pool;
+      while (!candidate_pool) {
+        try {
+          candidate_pool = std::make_shared<ailego::VecBufferPool>(
+              io_path, writable, staged_file_ != nullptr);
+        } catch (const std::system_error &error) {
+          if (!RollbackDirectory::release_cached_descriptor(
+                  error.code().value())) {
+            throw;
+          }
+        }
+      }
+#else
       auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
           io_path, writable, staged_file_ != nullptr);
+#endif
       // Admission and parsing may release this pool before it is published.
       if (temporary_) candidate_pool->discard_on_close();
       if (created_file->valid &&

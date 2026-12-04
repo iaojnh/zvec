@@ -113,8 +113,10 @@ class ZVEC_AILEGO_API File {
   //! Create an exclusive file whose lifetime is tied to its handle.
   bool create_delete_on_close(const char *path);
 #else
-  //! Create an unnamed file relative to an open directory.
-  bool create_unlinked_at(int directory, const char *name);
+  //! Create an unlinked file relative to an open directory.
+  //! When directory is AT_FDCWD, pass absolute file and parent paths.
+  bool create_unlinked_at(int directory, const char *name,
+                          const char *directory_path = ".");
 #endif
 
   //! Open a local file
