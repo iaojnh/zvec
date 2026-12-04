@@ -20,7 +20,6 @@
 #include <chrono>
 #include <cstring>
 #include <iterator>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <ailego/pattern/defer.h>
@@ -1176,7 +1175,6 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
   int base_flags = writable_ ? O_RDWR : O_RDONLY;
   // Buffered channel for unaligned metadata I/O.
   meta_fd_ = ::open(filename.c_str(), base_flags, 0644);
-  const int meta_open_error = meta_fd_ < 0 ? errno : 0;
   // Keep metadata buffered, but bypass the kernel page cache for page data.
   // Linux uses O_DIRECT; Darwin provides the equivalent through F_NOCACHE.
   int data_flags = base_flags;
@@ -1215,9 +1213,6 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
 #endif
 #endif
   if (fd_ < 0 || meta_fd_ < 0) {
-#if !defined(_MSC_VER)
-    const int open_error = fd_ < 0 ? errno : meta_open_error;
-#endif
     if (fd_ >= 0) {
 #if defined(_MSC_VER)
       _close(fd_);
@@ -1232,12 +1227,6 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
       ::close(meta_fd_);
 #endif
     }
-#if !defined(_MSC_VER)
-    if (open_error == EMFILE || open_error == ENFILE) {
-      throw std::system_error(open_error, std::generic_category(),
-                              "Failed to open file: " + filename);
-    }
-#endif
     throw std::runtime_error("Failed to open file: " + filename);
   }
 #if defined(_MSC_VER)

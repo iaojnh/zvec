@@ -30,7 +30,6 @@
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
-#include "tests/core/file_descriptor_limit_test_helper.h"
 #include "tests/test_util.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 #if RABITQ_SUPPORTED
@@ -5447,49 +5446,6 @@ TEST(IndexInterface, BufferPoolOpenPreservesCreationAndMemoryErrors) {
             index->open(path, {StorageOptions::StorageType::kBufferPool, false,
                                false}));
 }
-
-#if defined(__APPLE__)
-// The five-descriptor budget assumes the pread backend used on Apple
-// platforms. Linux may also retain an io_uring descriptor per pool.
-TEST(IndexInterface,
-     BufferPoolOpensTwoWritableIndexesWithFiveSpareDescriptors) {
-  const std::string root = "buffer_pool_open_descriptor_budget";
-  zvec::test_util::RemoveTestPath(root);
-  const auto remove = zvec::ailego::ScopeGuard::Make(
-      [&] { zvec::test_util::RemoveTestPath(root); });
-  auto &pool = zvec::ailego::PoolPayloadBudget::get_instance();
-  const size_t previous_capacity = pool.capacity();
-  const auto restore = zvec::ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
-  ASSERT_EQ(0, pool.init(64UL << 20));
-
-  constexpr uint32_t kDimension = 16;
-  const auto param = FlatIndexParamBuilder()
-                         .with_metric_type(MetricType::kL2sq)
-                         .with_data_type(DataType::DT_FP32)
-                         .with_dimension(kDimension)
-                         .with_is_sparse(false)
-                         .build();
-  const auto bp = StorageOptions::StorageType::kBufferPool;
-  const std::array paths{root + "/first/index", root + "/second/index"};
-  std::array<Index::Pointer, paths.size()> indexes;
-  for (size_t i = 0; i < paths.size(); ++i) {
-    indexes[i] = IndexFactory::CreateAndInitIndex(*param);
-    ASSERT_NE(nullptr, indexes[i]);
-    ASSERT_EQ(0, indexes[i]->open(paths[i], {bp, true, false}));
-    ASSERT_EQ(0, indexes[i]->close());
-  }
-
-  zvec::test_util::WithSpareFileDescriptors<5>([&] {
-    for (size_t i = 0; i < paths.size(); ++i) {
-      EXPECT_EQ(0, indexes[i]->open(paths[i], {bp, false, false}));
-    }
-  });
-  for (const auto &index : indexes) {
-    ASSERT_EQ(0, index->close());
-  }
-}
-#endif
 
 TEST(IndexInterface, BuilderSetsAllBaseFields) {
   auto param =

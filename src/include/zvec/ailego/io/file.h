@@ -109,16 +109,6 @@ class ZVEC_AILEGO_API File {
   //! Create an empty file only when the path is unused.
   bool create_exclusive(const char *path);
 
-#if defined(_WIN32) || defined(_WIN64)
-  //! Create an exclusive file whose lifetime is tied to its handle.
-  bool create_delete_on_close(const char *path);
-#else
-  //! Create an unlinked file. With AT_FDCWD, pass an absolute file name
-  //! and its absolute parent directory.
-  bool create_unlinked_at(int directory, const char *name,
-                          const char *directory_path = ".");
-#endif
-
   //! Open a local file
   bool open(const char *path, bool rdonly, bool direct);
 

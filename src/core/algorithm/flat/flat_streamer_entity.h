@@ -309,9 +309,7 @@ class FlatStreamerEntity {
   FlatStreamerEntity &operator=(const FlatStreamerEntity &) = delete;
 
  private:
-  int recover_pending_overwrite();
-
-  std::shared_lock<std::shared_mutex> lock_overwrite_reads(int &status) const;
+  std::shared_lock<std::shared_mutex> lock_overwrite_reads() const;
 
   int read_block_payload(const BlockLocation &block,
                          IndexStorage::MemoryBlock &vectors,

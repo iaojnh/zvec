@@ -1870,7 +1870,7 @@ TEST_F(FlatStreamerTest, PositionalRowsReplaceEarlierKeyAliases) {
   }
 }
 
-TEST_F(FlatStreamerTest, BufferPoolWideAppendAndOverwriteFitTwoPages) {
+TEST_F(FlatStreamerTest, BufferPoolWideAppendFitsTwoPages) {
   auto &budget = PoolPayloadBudget::get_instance();
   ASSERT_EQ(0, budget.init(64UL << 20));
   constexpr size_t dimension = 16384;
@@ -1900,12 +1900,8 @@ TEST_F(FlatStreamerTest, BufferPoolWideAppendAndOverwriteFitTwoPages) {
   ASSERT_TRUE(budget.try_charge_external(held));
   row[0] = 2.0f;
   const int append_result = streamer->add_impl(1, row.data(), qmeta, context);
-  std::fill(row.begin(), row.end(), 3.0f);
-  const int overwrite_result =
-      streamer->add_with_id_impl(1, row.data(), qmeta, context);
   budget.release_external(held);
   ASSERT_EQ(0, append_result);
-  ASSERT_EQ(0, overwrite_result);
 
   auto provider = streamer->create_provider();
   ASSERT_NE(nullptr, provider);

@@ -29,8 +29,6 @@
 namespace zvec {
 namespace core {
 
-class RollbackFile;
-
 /*! Index Storage
  */
 class IndexStorage : public IndexModule {
@@ -912,17 +910,6 @@ class IndexStorage : public IndexModule {
   // The owner of an exclusively created scratch directory can discard its data.
   virtual int open_temporary(const std::string &) {
     return IndexError_Unsupported;
-  }
-
- public:
-  //! Return a path whose parent can stage data for the opened index.
-  virtual std::string resolved_file_path() const {
-    return "";
-  }
-
-  //! Create rollback scratch associated with the opened storage.
-  virtual bool create_rollback_file(RollbackFile *) const {
-    return false;
   }
 };
 
