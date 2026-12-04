@@ -1648,13 +1648,18 @@ TEST(MergedProviderIndexHolderTest, UnpublishedScratchPoolSkipsCloseLogging) {
   // exercises admission of the temporary sort workspace.
   for (uint64_t id = 0; id < 8192; ++id)
     ASSERT_EQ(0, streamer->add_impl(id * 2, row.data(), qmeta, context));
+  ASSERT_EQ(0, streamer->flush(0));
   {
     auto file = IndexFactory::CreateDumper("FileDumper");
     ASSERT_NE(nullptr, file);
     ASSERT_EQ(0, file->create(failed_path));
     auto dumper = std::make_shared<ScratchAdmissionDumper>(file, "scratch");
     ailego::MemoryReservation pressure;
-    constexpr size_t available = 128UL << 10;
+    // Leave room for source reads, but less than the 128 KiB required to
+    // retain all records in memory if the spill cannot be admitted.
+    auto &queue = ailego::BlockEvictionQueue::get_instance();
+    for (int i = 0; i < 4; ++i) queue.reclaim_for_allocation(1UL << 20);
+    constexpr size_t available = 96UL << 10;
     ASSERT_GT(pool.available(), available);
     pressure.add(pool.available() - available);
     EXPECT_EQ(IndexError_NoMemory, streamer->dump(dumper));

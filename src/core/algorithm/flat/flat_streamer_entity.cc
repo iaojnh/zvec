@@ -1276,6 +1276,18 @@ int FlatStreamerEntity::get_key_by_position(uint32_t id, uint64_t *key) const {
   return 0;
 }
 
+bool FlatStreamerEntity::key_selects_position(uint64_t key, uint32_t id) const {
+  if (!use_key_info_map_ &&
+      !has_nonpositional_rows_.load(std::memory_order_acquire)) {
+    return key == id;
+  }
+  std::shared_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
+  const auto found = key_info_map_.find(key);
+  if (found == key_info_map_.end()) return !use_key_info_map_ && key == id;
+  VectorLocation location{};
+  return locate_position(id, &location) && found->second == location;
+}
+
 int FlatContiguousStreamerEntity::search(
     const void *query, const IndexFilter &filter, uint32_t *scan_count,
     IndexCandidateHeap *heap, IndexContext::Stats *context_stats,
@@ -1449,18 +1461,15 @@ int FlatContiguousStreamerEntity::build_contiguous_memory() try {
     if (ret != 0) {
       return ret == IndexError_NoMemory ? ret : IndexError_ReadData;
     }
-    if (use_key_info_map()) {
-      // Deleted rows are absent from the rebuilt key map. Keep an invalid
-      // key slot for its established filtering statistics, without reading it.
-      if (vector_key == kInvalidKey) {
-        publish_key(kInvalidKey);
-        continue;
-      }
-      if (!contains_key(vector_key)) continue;
-      ret = FlatStreamerEntity::get_vector_by_key(vector_key, block);
-    } else {
-      ret = get_vector_by_position(id, block);
+    if (vector_key == kInvalidKey) {
+      // Keep an invalid key slot for its established filtering statistics.
+      publish_key(kInvalidKey);
+      continue;
     }
+    // Match the rebuilt key directory. A superseded physical row may still
+    // carry the key, but must not be scored in a contiguous full scan.
+    if (!key_selects_position(vector_key, id)) continue;
+    ret = get_vector_by_position(id, block);
     if (ret != 0 || block.data() == nullptr) {
       LOG_ERROR("Failed to load Flat vector into contiguous memory, id=%u", id);
       return ret == IndexError_NoMemory ? ret : IndexError_ReadData;

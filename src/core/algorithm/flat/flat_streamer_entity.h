@@ -391,6 +391,8 @@ class FlatStreamerEntity {
 
   int get_key_by_position(uint32_t id, uint64_t *key) const;
 
+  bool key_selects_position(uint64_t key, uint32_t id) const;
+
   size_t id_key_count() const {
     return vector_count();
   }

@@ -52,12 +52,11 @@ class FlatDumpKeys {
       const int ret = append_to_disk(record);
       if (ret != 0) {
         if (disk_backed_ ||
-            (ret != IndexError_OpenFile && ret != IndexError_CreateFile) ||
             !try_append_in_memory(record, memory_records_.max_size())) {
           return ret;
         }
-        // Scratch is unavailable. Keep sorting in budgeted memory while
-        // allocations fit, and retry spilling only if that budget runs out.
+        // The first spill did not consume any in-memory records. Keep them
+        // in budgeted memory and retry spilling only if that budget runs out.
         memory_limit_ = memory_records_.max_size();
       }
     }
@@ -132,29 +131,36 @@ class FlatDumpKeys {
     return true;
   }
 
-  int append_to_disk(const KeyOrderRecord &record) {
-    const auto directory = !disk_backed_ && scratch_dumper_
-                               ? scratch_dumper_->scratch_directory()
-                               : std::string{};
-    int ret = records_.resize((count_ + 1) * sizeof(record), directory);
-    if (ret != 0) return ret;
-    if (!disk_backed_) {
-      ret = ordinal_keys_ ? materialize_ordinal_prefix()
-                          : records_.write(0, memory_records_.data(),
-                                           count_ * sizeof(record));
-      if (ret != 0) return ret;
+  int append_to_disk(const KeyOrderRecord &record) try {
+    const size_t offset = count_ * sizeof(record);
+    const size_t size = offset + sizeof(record);
+    if (disk_backed_) {
+      const int ret = records_.resize(size);
+      return ret == 0 ? records_.write(offset, &record, sizeof(record)) : ret;
     }
-    ret = records_.write(count_ * sizeof(record), &record, sizeof(record));
+
+    // Publish scratch only after it holds every record. A failed migration
+    // releases its segments, file and budget before the in-memory retry.
+    AppendableBuildBuffer scratch;
+    const auto directory =
+        scratch_dumper_ ? scratch_dumper_->scratch_directory() : std::string{};
+    int ret = scratch.resize(size, directory);
     if (ret != 0) return ret;
-    if (!disk_backed_) {
-      ailego::BudgetedVector<KeyOrderRecord>{}.swap(memory_records_);
-      disk_backed_ = true;
-    }
+    ret = ordinal_keys_ ? materialize_ordinal_prefix(scratch)
+                        : scratch.write(0, memory_records_.data(), offset);
+    if (ret != 0) return ret;
+    ret = scratch.write(offset, &record, sizeof(record));
+    if (ret != 0) return ret;
+    records_ = std::move(scratch);
+    ailego::BudgetedVector<KeyOrderRecord>{}.swap(memory_records_);
+    disk_backed_ = true;
     return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   // The first non-ordinal key makes earlier rows part of the general sort.
-  int materialize_ordinal_prefix() {
+  int materialize_ordinal_prefix(AppendableBuildBuffer &scratch) const {
     std::array<KeyOrderRecord, 1024> records{};
     for (size_t first = 0; first < count_; first += records.size()) {
       const size_t n = std::min(records.size(), count_ - first);
@@ -162,9 +168,8 @@ class FlatDumpKeys {
         const auto id = static_cast<uint32_t>(first + i);
         records[i] = {id, id, 0};
       }
-      const int ret =
-          records_.write(first * sizeof(KeyOrderRecord), records.data(),
-                         n * sizeof(KeyOrderRecord));
+      const int ret = scratch.write(first * sizeof(KeyOrderRecord),
+                                    records.data(), n * sizeof(KeyOrderRecord));
       if (ret != 0) return ret;
     }
     return 0;

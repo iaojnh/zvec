@@ -1444,6 +1444,69 @@ TEST_F(FlatStreamerTest, PositionalOverwriteWinsOnKeyMapReopen) {
   }
 }
 
+TEST_F(FlatStreamerTest, ContiguousFullScanOnlyScoresWinningRow) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::array<float, dim> old_row, replacement;
+  old_row.fill(11.0f);
+  replacement.fill(22.0f);
+  constexpr uint64_t key = 0;
+  for (bool use_id_map : {true, false}) {
+    SCOPED_TRACE(use_id_map);
+    Params params;
+    params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, true);
+    params.set(PARAM_FLAT_USE_ID_MAP, use_id_map);
+    const auto path = dir_ + "contiguous-alias-" + std::to_string(use_id_map);
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_NE(nullptr, storage);
+    ASSERT_NE(nullptr, streamer);
+    ASSERT_EQ(0, storage->init(params));
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, storage->open(path, true));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    ASSERT_EQ(0, streamer->add_impl(42, old_row.data(), qmeta, context));
+    ASSERT_EQ(0, streamer->add_impl(key, old_row.data(), qmeta, context));
+    ASSERT_EQ(
+        0, streamer->add_with_id_impl(key, replacement.data(), qmeta, context));
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+
+    ASSERT_EQ(0, storage->open(path, false));
+    ASSERT_EQ(0, streamer->open(storage));
+    const auto *flat = dynamic_cast<const FlatStreamer<32> *>(streamer.get());
+    ASSERT_NE(nullptr, flat);
+    const auto *entity =
+        dynamic_cast<const FlatContiguousStreamerEntity *>(&flat->entity());
+    ASSERT_NE(nullptr, entity);
+    ASSERT_TRUE(entity->is_contiguous());
+    context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_topk(2);
+    ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(old_row.data(), {{key}},
+                                                    qmeta, context));
+    ASSERT_EQ(1u, context->result().size());
+    ASSERT_EQ(key, context->result()[0].key());
+    const float expected = 121.0f * dim;
+    EXPECT_FLOAT_EQ(expected, context->result()[0].score());
+
+    context->set_filter([](uint64_t candidate) { return candidate != key; });
+    ASSERT_EQ(0, streamer->search_bf_impl(old_row.data(), qmeta, 1, context));
+    EXPECT_EQ(1u, context->result().size());
+    ASSERT_NE(0u, context->result().size());
+    EXPECT_EQ(key, context->result()[0].key());
+    EXPECT_FLOAT_EQ(expected, context->result()[0].score());
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
 TEST_F(FlatStreamerTest, FirstPreparedCommitNeedsNoFurtherBudget) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto capacity = pool.capacity();
