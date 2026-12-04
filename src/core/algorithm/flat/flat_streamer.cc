@@ -771,7 +771,8 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
         topk_heap.emplace(key, dist);
       }
     }
-    bf_context->topk_to_group_result(q);
+    const int ret = bf_context->topk_to_group_result(q);
+    if (ret != 0) return ret;
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
   return 0;
@@ -821,7 +822,8 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
         topk_heap.emplace(key, dist);
       }
     }
-    bf_context->topk_to_group_result(q);
+    const int ret = bf_context->topk_to_group_result(q);
+    if (ret != 0) return ret;
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
   return 0;

@@ -161,9 +161,15 @@ class FlatStreamerContext : public IndexStreamer::Context {
     results_[idx].swap(documents);
   }
 
-  void topk_to_group_result(uint32_t idx) {
+  int topk_to_group_result(uint32_t idx) {
     ailego_assert_with(idx < group_results_.size(), "invalid idx");
-    group_results_[idx].clear();
+    // Reuse the result buffer, but expose it only after all vectors were read.
+    IndexGroupDocumentList result;
+    result.swap(group_results_[idx]);
+    result.clear();
+    auto provider = fetch_vector_ ? owner_->create_provider() : nullptr;
+    if (fetch_vector_ && !provider) return IndexError_NoMemory;
+
     std::vector<std::pair<std::string, TopkHeap>> group_topk_list;
     std::vector<std::pair<std::string, float>> best_score_in_groups;
     for (auto itr = group_topk_heaps_.begin(); itr != group_topk_heaps_.end();
@@ -188,29 +194,33 @@ class FlatStreamerContext : public IndexStreamer::Context {
       group_topk_list.emplace_back(
           std::make_pair(group_id, group_topk_heaps_[group_id]));
     }
-    group_results_[idx].resize(group_topk_list.size());
+    result.resize(group_topk_list.size());
     for (uint32_t i = 0; i < group_topk_list.size(); ++i) {
       const std::string &group_id = group_topk_list[i].first;
-      group_results_[idx][i].set_group_id(group_id);
-      uint32_t size = std::min(
-          group_topk_, static_cast<uint32_t>(group_topk_list[i].second.size()));
-      for (uint32_t j = 0; j < size; ++j) {
-        auto score = group_topk_list[i].second[j].second;
-        if (score > this->threshold()) {
-          break;
-        }
-        node_id_t id = group_topk_list[i].second[j].first;
-        auto provider = owner_->create_provider();
+      auto &group = result[i];
+      group.set_group_id(group_id);
+      auto &docs = *group.mutable_docs();
+      const auto &hits = group_topk_list[i].second;
+      const size_t limit = std::min<size_t>(group_topk_, hits.size());
+      const auto end = std::find_if(
+          hits.begin(), hits.begin() + limit,
+          [this](const auto &hit) { return hit.second > this->threshold(); });
+      if (fetch_vector_) docs.reserve(end - hits.begin());
+      for (auto hit = hits.begin(); hit != end; ++hit) {
+        const node_id_t id = hit->first;
+        const float score = hit->second;
         if (fetch_vector_) {
           IndexStorage::MemoryBlock block;
-          provider->get_vector(id, block);
-          group_results_[idx][i].mutable_docs()->emplace_back(id, score, id,
-                                                              block);
+          const int ret = provider->get_vector(id, block);
+          if (ret != 0) return ret;
+          docs.emplace_back(id, score, id, std::move(block));
         } else {
-          group_results_[idx][i].mutable_docs()->emplace_back(id, score, id);
+          docs.emplace_back(id, score, id);
         }
       }
     }
+    result.swap(group_results_[idx]);
+    return 0;
   }
 
   //! Get if group by search
