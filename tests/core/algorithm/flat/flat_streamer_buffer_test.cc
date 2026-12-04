@@ -22,6 +22,7 @@
 #include "algorithm/flat/flat_streamer_entity.h"
 #include "tests/core/file_descriptor_limit_test_helper.h"
 #include "tests/test_util.h"
+#include "utility/paged_record_sort.h"
 #include "utility/positioned_index_iterator.h"
 #include "utility/rollback_file.h"
 #include "utility/temporary_buffer_storage.h"
@@ -775,6 +776,46 @@ void WithTwoAvailableBufferPages(Func run) {
   ASSERT_TRUE(budget.try_charge_external(held));
   const auto release = ScopeGuard::Make([&] { budget.release_external(held); });
   run();
+}
+
+template <typename RowKey, typename SortedPosition>
+void CheckFlatDump(const IndexStorage::Pointer &reader, uint32_t count,
+                   size_t dimension, RowKey key_at,
+                   SortedPosition position_at) {
+  auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+  ASSERT_NE(nullptr, searcher);
+  ASSERT_EQ(0, searcher->init({}));
+  ASSERT_EQ(0, searcher->load(reader, nullptr));
+  auto provider = searcher->create_provider();
+  ASSERT_NE(nullptr, provider);
+  EXPECT_EQ(count, provider->count());
+
+  auto keys = reader->get(FLAT_SEGMENT_KEYS_SEG_ID);
+  auto mapping = reader->get(FLAT_SEGMENT_MAPPING_SEG_ID);
+  ASSERT_NE(nullptr, keys);
+  ASSERT_NE(nullptr, mapping);
+  IndexStorage::MemoryBlock key_data, mapping_data;
+  const size_t key_bytes = count * sizeof(uint64_t);
+  const size_t mapping_bytes = count * sizeof(uint32_t);
+  ASSERT_EQ(key_bytes, keys->data_size());
+  ASSERT_EQ(mapping_bytes, mapping->data_size());
+  ASSERT_EQ(key_bytes, keys->read(0, key_data, key_bytes));
+  ASSERT_EQ(mapping_bytes, mapping->read(0, mapping_data, mapping_bytes));
+  ASSERT_NE(nullptr, key_data.data());
+  ASSERT_NE(nullptr, mapping_data.data());
+  const auto *stored_keys = static_cast<const uint64_t *>(key_data.data());
+  const auto *positions = static_cast<const uint32_t *>(mapping_data.data());
+  for (uint32_t i = 0; i < count; ++i) {
+    EXPECT_EQ(key_at(i), stored_keys[i]);
+    EXPECT_EQ(position_at(i), positions[i]);
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(0, provider->get_vector(key_at(i), block));
+    const auto *data = static_cast<const float *>(block.data());
+    ASSERT_NE(nullptr, data);
+    EXPECT_TRUE(std::all_of(data, data + dimension, [i](float v) {
+      return v == static_cast<float>(i);
+    }));
+  }
 }
 
 struct FlatStorageFailure {
@@ -1921,7 +1962,7 @@ TEST_F(FlatStreamerTest, MmapDumpDoesNotRequireSystemScratch) {
   }
 }
 
-TEST_F(FlatStreamerTest, BufferPoolDumpUsesMemoryThenOutputScratch) {
+TEST_F(FlatStreamerTest, BufferPoolDumpSpillsToOutputWhenBudgetIsTight) {
   class RecordingSegmentDumper : public IndexSegmentDumper {
    public:
     using IndexSegmentDumper::IndexSegmentDumper;
@@ -1942,9 +1983,19 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesMemoryThenOutputScratch) {
 
   const auto output_directory =
       std::filesystem::absolute(std::filesystem::path(dir_) / "output");
-  IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
-  // The larger case promotes a non-ordinal prefix and exercises merge sorting.
-  for (const uint32_t count : {2u, 5000u}) {
+  constexpr size_t kDimension = 4;
+  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  IndexQueryMeta query_meta(IndexMeta::DT_FP32, kDimension);
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  // Leave room for the scratch pool's staging and merge workspace. The
+  // larger stream cannot admit its non-ordinal keys under this budget.
+  const size_t working_memory =
+      VecBufferPool::kWritebackBatchPages * kVectorPageSize + (4UL << 20);
+  const auto spill_count =
+      static_cast<uint32_t>(working_memory / sizeof(KeyOrderRecord) + 1);
+  for (const uint32_t count : {2u, spill_count}) {
     SCOPED_TRACE(count);
     auto storage = IndexFactory::CreateStorage("BufferStorage");
     auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
@@ -1952,16 +2003,19 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesMemoryThenOutputScratch) {
     ASSERT_NE(nullptr, streamer);
     ASSERT_EQ(0, storage->init({}));
     ASSERT_EQ(0, storage->open(dir_ + "bp-dump-source", true));
-    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+    ASSERT_EQ(0, streamer->init(meta, params));
     ASSERT_EQ(0, streamer->open(storage));
     auto context = streamer->create_context();
     ASSERT_NE(nullptr, context);
 
-    std::array<float, dim> vector{};
+    const auto key_at = [count](uint32_t i) -> uint64_t {
+      return count + 17 - i;
+    };
+    std::array<float, kDimension> vector{};
     for (uint32_t i = 0; i < count; ++i) {
       vector.fill(static_cast<float>(i));
-      ASSERT_EQ(0, streamer->add_impl(count + 17 - i, vector.data(), query_meta,
-                                      context));
+      ASSERT_EQ(
+          0, streamer->add_impl(key_at(i), vector.data(), query_meta, context));
     }
 
     const auto output = FileHelper::PathToUtf8(output_directory / "dump");
@@ -1970,12 +2024,31 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesMemoryThenOutputScratch) {
     ASSERT_EQ(0, dumper->create(output));
     auto segment_dumper =
         std::make_shared<RecordingSegmentDumper>(dumper, "flat");
-    WithInvalidTemporaryDirectory(dir_ + "not-a-directory", [&] {
+    const bool limit_memory = count > 2;
+    if (limit_memory) {
+      ASSERT_EQ(0, streamer->flush(0));
+      for (int i = 0; i < 16; ++i) {
+        BlockEvictionQueue::get_instance().reclaim_for_allocation(64UL << 20);
+      }
+    }
+    const auto dump = [&] {
       std::string system_scratch;
       ASSERT_FALSE(FileHelper::GetTemporaryDirectory(&system_scratch));
+      size_t held = 0;
+      const auto release =
+          ScopeGuard::Make([&] { pool.release_external(held); });
+      if (limit_memory) {
+        const size_t available = pool.available();
+        ASSERT_GT(available, working_memory);
+        ASSERT_TRUE(pool.try_charge_external(available - working_memory));
+        held = available - working_memory;
+        EXPECT_LE(pool.available(), working_memory);
+      }
       ASSERT_EQ(0, streamer->dump(segment_dumper));
-    });
-    EXPECT_EQ(count == 2 ? 0u : 1u, segment_dumper->scratch_requests);
+    };
+    ASSERT_NO_FATAL_FAILURE(
+        WithInvalidTemporaryDirectory(dir_ + "not-a-directory", dump));
+    EXPECT_EQ(limit_memory ? 1u : 0u, segment_dumper->scratch_requests);
     ASSERT_EQ(0, segment_dumper->close());
     ASSERT_EQ(0, dumper->close());
     EXPECT_EQ(
@@ -1986,28 +2059,79 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesMemoryThenOutputScratch) {
     ASSERT_TRUE(File::Delete(dir_ + "bp-dump-source"));
 
     auto read_storage = IndexFactory::CreateStorage("MMapFileReadStorage");
-    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
     ASSERT_NE(nullptr, read_storage);
-    ASSERT_NE(nullptr, searcher);
     ASSERT_EQ(0, read_storage->init({}));
     ASSERT_EQ(0, read_storage->open(output, false));
     auto flat =
         std::make_shared<IndexSegmentStorage>(read_storage->get("flat"));
     ASSERT_EQ(0, flat->open("", false));
-    ASSERT_EQ(0, searcher->init({}));
-    ASSERT_EQ(0, searcher->load(flat, nullptr));
-    auto provider = searcher->create_provider();
-    ASSERT_NE(nullptr, provider);
-    EXPECT_EQ(count, provider->count());
-    for (uint32_t i = 0; i < count; ++i) {
-      vector.fill(static_cast<float>(i));
-      IndexStorage::MemoryBlock block;
-      ASSERT_EQ(0, provider->get_vector(count + 17 - i, block));
-      ASSERT_NE(nullptr, block.data());
-      EXPECT_TRUE(std::equal(vector.begin(), vector.end(),
-                             static_cast<const float *>(block.data())));
-    }
+    const auto position_at = [count](uint32_t i) { return count - 1 - i; };
+    ASSERT_NO_FATAL_FAILURE(
+        CheckFlatDump(flat, count, kDimension, key_at, position_at));
   }
+}
+
+TEST_F(FlatStreamerTest, BufferPoolDumpCountsLiveKeysBeforeSpilling) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "source-with-holes", true));
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  constexpr uint32_t kLastPosition = 65536;
+  constexpr uint64_t kFirstKey = kLastPosition + 1;
+  std::array<float, dim> row{};
+  ASSERT_EQ(0, streamer->add_impl(kFirstKey, row.data(), query_meta, context));
+  row.fill(1.0f);
+  ASSERT_EQ(0, streamer->add_with_id_impl(kLastPosition, row.data(), query_meta,
+                                          context));
+  ASSERT_EQ(0, streamer->flush(0));
+  auto &queue = BlockEvictionQueue::get_instance();
+  for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(64UL << 20);
+
+  const auto output = dir_ + "dump-with-holes";
+  const auto remove_memory =
+      ScopeGuard::Make([&] { IndexMemory::Instance()->remove(output); });
+  auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(output));
+  ASSERT_NO_FATAL_FAILURE(
+      WithInvalidTemporaryDirectory(dir_ + "not-a-directory", [&] {
+        std::string system_scratch;
+        ASSERT_FALSE(FileHelper::GetTemporaryDirectory(&system_scratch));
+        constexpr size_t working_memory = 512UL << 10;
+        const size_t available = pool.available();
+        ASSERT_GT(available, working_memory);
+        const size_t held = available - working_memory;
+        ASSERT_TRUE(pool.try_charge_external(held));
+        const auto release =
+            ScopeGuard::Make([&] { pool.release_external(held); });
+        ASSERT_EQ(0, streamer->dump(dumper));
+      }));
+  ASSERT_EQ(0, dumper->close());
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+
+  auto reader = IndexFactory::CreateStorage("MemoryReadStorage");
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(0, reader->init({}));
+  ASSERT_EQ(0, reader->open(output, false));
+  ASSERT_NO_FATAL_FAILURE(CheckFlatDump(
+      reader, 2u, dim, [](uint32_t i) { return kFirstKey - i; },
+      [](uint32_t i) { return 1 - i; }));
 }
 
 TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
@@ -2029,18 +2153,16 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
   ASSERT_NE(nullptr, context);
   const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
   std::array<float, dim> row{};
-  constexpr uint32_t kHighestKey = 8192;
-  constexpr uint32_t kSpillThreshold = 4096;
+  constexpr uint32_t kHighestKey = 100000;
+  constexpr uint32_t kInitialRows = 4096;
   const auto add_row = [&](uint32_t position) {
     row.fill(static_cast<float>(position));
     ASSERT_EQ(0, streamer->add_impl(kHighestKey - position, row.data(),
                                     query_meta, context));
   };
-  for (uint32_t i = 0; i < kSpillThreshold; ++i)
-    ASSERT_NO_FATAL_FAILURE(add_row(i));
-
   enum class ScratchFailure { kDirectory, kDescriptors, kGrowth };
-  const auto check_dump = [&](uint32_t count, ScratchFailure failure) {
+  const auto check_dump = [&](uint32_t count, ScratchFailure failure,
+                              size_t scratch_limit = 0) {
     SCOPED_TRACE(count);
     SCOPED_TRACE(static_cast<int>(failure));
     const bool memory = failure != ScratchFailure::kDescriptors;
@@ -2073,7 +2195,9 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
       ASSERT_EQ(0, streamer->dump(dumper));
     } else {
       ASSERT_EQ(0, streamer->flush(0));
-      const auto scratch = std::filesystem::absolute(dir_ + "scratch");
+      ASSERT_GT(pool.available(), 50UL << 20);
+      const auto scratch =
+          std::filesystem::absolute(dir_ + "scratch-" + std::to_string(count));
       ASSERT_TRUE(std::filesystem::create_directory(scratch));
       ASSERT_NO_FATAL_FAILURE(WithTemporaryDirectory(scratch, [&] {
         std::string configured_scratch;
@@ -2093,15 +2217,21 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
         });
         constexpr size_t kChunkSize = 1UL << 20;
         const struct rlimit limit {
-          256UL << 10, saved_limit.rlim_max
+          static_cast<rlim_t>(scratch_limit), saved_limit.rlim_max
         };
         ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &limit));
-        // Verify initial scratch creation fits and the first growth fails.
+        // Verify the limit allows scratch creation but rejects the targeted
+        // growth.
         TemporaryBufferStorage::Pointer probe;
         ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(
                          FileHelper::PathToUtf8(scratch / "probe"), &probe));
+        const bool allow_first_chunk = scratch_limit >= kChunkSize;
+        if (allow_first_chunk) {
+          ASSERT_EQ(0, probe->storage()->append("chunk0", kChunkSize));
+        }
         ASSERT_EQ(IndexError_Runtime,
-                  probe->storage()->append("chunk0", kChunkSize));
+                  probe->storage()->append(
+                      allow_first_chunk ? "chunk1" : "chunk0", kChunkSize));
         probe.reset();
         ASSERT_EQ(0, streamer->dump(dumper));
         EXPECT_TRUE(std::filesystem::is_empty(scratch));
@@ -2112,52 +2242,35 @@ TEST_F(FlatStreamerTest, BufferPoolDumpUsesBudgetedMemoryWithoutScratch) {
 
     auto reader = IndexFactory::CreateStorage(memory ? "MemoryReadStorage"
                                                      : "MMapFileReadStorage");
-    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
     ASSERT_NE(nullptr, reader);
-    ASSERT_NE(nullptr, searcher);
     ASSERT_EQ(0, reader->init({}));
     ASSERT_EQ(0, reader->open(output, false));
-    ASSERT_EQ(0, searcher->init({}));
-    ASSERT_EQ(0, searcher->load(reader, nullptr));
-    auto provider = searcher->create_provider();
-    ASSERT_NE(nullptr, provider);
-    EXPECT_EQ(count, provider->count());
-
-    auto keys = reader->get(FLAT_SEGMENT_KEYS_SEG_ID);
-    auto mapping = reader->get(FLAT_SEGMENT_MAPPING_SEG_ID);
-    ASSERT_NE(nullptr, keys);
-    ASSERT_NE(nullptr, mapping);
-    IndexStorage::MemoryBlock key_data, mapping_data;
-    const size_t key_bytes = count * sizeof(uint64_t);
-    const size_t mapping_bytes = count * sizeof(uint32_t);
-    ASSERT_EQ(key_bytes, keys->read(0, key_data, key_bytes));
-    ASSERT_EQ(mapping_bytes, mapping->read(0, mapping_data, mapping_bytes));
-    ASSERT_NE(nullptr, key_data.data());
-    ASSERT_NE(nullptr, mapping_data.data());
-    const auto *stored_keys = static_cast<const uint64_t *>(key_data.data());
-    const auto *positions = static_cast<const uint32_t *>(mapping_data.data());
-    for (uint32_t i = 0; i < count; ++i) {
-      EXPECT_EQ(kHighestKey - i, stored_keys[i]);
-      EXPECT_EQ(count - 1 - i, positions[i]);
-      IndexStorage::MemoryBlock block;
-      ASSERT_EQ(0, provider->get_vector(kHighestKey - i, block));
-      ASSERT_NE(nullptr, block.data());
-      row.fill(static_cast<float>(i));
-      EXPECT_TRUE(std::equal(row.begin(), row.end(),
-                             static_cast<const float *>(block.data())));
-    }
+    const auto key_at = [](uint32_t i) { return kHighestKey - i; };
+    const auto position_at = [count](uint32_t i) { return count - 1 - i; };
+    CheckFlatDump(reader, count, dim, key_at, position_at);
   };
 
-  for (const uint32_t count : {kSpillThreshold, kSpillThreshold + 1}) {
-    if (count > kSpillThreshold)
-      ASSERT_NO_FATAL_FAILURE(add_row(kSpillThreshold));
+  uint32_t size = 0;
+  const auto grow_to = [&](uint32_t count) {
+    for (; size < count; ++size) ASSERT_NO_FATAL_FAILURE(add_row(size));
+  };
+  for (const uint32_t count : {kInitialRows, kInitialRows + 1}) {
+    ASSERT_NO_FATAL_FAILURE(grow_to(count));
     ASSERT_NO_FATAL_FAILURE(check_dump(count, ScratchFailure::kDirectory));
 #if !defined(_WIN32)
     ASSERT_NO_FATAL_FAILURE(check_dump(count, ScratchFailure::kDescriptors));
-    if (count > kSpillThreshold)
-      ASSERT_NO_FATAL_FAILURE(check_dump(count, ScratchFailure::kGrowth));
 #endif
   }
+#if !defined(_WIN32)
+  // The smaller limit rejects the first scratch chunk. The larger one allows
+  // it but rejects growth during mapping sort or key collection, respectively.
+  check_dump(kInitialRows + 1, ScratchFailure::kGrowth, 256UL << 10);
+  constexpr size_t kOneAndAHalfMiB = 1536UL << 10;
+  for (uint32_t count : {40000u, 65537u}) {
+    ASSERT_NO_FATAL_FAILURE(grow_to(count));
+    check_dump(count, ScratchFailure::kGrowth, kOneAndAHalfMiB);
+  }
+#endif
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
 }

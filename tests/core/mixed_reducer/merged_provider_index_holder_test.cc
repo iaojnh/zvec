@@ -1644,8 +1644,8 @@ TEST(MergedProviderIndexHolderTest, UnpublishedScratchPoolSkipsCloseLogging) {
   ASSERT_NE(nullptr, context);
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
   const std::array<float, dimension> row{};
-  // A non-ordinal stream larger than the 64 KiB in-memory sort limit
-  // exercises admission of the temporary sort workspace.
+  // This non-ordinal stream needs more memory than the pressured dump below
+  // can retain, so it must try the temporary sort workspace.
   for (uint64_t id = 0; id < 8192; ++id)
     ASSERT_EQ(0, streamer->add_impl(id * 2, row.data(), qmeta, context));
   ASSERT_EQ(0, streamer->flush(0));
