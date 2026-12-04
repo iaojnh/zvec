@@ -1525,13 +1525,13 @@ const void *FlatContiguousStreamerEntity::get_vector_ptr_by_key(
   if (storage.position_to_key.empty()) {
     return key < storage.vector_count ? get_vector_ptr(storage, key) : nullptr;
   }
-  auto it = storage.key_to_position.find(key);
-  if (it != storage.key_to_position.end())
-    return get_vector_ptr(storage, it->second);
   if (!use_key_info_map() && key < storage.position_to_key.size() &&
       storage.position_to_key[key] == key && key != kInvalidKey)
     return get_vector_ptr(storage, key);
-  return nullptr;
+  auto it = storage.key_to_position.find(key);
+  return it == storage.key_to_position.end()
+             ? nullptr
+             : get_vector_ptr(storage, it->second);
 }
 
 const void *FlatContiguousStreamerEntity::get_vector_ptr(
@@ -1880,6 +1880,7 @@ FlatStreamerEntity::Iterator::Iterator(
     const FlatStreamerEntity::Pointer &entity)
     : entity_(entity),
       buffered_(entity->storage_->vec_buffer_pool() != nullptr),
+      element_size_(entity->index_meta_.element_size()),
       overwrite_revision_(entity->overwrite_state_
                               ? &entity->overwrite_state_->revision
                               : nullptr),
@@ -1911,12 +1912,19 @@ int FlatStreamerEntity::Iterator::seek(uint64_t position, size_t rank) {
   if (slot >= block_vector_count_) return IndexError_Mismatch;
   remaining_ = count - rank;
   block_vector_index_ = slot;
-  if (buffered_) reset_row();
+  if (buffered_) {
+    data_ = nullptr;
+    key_observed_ = false;
+    consecutive_payload_ = false;
+    window_end_ = 0;
+    read_key_batch();
+  }
   return status_;
 }
 
 void FlatStreamerEntity::Iterator::read_next_block() {
   if (remaining_ == 0) return;
+  window_end_ = 0;
   auto block_size = entity_->linear_block_size();
   while (segment_id_ < entity_->segments_.size()) {
     auto &segment = entity_->segments_[segment_id_];
@@ -1957,61 +1965,104 @@ void FlatStreamerEntity::Iterator::read_next_block() {
     block_vector_count_ = std::min<size_t>(hd->vector_count, remaining_);
     block_vector_index_ = 0;
     if (buffered_) {
-      reset_row();
+      read_key_batch();
       return;
     }
-    size_t elemsize = entity_->index_meta_.element_size();
     keys_ = reinterpret_cast<const uint64_t *>(
         reinterpret_cast<const char *>(data_) +
-        elemsize * entity_->block_vector_count());
+        element_size_ * entity_->block_vector_count());
     return;
   }
 
   if (status_ == 0) status_ = IndexError_ReadData;
 }
 
-void FlatStreamerEntity::Iterator::reset_row() {
-  data_ = nullptr;
-  key_observed_ = false;
-  read_key();
-}
-
-void FlatStreamerEntity::Iterator::read_key() const try {
+void FlatStreamerEntity::Iterator::read_key_batch() const try {
   const auto overwrite = entity_->lock_overwrite_reads(status_);
-  if (status_ == 0) fetch_key();
+  if (status_ == 0) fetch_key_batch();
 } catch (const std::bad_alloc &) {
   status_ = IndexError_NoMemory;
 }
 
-void FlatStreamerEntity::Iterator::fetch_key() const {
+void FlatStreamerEntity::Iterator::fetch_key_batch() const {
+  const uint64_t revision = overwrite_revision();
+  if (key_revision_ != revision) {
+    window_end_ = 0;
+    key_revision_ = revision;
+  }
   const auto &segment = entity_->segments_[segment_id_];
   const size_t offset =
       entity_->get_block_key_offset(block_index_, block_vector_index_);
-  if (segment->fetch(offset, &key_, sizeof(key_)) != sizeof(key_)) {
+  // Avoid reading an additional page solely to prefetch later keys.
+  const size_t in_page =
+      (segment->data_offset() + offset) % ailego::kVectorPageSize;
+  const size_t page_keys = std::max<size_t>(
+      1, (ailego::kVectorPageSize - in_page) / sizeof(uint64_t));
+  const size_t count =
+      std::min({kKeyBatch, page_keys,
+                size_t{block_vector_count_ - block_vector_index_}});
+  const size_t bytes = count * sizeof(uint64_t);
+  if (segment->fetch(offset, key_batch_.data(), bytes) != bytes) {
     status_ = segment->read_error();
+    return;
   }
-  key_revision_ = overwrite_revision();
+  key_batch_start_ = block_vector_index_;
+  key_batch_end_ = block_vector_index_ + count;
 }
 
 const void *FlatStreamerEntity::Iterator::read_vector() const try {
   const auto overwrite = entity_->lock_overwrite_reads(status_);
   if (status_ != 0) return nullptr;
-  if (!key_is_current()) {
-    const uint64_t previous_key = key_;
-    fetch_key();
+  if (!keys_are_current()) {
+    const uint64_t previous_key = buffered_key();
+    fetch_key_batch();
     if (status_ != 0) return nullptr;
     // The caller may already have used the old key to filter this row.
-    if (key_observed_ && key_ != previous_key) {
+    if (key_observed_ && buffered_key() != previous_key) {
       status_ = IndexError_NoReady;
       return nullptr;
     }
   }
-  const size_t element_size = entity_->index_meta_.element_size();
-  row_.resize(element_size);
-  const auto &segment = entity_->segments_[segment_id_];
+  const size_t size = element_size_;
+  if (size == 0) {
+    status_ = IndexError_InvalidFormat;
+    return nullptr;
+  }
   const size_t offset =
       entity_->get_block_vector_offset(block_index_, block_vector_index_);
-  if (segment->fetch(offset, row_.data(), element_size) != element_size) {
+  const auto &segment = entity_->segments_[segment_id_];
+  if (consecutive_payload_ && can_batch_payload_) {
+    // Copy ahead only within the page already needed for the current row.
+    constexpr size_t kMaxWindowBytes = 64 * 1024;
+    const size_t in_page =
+        (segment->data_offset() + offset) % ailego::kVectorPageSize;
+    const size_t window =
+        std::min(kMaxWindowBytes, ailego::kVectorPageSize - in_page);
+    const size_t count = std::min(
+        window / size, size_t{block_vector_count_ - block_vector_index_});
+    if (count > 1) {
+      if (try_read_payload_window(*segment, offset, count * size)) {
+        window_start_ = block_vector_index_;
+        window_end_ = block_vector_index_ + count;
+        data_ = row_.data();
+        return data_;
+      }
+      can_batch_payload_ = false;
+      if (row_.size() > size) row_ = {};
+    }
+  }
+  if (row_.size() < size) row_.resize(size, AILEGO_CACHE_LINE_SIZE);
+  if (segment->fetch(offset, row_.data(), size) != size) {
+    // A retained window can compete with a cold single-row read.
+    if (row_.size() > size && segment->read_error() == IndexError_NoMemory) {
+      can_batch_payload_ = false;
+      row_ = {};
+      row_.resize(size, AILEGO_CACHE_LINE_SIZE);
+      if (segment->fetch(offset, row_.data(), size) == size) {
+        data_ = row_.data();
+        return data_;
+      }
+    }
     status_ = segment->read_error();
     return nullptr;
   }
@@ -2020,6 +2071,17 @@ const void *FlatStreamerEntity::Iterator::read_vector() const try {
 } catch (const std::bad_alloc &) {
   status_ = IndexError_NoMemory;
   return nullptr;
+}
+
+bool FlatStreamerEntity::Iterator::try_read_payload_window(
+    const IndexStorage::Segment &segment, size_t offset, size_t bytes) const
+    try {
+  if (row_.size() < bytes) {
+    row_.resize_optional(bytes, AILEGO_CACHE_LINE_SIZE);
+  }
+  return segment.fetch(offset, row_.data(), bytes) == bytes;
+} catch (const std::bad_alloc &) {
+  return false;
 }
 
 int FlatStreamerEntity::init_storage(IndexStorage::Pointer storage) {
@@ -2245,7 +2307,11 @@ bool FlatStreamerEntity::locate_position(uint64_t id, VectorLocation *loc,
 bool FlatStreamerEntity::locate_position_locked(uint64_t id,
                                                 VectorLocation *loc,
                                                 size_t *key_offset) const {
-  if (id >= vector_count()) return false;
+  return id < vector_count() && locate_row_locked(id, loc, key_offset);
+}
+
+bool FlatStreamerEntity::locate_row_locked(uint64_t id, VectorLocation *loc,
+                                           size_t *key_offset) const {
   if (segment_first_id_.size() < 2) return false;
   auto upper = std::upper_bound(segment_first_id_.begin() + 1,
                                 segment_first_id_.end(), id);
@@ -2312,6 +2378,36 @@ int FlatStreamerEntity::load_storage(IndexStorage::Pointer storage) {
     ret = this->load_segment_keys_to_map(block);
     if (ailego_unlikely(ret != 0)) {
       return ret;
+    }
+  }
+
+  if (!use_key_info_map_) {
+    // The table only stores aliases. Drop those shadowed by a live ordinal.
+    for (auto it = key_info_map_.begin(); it != key_info_map_.end();) {
+      const uint64_t id = it->first;
+      VectorLocation loc;
+      size_t key_offset;
+      if (id < meta_.header.total_vector_count &&
+          locate_row_locked(id, &loc, &key_offset)) {
+        const auto &segment = segments_[loc.segment_id];
+        uint64_t stored_key;
+        ret = FetchInsertHeader(segment, key_offset, stored_key);
+        if (ret != 0) return ret;
+        if (stored_key == id) {
+          const auto block = key_offset / linear_block_size();
+          const auto slot =
+              (key_offset - get_block_key_offset(block, 0)) / sizeof(uint64_t);
+          DeletionMap deleted;
+          ret = FetchInsertHeader(segment, get_block_deletion_map_offset(block),
+                                  deleted);
+          if (ret != 0) return ret;
+          if (!deleted.test(slot)) {
+            it = key_info_map_.erase(it);
+            continue;
+          }
+        }
+      }
+      ++it;
     }
   }
 
@@ -2491,9 +2587,7 @@ class FlatStreamerEntity::PreparedVectorAdd final
   void commit() noexcept override {
     if (!write_) return;
     write_->commit();
-    entity_.publish_key(key_, location_, std::move(pending_key_),
-                        entity_.vector_count());
-    entity_.publish_vector_count();
+    entity_.publish_append(key_, location_, std::move(pending_key_));
     ++*entity_.stats_.mutable_added_count();
     entity_.stats_.set_revision_id(entity_.meta_.revision_id + 1);
     write_.reset();
@@ -2523,6 +2617,7 @@ int FlatStreamerEntity::add_to_block(
   if (hd.vector_count == block_vector_count()) {
     return IndexError_IndexFull;
   }
+  if (hd.vector_count > block_vector_count()) return IndexError_InvalidFormat;
 
   const auto ordinal = vector_count();
   auto pending_key = prepare_key(key, ordinal);
@@ -2534,25 +2629,43 @@ int FlatStreamerEntity::add_to_block(
   const IndexStorage::SegmentData writes[] = {{vector_off, size, data},
                                               {key_off, sizeof(key), &key},
                                               {hd_off, sizeof(hd), &hd}};
+  size_t first = use_external_vector_ ? 1 : 0;
+  if (storage_->vec_buffer_pool()) {
+    const size_t base = segment->data_offset();
+    const size_t page = ailego::kVectorPageSize;
+    const size_t header_page = (base + hd_off) / page;
+    const bool split_key =
+        (base + key_off) / page != header_page ||
+        (base + key_off + sizeof(key) - 1) / page != header_page;
+    // The header keeps the new row invisible while its payload is streamed.
+    if (first == 0 && size != 0 &&
+        (split_key || (base + vector_off) / page != header_page ||
+         (base + vector_off + size - 1) / page != header_page)) {
+      if (segment->write(vector_off, data, size) != size)
+        return segment->write_error();
+      first = 1;
+    }
+    if (split_key) {
+      if (segment->write(key_off, &key, sizeof(key)) != sizeof(key))
+        return segment->write_error();
+      first = 2;
+    }
+  }
   VectorLocation loc(block.segment_id, false, vector_off);
   if (out) {
     std::unique_ptr<IndexStorage::Segment::PreparedWrite> prepared;
-    const int ret = segment->prepare_write_batch(writes, 3, &prepared);
+    const int ret =
+        segment->prepare_write_batch(writes + first, 3 - first, &prepared);
     if (ret != 0) return ret;
     *out = std::make_unique<PreparedVectorAdd>(
         *this, std::move(*lock), std::move(segment), std::move(prepared), key,
         loc, std::move(pending_key));
     return 0;
   }
-  // External vectors belong to the source. Persist only IDs and the header;
-  // internal vectors keep the atomic batched write including their payload.
-  if (!segment->write_batch(writes + (use_external_vector_ ? 1 : 0),
-                            use_external_vector_ ? 2 : 3))
+  if (!segment->write_batch(writes + first, 3 - first))
     return segment->write_error();
 
-  publish_key(key, loc, std::move(pending_key), ordinal);
-
-  publish_vector_count();
+  publish_append(key, loc, std::move(pending_key));
   return 0;
 }
 
@@ -2598,10 +2711,6 @@ int FlatStreamerEntity::prepare_add_vector_with_id(
   const int recovered = recover_pending_overwrite();
   if (recovered != 0) return recovered;
   if (id < vector_count()) return IndexError_Duplicate;
-  if (!use_key_info_map_ &&
-      has_nonpositional_rows_.load(std::memory_order_acquire) &&
-      contains_key(id))
-    return IndexError_Duplicate;
   meta_dirty_ = true;
   return append_vector_with_id(id, query, size, lock, out);
 } catch (const ReadError &error) {
@@ -2627,10 +2736,6 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
   const int recovered = recover_pending_overwrite();
   if (recovered != 0) return recovered;
 
-  if (!use_key_info_map_ &&
-      has_nonpositional_rows_.load(std::memory_order_acquire) &&
-      contains_key(id))
-    return IndexError_Duplicate;
   meta_dirty_ = true;
   if (id >= vector_count()) {
     const int ret = append_vector_with_id(id, query, size, lock, nullptr);
@@ -2680,9 +2785,11 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
         if (it != key_info_map_.end() && it->second == vector_loc)
           key_info_map_.erase(it);
       }
-      key_lock.unlock();
+    } else if (use_key_info_map_) {
+      key_lock.lock();
     }
-    publish_key(key, vector_loc, std::move(pending_key), id);
+    if (key_lock.owns_lock())
+      publish_key_locked(key, vector_loc, std::move(pending_key), id);
   }
   (*stats_.mutable_added_count())++;
   stats_.set_revision_id(meta_.revision_id + 1);

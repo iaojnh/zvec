@@ -1612,23 +1612,19 @@ TEST(MergedProviderIndexHolderTest, UnpublishedScratchPoolSkipsCloseLogging) {
 
   ASSERT_EQ(0, pool.init(64UL << 20));
   ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(prefix, &scratch));
-  scratch.reset();
   EXPECT_EQ(0u, observer->calls.load());
 
-  const std::string source_path = "scratch-dump-source.index";
   const std::string failed_path = "scratch-dump-failed.index";
   const std::string sealed_path = "scratch-dump-sealed.index";
-  const std::array paths{source_path, failed_path, sealed_path};
+  const std::array paths{failed_path, sealed_path};
   for (const auto &file : paths) std::filesystem::remove(file);
   AILEGO_DEFER([&] {
     for (const auto &file : paths) std::filesystem::remove(file);
   });
-  auto source = IndexFactory::CreateStorage("MMapFileStorage");
+  auto source = scratch->storage();
   auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
   ASSERT_NE(nullptr, source);
   ASSERT_NE(nullptr, streamer);
-  ASSERT_EQ(0, source->init({}));
-  ASSERT_EQ(0, source->open(source_path, true));
   constexpr size_t dimension = 16;
   IndexMeta meta(IndexMeta::DT_FP32, dimension);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
@@ -1658,6 +1654,9 @@ TEST(MergedProviderIndexHolderTest, UnpublishedScratchPoolSkipsCloseLogging) {
     ASSERT_EQ(0, streamer->dump(dumper));
     ASSERT_EQ(0, dumper->close());
   }
+  ASSERT_EQ(0, streamer->close());
+  source.reset();
+  scratch.reset();
   EXPECT_EQ(0u, observer->calls.load());
 
   const std::string path = "persistent-after-scratch.index";

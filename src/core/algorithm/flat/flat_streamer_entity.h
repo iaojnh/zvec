@@ -162,6 +162,10 @@ class FlatStreamerEntity {
   int retain_stable_data(std::shared_ptr<const void> *lifetime) const;
   int create_merge_source_snapshot(IndexProvider::Pointer *provider) const;
 
+  bool uses_buffer_pool() const {
+    return storage_ && storage_->vec_buffer_pool() != nullptr;
+  }
+
   //! Retrieve the linear list count
   size_t linear_list_count() const {
     return meta_.header.linear_list_count;
@@ -425,10 +429,17 @@ class FlatStreamerEntity {
     const void *data() const override {
       if (!is_valid()) return nullptr;
       if (buffered_) {
-        return data_ ? data_ : read_vector();
+        if (data_) return data_;
+        if (block_vector_index_ < window_end_ &&
+            (key_observed_ || keys_are_current())) {
+          data_ = static_cast<const char *>(row_.data()) +
+                  (block_vector_index_ - window_start_) * element_size_;
+          return data_;
+        }
+        return read_vector();
       }
       return reinterpret_cast<const char *>(data_) +
-             block_vector_index_ * entity_->index_meta_.element_size();
+             block_vector_index_ * element_size_;
     }
     //! Test if the iterator is valid
     bool is_valid() const override {
@@ -449,32 +460,46 @@ class FlatStreamerEntity {
       if (!is_valid()) return kInvalidKey;
       if (!buffered_) return keys_[block_vector_index_];
       if (overwrite_revision_) {
-        if (!key_observed_ && !data_ && !key_is_current()) {
-          read_key();
+        if (!key_observed_ && !data_ && !keys_are_current()) {
+          read_key_batch();
           if (status_ != 0) return kInvalidKey;
         }
         key_observed_ = true;
       }
-      return key_;
+      return buffered_key();
     }
     //! Next iterator
     void next() override {
-      if (!is_valid() || --remaining_ == 0) return;
+      if (!is_valid()) return;
+      if (--remaining_ == 0) {
+        if (buffered_) {
+          row_ = {};
+          data_ = nullptr;
+          window_end_ = 0;
+        }
+        return;
+      }
+      if (buffered_) {
+        consecutive_payload_ = data_ != nullptr;
+        data_ = nullptr;
+        key_observed_ = false;
+      }
       if (++block_vector_index_ == block_vector_count_) {
         ++block_index_;
         this->read_next_block();
-      } else if (buffered_) {
-        reset_row();
+      } else if (buffered_ && block_vector_index_ == key_batch_end_) {
+        read_key_batch();
       }
     }
 
    private:
     //! Read next non-empty block
     void read_next_block();
-    void reset_row();
-    void read_key() const;
-    void fetch_key() const;
+    void read_key_batch() const;
+    void fetch_key_batch() const;
     const void *read_vector() const;
+    bool try_read_payload_window(const IndexStorage::Segment &segment,
+                                 size_t offset, size_t bytes) const;
 
     uint64_t overwrite_revision() const {
       return overwrite_revision_
@@ -482,21 +507,32 @@ class FlatStreamerEntity {
                  : 0;
     }
 
-    bool key_is_current() const {
+    bool keys_are_current() const {
       return key_revision_ == overwrite_revision();
     }
 
+    uint64_t buffered_key() const {
+      return key_batch_[block_vector_index_ - key_batch_start_];
+    }
+
     //! Members
-    std::string buffer_{};
-    mutable std::vector<char, ailego::BudgetedAllocator<char>> row_;
-    mutable uint64_t key_{0};
+    static constexpr size_t kKeyBatch = 32;
     const FlatStreamerEntity::Pointer entity_;
     const bool buffered_;
+    const size_t element_size_;
     const std::atomic<uint64_t> *const overwrite_revision_;
     IndexStorage::MemoryBlock block_;
+    mutable ailego::BudgetedAlignedBuffer row_;
     mutable const void *data_{nullptr};
+    mutable uint32_t window_start_{0};
+    mutable uint32_t window_end_{0};
+    bool consecutive_payload_{false};
+    mutable bool can_batch_payload_{true};
     mutable bool key_observed_{false};
     mutable uint64_t key_revision_{0};
+    mutable uint32_t key_batch_start_{0};
+    mutable uint32_t key_batch_end_{0};
+    mutable std::array<uint64_t, kKeyBatch> key_batch_;
     const uint64_t *keys_{nullptr};
     uint32_t segment_id_{1u};  // The first segment is header info
     uint32_t block_index_{0u};
@@ -556,6 +592,8 @@ class FlatStreamerEntity {
   // Requires segments_mutex_; does not access the key map.
   bool locate_position_locked(uint64_t id, VectorLocation *loc,
                               size_t *key_offset = nullptr) const;
+  bool locate_row_locked(uint64_t id, VectorLocation *loc,
+                         size_t *key_offset) const;
 
   Pointer clone_impl(bool copy_key_map, bool propagate_oom = false) const;
 
@@ -779,14 +817,18 @@ class FlatStreamerEntity {
         key_info_map_.size() + 1 >
             key_info_map_.bucket_count() * key_info_map_.max_load_factor())
       key_info_map_.reserve(std::max(size_t{8}, key_info_map_.size() * 2));
-    KeyMap pending(key_info_map_.get_allocator());
-    pending.emplace(key, VectorLocation{});
-    return pending.extract(key);
+    // Extract under the lock so preparation never makes the key visible.
+    // Reuse the live map's buckets instead of reserving another bucket slab.
+    return key_info_map_.extract(
+        key_info_map_.emplace(key, VectorLocation{}).first);
   }
-  void publish_key(uint64_t key, const VectorLocation &loc,
-                   KeyMap::node_type pending, uint64_t ordinal) {
-    if (!use_key_info_map_ && (key == ordinal || key == kInvalidKey)) return;
-    std::unique_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
+  void publish_key_locked(uint64_t key, const VectorLocation &loc,
+                          KeyMap::node_type pending, uint64_t ordinal) {
+    if (!use_key_info_map_ && key == ordinal) {
+      key_info_map_.erase(key);
+      return;
+    }
+    if (!use_key_info_map_ && key == kInvalidKey) return;
     if (pending) {
       pending.mapped() = loc;
       key_info_map_.insert(std::move(pending));
@@ -797,8 +839,19 @@ class FlatStreamerEntity {
     }
   }
 
-  // Writers hold mutex_ and publish only after bytes and key are visible.
-  void publish_vector_count() {
+  void publish_append(uint64_t key, const VectorLocation &loc,
+                      KeyMap::node_type pending) {
+    const uint64_t ordinal = vector_count();
+    std::unique_lock<ailego::SharedMutex> lock(*key_info_map_lock_,
+                                               std::defer_lock);
+    if (use_key_info_map_ ||
+        (key != kInvalidKey &&
+         (key != ordinal ||
+          has_nonpositional_rows_.load(std::memory_order_acquire)))) {
+      lock.lock();
+      publish_key_locked(key, loc, std::move(pending), ordinal);
+    }
+    // Readers must see the new ordinal when they can no longer find its alias.
     published_count_.store(++meta_.header.total_vector_count,
                            std::memory_order_release);
   }

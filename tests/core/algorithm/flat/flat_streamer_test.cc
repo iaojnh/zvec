@@ -978,6 +978,73 @@ TEST_F(FlatStreamerTest, NonPositionalKeysWithoutIdMap) {
   }
 }
 
+TEST_F(FlatStreamerTest, PositionalRowsReplaceEarlierKeyAliases) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_NE(nullptr, streamer);
+    ASSERT_NE(nullptr, storage);
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, false);
+    const auto path = dir_ + backend;
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, storage->init(params));
+    ASSERT_EQ(0, storage->open(path, true));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    const IndexQueryMeta meta(IndexMeta::DT_FP32, dim);
+    const uint64_t keys[] = {2, 40};
+    std::array<float, dim> row{};
+    row[0] = 10.0f;
+    for (uint64_t key : keys) {
+      ASSERT_EQ(0, streamer->add_impl(key, row.data(), meta, context));
+    }
+
+    row[0] = 22.0f;
+    std::unique_ptr<IndexStreamer::PreparedAdd> prepared;
+    ASSERT_EQ(0, streamer->prepare_add_with_id(2, row.data(), meta, context,
+                                               &prepared));
+    ASSERT_NE(nullptr, prepared);
+    prepared->commit();
+    prepared.reset();
+    ASSERT_EQ(0, streamer->add_with_id_impl(41, row.data(), meta, context));
+    row[0] = 44.0f;
+    ASSERT_EQ(0, streamer->add_with_id_impl(40, row.data(), meta, context));
+
+    auto check_reads = [&] {
+      auto provider = streamer->create_provider();
+      ASSERT_NE(nullptr, provider);
+      IndexProvider::VectorBlocks batch;
+      ASSERT_EQ(0, provider->get_vectors(keys, 2, batch));
+      ASSERT_EQ(2u, batch.size());
+      const float expected[] = {22.0f, 44.0f};
+      for (size_t i = 0; i < std::size(keys); ++i) {
+        IndexStorage::MemoryBlock by_id, by_key;
+        ASSERT_EQ(0, streamer->get_vector_by_id(keys[i], by_id));
+        ASSERT_EQ(0, provider->get_vector(keys[i], by_key));
+        EXPECT_EQ(expected[i], *static_cast<const float *>(by_id.data()));
+        EXPECT_EQ(expected[i], *static_cast<const float *>(by_key.data()));
+        EXPECT_EQ(expected[i], *static_cast<const float *>(batch[i].data()));
+      }
+    };
+    ASSERT_NO_FATAL_FAILURE(check_reads());
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+    ASSERT_EQ(0, storage->open(path, false));
+    ASSERT_EQ(0, streamer->open(storage));
+    ASSERT_NO_FATAL_FAILURE(check_reads());
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
 TEST_F(FlatStreamerTest, ProviderBatchFollowsStreamerAcrossReopen) {
   Params params;
   params.set(PARAM_FLAT_USE_ID_MAP, false);
@@ -1026,6 +1093,133 @@ TEST_F(FlatStreamerTest, ProviderBatchFollowsStreamerAcrossReopen) {
   ASSERT_EQ(0, second->close());
 }
 
+TEST_F(FlatStreamerTest, BufferPoolIteratorReadsVectorsOnDemand) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+  const auto path = dir_ + "iterator-window";
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+
+  constexpr uint32_t row_count = 70;
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::array<float, dim> row{};
+  for (uint32_t id = 0; id < row_count; ++id) {
+    row.front() = static_cast<float>(id);
+    ASSERT_EQ(0, streamer->add_with_id_impl(id, row.data(), qmeta, context));
+  }
+
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  const size_t before = budget.external_used();
+  auto iter = provider->create_iterator();
+  ASSERT_NE(nullptr, iter);
+  const size_t iterator_metadata = budget.external_used();
+  auto *positioned = dynamic_cast<PositionedIndexIterator *>(iter.get());
+  ASSERT_NE(nullptr, positioned);
+  std::array<uint64_t, row_count> positions{};
+  for (uint32_t id = 0; id < row_count; ++id, iter->next()) {
+    ASSERT_TRUE(iter->is_valid());
+    ASSERT_EQ(id, iter->key());
+    positions[id] = positioned->position();
+  }
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(0, iter->status());
+  EXPECT_EQ(iterator_metadata, budget.external_used());
+  iter.reset();
+  EXPECT_EQ(before, budget.external_used());
+
+  iter = provider->create_iterator();
+  ASSERT_NE(nullptr, iter);
+  const size_t second_metadata = budget.external_used();
+  for (uint32_t id = 0; id < row_count; ++id, iter->next()) {
+    ASSERT_TRUE(iter->is_valid());
+    const auto *data = static_cast<const float *>(iter->data());
+    ASSERT_NE(nullptr, data);
+    EXPECT_EQ(id, iter->key());
+    EXPECT_FLOAT_EQ(static_cast<float>(id), data[0]);
+    EXPECT_EQ(data, iter->data());
+    EXPECT_GE(budget.external_used(), second_metadata + sizeof(row));
+    EXPECT_LE(budget.external_used(), second_metadata + 64 * 1024);
+  }
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(0, iter->status());
+  EXPECT_EQ(second_metadata, budget.external_used());
+
+  positioned = dynamic_cast<PositionedIndexIterator *>(iter.get());
+  ASSERT_NE(nullptr, positioned);
+  auto check_row = [&](uint32_t id) {
+    ASSERT_TRUE(iter->is_valid());
+    EXPECT_EQ(id, iter->key());
+    const auto *data = static_cast<const float *>(iter->data());
+    ASSERT_NE(nullptr, data);
+    EXPECT_FLOAT_EQ(static_cast<float>(id), data[0]);
+    EXPECT_EQ(positions[id], positioned->position());
+  };
+  ASSERT_EQ(0, positioned->seek(positions[2], 2));
+  ASSERT_NO_FATAL_FAILURE(check_row(2));
+  iter->next();
+  ASSERT_NO_FATAL_FAILURE(check_row(3));
+  ASSERT_EQ(0, positioned->seek(positions[0], 0));
+  ASSERT_NO_FATAL_FAILURE(check_row(0));
+  ASSERT_EQ(0, positioned->seek(positions[33], 33));
+  ASSERT_NO_FATAL_FAILURE(check_row(33));
+  iter.reset();
+
+  iter = provider->create_iterator();
+  ASSERT_NE(nullptr, iter);
+  ASSERT_NE(nullptr, iter->data());
+  const auto segment = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
+  ASSERT_NE(nullptr, segment);
+  IndexStorage::MemoryBlock resident;
+  // Keep the needed page resident but leave no budget for a payload window.
+  ASSERT_EQ(sizeof(row) * 2,
+            segment->read_immutable(0, resident, sizeof(row) * 2));
+  const size_t single_row_charge = budget.external_used();
+  ASSERT_GT(budget.available(), sizeof(row));
+  const size_t held = budget.available() - sizeof(row);
+  ASSERT_TRUE(budget.try_charge_external(held));
+  iter->next();
+  const auto *second = static_cast<const float *>(iter->data());
+  const size_t read_charge = budget.external_used() - held;
+  budget.release_external(held);
+  ASSERT_NE(nullptr, second);
+  EXPECT_EQ(0, iter->status());
+  EXPECT_EQ(1u, iter->key());
+  EXPECT_FLOAT_EQ(1.0f, second[0]);
+  EXPECT_EQ(single_row_charge, read_charge);
+  resident.reset();
+  iter.reset();
+  provider.reset();
+
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(path, false));
+  ASSERT_EQ(0, streamer->open(storage));
+  provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  iter = provider->create_iterator();
+  ASSERT_NE(nullptr, iter);
+  positioned = dynamic_cast<PositionedIndexIterator *>(iter.get());
+  ASSERT_NE(nullptr, positioned);
+  ASSERT_EQ(0, positioned->seek(positions[63], 63));
+  for (uint32_t id = 63; id < row_count; ++id, iter->next()) {
+    ASSERT_NO_FATAL_FAILURE(check_row(id));
+  }
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(0, iter->status());
+}
+
 TEST_F(FlatStreamerTest, BufferPoolIteratorKeepsKeysAndVectorsConsistent) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto capacity = pool.capacity();
@@ -1044,7 +1238,7 @@ TEST_F(FlatStreamerTest, BufferPoolIteratorKeepsKeysAndVectorsConsistent) {
   ASSERT_NE(nullptr, context);
   const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
   std::array<float, dim> row;
-  for (uint64_t key : {0u, 42u}) {
+  for (uint64_t key : {0u, 42u, 43u}) {
     row.fill(static_cast<float>(key));
     ASSERT_EQ(0, streamer->add_impl(key, row.data(), query_meta, context));
   }
@@ -1054,6 +1248,11 @@ TEST_F(FlatStreamerTest, BufferPoolIteratorKeepsKeysAndVectorsConsistent) {
   auto prefetched = provider->create_iterator();
   auto observed = provider->create_iterator();
   auto cached = provider->create_iterator();
+  auto windowed = provider->create_iterator();
+  ASSERT_NE(nullptr, windowed);
+  ASSERT_NE(nullptr, windowed->data());
+  windowed->next();
+  ASSERT_NE(nullptr, windowed->data());
   for (auto *iter : {prefetched.get(), observed.get(), cached.get()}) {
     ASSERT_NE(nullptr, iter);
     iter->next();
@@ -1066,6 +1265,10 @@ TEST_F(FlatStreamerTest, BufferPoolIteratorKeepsKeysAndVectorsConsistent) {
 
   row.fill(1.0f);
   ASSERT_EQ(0, streamer->add_with_id_impl(1, row.data(), query_meta, context));
+  std::array<float, dim> windowed_row;
+  windowed_row.fill(2.0f);
+  ASSERT_EQ(0, streamer->add_with_id_impl(2, windowed_row.data(), query_meta,
+                                          context));
   EXPECT_EQ(1u, prefetched->key());
   const auto *new_data = static_cast<const float *>(prefetched->data());
   ASSERT_NE(nullptr, new_data);
@@ -1080,6 +1283,14 @@ TEST_F(FlatStreamerTest, BufferPoolIteratorKeepsKeysAndVectorsConsistent) {
   EXPECT_TRUE(std::all_of(old_data, old_data + dim,
                           [](float value) { return value == 42.0f; }));
   EXPECT_EQ(0, cached->status());
+
+  windowed->next();
+  const auto *windowed_data = static_cast<const float *>(windowed->data());
+  ASSERT_NE(nullptr, windowed_data);
+  EXPECT_EQ(2u, windowed->key());
+  EXPECT_TRUE(
+      std::equal(windowed_row.begin(), windowed_row.end(), windowed_data));
+  EXPECT_EQ(0, windowed->status());
 
   auto fresh = provider->create_iterator();
   ASSERT_NE(nullptr, fresh);

@@ -162,7 +162,8 @@ int FlatStreamer<BATCH_SIZE>::init(
 template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::cleanup() {
   if (state_ == STATE_OPENED) {
-    this->close();
+    const int status = this->close();
+    if (status != 0) return status;
   }
 
   LOG_DEBUG("FlatStreamer cleanup");

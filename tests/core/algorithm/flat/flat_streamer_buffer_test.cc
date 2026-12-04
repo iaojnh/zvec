@@ -1,3 +1,4 @@
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -11,6 +12,7 @@
 #include <ailego/utility/math_helper.h>
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "algorithm/flat/flat_streamer_entity.h"
@@ -1002,6 +1004,10 @@ TEST_F(FlatStreamerTest, WideOverwriteRestoresBeforeRetry) {
   EXPECT_EQ(IndexError_WriteData,
             streamer->search_impl(updated.data(), query_meta, context));
 
+  storage->fail_write(1);
+  ASSERT_EQ(IndexError_WriteData, streamer->cleanup());
+  EXPECT_EQ(IndexError_WriteData, provider->get_vector(0, block));
+
   WithInvalidTemporaryDirectory(dir_ + "not-a-directory",
                                 [&] { overwrite_with_two_pages(0); });
   ASSERT_EQ(0, provider->get_vector(0, block));
@@ -1014,6 +1020,84 @@ TEST_F(FlatStreamerTest, WideOverwriteRestoresBeforeRetry) {
   ASSERT_EQ(0, provider->get_vector(0, block));
   EXPECT_EQ(0, std::memcmp(updated.data(), block.data(), bytes));
   block.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
+TEST_F(FlatStreamerTest, WideOrdinaryAndPreparedAppendsFitTwoPages) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  const size_t dimension = std::max<size_t>(16384, kVectorPageSize);
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  const auto path = dir_ + "wide-append";
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+
+  const std::vector<float> first(dimension, 1.0f);
+  const std::vector<float> ordinary(dimension, 2.0f);
+  const std::vector<float> prepared(dimension, 3.0f);
+  ASSERT_EQ(0, streamer->add_with_id_impl(0, first.data(), qmeta, context));
+  ASSERT_EQ(0, streamer->flush(0));
+  for (int i = 0; i < 4; ++i)
+    BlockEvictionQueue::get_instance().reclaim_for_allocation(1UL << 20);
+
+  const size_t working_pages = 2 * kVectorPageSize;
+  ASSERT_GT(budget.available(), working_pages);
+  {
+    const size_t held = budget.available() - working_pages;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+    ASSERT_EQ(0, streamer->add_impl(1, ordinary.data(), qmeta, context));
+
+    auto provider = streamer->create_provider();
+    ASSERT_NE(nullptr, provider);
+    IndexStorage::MemoryBlock missing;
+    std::unique_ptr<IndexStreamer::PreparedAdd> pending;
+    ASSERT_EQ(0, streamer->prepare_add_with_id(2, ordinary.data(), qmeta,
+                                               context, &pending));
+    ASSERT_NE(nullptr, pending);
+    EXPECT_EQ(IndexError_NoExist, provider->get_vector(2, missing));
+    pending.reset();
+    EXPECT_EQ(IndexError_NoExist, provider->get_vector(2, missing));
+
+    ASSERT_EQ(0, streamer->prepare_add_with_id(2, prepared.data(), qmeta,
+                                               context, &pending));
+    ASSERT_NE(nullptr, pending);
+    const size_t remaining = budget.available();
+    ASSERT_TRUE(budget.try_charge_external(remaining));
+    pending->commit();
+    budget.release_external(remaining);
+  }
+
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  ASSERT_EQ(3u, provider->count());
+  const std::vector<float> *expected[] = {&first, &ordinary, &prepared};
+  for (size_t id = 0; id < 3; ++id) {
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(0, provider->get_vector(id, block));
+    EXPECT_EQ(0, std::memcmp(expected[id]->data(), block.data(),
+                             dimension * sizeof(float)));
+  }
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
 }
@@ -1093,7 +1177,7 @@ TEST_F(FlatStreamerStorageFailureTest, PagedIteratorFetchesVectorsOnDemand) {
   for (uint32_t id = 0; id < rows; ++id, iter->next()) {
     ASSERT_TRUE(iter->is_valid());
     EXPECT_EQ(id, iter->key());
-    if (id == block_rows - 1 || id == block_rows) {
+    if (id == 0 || id == block_rows) {
       const auto *data = static_cast<const float *>(iter->data());
       ASSERT_NE(nullptr, data);
       EXPECT_FLOAT_EQ(static_cast<float>(id), data[0]);
@@ -1103,8 +1187,20 @@ TEST_F(FlatStreamerStorageFailureTest, PagedIteratorFetchesVectorsOnDemand) {
   EXPECT_FALSE(iter->is_valid());
   EXPECT_EQ(0, iter->status());
   EXPECT_EQ(nullptr, iter->data());
-  // One key per row, two block headers, and only the two requested vectors.
-  EXPECT_EQ(rows + 2u + 2u, storage_->fetch_count() - before);
+  // One key batch per block, two block headers, and two requested vectors.
+  EXPECT_EQ(6u, storage_->fetch_count() - before);
+
+  iter = entity_->creater_iterator();
+  ASSERT_NE(nullptr, iter);
+  const size_t before_payload = storage_->fetch_count();
+  for (uint32_t id = 0; id < 4; ++id, iter->next()) {
+    ASSERT_TRUE(iter->is_valid());
+    const auto *data = static_cast<const float *>(iter->data());
+    ASSERT_NE(nullptr, data);
+    EXPECT_FLOAT_EQ(static_cast<float>(id), data[0]);
+  }
+  // Read the first row, then fill and reuse the window for adjacent rows.
+  EXPECT_EQ(2u, storage_->fetch_count() - before_payload);
 }
 
 TEST_F(FlatStreamerStorageFailureTest, PagedIteratorReportsRowAndKeyRefusal) {
@@ -1137,6 +1233,64 @@ TEST_F(FlatStreamerStorageFailureTest, PagedIteratorReportsRowAndKeyRefusal) {
 }
 
 }  // namespace
+
+TEST_F(FlatStreamerTest, MmapDumpDoesNotRequireSystemScratch) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "mmap-source", true));
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+
+  std::array<float, dim> first, second;
+  first.fill(3.0f);
+  second.fill(7.0f);
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  ASSERT_EQ(0, streamer->add_impl(90, first.data(), query_meta, context));
+  ASSERT_EQ(0, streamer->add_impl(17, second.data(), query_meta, context));
+
+  const auto output = dir_ + "mmap-dump";
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(output));
+  WithInvalidTemporaryDirectory(dir_ + "not-a-directory", [&] {
+    std::string system_scratch;
+    ASSERT_FALSE(FileHelper::GetTemporaryDirectory(&system_scratch));
+    EXPECT_EQ(0, streamer->dump(dumper));
+  });
+  ASSERT_EQ(0, dumper->close());
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+
+  auto read_storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+  ASSERT_NE(nullptr, read_storage);
+  ASSERT_NE(nullptr, searcher);
+  ASSERT_EQ(0, read_storage->init({}));
+  ASSERT_EQ(0, read_storage->open(output, false));
+  ASSERT_EQ(0, searcher->init({}));
+  ASSERT_EQ(0, searcher->load(read_storage, nullptr));
+  auto provider = searcher->create_provider();
+  ASSERT_NE(nullptr, provider);
+  EXPECT_EQ(2u, provider->count());
+  for (const auto &[key, expected] :
+       {std::pair{90u, first.data()}, std::pair{17u, second.data()}}) {
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(0, provider->get_vector(key, block));
+    ASSERT_NE(nullptr, block.data());
+    EXPECT_EQ(0, std::memcmp(expected, block.data(), sizeof(float) * dim));
+  }
+}
 
 #if defined(__GNUC__) || defined(__GNUG__)
 #pragma GCC diagnostic pop
