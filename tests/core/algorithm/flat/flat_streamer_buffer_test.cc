@@ -1024,6 +1024,97 @@ TEST_F(FlatStreamerTest, WideOverwriteRestoresBeforeRetry) {
   ASSERT_EQ(0, storage->close());
 }
 
+#if !defined(_WIN32)
+TEST_F(FlatStreamerTest, WideOverwriteUsesConfiguredScratchOnReadOnlyParent) {
+  namespace fs = std::filesystem;
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  const auto parent = fs::path(dir_) / "read-only-parent";
+  const auto scratch = fs::path(dir_) / "configured-scratch";
+  ASSERT_TRUE(fs::create_directories(parent));
+  ASSERT_TRUE(fs::create_directory(scratch));
+  std::string previous_scratch;
+  ASSERT_TRUE(FileHelper::GetTemporaryDirectory(&previous_scratch));
+  const bool used_system_scratch =
+      FileHelper::PathFromUtf8(previous_scratch) == fs::temp_directory_path();
+  ASSERT_TRUE(
+      FileHelper::SetTemporaryDirectory(FileHelper::PathToUtf8(scratch)));
+  const auto restore_scratch = ScopeGuard::Make([&] {
+    EXPECT_TRUE(FileHelper::SetTemporaryDirectory(
+        used_system_scratch ? std::string{} : previous_scratch));
+  });
+
+  const auto path = FileHelper::PathToUtf8(parent / "index");
+  const size_t dimension = std::max<size_t>(16384, kVectorPageSize);
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  const std::vector<float> original(dimension, 1.0f);
+  const std::vector<float> updated(dimension, 7.0f);
+  ASSERT_EQ(0, streamer->add_with_id_impl(0, original.data(), qmeta, context));
+  ASSERT_EQ(0, streamer->flush(0));
+
+  {
+    const auto permissions = fs::status(parent).permissions();
+    const auto restore_permissions = ScopeGuard::Make([&] {
+      std::error_code error;
+      fs::permissions(parent, permissions, error);
+      EXPECT_FALSE(error);
+    });
+    fs::permissions(parent, fs::perms::owner_read | fs::perms::owner_exec);
+    const auto probe = parent / "permission-probe";
+    std::error_code error;
+    if (fs::create_directory(probe, error)) {
+      ASSERT_TRUE(fs::remove(probe));
+      GTEST_SKIP() << "Directory creation still succeeds without write bits";
+    }
+    ASSERT_EQ(std::errc::permission_denied, error);
+
+    for (int i = 0; i < 4; ++i)
+      BlockEvictionQueue::get_instance().reclaim_for_allocation(1UL << 20);
+    const size_t available = budget.available();
+    const size_t working_pages = 2 * kVectorPageSize;
+    ASSERT_GT(available, working_pages);
+    const size_t held = available - working_pages;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+    WithInvalidTemporaryDirectory(dir_ + "not-a-directory", [&] {
+      ASSERT_EQ(0,
+                streamer->add_with_id_impl(0, updated.data(), qmeta, context));
+    });
+  }
+  EXPECT_TRUE(fs::is_empty(scratch));
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(path, false));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, provider->get_vector(0, block));
+  EXPECT_EQ(0, std::memcmp(updated.data(), block.data(),
+                           updated.size() * sizeof(float)));
+  block.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+#endif
+
 TEST_F(FlatStreamerTest, WideOrdinaryAndPreparedAppendsFitTwoPages) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();

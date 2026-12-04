@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -55,19 +56,32 @@ namespace fs = std::filesystem;
 namespace zvec {
 namespace ailego {
 
-namespace {
-
-thread_local std::error_code g_last_fs_error;
+namespace file_helper_detail {
 
 struct TemporaryDirectoryState {
   std::mutex mutex;
   fs::path path;
 };
 
-TemporaryDirectoryState &TemporaryDirectory() {
-  static TemporaryDirectoryState state;
-  return state;
+inline TemporaryDirectoryState &TemporaryDirectory() {
+  // Keep the setting shared by components that link the static library.
+  static std::atomic<TemporaryDirectoryState *> instance{nullptr};
+  auto *state = instance.load(std::memory_order_acquire);
+  if (state) return *state;
+  auto candidate = std::make_unique<TemporaryDirectoryState>();
+  if (!instance.compare_exchange_strong(state, candidate.get(),
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+    return *state;
+  }
+  return *candidate.release();
 }
+
+}  // namespace file_helper_detail
+
+namespace {
+
+thread_local std::error_code g_last_fs_error;
 
 void ClearFsError() {
   g_last_fs_error.clear();
@@ -360,7 +374,7 @@ bool FileHelper::SetTemporaryDirectory(const std::string &path) {
       return false;
     }
   }
-  auto &state = TemporaryDirectory();
+  auto &state = file_helper_detail::TemporaryDirectory();
   std::lock_guard<std::mutex> lock(state.mutex);
   state.path = std::move(resolved);
   return true;
@@ -374,7 +388,7 @@ bool FileHelper::GetTemporaryDirectory(std::string *path) {
   }
   fs::path directory;
   {
-    auto &state = TemporaryDirectory();
+    auto &state = file_helper_detail::TemporaryDirectory();
     std::lock_guard<std::mutex> lock(state.mutex);
     directory = state.path;
   }
@@ -408,7 +422,7 @@ bool FileHelper::MakePath(const char *path) {
 
 StagedPath::~StagedPath() {
   if (directory_.empty()) return;
-  // File stages can be discarded without allocating even after index OOM.
+    // File stages can be discarded without allocating even after index OOM.
 #if defined(_WIN32) || defined(_WIN64)
   (void)::DeleteFileW(native_path_.c_str());
   if (::RemoveDirectoryW(native_directory_.c_str()) ||
