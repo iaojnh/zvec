@@ -327,19 +327,14 @@ class FlatStreamerEntity {
   class Iterator : public IndexProvider::Iterator {
    public:
     //! Constructor
-    explicit Iterator(const FlatStreamerEntity::Pointer &entity)
-        : entity_(entity),
-          buffered_(entity->storage_->vec_buffer_pool() != nullptr),
-          element_size_(entity->index_meta_.element_size()),
-          remaining_(entity->vector_count()) {
-      this->read_next_block();
-    }
+    explicit Iterator(const FlatStreamerEntity::Pointer &entity);
     //! Retrieve pointer of data
     const void *data() const override {
       if (!is_valid()) return nullptr;
       if (buffered_) {
         if (data_) return data_;
-        if (block_vector_index_ < window_end_) {
+        if (block_vector_index_ < window_end_ &&
+            (key_observed_ || keys_are_current())) {
           data_ = static_cast<const char *>(row_.data()) +
                   (block_vector_index_ - window_start_) * element_size_;
           return data_;
@@ -359,8 +354,15 @@ class FlatStreamerEntity {
     //! Retrieve primary key
     uint64_t key() const override {
       if (!is_valid()) return kInvalidKey;
-      return buffered_ ? key_batch_[block_vector_index_ % kKeyBatch]
-                       : keys_[block_vector_index_];
+      if (!buffered_) return keys_[block_vector_index_];
+      if (overwrite_revision_) {
+        if (!key_observed_ && !data_ && !keys_are_current()) {
+          read_key_batch();
+          if (status_ != 0) return kInvalidKey;
+        }
+        key_observed_ = true;
+      }
+      return buffered_key();
     }
     //! Next iterator
     void next() override {
@@ -373,6 +375,7 @@ class FlatStreamerEntity {
       if (buffered_) {
         consecutive_payload_ = data_ != nullptr;
         data_ = nullptr;
+        key_observed_ = false;
       }
       if (++block_vector_index_ == block_vector_count_) {
         ++block_index_;
@@ -385,16 +388,32 @@ class FlatStreamerEntity {
    private:
     //! Read next non-empty block
     void read_next_block();
-    void read_key_batch();
+    void read_key_batch() const;
+    void fetch_key_batch() const;
     const void *read_vector() const;
     bool try_read_payload_window(const IndexStorage::Segment &segment,
                                  size_t offset, size_t bytes) const;
+
+    uint64_t overwrite_revision() const {
+      return overwrite_revision_
+                 ? overwrite_revision_->load(std::memory_order_acquire)
+                 : 0;
+    }
+
+    bool keys_are_current() const {
+      return key_revision_ == overwrite_revision();
+    }
+
+    uint64_t buffered_key() const {
+      return key_batch_[block_vector_index_ % kKeyBatch];
+    }
 
     //! Members
     static constexpr size_t kKeyBatch = 32;
     const FlatStreamerEntity::Pointer entity_;
     const bool buffered_;
     const size_t element_size_;
+    const std::atomic<uint64_t> *const overwrite_revision_;
     IndexStorage::MemoryBlock block_;
     mutable ailego::BudgetedAlignedBuffer row_;
     mutable const void *data_{nullptr};
@@ -402,7 +421,9 @@ class FlatStreamerEntity {
     mutable uint32_t window_end_{0};
     bool consecutive_payload_{false};
     mutable bool can_batch_payload_{true};
-    std::array<uint64_t, kKeyBatch> key_batch_;
+    mutable bool key_observed_{false};
+    mutable uint64_t key_revision_{0};
+    mutable std::array<uint64_t, kKeyBatch> key_batch_;
     const uint64_t *keys_{nullptr};
     uint32_t segment_id_{1u};  // The first segment is header info
     uint32_t block_index_{0u};

@@ -15,7 +15,10 @@
 #include "flat/flat_builder.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -23,6 +26,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "ailego/pattern/scope_guard.h"
@@ -101,25 +105,19 @@ TEST_F(FlatBuilderTest, PagedDumpSortsDuplicateAfterOrdinalPrefix) {
       ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(original_capacity)); });
 
   constexpr uint32_t kPrefixSize = 18001;
-  IndexMeta meta(IndexMeta::DT_FP32, 1);
-  meta.set_metric("SquaredEuclidean", 0, Params());
-  meta.set_major_order(IndexMeta::MO_COLUMN);
-  auto holder = std::make_shared<OnePassIndexHolder<IndexMeta::DT_FP32>>(1);
-  NumericalVector<float> vector(1);
+  FlatDumpKeys keys(/*paged=*/true);
   for (uint32_t i = 0; i < kPrefixSize; ++i) {
-    ASSERT_TRUE(holder->emplace(i, vector));
+    ASSERT_EQ(0, keys.append(i));
   }
-  ASSERT_TRUE(holder->emplace(1, vector));
-  auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+  ASSERT_EQ(0, keys.append(1));
   auto dumper = IndexFactory::CreateDumper("FileDumper");
-  ASSERT_NE(nullptr, builder);
   ASSERT_NE(nullptr, dumper);
   const auto path = dir_ + "ordinal-prefix";
-  ASSERT_EQ(0, builder->init(meta, {}));
   ASSERT_EQ(0, dumper->create(path));
-  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+  ASSERT_EQ(0, keys.write_keys(dumper.get()));
+  ASSERT_EQ(0, keys.write_mapping(dumper.get()));
   ASSERT_EQ(0, dumper->close());
-  EXPECT_EQ(kPrefixSize + 1, builder->stats().dumped_count());
+  EXPECT_EQ(kPrefixSize + 1, keys.size());
 
   auto reader = IndexFactory::CreateStorage("FileReadStorage");
   ASSERT_NE(nullptr, reader);
@@ -503,6 +501,66 @@ static void LoadIndex(const std::string &path,
   ASSERT_EQ(0, searcher->init(params));
   ASSERT_EQ(0, storage->open(path, false));
   ASSERT_EQ(0, searcher->load(storage, IndexMetric::Pointer()));
+}
+
+TEST_F(FlatBuilderTest, FileDumpDoesNotRequireSystemScratch) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t original_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(original_capacity)); });
+
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  meta.set_major_order(IndexMeta::MO_ROW);
+  auto holder = std::make_shared<OnePassIndexHolder<IndexMeta::DT_FP32>>(1);
+  NumericalVector<float> vector(1);
+  vector[0] = 9.0f;
+  ASSERT_TRUE(holder->emplace(90, vector));
+  vector[0] = 2.0f;
+  ASSERT_TRUE(holder->emplace(17, vector));
+
+  const auto path = dir_ + "file-dump";
+  std::filesystem::create_directories(dir_);
+  const auto blocked = std::filesystem::absolute(dir_ + "not-a-directory");
+  ASSERT_TRUE(std::ofstream(blocked).good());
+  {
+#ifdef _WIN32
+    static constexpr char kTempEnv[] = "TMP";
+    auto set_temp = [](const char *value) {
+      return _putenv_s(kTempEnv, value ? value : "");
+    };
+#else
+    static constexpr char kTempEnv[] = "TMPDIR";
+    auto set_temp = [](const char *value) {
+      return value ? setenv(kTempEnv, value, 1) : unsetenv(kTempEnv);
+    };
+#endif
+    const char *previous = std::getenv(kTempEnv);
+    const bool had_previous = previous != nullptr;
+    const std::string saved = had_previous ? previous : "";
+    auto restore_temp = ScopeGuard::Make([&] {
+      EXPECT_EQ(0, set_temp(had_previous ? saved.c_str() : nullptr));
+    });
+    ASSERT_EQ(0, set_temp(blocked.string().c_str()));
+    std::error_code error;
+    std::filesystem::temp_directory_path(error);
+    ASSERT_TRUE(error);
+    ASSERT_NO_FATAL_FAILURE(BuildIndex(meta, holder, path));
+  }
+
+  IndexSearcher::Pointer searcher;
+  ASSERT_NO_FATAL_FAILURE(LoadIndex(path, searcher));
+  auto provider = searcher->create_provider();
+  ASSERT_NE(nullptr, provider);
+  ASSERT_EQ(2u, provider->count());
+  for (const auto &[key, expected] :
+       {std::pair{90u, 9.0f}, std::pair{17u, 2.0f}}) {
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(0, provider->get_vector(key, block));
+    ASSERT_NE(nullptr, block.data());
+    EXPECT_FLOAT_EQ(expected, *static_cast<const float *>(block.data()));
+  }
 }
 
 namespace {

@@ -33,6 +33,7 @@
 #include <zvec/ailego/encoding/json/mod_json.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "ailego/pattern/scope_guard.h"
 #include "algorithm/flat/flat_streamer_context.h"
 #include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
@@ -1624,6 +1625,96 @@ TEST_F(FlatStreamerTest, BufferPoolIteratorReadsVectorsOnDemand) {
   EXPECT_EQ(1u, iter->key());
   EXPECT_FLOAT_EQ(1.0f, second[0]);
   EXPECT_EQ(single_row_charge, read_charge);
+}
+
+TEST_F(FlatStreamerTest, BufferPoolIteratorKeepsKeysAndVectorsConsistent) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "iterator-overwrite", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  std::array<float, dim> row;
+  for (uint64_t key : {0u, 42u, 43u}) {
+    row.fill(static_cast<float>(key));
+    ASSERT_EQ(0, streamer->add_impl(key, row.data(), query_meta, context));
+  }
+
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  auto prefetched = provider->create_iterator();
+  auto key_observed = provider->create_iterator();
+  auto windowed = provider->create_iterator();
+  ASSERT_NE(nullptr, prefetched);
+  ASSERT_NE(nullptr, key_observed);
+  ASSERT_NE(nullptr, windowed);
+  ASSERT_TRUE(prefetched->is_valid());
+  ASSERT_TRUE(key_observed->is_valid());
+  ASSERT_TRUE(windowed->is_valid());
+  key_observed->next();
+  ASSERT_TRUE(key_observed->is_valid());
+  EXPECT_EQ(42u, key_observed->key());
+
+  // Two consecutive reads load a payload window ahead of the current row.
+  ASSERT_NE(nullptr, windowed->data());
+  windowed->next();
+  ASSERT_NE(nullptr, windowed->data());
+
+  for (uint32_t id : {1u, 2u}) {
+    row.fill(static_cast<float>(id));
+    ASSERT_EQ(0,
+              streamer->add_with_id_impl(id, row.data(), query_meta, context));
+  }
+
+  const auto expect_consistent = [](const auto &iterator, uint64_t old_key,
+                                    uint64_t new_key) {
+    ASSERT_TRUE(iterator->is_valid());
+    const uint64_t key = iterator->key();
+    ASSERT_TRUE(key == old_key || key == new_key) << key;
+    const auto *data = static_cast<const float *>(iterator->data());
+    ASSERT_NE(nullptr, data);
+    for (size_t i = 0; i < dim; ++i) {
+      EXPECT_FLOAT_EQ(static_cast<float>(key), data[i]);
+    }
+    EXPECT_EQ(0, iterator->status());
+  };
+
+  prefetched->next();
+  expect_consistent(prefetched, 42, 1);
+  windowed->next();
+  ASSERT_NE(nullptr, windowed->data());
+  expect_consistent(windowed, 43, 2);
+
+  if (const auto *data = static_cast<const float *>(key_observed->data())) {
+    EXPECT_EQ(42u, key_observed->key());
+    for (size_t i = 0; i < dim; ++i) {
+      EXPECT_FLOAT_EQ(42.0f, data[i]);
+    }
+    EXPECT_EQ(0, key_observed->status());
+  } else {
+    EXPECT_NE(0, key_observed->status());
+    EXPECT_FALSE(key_observed->is_valid());
+  }
+
+  auto fresh = provider->create_iterator();
+  ASSERT_NE(nullptr, fresh);
+  ASSERT_TRUE(fresh->is_valid());
+  fresh->next();
+  expect_consistent(fresh, 1, 1);
+  fresh->next();
+  expect_consistent(fresh, 2, 2);
 }
 
 TEST_F(FlatStreamerTest, BufferPoolProviderDropsFailedBatchResults) {

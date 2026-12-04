@@ -632,6 +632,33 @@ TEST_F(FlatStreamerTest, TestLinearSearchMMap) {
 
 namespace {
 
+template <typename Func>
+void WithInvalidTemporaryDirectory(const std::string &path, Func run) {
+  const auto blocked = std::filesystem::absolute(path);
+  ASSERT_TRUE(std::ofstream(blocked).good());
+#ifdef _WIN32
+  static constexpr char kTempEnv[] = "TMP";
+  auto set_temp = [](const char *value) {
+    return _putenv_s(kTempEnv, value ? value : "");
+  };
+#else
+  static constexpr char kTempEnv[] = "TMPDIR";
+  auto set_temp = [](const char *value) {
+    return value ? setenv(kTempEnv, value, 1) : unsetenv(kTempEnv);
+  };
+#endif
+  const char *previous = std::getenv(kTempEnv);
+  const bool had_previous = previous != nullptr;
+  const std::string saved = had_previous ? previous : "";
+  auto restore_temp = ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, set_temp(had_previous ? saved.c_str() : nullptr)); });
+  ASSERT_EQ(0, set_temp(blocked.string().c_str()));
+  std::error_code error;
+  std::filesystem::temp_directory_path(error);
+  ASSERT_TRUE(error);
+  run();
+}
+
 struct FlatStorageFailure {
   size_t length{0};
   size_t remaining{0};
@@ -763,6 +790,9 @@ class FailingFlatStorage : public IndexStorage {
   std::shared_ptr<VecBufferPool> vec_buffer_pool() const override {
     return storage_->vec_buffer_pool();
   }
+  std::string file_path() const override {
+    return storage_->file_path();
+  }
   void fail_fetch(size_t length, size_t matching_fetch) {
     failure_->length = length;
     failure_->remaining = matching_fetch;
@@ -847,7 +877,8 @@ TEST_F(FlatStreamerTest, WideOverwriteRestoresBeforeRetry) {
   EXPECT_EQ(IndexError_WriteData,
             streamer->search_impl(updated.data(), query_meta, context));
 
-  overwrite_with_two_pages(0);
+  WithInvalidTemporaryDirectory(dir_ + "not-a-directory",
+                                [&] { overwrite_with_two_pages(0); });
   ASSERT_EQ(0, provider->get_vector(0, block));
   EXPECT_EQ(0, std::memcmp(updated.data(), block.data(), bytes));
   block.reset();
@@ -947,32 +978,8 @@ TEST_F(FlatStreamerTest, MmapDumpDoesNotRequireSystemScratch) {
   auto dumper = IndexFactory::CreateDumper("FileDumper");
   ASSERT_NE(nullptr, dumper);
   ASSERT_EQ(0, dumper->create(output));
-  const auto blocked = std::filesystem::absolute(dir_ + "not-a-directory");
-  ASSERT_TRUE(std::ofstream(blocked).good());
-  {
-#ifdef _WIN32
-    static constexpr char kTempEnv[] = "TMP";
-    auto set_temp = [](const char *value) {
-      return _putenv_s(kTempEnv, value ? value : "");
-    };
-#else
-    static constexpr char kTempEnv[] = "TMPDIR";
-    auto set_temp = [](const char *value) {
-      return value ? setenv(kTempEnv, value, 1) : unsetenv(kTempEnv);
-    };
-#endif
-    const char *previous = std::getenv(kTempEnv);
-    const bool had_previous = previous != nullptr;
-    const std::string saved = had_previous ? previous : "";
-    auto restore_temp = ScopeGuard::Make([&] {
-      EXPECT_EQ(0, set_temp(had_previous ? saved.c_str() : nullptr));
-    });
-    ASSERT_EQ(0, set_temp(blocked.string().c_str()));
-    std::error_code error;
-    std::filesystem::temp_directory_path(error);
-    ASSERT_TRUE(error);
-    ASSERT_EQ(0, streamer->dump(dumper));
-  }
+  WithInvalidTemporaryDirectory(dir_ + "not-a-directory",
+                                [&] { EXPECT_EQ(0, streamer->dump(dumper)); });
   ASSERT_EQ(0, dumper->close());
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());

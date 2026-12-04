@@ -16,7 +16,6 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <numeric>
 #include <optional>
 #include <shared_mutex>
@@ -36,15 +35,13 @@ namespace core {
 class FlatOverwriteState {
  public:
   struct Undo {
-    int save(const IndexStorage::Segment::Pointer &source, size_t offset,
+    int save(const std::string &index_path,
+             const IndexStorage::Segment::Pointer &source, size_t offset,
              size_t size, size_t previous_key_offset, uint64_t previous_key) {
       if (size > static_cast<size_t>(std::numeric_limits<ssize_t>::max()))
         return IndexError_Overflow;
-      std::error_code error;
-      const auto temp = std::filesystem::temp_directory_path(error);
-      if (error ||
-          !path.prepare(
-              ailego::FileHelper::PathToUtf8(temp / "zvec-flat-overwrite")) ||
+      // Keep the rollback file in a private directory beside the index.
+      if (index_path.empty() || !path.prepare(index_path) ||
           !file.create_exclusive(path.path().c_str()))
         return IndexError_OpenFile;
       segment = source;
@@ -87,7 +84,7 @@ class FlatOverwriteState {
     bool key_changed{false};
   };
 
-  int replace(ailego::VecBufferPool &backend,
+  int replace(const IndexStorage &storage,
               const IndexStorage::Segment::Pointer &segment, size_t offset,
               const void *query, size_t size, size_t key_offset,
               uint64_t old_key, uint64_t new_key) {
@@ -109,9 +106,10 @@ class FlatOverwriteState {
     bool fits =
         single_page || !pool.capacity() || pages + extra_key_page <= available;
     if (!fits) {
-      size_t missing = extra_key_page && !backend.is_page_resident(key_page);
+      const auto backend = storage.vec_buffer_pool();
+      size_t missing = extra_key_page && !backend->is_page_resident(key_page);
       for (size_t i = 0; i < pages && missing <= available; ++i)
-        missing += !backend.is_page_resident(first_page + i);
+        missing += !backend->is_page_resident(first_page + i);
       fits = missing <= available;
     }
     if (fits) {
@@ -127,8 +125,8 @@ class FlatOverwriteState {
       if (pending && pending->changed == 0 && !pending->key_changed)
         pending.reset();
     });
-    const int status =
-        pending->save(segment, offset, size, key_offset, old_key);
+    const int status = pending->save(storage.file_path(), segment, offset, size,
+                                     key_offset, old_key);
     if (status != 0) return status;
 
     pending->changed = size;
@@ -164,6 +162,7 @@ class FlatOverwriteState {
   }
 
   std::shared_mutex mutex;
+  std::atomic<uint64_t> revision{0};
   std::optional<Undo> pending;
 };
 
@@ -1328,6 +1327,18 @@ IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const {
   return std::make_unique<Iterator>(entity);
 }
 
+FlatStreamerEntity::Iterator::Iterator(
+    const FlatStreamerEntity::Pointer &entity)
+    : entity_(entity),
+      buffered_(entity->storage_->vec_buffer_pool() != nullptr),
+      element_size_(entity->index_meta_.element_size()),
+      overwrite_revision_(entity->overwrite_state_
+                              ? &entity->overwrite_state_->revision
+                              : nullptr),
+      remaining_(entity->vector_count()) {
+  read_next_block();
+}
+
 void FlatStreamerEntity::Iterator::read_next_block() {
   if (remaining_ == 0) return;
   window_end_ = 0;
@@ -1380,25 +1391,42 @@ void FlatStreamerEntity::Iterator::read_next_block() {
   status_ = IndexError_ReadData;
 }
 
-void FlatStreamerEntity::Iterator::read_key_batch() try {
+void FlatStreamerEntity::Iterator::read_key_batch() const try {
   const auto overwrite = entity_->lock_overwrite_reads(status_);
-  if (status_ != 0) return;
-  const size_t count =
-      std::min(kKeyBatch, size_t{block_vector_count_ - block_vector_index_});
+  if (status_ == 0) fetch_key_batch();
+} catch (const std::bad_alloc &) {
+  status_ = IndexError_NoMemory;
+}
+
+void FlatStreamerEntity::Iterator::fetch_key_batch() const {
+  const uint64_t revision = overwrite_revision();
+  if (key_revision_ != revision) {
+    window_end_ = 0;
+    key_revision_ = revision;
+  }
+  const uint32_t first = block_vector_index_ - block_vector_index_ % kKeyBatch;
+  const size_t count = std::min(kKeyBatch, size_t{block_vector_count_ - first});
   const size_t bytes = count * sizeof(key_batch_.front());
-  const size_t offset =
-      entity_->get_block_key_offset(block_index_, block_vector_index_);
+  const size_t offset = entity_->get_block_key_offset(block_index_, first);
   const auto &segment = entity_->segments_[segment_id_];
   if (segment->fetch(offset, key_batch_.data(), bytes) != bytes) {
     status_ = segment->read_error();
   }
-} catch (const std::bad_alloc &) {
-  status_ = IndexError_NoMemory;
 }
 
 const void *FlatStreamerEntity::Iterator::read_vector() const try {
   const auto overwrite = entity_->lock_overwrite_reads(status_);
   if (status_ != 0) return nullptr;
+  if (!keys_are_current()) {
+    const uint64_t previous_key = buffered_key();
+    fetch_key_batch();
+    if (status_ != 0) return nullptr;
+    // The caller may already have used the old key to filter this row.
+    if (key_observed_ && buffered_key() != previous_key) {
+      status_ = IndexError_NoReady;
+      return nullptr;
+    }
+  }
   const size_t size = element_size_;
   if (size == 0) {
     status_ = IndexError_InvalidFormat;
@@ -2070,10 +2098,11 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     };
     if (overwrite_state_) {
       std::unique_lock<std::shared_mutex> overwrite(overwrite_state_->mutex);
-      const int status = overwrite_state_->replace(
-          *storage_->vec_buffer_pool(), segment, location.offset, query, size,
-          key_offset, old_key, key);
+      const int status =
+          overwrite_state_->replace(*storage_, segment, location.offset, query,
+                                    size, key_offset, old_key, key);
       if (status != 0) return status;
+      overwrite_state_->revision.fetch_add(1, std::memory_order_release);
     } else if (!segment->write_batch(writes, 2)) {
       return segment->write_error();
     }
