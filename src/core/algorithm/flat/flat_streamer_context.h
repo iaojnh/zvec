@@ -245,9 +245,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
       it.clear();
       if (it.capacity() > 4096) IndexDocumentList().swap(it);
     }
-    for (auto &it : group_results_) {
-      it.clear();
-    }
+    clear_group_results();
   }
 
   //! Reset the context
@@ -271,6 +269,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
 
   //! Reset all the query results
   void reset_results(size_t qnum) {
+    clear_group_results();
     results_.resize(qnum);
     stats_vec_.resize(qnum);
     for (size_t i = 0; i < qnum; ++i) {
@@ -288,6 +287,12 @@ class FlatStreamerContext : public IndexStreamer::Context {
   }
 
  private:
+  void clear_group_results() {
+    for (auto &result : group_results_) {
+      result.clear();
+    }
+  }
+
   ailego::MemoryReservation memory_;
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   const VectorSource *vector_source_{nullptr};

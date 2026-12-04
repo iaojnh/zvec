@@ -1631,6 +1631,93 @@ TEST_F(FlatStreamerTest, MMapGroupSearchPropagatesVectorSnapshotFailure) {
   ASSERT_EQ(0, storage->close());
 }
 
+TEST_F(FlatStreamerTest, OrdinarySearchReleasesPreviousGroupSnapshots) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  constexpr size_t kDimension = 512;
+  constexpr size_t kRowBytes = kDimension * sizeof(float);
+  constexpr uint64_t kKey = 10;
+  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  std::array<float, kDimension> row;
+  std::iota(row.begin(), row.end(), 1.0f);
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, streamer->init(meta, Params()));
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(dir_ + "ordinary_after_group", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto write_context = streamer->create_context();
+  ASSERT_NE(nullptr, write_context);
+  ASSERT_EQ(0, streamer->add_impl(kKey, row.data(), qmeta, write_context));
+  write_context.reset();
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  const std::vector<std::vector<uint64_t>> candidates{{kKey}};
+
+  const auto check_search = [&](bool by_candidates) {
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_topk(1);
+    context->set_group_params(1, 1);
+    context->set_group_by([](uint64_t) { return std::string("group"); });
+    context->set_fetch_vector(true);
+    const auto search = [&] {
+      return by_candidates
+                 ? streamer->search_bf_by_p_keys_impl(row.data(), candidates,
+                                                      qmeta, context)
+                 : streamer->search_bf_impl(row.data(), qmeta, context);
+    };
+
+    const size_t available = budget.available();
+    const size_t external_bytes = budget.external_used();
+    ASSERT_EQ(0, search());
+    ASSERT_EQ(1u, context->group_result().size());
+    ASSERT_EQ(1u, context->group_result()[0].docs().size());
+    const auto &group_doc = context->group_result()[0].docs()[0];
+    EXPECT_EQ(kKey, group_doc.key());
+    ASSERT_NE(nullptr, group_doc.vector());
+    EXPECT_EQ(0, std::memcmp(row.data(), group_doc.vector(), kRowBytes));
+    EXPECT_GE(budget.external_used(), external_bytes + kRowBytes);
+
+    // Leave room for normal query metadata and one row snapshot.
+    constexpr size_t kHeadroom = kRowBytes + 1536;
+    ASSERT_GT(available, kHeadroom);
+    const size_t held = available - kHeadroom;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+    ASSERT_LT(budget.available(), kRowBytes);
+
+    context->set_group_params(0, 0);
+    context->set_fetch_vector(false);
+    ASSERT_EQ(0, search());
+    ASSERT_EQ(1u, context->result().size());
+    EXPECT_EQ(kKey, context->result()[0].key());
+    EXPECT_FLOAT_EQ(0.0f, context->result()[0].score());
+    EXPECT_TRUE(context->group_result().empty());
+    EXPECT_GE(budget.available(), kRowBytes);
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(0, provider->get_vector(kKey, block));
+    ASSERT_NE(nullptr, block.data());
+    EXPECT_EQ(0, std::memcmp(row.data(), block.data(), kRowBytes));
+  };
+
+  for (bool by_candidates : {false, true}) {
+    SCOPED_TRACE(by_candidates);
+    check_search(by_candidates);
+  }
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 TEST_F(FlatStreamerTest, MMapGroupBatchReleasesPreviousVectorSnapshots) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();
