@@ -16,16 +16,14 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <numeric>
 #include <optional>
 #include <shared_mutex>
 #include <ailego/pattern/scope_guard.h>
-#include <zvec/ailego/io/file.h>
-#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
 #include "utility/reusable_read_scratch.h"
+#include "utility/rollback_file.h"
 #include "flat_utility.h"
 
 namespace zvec {
@@ -36,7 +34,7 @@ namespace core {
 class FlatOverwriteState {
  public:
   struct Undo {
-    int save(const std::string &index_path,
+    int save(const IndexStorage &storage,
              const IndexStorage::Segment::Pointer &source, size_t offset,
              size_t size, size_t previous_key_offset, uint64_t previous_key) {
       if (size > static_cast<size_t>(std::numeric_limits<ssize_t>::max()))
@@ -46,31 +44,26 @@ class FlatOverwriteState {
       key_offset = previous_key_offset;
       old_key = previous_key;
 
+      int status = IndexError_OpenFile;
       bool destination_failed = false;
-      const int status = save_at(index_path, size, destination_failed);
-      if (!destination_failed) return status;
+      if (storage.create_rollback_file(&scratch)) {
+        status = save_bytes(size, destination_failed);
+        if (!destination_failed) return status;
+      }
 
-      file.close();
-      path.reset();
-      std::error_code error;
-      const auto directory = std::filesystem::temp_directory_path(error);
-      if (error) return status;
-      const auto fallback = directory / "zvec-flat-overwrite";
-      return save_at(ailego::FileHelper::PathToUtf8(fallback), size,
-                     destination_failed);
+      scratch.reset();
+      const int fallback = scratch.create_in_temporary_directory(status);
+      return fallback == 0 ? save_bytes(size, destination_failed) : fallback;
     }
 
-    int save_at(const std::string &destination, size_t size,
-                bool &destination_failed) {
-      destination_failed = !open_at(destination);
-      if (destination_failed) return IndexError_OpenFile;
-
+    int save_bytes(size_t size, bool &destination_failed) {
+      destination_failed = false;
       std::array<char, 4096> chunk;
       for (size_t saved = 0; saved < size;) {
         const size_t bytes = std::min(chunk.size(), size - saved);
         if (segment->fetch(row_offset + saved, chunk.data(), bytes) != bytes)
           return segment->read_error();
-        if (file.write(saved, chunk.data(), bytes) != bytes) {
+        if (scratch.file().write(saved, chunk.data(), bytes) != bytes) {
           destination_failed = true;
           return IndexError_WriteData;
         }
@@ -79,18 +72,11 @@ class FlatOverwriteState {
       return 0;
     }
 
-    bool open_at(const std::string &destination) {
-      if (destination.empty()) return false;
-      path.emplace();
-      return path->prepare_existing_parent(destination) &&
-             file.create_exclusive(path->path().c_str());
-    }
-
     bool restore() {
       std::array<char, 4096> chunk;
       while (restored < changed) {
         const size_t bytes = std::min(chunk.size(), changed - restored);
-        if (file.read(restored, chunk.data(), bytes) != bytes ||
+        if (scratch.file().read(restored, chunk.data(), bytes) != bytes ||
             segment->write(row_offset + restored, chunk.data(), bytes) != bytes)
           return false;
         restored += bytes;
@@ -100,8 +86,7 @@ class FlatOverwriteState {
     }
 
     IndexStorage::Segment::Pointer segment;
-    std::optional<ailego::StagedPath> path;
-    ailego::File file;
+    RollbackFile scratch;
     size_t row_offset{0};
     size_t key_offset{0};
     uint64_t old_key{0};
@@ -147,12 +132,12 @@ class FlatOverwriteState {
     pending.emplace();
     auto abandon_unmodified = ailego::ScopeGuard::Make([&] {
       // Keep the undo for a recoverable retry only if some bytes still need
-      // to be restored. Its descriptor was already admitted at open.
+      // to be restored.
       if (pending && pending->changed == 0 && !pending->key_changed)
         pending.reset();
     });
-    const int status = pending->save(storage.resolved_file_path(), segment,
-                                     offset, size, key_offset, old_key);
+    const int status =
+        pending->save(storage, segment, offset, size, key_offset, old_key);
     if (status != 0) return status;
 
     pending->changed = size;

@@ -29,6 +29,8 @@
 namespace zvec {
 namespace core {
 
+class RollbackFile;
+
 /*! Index Storage
  */
 class IndexStorage : public IndexModule {
@@ -916,6 +918,11 @@ class IndexStorage : public IndexModule {
   //! Return a path whose parent can stage data for the opened index.
   virtual std::string resolved_file_path() const {
     return "";
+  }
+
+  //! Create rollback scratch associated with the opened storage.
+  virtual bool create_rollback_file(RollbackFile *) const {
+    return false;
   }
 };
 

@@ -369,15 +369,6 @@ bool StagedPath::supported() {
 }
 
 bool StagedPath::prepare(const std::string &destination) {
-  return prepare_impl(destination, true);
-}
-
-bool StagedPath::prepare_existing_parent(const std::string &destination) {
-  return prepare_impl(destination, false);
-}
-
-bool StagedPath::prepare_impl(const std::string &destination,
-                              bool create_parent) {
   ClearFsError();
   if (!directory_.empty() || !supported()) return false;
   std::error_code absolute_error;
@@ -397,7 +388,7 @@ bool StagedPath::prepare_impl(const std::string &destination,
   }
   auto parent = target.parent_path();
   if (parent.empty()) parent = ".";
-  if (create_parent && !MakePathImpl(parent)) return false;
+  if (!MakePathImpl(parent)) return false;
   destination_ = FileHelper::PathToUtf8(target);
   static std::atomic<uint64_t> sequence{0};
   const auto stamp =

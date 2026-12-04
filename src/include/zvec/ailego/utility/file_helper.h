@@ -36,7 +36,6 @@ class ZVEC_AILEGO_API StagedPath {
 
   static bool supported();
   bool prepare(const std::string &destination);
-  bool prepare_existing_parent(const std::string &destination);
   bool publish();
 
   const std::string &path() const {
@@ -44,8 +43,6 @@ class ZVEC_AILEGO_API StagedPath {
   }
 
  private:
-  bool prepare_impl(const std::string &destination, bool create_parent);
-
   std::string destination_;
   std::string directory_;
   std::string path_;
