@@ -23,25 +23,6 @@
 
 namespace zvec::core {
 
-template <typename T>
-class PagedSortWorkspaceAllocator : public ailego::BudgetedAllocator<T> {
- public:
-  template <typename U>
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  struct rebind {
-    using other = PagedSortWorkspaceAllocator<U>;
-  };
-
-  PagedSortWorkspaceAllocator() = default;
-  template <typename U>
-  PagedSortWorkspaceAllocator(const PagedSortWorkspaceAllocator<U> &) {}
-
-  T *allocate(size_t count) {
-    using Pending = ailego::MemoryLimitPool::PendingAllocation;
-    return this->allocate_with_policy(count, Pending::Kind::kExternal);
-  }
-};
-
 // External merge sort for fixed-width scratch records. Only three bounded
 // tiles are on the heap. Adaptive callers use the same scratch file for merge
 // output and reduce the tile size until the workspace fits.
@@ -68,7 +49,7 @@ int SortPagedRecords(Buffer *records, Compare less,
   const size_t max_tile = std::max<size_t>(1, 64 * 1024 / sizeof(T));
   size_t tile = std::min(count, max_tile);
   ailego::BudgetedVector<T> left_tile;
-  std::vector<T, PagedSortWorkspaceAllocator<T>> workspace;
+  std::vector<T, ailego::NoWaitBudgetedAllocator<T>> workspace;
   T *left = nullptr;
   if constexpr (kAdaptive) {
     for (;;) {

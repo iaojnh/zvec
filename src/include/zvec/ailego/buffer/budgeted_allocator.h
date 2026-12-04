@@ -93,6 +93,27 @@ class BudgetedAllocator {
   }
 };
 
+// For workspaces with a fallback when admission fails. May reclaim idle
+// backing, without waiting for another owner to release memory.
+template <typename T>
+class NoWaitBudgetedAllocator : public BudgetedAllocator<T> {
+ public:
+  template <typename U>
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  struct rebind {
+    using other = NoWaitBudgetedAllocator<U>;
+  };
+
+  NoWaitBudgetedAllocator() = default;
+  template <typename U>
+  NoWaitBudgetedAllocator(const NoWaitBudgetedAllocator<U> &) {}
+
+  T *allocate(size_t count) {
+    using Pending = MemoryLimitPool::PendingAllocation;
+    return this->allocate_with_policy(count, Pending::Kind::kExternal);
+  }
+};
+
 // Used when a synchronous path can proceed with already admitted buffers.
 template <typename T>
 class OptionalBudgetedAllocator : public BudgetedAllocator<T> {

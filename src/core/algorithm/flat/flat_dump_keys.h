@@ -121,6 +121,10 @@ class FlatDumpKeys {
   }
 
  private:
+  using MemoryRecords =
+      std::vector<KeyOrderRecord,
+                  ailego::NoWaitBudgetedAllocator<KeyOrderRecord>>;
+
   static bool key_order(const KeyOrderRecord &a, const KeyOrderRecord &b) {
     return a.key != b.key ? a.key < b.key : a.id < b.id;
   }
@@ -130,9 +134,11 @@ class FlatDumpKeys {
     if (count > memory_records_.max_size()) return false;
     // Admit the key array together with the source read workspace. Release
     // the temporary charge before the iterator reads or counts another row.
+    // Both reservations may reclaim pages. On pressure, proceed to the
+    // live-count check or file spill without waiting for budget releases.
     auto &pool = ailego::MemoryLimitPool::get_instance();
     using Pending = ailego::MemoryLimitPool::PendingAllocation;
-    Pending source_read(pool, Pending::Kind::kWorkspace);
+    Pending source_read(pool, Pending::Kind::kExternal);
     if (pool.capacity() && !source_read.reserve(source_read_bytes_))
       return false;
     memory_records_.reserve(count);
@@ -181,7 +187,7 @@ class FlatDumpKeys {
     ret = scratch.append(&record, 1);
     if (ret != 0) return ret;
     records_ = std::move(scratch);
-    ailego::BudgetedVector<KeyOrderRecord>{}.swap(memory_records_);
+    MemoryRecords{}.swap(memory_records_);
     disk_backed_ = true;
     return 0;
   } catch (const std::bad_alloc &) {
@@ -241,7 +247,7 @@ class FlatDumpKeys {
   }
 
   FlatKeySpill records_;
-  ailego::BudgetedVector<KeyOrderRecord> memory_records_;
+  MemoryRecords memory_records_;
   const IndexDumper *scratch_dumper_;
   const size_t expected_count_;
   const size_t source_read_bytes_;

@@ -2127,7 +2127,9 @@ TEST_F(FlatStreamerTest, BufferPoolDumpSpillsWithSmallWorkspace) {
   ASSERT_NO_FATAL_FAILURE(
       WithInvalidTemporaryDirectory(dir_ + "not-a-directory", [&] {
         WithColdFlatDumpBudget(*streamer, kWorkingMemory, [&] {
+          const auto waits = pool.stats().capacity_waits;
           ASSERT_EQ(0, streamer->dump(dumper));
+          EXPECT_EQ(waits, pool.stats().capacity_waits);
           ASSERT_EQ(0, dumper->close());
         });
       }));
