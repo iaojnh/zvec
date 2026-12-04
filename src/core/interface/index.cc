@@ -2037,19 +2037,22 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         static_cast<uint32_t>(local_thread_pool->count());
   }
 
+  const bool diskann_target = builder_ && builder_->name() == "DiskAnnBuilder";
   const bool reads_during_dump =
-      builder_ && (builder_->name() == "IVFBuilder" ||
-                   builder_->name() == "DiskAnnBuilder");
+      diskann_target || (builder_ && builder_->name() == "IVFBuilder");
   std::vector<uint8_t> snapshot_sources;
   if (reads_during_dump) {
     snapshot_sources.reserve(indexes.size());
     for (const auto &index : indexes) {
-      // Trained IVF and DiskANN indexes reject updates and merges. Other
-      // writable sources may change before the target retries its dump.
+      // Rebuilding a trained source may overwrite the bytes of a retained
+      // session. IVF retains its serialized output when publication fails.
+      // DiskANN retries the dump, so it must retain rows from the rebuildable
+      // source even if this handle is read-only.
       const bool sealed = index->is_trained_ &&
                           (index->param_.index_type == IndexType::kIVF ||
                            index->param_.index_type == IndexType::kDiskAnn);
-      snapshot_sources.push_back(!index->is_read_only_ && !sealed);
+      snapshot_sources.push_back(sealed ? diskann_target
+                                        : !index->is_read_only_);
     }
   }
   bool borrow_sources = reads_during_dump;
@@ -2059,7 +2062,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     auto *diskann = dynamic_cast<core::DiskAnnBuilder *>(builder_.get());
     if (diskann && diskann->retain_merge_graph_input()) {
       // The buffered graph already copies the complete merge input. Keep
-      // that snapshot for dump and avoid copying mutable rows twice.
+      // that snapshot for dump and avoid copying source rows twice.
       std::fill(snapshot_sources.begin(), snapshot_sources.end(), 0);
       borrow_sources = false;
     }

@@ -2784,6 +2784,85 @@ TEST(IndexInterface, DumpRetryReadsOriginalBufferPoolSourceAfterReopen) {
   }
 }
 
+#if DISKANN_SUPPORTED && !defined(_WIN32)
+TEST(IndexInterface, DiskAnnDumpRetryRetainsSourceInputAfterRebuild) {
+  constexpr uint32_t kDim = 16;
+  constexpr uint32_t kCount = 64;
+  const auto mmap = StorageOptions::StorageType::kMMAP;
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  const std::string root = "diskann_retry_rebuilt_source";
+  const auto source_path = root + "/source";
+  const auto target_path = root + "/blocked";
+  zvec::test_util::RemoveTestFiles(root);
+  auto make_params = [&](QuantizerType quantizer) {
+    return DiskAnnIndexParamBuilder()
+        .with_metric_type(MetricType::kL2sq)
+        .with_data_type(DataType::DT_FP32)
+        .with_quantizer_param(QuantizerParam(quantizer))
+        .with_dimension(kDim)
+        .with_max_degree(8)
+        .with_list_size(16)
+        .with_pq_chunk_num(2)
+        .build();
+  };
+  auto target_param = make_params(QuantizerType::kNone);
+  auto source_param = make_params(QuantizerType::kFP16);
+  auto build_source = [&](uint32_t offset) {
+    auto source = IndexFactory::CreateAndInitIndex(*source_param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(source_path, {mmap, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      std::array<float, kDim> vector;
+      vector.fill(static_cast<float>(id + offset));
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{vector.data()}}, id));
+    }
+    ASSERT_EQ(0, source->train());
+    ASSERT_EQ(0, source->close());
+  };
+  for (const auto mode : {mmap, bp}) {
+    SCOPED_TRACE(mode == bp ? "buffer pool target" : "mmap target");
+    auto cleanup = zvec::ailego::ScopeGuard::Make(
+        [&] { zvec::test_util::RemoveTestFiles(root); });
+    ASSERT_NO_FATAL_FAILURE(build_source(1));
+    auto source = IndexFactory::CreateAndInitIndex(*source_param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(source_path, {mmap, false, true}));
+    ASSERT_TRUE(std::filesystem::create_directory(target_path));
+    auto target = IndexFactory::CreateAndInitIndex(*target_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(target_path, {mode, true}));
+    ASSERT_EQ(zvec::core::IndexError_CreateFile, target->merge({source}, {}));
+    EXPECT_FALSE(target->is_trained());
+    ASSERT_EQ(0, source->close());
+    // Rebuild the same file without removing it so that an old open handle
+    // can read the new bytes.
+    ASSERT_NO_FATAL_FAILURE(build_source(513));
+    ASSERT_TRUE(std::filesystem::remove(target_path));
+    ASSERT_EQ(0, target->train());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, target->open(target_path, {mode, false, true}));
+    ASSERT_EQ(kCount, target->get_doc_count());
+    for (uint32_t id = 0; id < kCount; ++id) {
+      VectorDataBuffer data;
+      ASSERT_EQ(0, target->fetch(id, &data)) << id;
+      std::array<float, kDim> expected;
+      expected.fill(static_cast<float>(id + 1));
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(data.vector_buffer).data)
+          << id;
+    }
+    ASSERT_EQ(0, target->close());
+  }
+}
+#endif
+
 TEST(IndexInterface, IvfDumpRetryUsesSnapshotOfWritableFlat) {
   const auto bp = StorageOptions::StorageType::kBufferPool;
   auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
