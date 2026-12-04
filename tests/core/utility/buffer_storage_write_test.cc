@@ -1805,6 +1805,8 @@ TEST_F(BufferStorageWriteTest, ResidentBatchReusesOnlyReleasedScratch) {
   EXPECT_EQ(address, live.data());
   blocks[0].reset();
   blocks[1].reset();
+  // This last lease still describes only a slice of the reusable arena.
+  EXPECT_FALSE(live.can_reuse_scratch(256, /*alignment=*/0));
 
   std::swap(reads[0].offset, reads[1].offset);
   ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads, 2));

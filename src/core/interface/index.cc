@@ -1089,16 +1089,18 @@ int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
     return core::IndexError_Runtime;
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector_data.vector);
+  const auto add = [&](const void *data, const core::IndexQueryMeta &meta) {
+    const int ret = streamer_->add_with_id_impl(doc_id, data, meta, context);
+    if (ret == 0) return 0;
+    LOG_ERROR("Failed to add vector");
+    if (param_.index_type == IndexType::kFlat) return ret;
+    return static_cast<int>(core::IndexError_Runtime);
+  };
   if (turbo_quantizer_ != nullptr) {
     auto *new_vector = context->mutable_features();
     new_vector->resize(turbo_quantizer_->quantized_datapoint_vector_length());
     turbo_quantizer_->quantize_data(dense_vector.data, new_vector->data());
-    if (streamer_->add_with_id_impl(doc_id, new_vector->data(),
-                                    streamer_vector_meta_, context) != 0) {
-      LOG_ERROR("Failed to add vector");
-      return core::IndexError_Runtime;
-    }
-    return 0;
+    return add(new_vector->data(), streamer_vector_meta_);
   }
   if (reformer_ != nullptr) {
     core::IndexQueryMeta new_meta;
@@ -1110,21 +1112,9 @@ int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
       LOG_ERROR("Failed to convert vector");
       return core::IndexError_Runtime;
     }
-    ret = streamer_->add_with_id_impl(doc_id, new_vector->data(), new_meta,
-                                      context);
-    if (ret != 0) {
-      LOG_ERROR("Failed to add vector");
-      return core::IndexError_Runtime;
-    }
-  } else {
-    int ret = streamer_->add_with_id_impl(doc_id, dense_vector.data,
-                                          input_vector_meta_, context);
-    if (ret != 0) {
-      LOG_ERROR("Failed to add vector");
-      return core::IndexError_Runtime;
-    }
+    return add(new_vector->data(), new_meta);
   }
-  return 0;
+  return add(dense_vector.data, input_vector_meta_);
 }
 
 

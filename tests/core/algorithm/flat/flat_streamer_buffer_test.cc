@@ -1,3 +1,4 @@
+#include <array>
 #include <future>
 #include <string>
 #include <vector>
@@ -6,6 +7,7 @@
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "ailego/pattern/scope_guard.h"
 #include "tests/test_util.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
@@ -620,6 +622,179 @@ TEST_F(FlatStreamerTest, TestLinearSearchMMap) {
   read_streamer->close();
   read_streamer.reset();
   cout << "Elapsed time: " << elapsed_time.milli_seconds() << " ms" << endl;
+}
+
+namespace {
+
+struct FlatStorageFailure {
+  size_t length{0};
+  size_t remaining{0};
+};
+
+class FailingFlatSegment : public IndexStorage::Segment {
+ public:
+  FailingFlatSegment(Pointer segment,
+                     std::shared_ptr<FlatStorageFailure> failure)
+      : segment_(std::move(segment)), failure_(std::move(failure)) {}
+
+  size_t data_size() const override {
+    return segment_->data_size();
+  }
+  uint32_t data_crc() const override {
+    return segment_->data_crc();
+  }
+  size_t padding_size() const override {
+    return segment_->padding_size();
+  }
+  size_t capacity() const override {
+    return segment_->capacity();
+  }
+  size_t fetch(size_t offset, void *data, size_t length) const override {
+    fail_read_ = length == failure_->length && failure_->remaining != 0 &&
+                 --failure_->remaining == 0;
+    if (fail_read_) return 0;
+    return segment_->fetch(offset, data, length);
+  }
+  size_t read(size_t offset, IndexStorage::MemoryBlock &block,
+              size_t length) override {
+    fail_read_ = false;
+    return segment_->read(offset, block, length);
+  }
+  int read_error() const override {
+    return fail_read_ ? IndexError_NoMemory : segment_->read_error();
+  }
+  size_t write(size_t offset, const void *data, size_t length) override {
+    return segment_->write(offset, data, length);
+  }
+  size_t resize(size_t size) override {
+    return segment_->resize(size);
+  }
+  void update_data_crc(uint32_t crc) override {
+    segment_->update_data_crc(crc);
+  }
+  Pointer clone() override {
+    auto segment = segment_->clone();
+    return segment ? std::make_shared<FailingFlatSegment>(segment, failure_)
+                   : nullptr;
+  }
+
+ private:
+  Pointer segment_;
+  std::shared_ptr<FlatStorageFailure> failure_;
+  mutable bool fail_read_{false};
+};
+
+class FailingFlatStorage : public IndexStorage {
+ public:
+  explicit FailingFlatStorage(IndexStorage::Pointer storage)
+      : storage_(std::move(storage)),
+        failure_(std::make_shared<FlatStorageFailure>()) {}
+
+  int init(const Params &params) override {
+    return storage_->init(params);
+  }
+  int cleanup() override {
+    return storage_->cleanup();
+  }
+  int open(const std::string &path, bool create) override {
+    return storage_->open(path, create);
+  }
+  int flush() override {
+    return storage_->flush();
+  }
+  int close() override {
+    return storage_->close();
+  }
+  int append(const std::string &id, size_t size) override {
+    return storage_->append(id, size);
+  }
+  void refresh(uint64_t checkpoint) override {
+    storage_->refresh(checkpoint);
+  }
+  uint64_t check_point() const override {
+    return storage_->check_point();
+  }
+  Segment::Pointer get(const std::string &id, int level = -1) override {
+    auto segment = storage_->get(id, level);
+    return segment ? std::make_shared<FailingFlatSegment>(segment, failure_)
+                   : nullptr;
+  }
+  bool has(const std::string &id) const override {
+    return storage_->has(id);
+  }
+  uint32_t magic() const override {
+    return storage_->magic();
+  }
+  MemoryBlock::MemoryBlockType memory_block_type() const override {
+    return storage_->memory_block_type();
+  }
+  std::shared_ptr<VecBufferPool> vec_buffer_pool() const override {
+    return storage_->vec_buffer_pool();
+  }
+  void fail_fetch(size_t length, size_t matching_fetch) {
+    *failure_ = {length, matching_fetch};
+  }
+
+ private:
+  IndexStorage::Pointer storage_;
+  std::shared_ptr<FlatStorageFailure> failure_;
+};
+
+}  // namespace
+
+TEST_F(FlatStreamerTest, DumpReportsDeferredBufferPoolReadFailure) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  const std::array<float, dim> vector{};
+  IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  for (const auto major_order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
+    SCOPED_TRACE(major_order);
+    auto backing = IndexFactory::CreateStorage("BufferStorage");
+    ASSERT_NE(nullptr, backing);
+    auto storage = std::make_shared<FailingFlatStorage>(backing);
+    ASSERT_EQ(0, storage->init({}));
+    const auto path = dir_ + "dump-" + std::to_string(major_order);
+    ASSERT_EQ(0, storage->open(path, true));
+
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_NE(nullptr, streamer);
+    IndexMeta meta(*index_meta_ptr_);
+    meta.set_major_order(major_order);
+    ASSERT_EQ(0, streamer->init(meta, {}));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    ASSERT_EQ(
+        0, streamer->add_with_id_impl(0, vector.data(), query_meta, context));
+    ASSERT_EQ(
+        0, streamer->add_with_id_impl(1, vector.data(), query_meta, context));
+
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(path + "-row-error"));
+    storage->fail_fetch(sizeof(vector), 1);
+    EXPECT_EQ(IndexError_NoMemory, streamer->dump(dumper));
+    dumper.reset();
+
+    dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(path + "-key-error"));
+    storage->fail_fetch(sizeof(uint64_t), 2);
+    EXPECT_EQ(IndexError_NoMemory, streamer->dump(dumper));
+    dumper.reset();
+
+    dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(path + "-retry"));
+    ASSERT_EQ(0, streamer->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
 }
 
 #if defined(__GNUC__) || defined(__GNUG__)

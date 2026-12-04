@@ -25,6 +25,7 @@
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "ailego/pattern/scope_guard.h"
 #include "tests/test_util.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -90,6 +91,56 @@ TEST_F(FlatBuilderTest, TestInitSuccess) {
   ASSERT_NE(builder, nullptr);
   Params params;
   ASSERT_EQ(0, builder->init(meta_, params));
+}
+
+TEST_F(FlatBuilderTest, PagedDumpSortsDuplicateAfterOrdinalPrefix) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t original_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  auto restore =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(original_capacity)); });
+
+  constexpr uint32_t kPrefixSize = 18001;
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  meta.set_major_order(IndexMeta::MO_COLUMN);
+  auto holder = std::make_shared<OnePassIndexHolder<IndexMeta::DT_FP32>>(1);
+  NumericalVector<float> vector(1);
+  for (uint32_t i = 0; i < kPrefixSize; ++i) {
+    ASSERT_TRUE(holder->emplace(i, vector));
+  }
+  ASSERT_TRUE(holder->emplace(1, vector));
+  auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, builder);
+  ASSERT_NE(nullptr, dumper);
+  const auto path = dir_ + "ordinal-prefix";
+  ASSERT_EQ(0, builder->init(meta, {}));
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+  ASSERT_EQ(0, dumper->close());
+  EXPECT_EQ(kPrefixSize + 1, builder->stats().dumped_count());
+
+  auto reader = IndexFactory::CreateStorage("FileReadStorage");
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(0, reader->init({}));
+  ASSERT_EQ(0, reader->open(path, false));
+  std::vector<uint64_t> stored_keys(kPrefixSize + 1);
+  std::vector<uint32_t> mapping(kPrefixSize + 1);
+  auto key_segment = reader->get(FLAT_SEGMENT_KEYS_SEG_ID);
+  auto map_segment = reader->get(FLAT_SEGMENT_MAPPING_SEG_ID);
+  ASSERT_NE(nullptr, key_segment);
+  ASSERT_NE(nullptr, map_segment);
+  const size_t key_bytes = stored_keys.size() * sizeof(uint64_t);
+  const size_t map_bytes = mapping.size() * sizeof(uint32_t);
+  ASSERT_EQ(key_bytes, key_segment->fetch(0, stored_keys.data(), key_bytes));
+  ASSERT_EQ(map_bytes, map_segment->fetch(0, mapping.data(), map_bytes));
+  for (uint32_t i = 0; i < kPrefixSize; ++i) EXPECT_EQ(i, stored_keys[i]);
+  EXPECT_EQ(1u, stored_keys.back());
+  EXPECT_EQ(0u, mapping[0]);
+  EXPECT_EQ(1u, mapping[1]);
+  EXPECT_EQ(kPrefixSize, mapping[2]);
+  for (uint32_t i = 2; i < kPrefixSize; ++i) EXPECT_EQ(i, mapping[i + 1]);
 }
 
 TEST_F(FlatBuilderTest, TestInitFailedWithInvalidMeasure) {

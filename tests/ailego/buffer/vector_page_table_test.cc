@@ -155,6 +155,14 @@ struct VecBufferPoolTestPeer {
   static int writeback_error(const VecBufferPool &pool) {
     return pool.writeback_error();
   }
+
+  static bool enqueue_writeback(VecBufferPool &pool, block_id_t id) {
+    return pool.writeback_thread_.joinable() && pool.enqueue_writeback(id);
+  }
+
+  static void drain_writeback(VecBufferPool &pool) {
+    pool.drain_writeback();
+  }
 };
 
 // Model a waiter descheduled between joining a load and consuming its result.
@@ -1641,6 +1649,63 @@ TEST_F(BufferPoolTest, FlushAllDoesNotSkipDirtyPageInTransition) {
   EXPECT_TRUE(done.load(std::memory_order_acquire));
   EXPECT_NE(0, rc.load(std::memory_order_acquire));
   pool.page_table_.clear_dirty(/*block_id=*/0);
+}
+
+TEST_F(BufferPoolTest, WritebackDrainsWhenDiagnosticsThrow) {
+  init_vec_pool(/*capacity_pages=*/32, /*file_pages=*/2, /*writable=*/true);
+  QueueResidentSampleTestPeer::stop_background();
+  const std::string file = new_file(/*num_pages=*/2);
+  class FailingLogger final : public Logger {
+   public:
+    int init(const Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (std::strstr(format, "writeback cannot pin dirty page")) {
+        ++pin_failures;
+        throw std::bad_alloc();
+      }
+      if (std::strstr(format, "writeback threw")) {
+        ++batch_failures;
+        throw std::bad_alloc();
+      }
+      if (std::strstr(format, "discarding dirty block")) {
+        ++discarded_pages;
+        throw std::bad_alloc();
+      }
+    }
+    std::atomic<int> pin_failures{0};
+    std::atomic<int> batch_failures{0};
+    std::atomic<int> discarded_pages{0};
+  };
+  auto logger = std::make_shared<FailingLogger>();
+  auto prior = LoggerBroker::Register(logger);
+  const auto restore =
+      ScopeGuard::Make([&] { LoggerBroker::Register(std::move(prior)); });
+  auto &memory = PoolPayloadBudget::get_instance();
+  const size_t before = memory.stats().page_used;
+  {
+    VecBufferPool pool(file, /*writable=*/true);
+    ASSERT_EQ(0, pool.init());
+    const char value = 'X';
+    ASSERT_EQ(0, pool.write_range(kVectorPageSize, 1, &value));
+    pool.page_table_.set_flush_callback(
+        [](block_id_t, const char *, size_t, size_t) { return EIO; });
+    pool.page_table_.mark_dirty(/*block_id=*/0);
+    ASSERT_TRUE(VecBufferPoolTestPeer::enqueue_writeback(pool, /*id=*/0));
+    VecBufferPoolTestPeer::drain_writeback(pool);
+    EXPECT_EQ(0u, pool.stats().writeback_pending);
+    EXPECT_EQ(EIO, VecBufferPoolTestPeer::writeback_error(pool));
+    EXPECT_EQ(1, logger->pin_failures.load());
+    EXPECT_EQ(1, logger->batch_failures.load());
+  }
+  // Final synchronous writeback retries the failed page before cleanup.
+  EXPECT_EQ(2, logger->pin_failures.load());
+  EXPECT_EQ(1, logger->discarded_pages.load());
+  EXPECT_EQ(before, memory.stats().page_used);
 }
 
 TEST_F(BufferPoolTest, MetadataRangesChargeOnlyWhileRegistered) {

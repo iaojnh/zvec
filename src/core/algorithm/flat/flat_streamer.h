@@ -163,11 +163,15 @@ class FlatStreamer : public IndexStreamer {
   }
 
   const void *get_vector_by_key(uint64_t key) const {
-    return entity_->get_vector_by_key(key);
+    return is_open() ? entity_->get_vector_by_key(key) : nullptr;
   }
 
   int get_vector_by_key(const uint64_t key,
                         IndexStorage::MemoryBlock &block) const override {
+    if (!is_open()) {
+      block.reset();
+      return IndexError_NoReady;
+    }
     return entity_->get_vector_by_key(key, block);
   }
   const void *get_vector_by_id(uint32_t id) const override {
@@ -181,6 +185,10 @@ class FlatStreamer : public IndexStreamer {
 
   uint32_t magic() const {
     return magic_;
+  }
+
+  bool is_open() const {
+    return state_ == STATE_OPENED;
   }
 
   //! Retrieve block size of data read

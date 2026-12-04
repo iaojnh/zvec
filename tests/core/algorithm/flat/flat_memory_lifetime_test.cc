@@ -120,6 +120,25 @@ TEST_P(FlatMemoryLifetimeTest, CallerBlocksSurviveProviderAndLaterReads) {
   EXPECT_EQ(nullptr, direct.data());
 }
 
+TEST_P(FlatMemoryLifetimeTest, ReturnedProviderBlocksSurviveStorageClose) {
+  IndexStorage::MemoryBlock first, tail;
+  auto provider = searcher_->create_provider();
+  ASSERT_NE(nullptr, provider);
+  ASSERT_EQ(0, provider->get_vector(key(3), first));
+  ASSERT_EQ(0, provider->get_vector(key(kCount - 1), tail));
+
+  ASSERT_EQ(0, searcher_->unload());
+  IndexStorage::MemoryBlock stale;
+  EXPECT_EQ(IndexError_NoReady, provider->get_vector(key(3), stale));
+  EXPECT_EQ(nullptr, provider->create_iterator());
+  provider.reset();
+  ASSERT_EQ(0, storage_->close());
+  storage_.reset();
+
+  check_vector(first.data(), 3);
+  check_vector(tail.data(), kCount - 1);
+}
+
 TEST_P(FlatMemoryLifetimeTest, GroupResultsOwnVectorsAndUsePrimaryKeys) {
   auto context = searcher_->create_context();
   ASSERT_NE(nullptr, context);

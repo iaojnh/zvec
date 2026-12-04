@@ -60,6 +60,7 @@ class FlatSearcher : public IndexSearcher {
 
   //! Unload index
   int unload() override {
+    magic_ = IndexContext::GenerateMagic();
     distance_matrix_ = {};
     quantizer_.reset();
     container_ = nullptr;
@@ -179,10 +180,20 @@ class FlatSearcher : public IndexSearcher {
 
   //! Clone a features segment
   IndexStorage::Segment::Pointer clone_features_segment() const {
-    return features_segment_->clone();
+    return features_segment_ ? features_segment_->clone() : nullptr;
   }
 
   const void *get_vector(key_t key) const override {
+    if (!container_) return nullptr;
+    if (const auto *base = features_segment_->base_data()) {
+      const size_t size = meta_.element_size();
+      if (!size) return nullptr;
+      const size_t count = features_segment_->data_size() / size;
+      const auto id = get_id(key);
+      if (id >= count) return nullptr;
+      if (!column_major_order_ || id >= count - count % BATCH_SIZE)
+        return base + id * size;
+    }
     // The provider below is temporary, so retain only independent bytes here.
     static thread_local LegacyReadBuffer buffer;
     IndexStorage::MemoryBlock block;

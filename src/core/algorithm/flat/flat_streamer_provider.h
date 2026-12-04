@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <cstring>
+#include "utility/reusable_read_scratch.h"
 #include "utility/stable_vector_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
@@ -37,10 +39,11 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
 
   //! Create a new iterator
   IndexProvider::Iterator::Pointer create_iterator() override {
-    return owner_->entity().creater_iterator();
+    return owner_->is_open() ? owner_->entity().creater_iterator() : nullptr;
   }
 
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
+    if (!owner_->is_open()) return IndexError_NoReady;
     return owner_->entity().retain_stable_data(lifetime);
   }
 
@@ -70,14 +73,28 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   }
 
   int get_vector(const uint64_t key,
-                 IndexStorage::MemoryBlock &block) const override {
-    return this->get_vector_by_key(key, block);
+                 IndexStorage::MemoryBlock &block) const override try {
+    const int status = get_vector_by_key(key, block);
+    if (status != 0) return status;
+    if (block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {
+      auto snapshot = IndexStorage::MemoryBlock::AllocateOwned(element_size());
+      std::memcpy(snapshot.data_, block.data(), element_size());
+      block = std::move(snapshot);
+    }
+    return 0;
+  } catch (const std::bad_alloc &) {
+    block.reset();
+    return IndexError_NoMemory;
   }
 
   int get_vectors(
       const uint64_t *keys, uint32_t count,
       std::vector<IndexStorage::MemoryBlock> &blocks) const override {
-    return owner_->entity().get_vectors_by_key(keys, count, blocks);
+    if (!owner_->is_open()) {
+      blocks.clear();
+      return IndexError_NoReady;
+    }
+    return owner_->entity().get_vectors_by_key(keys, count, blocks, scratch_);
   }
 
   //! Retrieve the owner class
@@ -100,6 +117,7 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   uint32_t total_vector_count_{0};
+  mutable ReusableReadScratch scratch_;
 };
 
 }  // namespace core

@@ -123,3 +123,23 @@ TEST(MemoryBlockSharedView, DestructionReleasesLastSlice) {
   }
   EXPECT_TRUE(lifetime.expired());
 }
+
+TEST(MemoryBlockSharedView, SlicesCopyOnlyTheirOwnBytes) {
+  using Block = IndexStorage::MemoryBlock;
+  auto backing = std::make_shared<std::vector<char>>(256, 'x');
+  auto arena = Block::MakeSharedView(backing->data(), backing);
+  arena.scratch_size_ = backing->size();
+
+  auto slice = arena.share_scratch_slice(65, 17);
+  ASSERT_NE(nullptr, slice.data());
+  auto copy = slice;
+  Block assigned;
+  assigned = slice;
+  backing.reset();
+  arena.reset();
+
+  static_cast<char *>(copy.data_)[16] = 'y';
+  EXPECT_EQ('x', static_cast<const char *>(slice.data())[16]);
+  EXPECT_EQ('x', static_cast<const char *>(assigned.data())[16]);
+  EXPECT_EQ('y', static_cast<const char *>(copy.data())[16]);
+}

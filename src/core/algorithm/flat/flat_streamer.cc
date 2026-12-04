@@ -205,6 +205,7 @@ int FlatStreamer<BATCH_SIZE>::open(IndexStorage::Pointer stg) {
   int ret = entity_->open(std::move(stg), meta_);
   if (ailego_unlikely(ret != 0)) {
     LOG_ERROR("Failed to open storage");
+    entity_.reset();
     return ret;
   }
   if (use_contiguous) {
@@ -228,6 +229,8 @@ int FlatStreamer<BATCH_SIZE>::open(IndexStorage::Pointer stg) {
 template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::close() {
   LOG_DEBUG("FlatStreamer close");
+
+  if (!entity_) return 0;
 
   int ret = entity_->flush_linear_meta();
   if (ret != 0) {
@@ -280,6 +283,7 @@ IndexStreamer::Context::UPointer FlatStreamer<BATCH_SIZE>::create_context()
 
 template <size_t BATCH_SIZE>
 IndexProvider::Pointer FlatStreamer<BATCH_SIZE>::create_provider() const {
+  if (!is_open()) return nullptr;
   return IndexProvider::Pointer(new (std::nothrow)
                                     FlatStreamerProvider<BATCH_SIZE>(this));
 }
