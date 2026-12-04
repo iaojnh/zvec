@@ -18,6 +18,7 @@
 #include <cassert>
 #include <cinttypes>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -35,6 +36,7 @@
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/container/lazy_map.h>
 #include <zvec/ailego/io/file.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_mapping.h>
@@ -1465,6 +1467,10 @@ class BufferStorage : public IndexStorage {
     return file_name_;
   }
 
+  std::string resolved_file_path() const override {
+    return resolved_file_name_;
+  }
+
   //! Initialize storage
   int init(const ailego::Params &params) override {
     uint32_t val = params.get_as_uint32(MMAPFILE_STORAGE_SEGMENT_META_CAPACITY);
@@ -1497,17 +1503,26 @@ class BufferStorage : public IndexStorage {
     // parsing it, and keep the current directory until admission succeeds.
     int ret = flush_index_locked();
     if (ret != 0) return ret;
+    candidate.file_name_ = path;
+    std::string resolved_path;
+    if (!path.empty()) {
+      std::error_code error;
+      const auto absolute_path = std::filesystem::absolute(
+          ailego::FileHelper::PathFromUtf8(path), error);
+      if (!error) resolved_path = ailego::FileHelper::PathToUtf8(absolute_path);
+    }
+    const auto &open_path = resolved_path.empty() ? path : resolved_path;
     ailego::File::Identity created_file;
     bool published = false;
     AILEGO_DEFER([&] {
       if (!temporary_ && created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
-        if (!ailego::File::DeleteIfSame(path, created_file)) {
+        if (!ailego::File::DeleteIfSame(open_path, created_file)) {
           LOG_ERROR("Failed to remove incomplete index file %s", path.c_str());
         }
       }
     });
-    ret = candidate.open_unpublished(path, options, &created_file);
+    ret = candidate.open_unpublished(open_path, options, &created_file);
     if (ret != 0) return ret;
     if (!options.defer_publication) {
       const bool staged = static_cast<bool>(candidate.staged_file_);
@@ -1555,6 +1570,7 @@ class BufferStorage : public IndexStorage {
                          std::memory_order_relaxed);
       candidate.index_dirty_.store(previous_dirty, std::memory_order_relaxed);
     }
+    resolved_file_name_ = std::move(resolved_path);
     published = true;
     if (options.created_file) *options.created_file = created_file;
     return 0;
@@ -1678,7 +1694,6 @@ class BufferStorage : public IndexStorage {
           std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
       auto generation = std::allocate_shared<DirectoryGeneration>(
           ailego::BudgetedAllocator<DirectoryGeneration>{});
-      file_name_ = path;
       buffer_pool_ = std::move(candidate_pool);
       buffer_pool_handle_ = std::move(candidate_handle);
       directory_generation_ = std::move(generation);
@@ -2296,6 +2311,7 @@ class BufferStorage : public IndexStorage {
     read_scratch_.clear();
     invalidate_directory();
     file_name_.clear();
+    resolved_file_name_.clear();
     segments_.reset();
     decltype(meta_chains_)().swap(meta_chains_);
     buffer_pool_handle_.reset();
@@ -2806,6 +2822,7 @@ class BufferStorage : public IndexStorage {
 
   // buffer manager
   std::string file_name_;
+  std::string resolved_file_name_;
   std::unique_ptr<ailego::StagedPath> staged_file_;
   using SegmentMap =
       std::unordered_map<std::string_view, SegmentState,

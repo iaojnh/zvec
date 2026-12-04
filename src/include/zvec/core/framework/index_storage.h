@@ -911,6 +911,12 @@ class IndexStorage : public IndexModule {
   virtual int open_temporary(const std::string &) {
     return IndexError_Unsupported;
   }
+
+ public:
+  //! Return the absolute index path captured at open, if available.
+  virtual std::string resolved_file_path() const {
+    return "";
+  }
 };
 
 }  // namespace core
