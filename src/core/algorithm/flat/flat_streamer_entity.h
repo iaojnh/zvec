@@ -299,6 +299,9 @@ class FlatStreamerEntity {
 
   int get_key_by_position(uint32_t id, uint64_t *key) const;
 
+  void copy_key_positions(
+      std::unordered_map<uint64_t, uint32_t> &positions) const;
+
   bool use_key_info_map() const {
     return use_key_info_map_;
   }
@@ -474,6 +477,7 @@ class FlatStreamerEntity {
   int resolve_key_locked(uint64_t key, VectorLocation *location) const;
   bool locate_row(uint64_t id, VectorLocation *location,
                   size_t *key_offset) const;
+  uint64_t position_for_location(const VectorLocation &location) const;
 
   //! Load index from storage
   int load_storage(IndexStorage::Pointer storage);

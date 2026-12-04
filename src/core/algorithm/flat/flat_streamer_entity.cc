@@ -898,12 +898,7 @@ int FlatContiguousStreamerEntity::build_contiguous_memory() {
     }
   }
   if (!storage->position_to_key.empty()) {
-    storage->key_to_position.reserve(count);
-    for (uint32_t id = 0; id < count; ++id) {
-      const auto key = storage->position_to_key[id];
-      if (key != kInvalidKey && (use_key_info_map() || key != id))
-        storage->key_to_position[key] = id;
-    }
+    copy_key_positions(storage->key_to_position);
   }
 
   std::atomic_store_explicit(
@@ -1538,15 +1533,43 @@ int FlatStreamerEntity::load_segment_keys_to_map(BlockLocation block) {
             block.segment_id, false,
             get_block_vector_offset(block.block_index, slot));
         auto [found, inserted] = key_info_map_.try_emplace(key, location);
-        if (inserted && use_external_vector_) id_key_vector_.push_back(key);
-        if (found->second.segment_id == location.segment_id &&
-            found->second.offset < location.offset)
+        if (inserted) {
+          if (use_external_vector_) id_key_vector_.push_back(key);
+          continue;
+        }
+        // A positional write publishes this row over an existing alias.
+        // Rebuild the same binding regardless of the block traversal order.
+        const bool prefer_positional =
+            use_key_info_map_ && !use_external_vector_;
+        const bool positional = prefer_positional && key == first_id + slot;
+        const bool later_alias =
+            found->second.segment_id == location.segment_id &&
+            found->second.offset < location.offset &&
+            (!prefer_positional || key != position_for_location(found->second));
+        if (positional || later_alias) {
           found->second = location;
+        }
       }
     }
     block = header.next;
   }
   return 0;
+}
+
+uint64_t FlatStreamerEntity::position_for_location(
+    const VectorLocation &location) const {
+  ailego_assert(stored_vector_size() != 0);
+  return segment_first_id_[location.segment_id] +
+         (location.offset / linear_block_size()) * block_vector_count() +
+         (location.offset % linear_block_size()) / stored_vector_size();
+}
+
+void FlatStreamerEntity::copy_key_positions(
+    std::unordered_map<uint64_t, uint32_t> &positions) const {
+  positions.reserve(key_info_map_.size());
+  for (const auto &[key, location] : key_info_map_) {
+    positions.emplace(key, position_for_location(location));
+  }
 }
 
 bool FlatStreamerEntity::locate_position(uint64_t id, VectorLocation *location,

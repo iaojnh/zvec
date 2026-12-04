@@ -343,17 +343,19 @@ class BufferStorage : public IndexStorage {
       // Keep scratch bounded without imposing a limit on resident requests.
       // If a later chunk misses, the caller resets every earlier result before
       // entering the general path, including aliased output handles.
+      const bool cache_copy = count <= kResidentBatch;
       for (size_t begin = 0; begin < count;) {
         const size_t chunk = std::min(kResidentBatch, count - begin);
-        if (!try_read_resident_immutable_chunk(reads + begin, chunk))
+        if (!try_read_resident_immutable_chunk(reads + begin, chunk,
+                                               cache_copy))
           return false;
         begin += chunk;
       }
       return true;
     }
 
-    bool try_read_resident_immutable_chunk(BorrowedRead *reads,
-                                           size_t count) try {
+    bool try_read_resident_immutable_chunk(BorrowedRead *reads, size_t count,
+                                           bool cache_copy) try {
       // Retain source pins until each output owns its pin. An output reset
       // must not invalidate a source used by another request in this chunk.
       assert(count <= kResidentBatch);
@@ -368,6 +370,7 @@ class BufferStorage : public IndexStorage {
       std::array<Read, kResidentBatch> ranges;
       std::array<ailego::block_id_t, kResidentPages> ids;
       std::array<char *, kResidentPages> pages;
+      std::array<const char *, kResidentPages> copy_pages;
       size_t pinned = 0;
       AILEGO_DEFER(
           [&] { owner_->buffer_pool_->release_pages(ids.data(), pinned); });
@@ -385,6 +388,7 @@ class BufferStorage : public IndexStorage {
       };
       size_t page_refs = 0;
       size_t copy_bytes = 0;
+      size_t copy_page_count = 0;
       for (size_t i = 0; i < count; ++i) {
         const auto &request = reads[i];
         auto *segment = dynamic_cast<WrappedSegment *>(request.segment);
@@ -419,10 +423,16 @@ class BufferStorage : public IndexStorage {
         if (page_refs > kResidentPages) return false;
         ranges[i] = {segment, first_page, page_offset, copy_bytes, nullptr};
         copy_bytes += ailego_align(request.length, kArenaAlign);
+        for (auto id = first_page; id <= last_page; ++id) {
+          const char *page = acquire_page(id);
+          if (!page) return false;
+          copy_pages[copy_page_count++] = page;
+        }
       }
 
-      // Reserve only copied bytes. Optional admission avoids waiting for
-      // reclaim while this chunk or earlier output blocks hold page pins.
+      // All source pages are pinned before acquiring reusable scratch. Only
+      // cache a single chunk: a later chunk may force a retry, so the earlier
+      // chunks' allocations must go away when their output blocks are reset.
       MemoryBlock copy;
       if (copy_bytes != 0) {
         if (page_refs > kResidentPages) return false;
@@ -432,24 +442,23 @@ class BufferStorage : public IndexStorage {
           arena->resize_optional(copy_bytes, kArenaAlign);
           return MemoryBlock::MakeSharedView(arena->data(), arena);
         };
-        copy = ailego::MemoryLimitPool::get_instance().capacity()
+        copy = cache_copy && ailego::MemoryLimitPool::get_instance().capacity()
                    ? owner_->read_scratch_.acquire<false>(
                          copy_bytes, kArenaAlign, /*deep_copy=*/false, allocate)
                    : allocate();
         copy.scratch_size_ = copy_bytes;
+        size_t copy_page = 0;
         for (size_t i = 0; i < count; ++i) {
           const size_t length = reads[i].length;
           auto &range = ranges[i];
           if (length == 0 || range.copy_offset == kMaxArenaBytes) continue;
           range.data = static_cast<char *>(copy.data_) + range.copy_offset;
-          auto id = range.first_page;
           size_t offset = range.page_offset;
-          for (size_t copied = 0; copied < length; ++id) {
-            char *page = acquire_page(id);
-            if (!page) return false;
+          for (size_t copied = 0; copied < length; ++copy_page) {
             const size_t bytes =
                 std::min(length - copied, ailego::kVectorPageSize - offset);
-            std::memcpy(range.data + copied, page + offset, bytes);
+            std::memcpy(range.data + copied, copy_pages[copy_page] + offset,
+                        bytes);
             copied += bytes;
             offset = 0;
           }
