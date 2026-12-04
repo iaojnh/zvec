@@ -1973,6 +1973,93 @@ TEST_F(FlatStreamerTest, DefaultKeyMapKeepsPositionalOverwritesAfterReopen) {
   }
 }
 
+TEST_F(FlatStreamerTest, BufferPoolCandidateSearchPropagatesKeyReadFailure) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  const size_t dimension = kVectorPageSize / (8 * sizeof(float));
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
+  const std::vector<float> row(dimension, 2.0f);
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, streamer);
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, storage);
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  const std::string path = dir_ + "cold_candidate_key";
+  ASSERT_EQ(0, streamer->init(meta, params));
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  ASSERT_EQ(0, streamer->add_with_id_impl(2, row.data(), qmeta, context));
+  context.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->open(storage));
+  context = streamer->create_context();
+  auto grouped = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  ASSERT_NE(nullptr, grouped);
+  context->set_topk(3);
+  grouped->set_group_params(1, 3);
+  grouped->set_group_by([](uint64_t) { return std::string("group"); });
+  for (int i = 0; i < 4; ++i) {
+    BlockEvictionQueue::get_instance().reclaim_for_allocation(1UL << 20);
+  }
+
+  // Pin just the vector page. The candidate lookup must still read a separate
+  // key page to distinguish a positional hit from a hole in the index.
+  const auto segment = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
+  ASSERT_NE(nullptr, segment);
+  const size_t row_bytes = meta.element_size();
+  IndexStorage::MemoryBlock vector;
+  ASSERT_EQ(row_bytes,
+            segment->read_immutable(2 * row_bytes, vector, row_bytes));
+  const std::vector<std::vector<uint64_t>> missing{{3}};
+  const std::vector<std::vector<uint64_t>> candidates{{3, 2}};
+  {
+    const size_t headroom = kVectorPageSize / 2;
+    const size_t available = budget.available();
+    ASSERT_GT(available, headroom);
+    const size_t held = available - headroom;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+    for (auto *ctx : {&context, &grouped}) {
+      EXPECT_EQ(0, streamer->search_bf_by_p_keys_impl(row.data(), missing,
+                                                      qmeta, *ctx));
+      EXPECT_EQ(IndexError_NoMemory, streamer->search_bf_by_p_keys_impl(
+                                         row.data(), candidates, qmeta, *ctx));
+    }
+  }
+
+  const std::vector<std::vector<uint64_t>> retry{{1, 2, 3}};
+  ASSERT_EQ(
+      0, streamer->search_bf_by_p_keys_impl(row.data(), retry, qmeta, context));
+  ASSERT_EQ(1U, context->result().size());
+  EXPECT_EQ(2U, context->result()[0].key());
+  EXPECT_FLOAT_EQ(0.0f, context->result()[0].score());
+  ASSERT_EQ(
+      0, streamer->search_bf_by_p_keys_impl(row.data(), retry, qmeta, grouped));
+  ASSERT_EQ(1U, grouped->group_result().size());
+  const auto &docs = grouped->group_result()[0].docs();
+  ASSERT_EQ(1U, docs.size());
+  EXPECT_EQ(2U, docs[0].key());
+  EXPECT_FLOAT_EQ(0.0f, docs[0].score());
+  vector.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 TEST_F(FlatStreamerTest, BufferPoolWideAppendFitsTwoPages) {
   auto &budget = PoolPayloadBudget::get_instance();
   ASSERT_EQ(0, budget.init(64UL << 20));

@@ -600,9 +600,9 @@ int FlatStreamerEntity::search_by_p_keys(const void *query,
       continue;
     }
     IndexStorage::MemoryBlock block;
-    if (get_vector_by_key(key, block) != 0) {
-      continue;
-    }
+    const int status = get_vector_by_key(key, block);
+    if (status == IndexError_NoExist) continue;
+    if (status != 0) return status;
     dist_t distance = 0;
     row_major_distance(query, block.data(), 1, &distance);
     heap->emplace(key, distance);
