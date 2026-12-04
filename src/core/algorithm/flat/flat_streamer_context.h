@@ -23,6 +23,8 @@ namespace core {
  */
 template <size_t BATCH_SIZE>
 class FlatStreamerContext : public IndexStreamer::Context {
+  using GroupTopkHeap = ailego::KeyValueHeap<key_t, dist_t>;
+
  public:
   //! Constructor
   FlatStreamerContext(const FlatStreamer<BATCH_SIZE> *owner) {
@@ -97,7 +99,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
   inline uint32_t group_num() const {
     return group_num_;
   }
-  inline std::map<std::string, TopkHeap> &group_topk_heaps() {
+  inline std::map<std::string, GroupTopkHeap> &group_topk_heaps() {
     return group_topk_heaps_;
   }
   void set_fetch_vector(bool v) override {
@@ -171,7 +173,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
     auto provider = fetch_vector_ ? owner_->create_provider() : nullptr;
     if (fetch_vector_ && !provider) return IndexError_NoMemory;
 
-    std::vector<std::pair<std::string, TopkHeap>> group_topk_list;
+    std::vector<std::pair<std::string, GroupTopkHeap>> group_topk_list;
     std::vector<std::pair<std::string, float>> best_score_in_groups;
     for (auto itr = group_topk_heaps_.begin(); itr != group_topk_heaps_.end();
          itr++) {
@@ -208,15 +210,16 @@ class FlatStreamerContext : public IndexStreamer::Context {
           [this](const auto &hit) { return hit.second > this->threshold(); });
       if (fetch_vector_) docs.reserve(end - hits.begin());
       for (auto hit = hits.begin(); hit != end; ++hit) {
-        const node_id_t id = hit->first;
+        const key_t key = hit->first;
+        const auto index = static_cast<node_id_t>(key);
         const float score = hit->second;
         if (fetch_vector_) {
           IndexStorage::MemoryBlock block;
-          const int ret = provider->get_vector(id, block);
+          const int ret = provider->get_vector(key, block);
           if (ret != 0) return ret;
-          docs.emplace_back(id, score, id, std::move(block));
+          docs.emplace_back(key, score, index, std::move(block));
         } else {
-          docs.emplace_back(id, score, id);
+          docs.emplace_back(key, score, index);
         }
       }
     }
@@ -307,7 +310,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
   // group
   uint32_t group_num_{0};
   uint32_t group_topk_{0};
-  std::map<std::string, TopkHeap> group_topk_heaps_{};
+  std::map<std::string, GroupTopkHeap> group_topk_heaps_{};
   std::vector<IndexGroupDocumentList> group_results_{};
 };
 

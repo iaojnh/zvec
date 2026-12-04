@@ -1970,6 +1970,77 @@ TEST_F(FlatStreamerTest, DefaultKeyMapKeepsPositionalOverwritesAfterReopen) {
   }
 }
 
+TEST_F(FlatStreamerTest, GroupSearchPreservesWidePrimaryKeys) {
+  const std::array<uint64_t, 3> keys{10, (1ULL << 32) + 11, 11};
+  IndexMeta meta(IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  const std::array<float, dim> query{};
+  std::array<float, dim> row;
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, streamer->init(meta, Params()));
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(dir_ + "wide_group_keys", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_group_params(1, 3);
+  context->set_group_by([](uint64_t) { return std::string("group"); });
+
+  const auto check_searches = [&](size_t count) {
+    SCOPED_TRACE(count);
+    const std::vector<std::vector<uint64_t>> candidates{
+        std::vector<uint64_t>(keys.begin(), keys.begin() + count)};
+    for (bool by_candidates : {false, true}) {
+      SCOPED_TRACE(by_candidates);
+      for (bool fetch_vector : {false, true}) {
+        SCOPED_TRACE(fetch_vector);
+        context->set_fetch_vector(fetch_vector);
+        const int ret =
+            by_candidates
+                ? streamer->search_bf_by_p_keys_impl(query.data(), candidates,
+                                                     qmeta, context)
+                : streamer->search_bf_impl(query.data(), qmeta, context);
+        EXPECT_EQ(0, ret);
+        if (ret != 0) continue;
+        ASSERT_EQ(1U, context->group_result().size());
+        const auto &docs = context->group_result()[0].docs();
+        ASSERT_EQ(count, docs.size());
+        for (size_t i = 0; i < count; ++i) {
+          EXPECT_EQ(keys[i], docs[i].key());
+          const float value = static_cast<float>(i + 1);
+          EXPECT_FLOAT_EQ(dim * value * value, docs[i].score());
+          if (fetch_vector) {
+            ASSERT_NE(nullptr, docs[i].vector());
+            const auto *feature = static_cast<const float *>(docs[i].vector());
+            EXPECT_TRUE(std::all_of(feature, feature + dim,
+                                    [value](float v) { return v == value; }));
+          } else {
+            EXPECT_EQ(nullptr, docs[i].vector());
+          }
+        }
+      }
+    }
+  };
+
+  for (size_t i = 0; i < 2; ++i) {
+    row.fill(static_cast<float>(i + 1));
+    ASSERT_EQ(0, streamer->add_impl(keys[i], row.data(), qmeta, context));
+  }
+  ASSERT_NO_FATAL_FAILURE(check_searches(2));
+  // The low 32 bits of the last two keys match. Their results must stay
+  // distinct.
+  row.fill(3.0f);
+  ASSERT_EQ(0, streamer->add_impl(keys[2], row.data(), qmeta, context));
+  ASSERT_NO_FATAL_FAILURE(check_searches(3));
+  context->reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 TEST_F(FlatStreamerTest, MMapGroupSearchPropagatesVectorSnapshotFailure) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();
