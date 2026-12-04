@@ -22,27 +22,6 @@
 
 namespace zvec::core {
 
-// A failed large tile causes an immediate retry with a smaller one. Reclaim
-// resident pages if possible, without waiting for a larger tile to fit.
-template <typename T>
-class PagedSortWorkspaceAllocator : public ailego::BudgetedAllocator<T> {
- public:
-  template <typename U>
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  struct rebind {
-    using other = PagedSortWorkspaceAllocator<U>;
-  };
-
-  PagedSortWorkspaceAllocator() = default;
-  template <typename U>
-  PagedSortWorkspaceAllocator(const PagedSortWorkspaceAllocator<U> &) {}
-
-  T *allocate(size_t n) {
-    using Pending = ailego::MemoryLimitPool::PendingAllocation;
-    return this->allocate_with_policy(n, Pending::Kind::kExternal);
-  }
-};
-
 // External merge sort for fixed-width scratch records. Only three bounded
 // tiles are on the heap; the runs and merge output share the same file.
 // Reserve room for twice the record count so both sets of runs use one file.
@@ -56,7 +35,7 @@ int SortPagedRecords(Buffer *records, Compare less, size_t count) {
   }
   if (count < 2) return 0;
   size_t tile = std::min(count, std::max<size_t>(1, 64 * 1024 / sizeof(T)));
-  std::vector<T, PagedSortWorkspaceAllocator<T>> workspace;
+  std::vector<T, ailego::NoWaitBudgetedAllocator<T>> workspace;
   for (;;) {
     const bool merge = tile < count;
     try {
