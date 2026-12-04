@@ -738,11 +738,11 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return IndexError_InvalidArgument;
   }
 
-  bf_context->resize_group_results(count);
   if (!bf_context->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
   }
+  bf_context->reset_group_results(count);
 
   std::function<std::string(uint64_t)> group_by = [&](uint64_t key) {
     return bf_context->group_by()(key);
@@ -792,11 +792,11 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
     return IndexError_InvalidArgument;
   }
 
-  bf_context->resize_group_results(count);
   if (!bf_context->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
   }
+  bf_context->reset_group_results(count);
 
   std::function<std::string(uint64_t)> group_by = [&](uint64_t key) {
     return bf_context->group_by()(key);
