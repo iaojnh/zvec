@@ -936,6 +936,12 @@ class IndexStorage : public IndexModule {
                              ailego::File::Identity *) {
     return open(path, true);
   }
+
+ public:
+  //! Return the absolute index path captured at open, if available.
+  virtual std::string resolved_file_path() const {
+    return "";
+  }
 };
 
 }  // namespace core

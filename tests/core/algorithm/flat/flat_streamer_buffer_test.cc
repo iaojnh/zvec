@@ -44,6 +44,7 @@ class FlatStreamerTest : public testing::Test {
   void TearDown() override;
   void hybrid_scale(std::vector<float> &dense_value,
                     std::vector<float> &sparse_value, float alpha_scale);
+  void verify_wide_overwrite_after_chdir(bool chdir_before_streamer_open);
 
   static std::string dir_;
   static std::shared_ptr<IndexMeta> index_meta_ptr_;
@@ -879,6 +880,9 @@ class FailingFlatStorage : public IndexStorage {
   std::string file_path() const override {
     return storage_->file_path();
   }
+  std::string resolved_file_path() const override {
+    return storage_->resolved_file_path();
+  }
   void fail_overwrite(size_t length, size_t prefix, bool fail_restore) {
     failure_->overwrite_length = length;
     failure_->overwrite_prefix = prefix;
@@ -1041,10 +1045,21 @@ TEST_F(FlatStreamerTest, WideOverwriteRestoresBeforeRetry) {
   ASSERT_EQ(0, storage->close());
 }
 
-TEST_F(FlatStreamerTest, WideOverwriteUsesOriginalIndexPathAfterChdir) {
+}  // namespace
+
+void FlatStreamerTest::verify_wide_overwrite_after_chdir(
+    bool chdir_before_streamer_open) {
   namespace fs = std::filesystem;
   const auto original_directory = fs::current_path();
+  const auto restore_directory = ScopeGuard::Make([&] {
+    std::error_code error;
+    fs::current_path(original_directory, error);
+    EXPECT_FALSE(error);
+  });
   const auto relative_path = fs::path(dir_) / "index" / "data";
+  const auto relative_index = FileHelper::PathToUtf8(relative_path);
+  const auto absolute_index =
+      FileHelper::PathToUtf8(original_directory / relative_path);
   const auto other_directory = original_directory / dir_ / "other";
   const auto blocked_parent = other_directory / relative_path.parent_path();
   ASSERT_TRUE(fs::create_directories(blocked_parent.parent_path()));
@@ -1066,7 +1081,7 @@ TEST_F(FlatStreamerTest, WideOverwriteUsesOriginalIndexPathAfterChdir) {
   ASSERT_NE(nullptr, storage);
   ASSERT_NE(nullptr, streamer);
   ASSERT_EQ(0, storage->init({}));
-  ASSERT_EQ(0, storage->open(FileHelper::PathToUtf8(relative_path), true));
+  ASSERT_EQ(0, storage->open(relative_index, true));
   ASSERT_EQ(0, streamer->init(meta, {}));
   ASSERT_EQ(0, streamer->open(storage));
   auto context = streamer->create_context();
@@ -1075,8 +1090,10 @@ TEST_F(FlatStreamerTest, WideOverwriteUsesOriginalIndexPathAfterChdir) {
   ASSERT_EQ(0, streamer->add_with_id_impl(0, row.data(), query_meta, context));
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
-  ASSERT_EQ(0, storage->open(FileHelper::PathToUtf8(relative_path), true));
+  ASSERT_EQ(0, storage->open(relative_index, true));
+  if (chdir_before_streamer_open) fs::current_path(other_directory);
   ASSERT_EQ(0, streamer->open(storage));
+  if (chdir_before_streamer_open) fs::current_path(original_directory);
   context = streamer->create_context();
   ASSERT_NE(nullptr, context);
 
@@ -1086,16 +1103,10 @@ TEST_F(FlatStreamerTest, WideOverwriteUsesOriginalIndexPathAfterChdir) {
   const size_t working_pages = 2 * kVectorPageSize;
   ASSERT_GT(available, working_pages);
   std::fill(row.begin(), row.end(), 7.0f);
-  const auto unavailable_temp = original_directory / dir_ / "not-a-directory";
-  WithInvalidTemporaryDirectory(FileHelper::PathToUtf8(unavailable_temp), [&] {
+  WithInvalidTemporaryDirectory(dir_ + "not-a-directory", [&] {
     std::string scratch;
     ASSERT_FALSE(FileHelper::GetTemporaryDirectory(&scratch));
-    const auto restore_directory = ScopeGuard::Make([&] {
-      std::error_code error;
-      fs::current_path(original_directory, error);
-      EXPECT_FALSE(error);
-    });
-    fs::current_path(other_directory);
+    if (!chdir_before_streamer_open) fs::current_path(other_directory);
     const size_t held = available - working_pages;
     ASSERT_TRUE(budget.try_charge_external(held));
     const auto release =
@@ -1103,12 +1114,11 @@ TEST_F(FlatStreamerTest, WideOverwriteUsesOriginalIndexPathAfterChdir) {
     EXPECT_EQ(0,
               streamer->add_with_id_impl(0, row.data(), query_meta, context));
   });
+  fs::current_path(original_directory);
 
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
-  ASSERT_EQ(0, storage->open(
-                   FileHelper::PathToUtf8(original_directory / relative_path),
-                   false));
+  ASSERT_EQ(0, storage->open(absolute_index, false));
   ASSERT_EQ(0, streamer->open(storage));
   auto provider = streamer->create_provider();
   ASSERT_NE(nullptr, provider);
@@ -1121,6 +1131,16 @@ TEST_F(FlatStreamerTest, WideOverwriteUsesOriginalIndexPathAfterChdir) {
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
 }
+
+TEST_F(FlatStreamerTest, WideOverwriteUsesOriginalIndexPathAfterChdir) {
+  verify_wide_overwrite_after_chdir(false);
+}
+
+TEST_F(FlatStreamerTest, WideOverwriteUsesStoragePathWhenAttachedAfterChdir) {
+  verify_wide_overwrite_after_chdir(true);
+}
+
+namespace {
 
 #if !defined(_WIN32)
 TEST_F(FlatStreamerTest, WideOverwriteUsesConfiguredScratchOnReadOnlyParent) {
