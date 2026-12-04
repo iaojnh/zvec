@@ -24,6 +24,12 @@ namespace core {
 
 template <size_t BATCH_SIZE>
 IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider() const {
+  return create_flat_provider();
+}
+
+template <size_t BATCH_SIZE>
+std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>
+FlatSearcher<BATCH_SIZE>::create_flat_provider() const {
   std::lock_guard<std::mutex> lock(mapping_mutex_);
   if (!container_ || !meta_.element_size()) return nullptr;
 
@@ -61,7 +67,7 @@ IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider() const {
   }
   auto features = this->clone_features_segment();
   if (!features) return nullptr;
-  return IndexProvider::Pointer(
+  return std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>(
       new (std::nothrow)
           FlatSearcherProvider<BATCH_SIZE>(this, std::move(features)));
 }

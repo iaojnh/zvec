@@ -89,6 +89,8 @@ class FlatSearcherProvider : public IndexProvider {
   }
 
  protected:
+  friend class FlatSearcherContext<BATCH_SIZE>;
+
   /*! Brute Force Provider Iterator
    */
   class Iterator : public IndexProvider::Iterator {
@@ -194,6 +196,7 @@ class FlatSearcherProvider : public IndexProvider {
   //! Retrieve a vector via local index
   int get_vector_by_index(uint32_t index, IndexStorage::MemoryBlock &block,
                           bool own_mapped_result) const try {
+    if (magic_ != owner_->magic()) return IndexError_NoReady;
     if (index >= total_vector_count_) {
       LOG_ERROR("Failed to get vector by Invalid Id.");
       return IndexError_NoExist;
@@ -207,10 +210,12 @@ class FlatSearcherProvider : public IndexProvider {
       auto owned = IndexStorage::MemoryBlock::AllocateOwned(feature_size_);
       IndexStorage::MemoryBlock read_block;
       if (features_segment_->read(offset, read_block, block_size) !=
-          block_size) {
+              block_size ||
+          !read_block.data()) {
         LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                   block_size);
-        return features_segment_->read_error();
+        const int ret = features_segment_->read_error();
+        return ret != 0 ? ret : IndexError_ReadData;
       }
 
       const size_t align_size =
@@ -227,12 +232,13 @@ class FlatSearcherProvider : public IndexProvider {
 
     } else {
       if (features_segment_->read(static_cast<size_t>(index) * feature_size_,
-                                  block, feature_size_) != feature_size_) {
+                                  block, feature_size_) != feature_size_ ||
+          !block.data()) {
         LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                   feature_size_);
         const int ret = features_segment_->read_error();
         block.reset();
-        return ret;
+        return ret != 0 ? ret : IndexError_ReadData;
       }
       if (own_mapped_result &&
           block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {

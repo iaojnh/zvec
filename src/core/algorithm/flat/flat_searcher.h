@@ -24,6 +24,11 @@
 namespace zvec {
 namespace core {
 
+template <size_t BATCH_SIZE>
+class FlatSearcherContext;
+template <size_t BATCH_SIZE>
+class FlatSearcherProvider;
+
 /*! Flat Searcher
  */
 template <size_t BATCH_SIZE>
@@ -216,6 +221,11 @@ class FlatSearcher : public IndexSearcher {
   }
 
  private:
+  friend class FlatSearcherContext<BATCH_SIZE>;
+
+  std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>> create_flat_provider()
+      const;
+
   //! Validate turbo query records, preserving legacy metric assertions.
   int check_query_meta(const IndexQueryMeta &qmeta) const;
 
