@@ -40,10 +40,7 @@ std::string ScratchName() {
 }
 
 #if !defined(_WIN32)
-constexpr char kDataFile[] = "data";
-
-int OpenDirectory(int parent, const std::filesystem::path &path,
-                  int flags = 0) {
+int OpenDirectory(int parent, const std::filesystem::path &path) {
 #if defined(O_SEARCH)
   constexpr int access = O_SEARCH;
 #elif defined(O_PATH)
@@ -52,7 +49,7 @@ int OpenDirectory(int parent, const std::filesystem::path &path,
   constexpr int access = O_RDONLY;
 #endif
   return ::openat(parent, path.empty() ? "." : path.c_str(),
-                  access | O_DIRECTORY | O_CLOEXEC | flags);
+                  access | O_DIRECTORY | O_CLOEXEC);
 }
 
 ailego::File::Identity IdentifyEntry(int directory, const char *name) {
@@ -122,32 +119,15 @@ void RollbackDirectory::reset() noexcept {
 }
 
 bool RollbackFile::create(const RollbackDirectory &directory) {
-  if (!directory.is_open() || parent_fd_ != -1) return false;
-  parent_fd_ = ::fcntl(directory.fd_, F_DUPFD_CLOEXEC, 0);
-  if (parent_fd_ == -1) return false;
+  if (!directory.is_open() || file_.is_valid()) return false;
   for (unsigned attempt = 0; attempt < 64; ++attempt) {
-    auto name = ScratchName();
-    if (::mkdirat(parent_fd_, name.c_str(), S_IRWXU) != 0) {
-      if (errno == EEXIST) continue;
-      break;
-    }
-    directory_name_.swap(name);
-    directory_identity_ = IdentifyEntry(parent_fd_, directory_name_.c_str());
-    directory_fd_ = OpenDirectory(parent_fd_, directory_name_, O_NOFOLLOW);
-    if (ailego::File::Identify(directory_fd_) == directory_identity_ &&
-        file_.create_exclusive_at(directory_fd_, kDataFile)) {
-      return true;
-    }
-    break;
+    const auto name = ScratchName();
+    if (file_.create_unlinked_at(directory.fd_, name.c_str())) return true;
+    if (errno != EEXIST) return false;
   }
-  reset();
   return false;
 }
 #endif
-
-RollbackFile::~RollbackFile() {
-  reset();
-}
 
 bool RollbackFile::create(const std::filesystem::path &directory) {
   if (directory.empty()) return false;
@@ -178,24 +158,6 @@ int RollbackFile::create_in_temporary_directory(int primary_error) {
 }
 
 void RollbackFile::reset() noexcept {
-#if !defined(_WIN32)
-  if (directory_fd_ != -1) {
-    if (file_.is_valid() &&
-        IdentifyEntry(directory_fd_, kDataFile) == file_.identity()) {
-      ::unlinkat(directory_fd_, kDataFile, 0);
-    }
-    ::close(std::exchange(directory_fd_, -1));
-  }
-  if (parent_fd_ != -1) {
-    if (IdentifyEntry(parent_fd_, directory_name_.c_str()) ==
-        directory_identity_) {
-      ::unlinkat(parent_fd_, directory_name_.c_str(), AT_REMOVEDIR);
-    }
-    ::close(std::exchange(parent_fd_, -1));
-  }
-  directory_name_.clear();
-  directory_identity_ = {};
-#endif
   file_.close();
 }
 

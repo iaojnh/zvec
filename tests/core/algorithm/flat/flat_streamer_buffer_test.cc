@@ -21,10 +21,13 @@
 #include "algorithm/flat/flat_streamer_entity.h"
 #include "tests/test_util.h"
 #include "utility/positioned_index_iterator.h"
+#include "utility/rollback_file.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 #if !defined(_WIN32)
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <unistd.h>
@@ -54,6 +57,7 @@ class FlatStreamerTest : public testing::Test {
     kSymlink,
     kMovedParent,
     kMovedParentWithBlocker,
+    kTwoSpareDescriptors,
   };
   void verify_wide_overwrite_location(OverwriteLocation location);
 
@@ -763,6 +767,28 @@ void WithTwoAvailableBufferPages(Func run) {
   run();
 }
 
+#if !defined(_WIN32)
+template <typename Func>
+void WithTwoSpareFileDescriptors(Func run) {
+  struct rlimit saved_limit {};
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &saved_limit));
+  const auto restore_limit = ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, setrlimit(RLIMIT_NOFILE, &saved_limit)); });
+  // Reserve the two lowest unused descriptors to locate the soft limit.
+  File first;
+  File second;
+  ASSERT_TRUE(first.open("/dev/null", true));
+  ASSERT_TRUE(second.open("/dev/null", true));
+  const struct rlimit limit {
+    static_cast<rlim_t>(second.native_handle()) + 1, saved_limit.rlim_max
+  };
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &limit));
+  first.close();
+  second.close();
+  run();
+}
+#endif
+
 struct FlatStorageFailure {
   size_t remaining_writes{0};
   size_t failure_count{0};
@@ -909,7 +935,14 @@ class FailingFlatStorage : public IndexStorage {
     return storage_->resolved_file_path();
   }
   bool create_rollback_file(RollbackFile *scratch) const override {
-    return storage_->create_rollback_file(scratch);
+    if (!storage_->create_rollback_file(scratch)) return false;
+    if (after_create_rollback_file_)
+      after_create_rollback_file_(scratch->file().native_handle());
+    return true;
+  }
+  void after_create_rollback_file(
+      std::function<void(File::NativeHandle)> callback) {
+    after_create_rollback_file_ = std::move(callback);
   }
   void fail_overwrite(size_t length, size_t prefix, bool fail_restore) {
     failure_->overwrite_length = length;
@@ -935,6 +968,7 @@ class FailingFlatStorage : public IndexStorage {
  private:
   IndexStorage::Pointer storage_;
   std::shared_ptr<FlatStorageFailure> failure_;
+  std::function<void(File::NativeHandle)> after_create_rollback_file_;
 };
 
 class FlatStreamerStorageFailureTest : public ::testing::Test {
@@ -1173,8 +1207,17 @@ void FlatStreamerTest::verify_wide_overwrite_location(
     ASSERT_TRUE(budget.try_charge_external(held));
     const auto release =
         ScopeGuard::Make([&] { budget.release_external(held); });
-    EXPECT_EQ(0,
-              streamer->add_with_id_impl(0, row.data(), query_meta, context));
+    const auto overwrite = [&] {
+      EXPECT_EQ(0,
+                streamer->add_with_id_impl(0, row.data(), query_meta, context));
+    };
+#if !defined(_WIN32)
+    if (location == OverwriteLocation::kTwoSpareDescriptors) {
+      WithTwoSpareFileDescriptors(overwrite);
+      return;
+    }
+#endif
+    overwrite();
   });
   fs::current_path(original_directory);
 
@@ -1218,6 +1261,10 @@ TEST_F(FlatStreamerTest, WideOverwriteFollowsMovedIndexParent) {
 
 TEST_F(FlatStreamerTest, WideOverwriteIgnoresBlockerAtOldIndexParent) {
   verify_wide_overwrite_location(OverwriteLocation::kMovedParentWithBlocker);
+}
+
+TEST_F(FlatStreamerTest, WideOverwriteWithTwoSpareFileDescriptors) {
+  verify_wide_overwrite_location(OverwriteLocation::kTwoSpareDescriptors);
 }
 
 TEST_F(FlatStreamerTest, PendingOverwriteRecoveryCleansMovedDirectory) {
@@ -1270,19 +1317,23 @@ TEST_F(FlatStreamerTest, PendingOverwriteRecoveryCleansMovedDirectory) {
   ASSERT_EQ(IndexError_WriteData, provider->get_vector(0, block));
   EXPECT_EQ(nullptr, block.data());
 
-  size_t scratch_directories = 0;
-  for (const auto &entry : fs::directory_iterator(parent)) {
-    if (entry.path() == index) continue;
-    ASSERT_TRUE(entry.is_directory());
-    EXPECT_FALSE(fs::is_empty(entry.path()));
-    ++scratch_directories;
-  }
-  ASSERT_EQ(1u, scratch_directories);
+  for (const auto &entry : fs::directory_iterator(parent))
+    EXPECT_EQ(index, entry.path());
   fs::rename(parent, moved_parent);
-  ASSERT_EQ(0, streamer->flush(0));
-  EXPECT_TRUE(fs::is_regular_file(moved_index));
-  for (const auto &entry : fs::directory_iterator(moved_parent))
-    EXPECT_EQ(moved_index, entry.path());
+  {
+    const auto permissions = fs::status(moved_parent).permissions();
+    const auto restore_permissions = ScopeGuard::Make([&] {
+      std::error_code error;
+      fs::permissions(moved_parent, permissions, error);
+      EXPECT_FALSE(error);
+    });
+    fs::permissions(moved_parent,
+                    fs::perms::owner_read | fs::perms::owner_exec);
+    ASSERT_EQ(0, streamer->flush(0));
+    EXPECT_TRUE(fs::is_regular_file(moved_index));
+    for (const auto &entry : fs::directory_iterator(moved_parent))
+      EXPECT_EQ(moved_index, entry.path());
+  }
   EXPECT_FALSE(fs::exists(parent));
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
@@ -1532,8 +1583,15 @@ TEST_F(FlatStreamerTest, WideOverwriteRetriesAfterShortUndoWrite) {
 
   struct rlimit saved_limit;
   ASSERT_EQ(0, getrlimit(RLIMIT_FSIZE, &saved_limit));
-  File primary_undo;
-  fs::path primary_undo_path;
+  int primary_undo = -1;
+  const auto close_primary = ScopeGuard::Make([&] {
+    if (primary_undo != -1) close(primary_undo);
+  });
+  storage->after_create_rollback_file([&](File::NativeHandle descriptor) {
+    ASSERT_EQ(-1, primary_undo);
+    primary_undo = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
+    ASSERT_GE(primary_undo, 0);
+  });
   size_t first_offset = 0;
   size_t first_length = 0;
   bool used_fallback = false;
@@ -1556,37 +1614,34 @@ TEST_F(FlatStreamerTest, WideOverwriteRetriesAfterShortUndoWrite) {
     // The undo file is already open when the first source chunk is fetched.
     // Limit only the ensuing write, then lift the limit for the fallback.
     storage->after_fetch([&](size_t offset, size_t length) {
-      if (used_fallback) return;
-      if (primary_undo.is_valid()) {
+      if (primary_undo == -1 || used_fallback) return;
+      if (first_length != 0) {
         ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &saved_limit));
         EXPECT_EQ(first_offset, offset);
         EXPECT_EQ(first_length, length);
-        EXPECT_FALSE(fs::exists(primary_undo_path.parent_path()));
-        EXPECT_FALSE(fs::is_empty(scratch));
         used_fallback = true;
         return;
       }
-      for (const auto &entry : fs::recursive_directory_iterator(parent)) {
-        if (entry.path() == path || !entry.is_regular_file()) continue;
-        primary_undo_path = entry.path();
-        ASSERT_TRUE(
-            primary_undo.open(FileHelper::PathToUtf8(primary_undo_path), true));
-        ASSERT_EQ(0, primary_undo.size());
-        first_offset = offset;
-        first_length = length;
-        const struct rlimit limit {
-          static_cast<rlim_t>(length / 2), saved_limit.rlim_max
-        };
-        ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &limit));
-        return;
-      }
+      struct stat info {};
+      ASSERT_EQ(0, fstat(primary_undo, &info));
+      EXPECT_EQ(0, info.st_size);
+      EXPECT_EQ(0, info.st_nlink);
+      first_offset = offset;
+      first_length = length;
+      const struct rlimit limit {
+        static_cast<rlim_t>(length / 2), saved_limit.rlim_max
+      };
+      ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &limit));
     });
     result = streamer->add_with_id_impl(0, updated.data(), query_meta, context);
     storage->after_fetch({});
   }
-  ASSERT_TRUE(primary_undo.is_valid());
-  EXPECT_GT(primary_undo.size(), 0);
-  EXPECT_EQ(first_length / 2, primary_undo.size());
+  storage->after_create_rollback_file({});
+  ASSERT_GE(primary_undo, 0);
+  struct stat info {};
+  ASSERT_EQ(0, fstat(primary_undo, &info));
+  EXPECT_GT(info.st_size, 0);
+  EXPECT_EQ(static_cast<off_t>(first_length / 2), info.st_size);
   EXPECT_TRUE(used_fallback);
   EXPECT_TRUE(fs::is_empty(scratch));
   auto remaining = fs::directory_iterator(parent);

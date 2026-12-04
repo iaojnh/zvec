@@ -237,14 +237,48 @@ bool File::create_exclusive(const char *path) {
   return true;
 }
 
-bool File::create_exclusive_at(int directory, const char *name) {
+bool File::create_unlinked_at(int directory, const char *name) {
   ailego_false_if_false(native_handle_ == File::InvalidHandle && name);
-  int fd;
+  int fd = -1;
+#if defined(O_TMPFILE)
   do {
-    fd = ::openat(directory, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+    fd = ::openat(directory, ".", O_RDWR | O_TMPFILE | O_EXCL | O_CLOEXEC,
                   S_IRUSR | S_IWUSR);
   } while (fd == -1 && errno == EINTR);
-  ailego_false_if_lt_zero(fd);
+#endif
+  if (fd == -1) {
+    do {
+      fd = ::openat(directory, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+                    S_IRUSR | S_IWUSR);
+    } while (fd == -1 && errno == EINTR);
+    ailego_false_if_lt_zero(fd);
+
+    const auto fail = [fd](int error) {
+      CloseSafely(fd);
+      errno = error;
+      return false;
+    };
+    struct stat file_info {};
+    struct stat entry_info {};
+    if (::fstat(fd, &file_info) != 0 ||
+        ::fstatat(directory, name, &entry_info, AT_SYMLINK_NOFOLLOW) != 0) {
+      return fail(errno);
+    }
+    if (file_info.st_dev != entry_info.st_dev ||
+        file_info.st_ino != entry_info.st_ino) {
+      return fail(ESTALE);
+    }
+
+    // Remove the name before saving any rollback data. Permissions may change
+    // after this point, but the open file still owns the saved bytes.
+    int ret;
+    do {
+      ret = ::unlinkat(directory, name, 0);
+    } while (ret == -1 && errno == EINTR);
+    if (ret != 0) return fail(errno);
+    if (::fstat(fd, &file_info) != 0) return fail(errno);
+    if (file_info.st_nlink != 0) return fail(EBUSY);
+  }
   read_only_ = false;
   native_handle_ = fd;
   return true;
