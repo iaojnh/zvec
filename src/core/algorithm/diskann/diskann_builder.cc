@@ -51,6 +51,8 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
 
   params.get(PARAM_DISKANN_BUILDER_MAX_DEGREE, &max_degree_);
   params.get(PARAM_DISKANN_BUILDER_LIST_SIZE, &list_size_);
+  params.get(PARAM_DISKANN_PQ_TRAINING_STORAGE_PATH,
+             &pq_training_storage_path_);
   params.get(PARAM_DISKANN_BUILDER_THREAD_COUNT, &build_thread_count_);
 
   if (build_thread_count_ == 0) {
@@ -122,7 +124,10 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
     return ret;
   }
 
-  raw_meta_.set_builder("DiskAnnBuilder", DiskAnnEntity::kRevision, params);
+  ailego::Params persisted = params;
+  persisted.erase(PARAM_DISKANN_PQ_TRAINING_STORAGE_PATH);
+  raw_meta_.set_builder("DiskAnnBuilder", DiskAnnEntity::kRevision,
+                        std::move(persisted));
 
   ret = entity_.init(meta, max_degree_, list_size_, memory_limit_,
                      build_thread_count_);
@@ -159,6 +164,7 @@ int DiskAnnBuilder::cleanup() {
   build_meta_.clear();
   stats_.clear();
   data_file_.clear();
+  pq_training_storage_path_.clear();
   max_degree_ = kDefaultMaxDegree;
   list_size_ = kDefaultListSize;
   memory_limit_ = 0.0;
@@ -438,6 +444,9 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
     return ret;
   }
 
+  quantizer_->set_buffered_training(!pq_training_storage_path_.empty(),
+                                    pq_training_storage_path_);
+
   // Keep the legacy prefix and sample order without materializing a second
   // training holder. The quantizer copies only its selected training rows.
   IndexHolder::Pointer training_holder = std::make_shared<PrefixIndexHolder>(
@@ -448,18 +457,13 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
     return ret;
   }
 
-  std::string &quantizer_meta_buffer = entity_.pq_quantizer_meta_buffer();
-  ret = quantizer_->serialize(&quantizer_meta_buffer);
-  if (ret != 0) {
-    LOG_ERROR("PqInt8Quantizer serialize failed, ret=%d", ret);
-    return ret;
-  }
+  const size_t codebook_size = quantizer_->serialized_size();
+  if (codebook_size == 0) return IndexError_InvalidFormat;
 
   size_t pq_time = timer.milli_seconds();
   LOG_INFO("Train Quantized Data Done, time: %zu ms", pq_time);
 
-  (*entity_.mutable_pq_meta()).quantizer_meta_buffer_size =
-      quantizer_meta_buffer.size();
+  entity_.mutable_pq_meta()->quantizer_meta_buffer_size = codebook_size;
   (*entity_.mutable_pq_meta()).chunk_num = pq_chunk_num_;
 
   return 0;
@@ -890,7 +894,7 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
 
-  ret = entity_.dump(holder_, raw_meta_, dumper);
+  ret = entity_.dump(holder_, raw_meta_, *quantizer_, dumper);
   if (ret != 0) {
     LOG_ERROR("Index dump failed, ret: %d", ret);
     return ret;

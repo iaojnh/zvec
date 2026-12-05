@@ -71,6 +71,11 @@ struct ZVEC_AILEGO_API FileHelper {
   //! Retrieve current working directory (UTF-8 bytes in \p *path)
   static bool GetWorkingDirectory(std::string *path);
 
+  //! Override the directory used for training scratch. Empty restores the OS
+  //! default.
+  static bool SetTemporaryDirectory(const std::string &path);
+  static bool GetTemporaryDirectory(std::string *path);
+
   //! Narrow paths are UTF-8 on all platforms (on Windows, decoded as UTF-8;
   //! on POSIX, native narrow encoding is typically UTF-8).
   static bool GetFileSize(const char *path, size_t *psz);

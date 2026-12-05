@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <zvec/ailego/utility/file_helper.h>
@@ -33,15 +34,45 @@
 
 namespace zvec::core {
 
-// An exclusively owned Buffer Pool file for build inputs that append
-// segments as data arrives. The file and its private directory are removed
-// when the storage is destroyed.
+// An exclusively owned Buffer Pool file for fixed or appendable build scratch.
+// The file and its private directory are removed when the storage is destroyed.
 class TemporaryBufferStorage {
  public:
   using Pointer = std::shared_ptr<TemporaryBufferStorage>;
 
   TemporaryBufferStorage(const TemporaryBufferStorage &) = delete;
   TemporaryBufferStorage &operator=(const TemporaryBufferStorage &) = delete;
+
+  static int DefaultPrefix(const std::string &name, std::string *out) {
+    if (!out) return IndexError_InvalidArgument;
+    std::string directory;
+    if (!ailego::FileHelper::GetTemporaryDirectory(&directory)) {
+      return IndexError_OpenFile;
+    }
+    *out = ailego::FileHelper::PathToUtf8(
+        ailego::FileHelper::PathFromUtf8(directory) / name);
+    return 0;
+  }
+
+  static int Create(const std::string &prefix, size_t bytes, Pointer *out) try {
+    if (!out || bytes == 0 ||
+        bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+      return IndexError_InvalidArgument;
+    }
+    Pointer candidate;
+    int ret = CreateEmpty(prefix, &candidate);
+    if (ret != 0) return ret;
+    constexpr const char *kWorkspace = "workspace";
+    ret = candidate->storage_->append(kWorkspace, bytes);
+    if (ret != 0) return ret;
+    candidate->segment_ = candidate->storage_->get(kWorkspace);
+    if (!candidate->segment_) return IndexError_ReadData;
+    candidate->size_ = bytes;
+    *out = std::move(candidate);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
 
   static int CreateEmpty(const std::string &prefix, Pointer *out) {
     if (!out || prefix.empty()) return IndexError_InvalidArgument;
@@ -63,6 +94,7 @@ class TemporaryBufferStorage {
   }
 
   ~TemporaryBufferStorage() {
+    segment_.reset();
     if (storage_) storage_->close();
     storage_.reset();
     // Only remove the file we created and our empty, exclusively owned
@@ -82,6 +114,22 @@ class TemporaryBufferStorage {
       ::close(parent_fd_);
     }
 #endif
+  }
+
+  int read(size_t offset, void *out, size_t bytes) const {
+    if (offset > size_ || bytes > size_ - offset || (!out && bytes)) {
+      return IndexError_InvalidArgument;
+    }
+    if (bytes == 0 || segment_->fetch(offset, out, bytes) == bytes) return 0;
+    return segment_->read_error();
+  }
+
+  int write(size_t offset, const void *data, size_t bytes) {
+    if (offset > size_ || bytes > size_ - offset || (!data && bytes)) {
+      return IndexError_InvalidArgument;
+    }
+    if (bytes == 0 || segment_->write(offset, data, bytes) == bytes) return 0;
+    return segment_->write_error();
   }
 
   int flush() {
@@ -112,7 +160,7 @@ class TemporaryBufferStorage {
     std::filesystem::create_directories(parent, error);
     if (error) return IndexError_OpenFile;
 #if !defined(_WIN32)
-      // Search permission is sufficient when the platform supports it.
+    // Search permission is sufficient when the platform supports it.
 #if defined(O_SEARCH)
     constexpr int kAccess = O_SEARCH;
 #elif defined(O_PATH)
@@ -168,6 +216,8 @@ class TemporaryBufferStorage {
   std::string relative_path_;
 #endif
   IndexStorage::Pointer storage_;
+  IndexStorage::Segment::Pointer segment_;
+  size_t size_{0};
 };
 
 }  // namespace zvec::core

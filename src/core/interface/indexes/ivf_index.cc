@@ -323,11 +323,9 @@ int IVFIndex::train() try {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (buffered_input_) buffered_input_->reset_status();
   if (build_stage_ == BuildStage::kCollecting) {
-    if (!builder_) {
-      const int ret = reset_builder();
-      if (ret != 0) return ret;
-    }
-    int ret = generate_holder();
+    int ret = reset_builder();
+    if (ret != 0) return ret;
+    ret = generate_holder();
     if (ret != 0) {
       return ret;
     }
@@ -366,9 +364,12 @@ int IVFIndex::reset_builder() {
   if (!next_builder) {
     return core::IndexError_NoExist;
   }
+  ailego::Params params = proxima_index_params_;
+  if (buffered_input_)
+    params.set(core::CLUSTER_TRAINING_STORAGE_PATH, file_path_ + ".train");
   int ret =
       next_builder->init(converter_ ? converter_->meta() : proxima_index_meta_,
-                         proxima_index_params_, ivf_quantizer_);
+                         params, ivf_quantizer_);
   if (ret != 0) {
     return ret;
   }

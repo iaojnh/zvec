@@ -14,9 +14,12 @@
 
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include "preprocessor/opq_rotator/opq_rotator.h"
 #include "zvec/turbo/turbo.h"
 
@@ -64,6 +67,41 @@ TEST(OpqRotator, FromSerializedRestoresStoredMatrix) {
 
 TEST(OpqRotator, FromSerializedRejectsEmptyInput) {
   EXPECT_EQ(nullptr, zvec::turbo::OpqRotator::from_serialized(nullptr, 0));
+}
+
+TEST(OpqRotator, TrainingStorageIsSelectedExplicitlyWithAnActivePool) {
+  using zvec::ailego::FileHelper;
+  using zvec::ailego::MemoryLimitPool;
+  using zvec::ailego::ScopeGuard;
+  using zvec::turbo::OpqRotator;
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64U << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+
+  const std::string missing_temp = "opq-removed-default-training-directory";
+  ASSERT_TRUE(std::filesystem::create_directory(missing_temp));
+  ASSERT_TRUE(FileHelper::SetTemporaryDirectory(missing_temp));
+  auto restore_temp = ScopeGuard::Make(
+      [] { EXPECT_TRUE(FileHelper::SetTemporaryDirectory({})); });
+  ASSERT_TRUE(std::filesystem::remove(missing_temp));
+
+  // This width exceeds the inline workspace limit on both random QR and fit.
+  constexpr size_t dim = 80;
+  for (const bool paged : {false, true}) {
+    SCOPED_TRACE(paged);
+    OpqRotator::Pointer rotator;
+    ASSERT_EQ(0, OpqRotator::create_for_training(dim, &rotator, 42, paged,
+                                                 "./opq-training"));
+    std::vector<float> pairs(dim * dim, 0.0f);
+    for (size_t i = 0; i < dim; ++i) pairs[i * (dim + 1)] = 1.0f;
+    ASSERT_EQ(0, rotator->fit(pairs.data(), pairs.data(), dim));
+    std::vector<float> rotated(dim);
+    rotator->apply(pairs.data(), rotated.data());
+    EXPECT_NEAR(1.0f, rotated[0], 1e-5f);
+    for (size_t i = 1; i < dim; ++i) EXPECT_NEAR(0.0f, rotated[i], 1e-5f);
+  }
 }
 
 // Dense GEMV equivalence: the ISA kernels must match the scalar kernel

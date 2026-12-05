@@ -8,7 +8,9 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
@@ -72,74 +74,85 @@ TEST(DiskAnnBuildMemory, ReadOnlyCannotCreateStorage) {
   }
 }
 TEST(DiskAnnBuildMemory, ReleaseStateAndReopenDirectAndMerged) {
-  for (bool fp16 : {false, true}) {
-    for (bool merge : {false, true}) {
-      for (auto metric : {MetricType::kL2sq, MetricType::kCosine}) {
-        SCOPED_TRACE(::testing::Message()
-                     << fp16 << " " << merge << " " << int(metric));
-        const std::string path = "diskann_memory_target",
-                          source_path = "diskann_memory_source";
-        test_util::RemoveTestFiles(path);
-        test_util::RemoveTestFiles(source_path);
-        auto param = parameter(fp16, metric);
-        auto inspected = std::make_shared<InspectableDiskAnn>();
-        ASSERT_EQ(0, inspected->initialize(*param));
-        Index::Pointer target = inspected;
-        auto converter = inspected->converter();
-        ASSERT_EQ(
-            0, target->open(path, {StorageOptions::StorageType::kMMAP, true}));
-        auto flat = FlatIndexParamBuilder()
-                        .with_dimension(16)
-                        .with_metric_type(metric)
-                        .with_data_type(DataType::DT_FP32)
-                        .build();
-        auto source = IndexFactory::CreateAndInitIndex(*flat);
-        ASSERT_EQ(0, source->open(source_path,
-                                  {StorageOptions::StorageType::kMMAP, true}));
-        for (uint32_t id = 0; id < 64; ++id) {
-          auto data = values(id);
-          ASSERT_EQ(0, (merge ? source : target)
-                           ->add(VectorData{DenseVector{data.data()}}, id));
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  ASSERT_EQ(0, pool.init(128U << 20));
+  for (auto mode : {StorageOptions::StorageType::kMMAP,
+                    StorageOptions::StorageType::kBufferPool}) {
+    for (bool fp16 : {false, true}) {
+      for (bool merge : {false, true}) {
+        for (auto metric : {MetricType::kL2sq, MetricType::kCosine}) {
+          SCOPED_TRACE(::testing::Message()
+                       << fp16 << " " << merge << " " << int(metric) << " "
+                       << static_cast<int>(mode));
+          const std::string path = "diskann_memory_target",
+                            source_path = "diskann_memory_source";
+          test_util::RemoveTestFiles(path);
+          test_util::RemoveTestFiles(source_path);
+          auto param = parameter(fp16, metric);
+          auto inspected = std::make_shared<InspectableDiskAnn>();
+          ASSERT_EQ(0, inspected->initialize(*param));
+          Index::Pointer target = inspected;
+          auto converter = inspected->converter();
+          ASSERT_EQ(0, target->open(path, {mode, true}));
+          auto flat = FlatIndexParamBuilder()
+                          .with_dimension(16)
+                          .with_metric_type(metric)
+                          .with_data_type(DataType::DT_FP32)
+                          .build();
+          auto source = IndexFactory::CreateAndInitIndex(*flat);
+          ASSERT_EQ(0,
+                    source->open(source_path,
+                                 {StorageOptions::StorageType::kMMAP, true}));
+          for (uint32_t id = 0; id < 64; ++id) {
+            auto data = values(id);
+            ASSERT_EQ(0, (merge ? source : target)
+                             ->add(VectorData{DenseVector{data.data()}}, id));
+          }
+          ASSERT_EQ(0, merge ? target->merge({source}, {}) : target->train());
+          EXPECT_TRUE(converter.expired());
+          EXPECT_EQ(nullptr, inspected->converted());
+          EXPECT_EQ(0U, inspected->builder().lock()->stats().built_count());
+          EXPECT_EQ(64U, target->get_doc_count());
+          std::weak_ptr<core::IndexStreamer> source_state =
+              source->index_searcher();
+          ASSERT_EQ(0, source->close());
+          source.reset();
+          EXPECT_TRUE(source_state.expired());
+          EXPECT_EQ(0, target->train());
+          EXPECT_EQ(0, target->merge({}, {}));
+          VectorDataBuffer before;
+          ASSERT_EQ(0, target->fetch(7, &before));
+          const auto data = values(7);
+          const auto &bytes =
+              std::get<DenseVectorBuffer>(before.vector_buffer).data;
+          ASSERT_EQ(data.size() * sizeof(float), bytes.size());
+          for (size_t d = 0; d < data.size(); ++d) {
+            EXPECT_NEAR(data[d],
+                        reinterpret_cast<const float *>(bytes.data())[d],
+                        fp16 ? 0.002 : 0.00001);
+          }
+          ASSERT_EQ(0, target->close());
+          target = IndexFactory::CreateAndInitIndex(*param);
+          ASSERT_EQ(0, target->open(path, {StorageOptions::StorageType::kMMAP,
+                                           false, true}));
+          VectorDataBuffer after;
+          ASSERT_EQ(0, target->fetch(7, &after));
+          EXPECT_EQ(bytes,
+                    std::get<DenseVectorBuffer>(after.vector_buffer).data);
+          auto query = std::make_shared<DiskAnnQueryParam>();
+          query->topk = 5;
+          SearchResult result;
+          ASSERT_EQ(0, target->search(VectorData{DenseVector{data.data()}},
+                                      query, &result));
+          ASSERT_FALSE(result.doc_list_.empty());
+          EXPECT_EQ(7U, result.doc_list_[0].key());
+          ASSERT_EQ(0, target->close());
+          test_util::RemoveTestFiles(path);
+          test_util::RemoveTestFiles(source_path);
         }
-        ASSERT_EQ(0, merge ? target->merge({source}, {}) : target->train());
-        EXPECT_TRUE(converter.expired());
-        EXPECT_EQ(nullptr, inspected->converted());
-        EXPECT_EQ(0U, inspected->builder().lock()->stats().built_count());
-        EXPECT_EQ(64U, target->get_doc_count());
-        std::weak_ptr<core::IndexStreamer> source_state =
-            source->index_searcher();
-        ASSERT_EQ(0, source->close());
-        source.reset();
-        EXPECT_TRUE(source_state.expired());
-        EXPECT_EQ(0, target->train());
-        EXPECT_EQ(0, target->merge({}, {}));
-        VectorDataBuffer before;
-        ASSERT_EQ(0, target->fetch(7, &before));
-        const auto data = values(7);
-        const auto &bytes =
-            std::get<DenseVectorBuffer>(before.vector_buffer).data;
-        ASSERT_EQ(data.size() * sizeof(float), bytes.size());
-        for (size_t d = 0; d < data.size(); ++d) {
-          EXPECT_NEAR(data[d], reinterpret_cast<const float *>(bytes.data())[d],
-                      fp16 ? 0.002 : 0.00001);
-        }
-        ASSERT_EQ(0, target->close());
-        target = IndexFactory::CreateAndInitIndex(*param);
-        ASSERT_EQ(0, target->open(path, {StorageOptions::StorageType::kMMAP,
-                                         false, true}));
-        VectorDataBuffer after;
-        ASSERT_EQ(0, target->fetch(7, &after));
-        EXPECT_EQ(bytes, std::get<DenseVectorBuffer>(after.vector_buffer).data);
-        auto query = std::make_shared<DiskAnnQueryParam>();
-        query->topk = 5;
-        SearchResult result;
-        ASSERT_EQ(0, target->search(VectorData{DenseVector{data.data()}}, query,
-                                    &result));
-        ASSERT_FALSE(result.doc_list_.empty());
-        EXPECT_EQ(7U, result.doc_list_[0].key());
-        ASSERT_EQ(0, target->close());
-        test_util::RemoveTestFiles(path);
-        test_util::RemoveTestFiles(source_path);
       }
     }
   }

@@ -318,8 +318,12 @@ int DiskAnnIndex::train() try {
 int DiskAnnIndex::reset_builder() {
   auto next = core::IndexFactory::CreateBuilder("DiskAnnBuilder");
   if (!next) return core::IndexError_NoExist;
-  int ret = next->init(converter_ ? converter_->meta() : proxima_index_meta_,
-                       proxima_index_params_);
+  ailego::Params params = proxima_index_params_;
+  if (buffered_input_)
+    params.set(core::PARAM_DISKANN_PQ_TRAINING_STORAGE_PATH,
+               file_path_ + ".pq-train");
+  int ret =
+      next->init(converter_ ? converter_->meta() : proxima_index_meta_, params);
   if (ret != 0) return ret;
   builder_ = std::move(next);
   return 0;

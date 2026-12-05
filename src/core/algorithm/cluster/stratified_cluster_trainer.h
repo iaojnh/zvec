@@ -15,13 +15,14 @@
 
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_trainer.h>
+#include "centroid_trainer.h"
 
 namespace zvec {
 namespace core {
 
 /*! Cluster Trainer
  */
-class StratifiedClusterTrainer : public IndexTrainer {
+class StratifiedClusterTrainer : public IndexTrainer, public CentroidTrainer {
  public:
   typedef std::shared_ptr<StratifiedClusterTrainer> Pointer;
 
@@ -30,6 +31,10 @@ class StratifiedClusterTrainer : public IndexTrainer {
 
   //! Destructor
   ~StratifiedClusterTrainer() override = default;
+
+  const IndexCluster::CentroidList &centroids() const override {
+    return centroids_;
+  }
 
  protected:
   //! Initialize Trainer
@@ -71,6 +76,7 @@ class StratifiedClusterTrainer : public IndexTrainer {
 
   uint32_t suggest_centriod_cnt_{0u};
   std::string class_name_;
+  std::string training_storage_path_;
   std::vector<std::string> cluster_class_;
   std::vector<uint64_t> centroid_num_vec_;
   std::vector<ailego::Params> cluster_params_;
