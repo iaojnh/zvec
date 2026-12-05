@@ -26,6 +26,7 @@
 #include <ailego/utility/memory_helper.h>
 #include <ailego/utility/mobile_memory.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 
@@ -1392,6 +1393,31 @@ size_t BlockEvictionQueue::batch_recycle(size_t count) {
 
 size_t BlockEvictionQueue::batch_recycle(size_t count, bool age_protected) {
   return batch_recycle_impl(count, count, age_protected);
+}
+
+void BlockEvictionQueue::reclaim_clean_page(const VectorPageTable *requester,
+                                            size_t &remaining_candidates) {
+  if (remaining_candidates == 0) return;
+  // Protect the owner and advance the scan without waiting on another pass.
+  std::unique_lock<std::shared_mutex> lock(valid_owners_mutex_,
+                                           std::try_to_lock);
+  if (!lock) return;
+
+  // Sample only page tables. The ordinary queue can also contain decoded
+  // columns and other caches with their own locks and eviction callbacks.
+  for (size_t i = 0; i < valid_owners_.size() && remaining_candidates; ++i) {
+    if (next_clean_reclaim_owner_ == valid_owners_.end()) {
+      next_clean_reclaim_owner_ = valid_owners_.begin();
+    }
+    auto *owner = *next_clean_reclaim_owner_++;
+    --remaining_candidates;
+    auto *pages = dynamic_cast<VectorPageTable *>(owner);
+    if (pages && pages != requester &&
+        pages->try_reclaim_clean_page(remaining_candidates,
+                                      &pages->next_clean_reclaim_page_)) {
+      return;
+    }
+  }
 }
 
 size_t BlockEvictionQueue::reclaim_for_allocation(size_t bytes) {

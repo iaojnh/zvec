@@ -87,6 +87,8 @@ class ZVEC_AILEGO_API EvictableBlockOwner {
   }
 };
 
+class VectorPageTable;
+
 class ZVEC_AILEGO_API BlockEvictionQueue {
  public:
   static constexpr size_t kQueueCount = 3;
@@ -146,11 +148,16 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
   void set_valid(EvictableBlockOwner *owner) {
     std::unique_lock<std::shared_mutex> lock(valid_owners_mutex_);
     valid_owners_.insert(owner);
+    next_clean_reclaim_owner_ = valid_owners_.begin();
   }
 
   void set_invalid(EvictableBlockOwner *owner) {
     {
       std::unique_lock<std::shared_mutex> lock(valid_owners_mutex_);
+      if (next_clean_reclaim_owner_ != valid_owners_.end() &&
+          *next_clean_reclaim_owner_ == owner) {
+        ++next_clean_reclaim_owner_;
+      }
       valid_owners_.erase(owner);
     }
     request_dead_entry_cleanup();
@@ -202,6 +209,9 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
 
  private:
   friend class MemoryLimitPool;
+  friend class VecBufferPool;
+  void reclaim_clean_page(const VectorPageTable *requester,
+                          size_t &remaining_candidates);
   struct ProcessQueueTraits : EvictionQueueTraits {
     static void *malloc_lifetime(size_t bytes);
   };
@@ -233,6 +243,8 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
   std::vector<ProcessQueue> evict_queues_;
   size_t initial_backing_bytes_{0};
   std::unordered_set<EvictableBlockOwner *> valid_owners_;
+  decltype(valid_owners_)::iterator next_clean_reclaim_owner_{
+      valid_owners_.end()};
   std::shared_mutex valid_owners_mutex_;
   std::atomic<version_t> version_sequence_{1};
   std::array<std::atomic<size_t>, kQueueCount> approximate_queue_sizes_{};

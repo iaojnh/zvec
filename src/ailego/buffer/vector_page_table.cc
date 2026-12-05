@@ -854,13 +854,27 @@ bool VectorPageTable::reclaim_clean_block(block_id_t block_id) {
   return true;
 }
 
-void VectorPageTable::try_reclaim_clean_page() {
-  constexpr size_t kMaxCandidates = 64;
-  size_t id = loaded_head_.load(std::memory_order_acquire);
-  for (size_t i = 0; i < kMaxCandidates && id != kInvalidLoadedBlock; ++i) {
-    if (reclaim_clean_block(id)) return;
-    id = next_loaded_block(id);
+bool VectorPageTable::try_reclaim_clean_page(size_t &remaining_candidates,
+                                             size_t *next_page) {
+  const size_t head = loaded_head_.load(std::memory_order_acquire);
+  size_t id =
+      next_page && *next_page != kInvalidLoadedBlock ? *next_page : head;
+  // A large table must leave enough probes to visit other owners.
+  constexpr size_t kGlobalProbesPerOwner = 16;
+  const size_t limit =
+      next_page ? std::min(remaining_candidates, kGlobalProbesPerOwner)
+                : remaining_candidates;
+  for (size_t i = 0; i < limit && id != kInvalidLoadedBlock; ++i) {
+    const size_t next = next_loaded_block(id);
+    --remaining_candidates;
+    if (reclaim_clean_block(id)) {
+      if (next_page) *next_page = next;
+      return true;
+    }
+    id = next;
   }
+  if (next_page) *next_page = id;
+  return false;
 }
 
 void VectorPageTable::force_evict_all_loaded(bool discard_dirty) {
@@ -2047,7 +2061,8 @@ char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
 char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
                                     bool record_reuse, bool *allocation_failed,
                                     PageAdmission admission,
-                                    block_id_t *read_error_page) {
+                                    block_id_t *read_error_page,
+                                    size_t *reclaim_candidates) {
   assert(page_id < page_table_.entry_num());
   const bool immediate = admission == PageAdmission::kImmediateWrite;
   while (true) {
@@ -2093,7 +2108,12 @@ char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
     bool found = MemoryLimitPool::get_instance().try_acquire_buffer(
         kVectorPageSize, buffer, required);
     if (!found && immediate) {
-      page_table_.try_reclaim_clean_page();
+      size_t local_candidates = kImmediateReclaimCandidates;
+      if (!page_table_.try_reclaim_clean_page(local_candidates) &&
+          reclaim_candidates) {
+        BlockEvictionQueue::get_instance().reclaim_clean_page(
+            &page_table_, *reclaim_candidates);
+      }
       found = MemoryLimitPool::get_instance().try_acquire_buffer(
           kVectorPageSize, buffer, required);
     } else if (!found && required) {
@@ -2342,6 +2362,7 @@ bool VecBufferPool::acquire_pages_impl(const block_id_t *page_ids, size_t count,
   }
 
   // Resolve and pin every output, including duplicates, after population.
+  size_t reclaim_candidates = kImmediateReclaimCandidates;
   for (size_t i = 0; i < count; ++i) {
     if (pages[i]) continue;
     // Population releases its installation pin before this resolution pass.
@@ -2351,7 +2372,8 @@ bool VecBufferPool::acquire_pages_impl(const block_id_t *page_ids, size_t count,
     // one bounded foreground reclaim attempt here so a capacity miss does not
     // leave the page in kLoadingRefCount while scanning the global queue.
     pages[i] = acquire_buffer(page_ids[i], retry, /*record_reuse=*/false,
-                              allocation_failed, admission, read_error_page);
+                              allocation_failed, admission, read_error_page,
+                              &reclaim_candidates);
     if (!pages[i]) return false;
   }
   acquired_all = true;
@@ -2911,8 +2933,10 @@ PageWriteStatus VecBufferPool::write_fragments_status(
     return status;
   }
 
+  size_t reclaim_candidates = kImmediateReclaimCandidates;
   char *page = acquire_buffer(layout.page_id, 50, /*record_reuse=*/true,
-                              &allocation_failed, admission, &read_error_page);
+                              &allocation_failed, admission, &read_error_page,
+                              &reclaim_candidates);
   if (page == nullptr) return admission_error();
   write_pinned_fragments(fragments, count, &layout.page_id, &page, 1,
                          previous_last);
