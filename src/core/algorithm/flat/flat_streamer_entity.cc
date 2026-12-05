@@ -1276,6 +1276,18 @@ int FlatStreamerEntity::get_key_by_position(uint32_t id, uint64_t *key) const {
   return 0;
 }
 
+int FlatStreamerEntity::get_deletion_map_by_position(
+    uint32_t id, DeletionMap &deleted) const {
+  int status = 0;
+  const auto overwrite = lock_overwrite_reads(status);
+  if (status != 0) return status;
+  VectorLocation location{};
+  if (!locate_position(id, &location)) return IndexError_ReadData;
+  const auto block = location.offset / linear_block_size();
+  return FetchInsertHeader(get_segment(location.segment_id),
+                           get_block_deletion_map_offset(block), deleted);
+}
+
 bool FlatStreamerEntity::key_selects_position(uint64_t key, uint32_t id) const {
   if (!use_key_info_map_ &&
       !has_nonpositional_rows_.load(std::memory_order_acquire)) {
@@ -1454,7 +1466,18 @@ int FlatContiguousStreamerEntity::build_contiguous_memory() try {
     }
     ++position;
   };
+  const size_t rows_per_block = block_vector_count();
+  DeletionMap deleted;
   for (uint32_t id = 0; id < count; ++id) {
+    const size_t row = id % rows_per_block;
+    // Segment position prefixes are block-aligned. Read each block's
+    // deletion map once, before handling live invalid-key slots.
+    if (row == 0) {
+      const int ret = get_deletion_map_by_position(id, deleted);
+      if (ret != 0) return ret;
+    }
+    if (deleted.test(row)) continue;
+
     IndexStorage::MemoryBlock block;
     uint64_t vector_key = kInvalidKey;
     int ret = get_key(id, &vector_key);

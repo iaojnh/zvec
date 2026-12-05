@@ -800,6 +800,7 @@ int FlatStreamer<BATCH_SIZE>::search_by_p_keys_fast(
     return IndexError_InvalidArgument;
   }
   if (flat_context->magic() != magic_) flat_context->reset(this);
+  flat_context->clear_group_results();
   return entity_->search_by_p_keys_fast(query, keys, output_ids, output_scores,
                                         topk, flat_context->search_scratch());
 }
@@ -816,7 +817,9 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return IndexError_InvalidArgument;
   }
 
-  bf_context->reset_group_results(count);
+  auto results = bf_context->prepare_group_results(count);
+  const auto discard_results = ailego::ScopeGuard::Make(
+      [&] { bf_context->discard_group_results(results); });
   if (!bf_context->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
@@ -849,9 +852,10 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     int ret = groups.finish_heaps(bf_context->group_topk_heaps(),
                                   bf_context->group_topk());
     if (ret != 0) return ret;
-    bf_context->topk_to_group_result(q);
+    bf_context->topk_to_group_result(results[q]);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
+  bf_context->commit_group_results(results);
   return 0;
 }
 
@@ -877,7 +881,9 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_key_rows(
     return IndexError_InvalidArgument;
   }
 
-  bf_context->reset_group_results(count);
+  auto results = bf_context->prepare_group_results(count);
+  const auto discard_results = ailego::ScopeGuard::Make(
+      [&] { bf_context->discard_group_results(results); });
   if (!bf_context->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
@@ -909,9 +915,10 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_key_rows(
     int ret = groups.finish_heaps(bf_context->group_topk_heaps(),
                                   bf_context->group_topk());
     if (ret != 0) return ret;
-    bf_context->topk_to_group_result(q);
+    bf_context->topk_to_group_result(results[q]);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
+  bf_context->commit_group_results(results);
   return 0;
 }
 

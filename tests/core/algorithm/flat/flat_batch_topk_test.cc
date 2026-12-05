@@ -253,11 +253,16 @@ void CheckStreamer() {
         ASSERT_EQ(sizeof(deleted),
                   segment->write(offset, &deleted, sizeof(deleted)));
       }
+      // One invalid key is also deleted. Only the live invalid slot
+      // contributes to the contiguous scan's filtered count.
       const uint64_t invalid = kInvalidKey;
-      const size_t key_offset =
-          block_size + 32 * meta.element_size() + 2 * sizeof(uint64_t);
-      ASSERT_EQ(sizeof(invalid),
-                segment->write(key_offset, &invalid, sizeof(invalid)));
+      for (size_t id : {7U, 34U}) {
+        const size_t key_offset = (id / 32) * block_size +
+                                  32 * meta.element_size() +
+                                  (id % 32) * sizeof(uint64_t);
+        ASSERT_EQ(sizeof(invalid),
+                  segment->write(key_offset, &invalid, sizeof(invalid)));
+      }
       segment.reset();
       ASSERT_EQ(0, streamer->flush(0));
       ASSERT_EQ(0, streamer->close());

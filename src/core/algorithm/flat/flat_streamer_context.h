@@ -76,19 +76,20 @@ class FlatStreamerContext : public IndexStreamer::Context {
 
   //! Retrieve search group result with index
   const IndexGroupDocumentList &group_result() const override {
-    return group_results_[0];
+    return group_result(0);
   }
   //! Retrieve search group result with index
   const IndexGroupDocumentList &group_result(size_t idx) const override {
-    return group_results_[idx];
+    static const IndexGroupDocumentList empty;
+    return idx < group_results_.size() ? group_results_[idx] : empty;
   }
 
   IndexGroupDocumentList *mutable_group_result() override {
-    return &group_results_[0];
+    return mutable_group_result(0);
   }
 
   IndexGroupDocumentList *mutable_group_result(size_t idx) override {
-    return &group_results_[idx];
+    return idx < group_results_.size() ? &group_results_[idx] : nullptr;
   }
 
   //! Update the parameters of context
@@ -119,9 +120,32 @@ class FlatStreamerContext : public IndexStreamer::Context {
   bool fetch_vector() const override {
     return fetch_vector_;
   }
-  void reset_group_results(size_t size) {
+  auto prepare_group_results(size_t size) {
     group_results_.clear();
     group_results_.resize(size);
+    decltype(group_results_) result;
+    result.swap(group_results_);
+    return result;
+  }
+
+  void commit_group_results(
+      ailego::BudgetedVector<IndexGroupDocumentList> &result) {
+    group_results_.swap(result);
+  }
+
+  void discard_group_results(
+      ailego::BudgetedVector<IndexGroupDocumentList> &result) {
+    if (result.empty()) return;
+    for (auto &query : result) {
+      IndexGroupDocumentList().swap(query);
+    }
+    commit_group_results(result);
+  }
+
+  void clear_group_results() {
+    for (auto &result : group_results_) {
+      result.clear();
+    }
   }
 
   void topk_to_result(uint32_t idx) {
@@ -174,9 +198,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
     result_heap_.clear();
   }
 
-  void topk_to_group_result(uint32_t idx) {
-    ailego_assert_with(idx < group_results_.size(), "invalid idx");
-    group_results_[idx].clear();
+  void topk_to_group_result(IndexGroupDocumentList &result) {
     using Entry = typename GroupHeaps::value_type;
     std::vector<Entry *, ailego::BudgetedAllocator<Entry *>> group_topk_list;
     for (auto &entry : group_topk_heaps_) {
@@ -189,10 +211,10 @@ class FlatStreamerContext : public IndexStreamer::Context {
               });
     if (group_topk_list.size() > group_num())
       group_topk_list.resize(group_num());
-    group_results_[idx].resize(group_topk_list.size());
+    result.resize(group_topk_list.size());
     for (uint32_t i = 0; i < group_topk_list.size(); ++i) {
       const std::string &group_id = group_topk_list[i]->first;
-      group_results_[idx][i].set_group_id(group_id);
+      result[i].set_group_id(group_id);
       uint32_t size =
           std::min(group_topk_,
                    static_cast<uint32_t>(group_topk_list[i]->second.size()));
@@ -207,11 +229,10 @@ class FlatStreamerContext : public IndexStreamer::Context {
           IndexStorage::MemoryBlock block;
           int ret = owner_->get_vector_by_key(key, block);
           if (ret != 0) throw FlatStreamerEntity::ReadError{ret};
-          group_results_[idx][i].mutable_docs()->emplace_back(key, score, index,
-                                                              std::move(block));
+          result[i].mutable_docs()->emplace_back(key, score, index,
+                                                 std::move(block));
         } else {
-          group_results_[idx][i].mutable_docs()->emplace_back(key, score,
-                                                              index);
+          result[i].mutable_docs()->emplace_back(key, score, index);
         }
       }
     }
@@ -287,12 +308,6 @@ class FlatStreamerContext : public IndexStreamer::Context {
   }
 
  private:
-  void clear_group_results() {
-    for (auto &result : group_results_) {
-      result.clear();
-    }
-  }
-
   ailego::MemoryReservation memory_;
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   const VectorSource *vector_source_{nullptr};

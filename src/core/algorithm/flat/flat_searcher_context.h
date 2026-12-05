@@ -85,20 +85,21 @@ class FlatSearcherContext : public IndexSearcher::Context {
 
   //! Retrieve search group result with index
   const IndexGroupDocumentList &group_result() const override {
-    return group_results_[0];
+    return group_result(0);
   }
 
   //! Retrieve search group result with index
   const IndexGroupDocumentList &group_result(size_t idx) const override {
-    return group_results_[idx];
+    static const IndexGroupDocumentList empty;
+    return idx < group_results_.size() ? group_results_[idx] : empty;
   }
 
   IndexGroupDocumentList *mutable_group_result() override {
-    return &group_results_[0];
+    return mutable_group_result(0);
   }
 
   IndexGroupDocumentList *mutable_group_result(size_t idx) override {
-    return &group_results_[idx];
+    return idx < group_results_.size() ? &group_results_[idx] : nullptr;
   }
 
   //! Update the parameters of context
@@ -133,9 +134,21 @@ class FlatSearcherContext : public IndexSearcher::Context {
     return fetch_vector_;
   }
 
-  inline void reset_group_results(size_t size) {
+  auto prepare_group_results(size_t size) {
     group_results_.clear();
     group_results_.resize(size);
+    decltype(group_results_) result;
+    result.swap(group_results_);
+    return result;
+  }
+
+  void discard_group_results(
+      ailego::BudgetedVector<IndexGroupDocumentList> &result) {
+    if (result.empty()) return;
+    for (auto &query : result) {
+      IndexGroupDocumentList().swap(query);
+    }
+    group_results_.swap(result);
   }
 
   void clear_group_results() {
@@ -143,11 +156,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
     decltype(group_results_)().swap(group_results_);
   }
 
-  void topk_to_group_result(uint32_t idx) {
-    ailego_assert_with(idx < group_results_.size(), "invalid idx");
-
-    IndexGroupDocumentList result;
-
+  void materialize_group_result(IndexGroupDocumentList &result) {
     auto group_topk_list = SelectGroupHeaps(group_topk_heaps_, group_num());
 
     result.resize(group_topk_list.size());
@@ -187,7 +196,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
         }
       }
     }
-    group_results_[idx].swap(result);
   }
 
   //! Get if group by search
@@ -1365,7 +1373,11 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
 template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
     const void *query, const IndexQueryMeta &qmeta, uint32_t count) {
-  this->reset_group_results(count);
+  auto batch = this->prepare_group_results(count);
+  const auto cleanup = ailego::ScopeGuard::Make([&] {
+    discard_group_results(batch);
+    group_topk_heaps_.clear();
+  });
   if (!this->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
@@ -1381,33 +1393,37 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
 
   for (size_t q = 0; q < count; ++q) {
     this->group_topk_heaps().clear();
-    GroupCandidateCollector groups(this->group_num(), this->group_topk());
+    {
+      GroupCandidateCollector groups(this->group_num(), this->group_topk());
 
-    for (node_id_t id = 0; id < provider->count(); ++id) {
-      if (!this->filter().is_valid() || !this->filter()(owner_->key(id))) {
-        IndexStorage::MemoryBlock vector_block;
-        const int read_status =
-            provider->get_vector(owner_->key(id), vector_block);
-        if (read_status != 0) return read_status;
-        const void *vector = vector_block.data();
-        dist_t dist = 0;
-        if (quantizer_) {
-          dist = quantizer_->calc_distance_dp_query(vector, query);
-        } else {
-          owner_->distance_matrix().template distance<1>(
-              query, vector, provider->dimension(), &dist);
+      for (node_id_t id = 0; id < provider->count(); ++id) {
+        if (!this->filter().is_valid() || !this->filter()(owner_->key(id))) {
+          IndexStorage::MemoryBlock vector_block;
+          const int read_status =
+              provider->get_vector(owner_->key(id), vector_block);
+          if (read_status != 0) return read_status;
+          const void *vector = vector_block.data();
+          dist_t dist = 0;
+          if (quantizer_) {
+            dist = quantizer_->calc_distance_dp_query(vector, query);
+          } else {
+            owner_->distance_matrix().template distance<1>(
+                query, vector, provider->dimension(), &dist);
+          }
+
+          std::string group_id = group_by(owner_->key(id));
+          int ret = groups.add(group_id, id, dist);
+          if (ret != 0) return ret;
         }
-
-        std::string group_id = group_by(owner_->key(id));
-        int ret = groups.add(group_id, id, dist);
-        if (ret != 0) return ret;
       }
+      int ret =
+          groups.finish_heaps(this->group_topk_heaps(), this->group_topk());
+      if (ret != 0) return ret;
     }
-    int ret = groups.finish_heaps(this->group_topk_heaps(), this->group_topk());
-    if (ret != 0) return ret;
-    this->topk_to_group_result(q);
+    this->materialize_group_result(batch[q]);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
+  group_results_.swap(batch);
   return 0;
 }
 
@@ -1416,11 +1432,16 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_key_rows(
     const void *query, const std::vector<uint64_t> *p_keys,
     const IndexQueryMeta &qmeta, uint32_t count) {
   const bool grouped = this->group_by_search();
+  decltype(group_results_) batch;
   if (grouped) {
-    this->reset_group_results(count);
+    batch = this->prepare_group_results(count);
   } else {
     this->clear_group_results();
   }
+  const auto cleanup = ailego::ScopeGuard::Make([&] {
+    discard_group_results(batch);
+    group_topk_heaps_.clear();
+  });
   int provider_status = 0;
   auto provider = owner_->create_provider(provider_status);
   if (!provider) return provider_status;
@@ -1436,33 +1457,36 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_key_rows(
 
     for (size_t q = 0; q < count; ++q) {
       this->group_topk_heaps().clear();
-      GroupCandidateCollector groups(this->group_num(), this->group_topk());
-      for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
-        uint64_t pk = p_keys[q][idx];
-        if (!this->filter().is_valid() || !this->filter()(pk)) {
-          IndexStorage::MemoryBlock vector_block;
-          const int read_status = provider->get_vector(pk, vector_block);
-          if (read_status != 0) return read_status;
-          const void *vector = vector_block.data();
-          dist_t dist = 0;
-          if (quantizer_) {
-            dist = quantizer_->calc_distance_dp_query(vector, query);
-          } else {
-            owner_->distance_matrix().template distance<1>(
-                query, vector, provider->dimension(), &dist);
-          }
+      {
+        GroupCandidateCollector groups(this->group_num(), this->group_topk());
+        for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
+          uint64_t pk = p_keys[q][idx];
+          if (!this->filter().is_valid() || !this->filter()(pk)) {
+            IndexStorage::MemoryBlock vector_block;
+            const int read_status = provider->get_vector(pk, vector_block);
+            if (read_status != 0) return read_status;
+            const void *vector = vector_block.data();
+            dist_t dist = 0;
+            if (quantizer_) {
+              dist = quantizer_->calc_distance_dp_query(vector, query);
+            } else {
+              owner_->distance_matrix().template distance<1>(
+                  query, vector, provider->dimension(), &dist);
+            }
 
-          std::string group_id = group_by(pk);
-          int ret = groups.add(group_id, owner_->get_id(pk), dist);
-          if (ret != 0) return ret;
+            std::string group_id = group_by(pk);
+            int ret = groups.add(group_id, owner_->get_id(pk), dist);
+            if (ret != 0) return ret;
+          }
         }
+        int ret =
+            groups.finish_heaps(this->group_topk_heaps(), this->group_topk());
+        if (ret != 0) return ret;
       }
-      int ret =
-          groups.finish_heaps(this->group_topk_heaps(), this->group_topk());
-      if (ret != 0) return ret;
-      this->topk_to_group_result(q);
+      this->materialize_group_result(batch[q]);
       query = static_cast<const char *>(query) + qmeta.element_size();
     }
+    group_results_.swap(batch);
   } else {
     prepare_result_heaps(count);
     for (auto &heap : result_heaps_) {
