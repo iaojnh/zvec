@@ -2303,11 +2303,7 @@ int FlatStreamerEntity::load_storage(IndexStorage::Pointer storage) {
   if (meta_.header.total_vector_count > first_id)
     return IndexError_InvalidFormat;
 
-  if (key_layout_ == FlatKeyLayout::kPositionalWithHoles) {
-    // Check the requested slot and its deletion bit on demand.
-    has_nonpositional_rows_.store(true, std::memory_order_relaxed);
-    has_deleted_rows_ = true;
-  } else if (key_layout_ == FlatKeyLayout::kGeneric) {
+  if (key_layout_ == FlatKeyLayout::kGeneric) {
     uint64_t positional_end = meta_.header.total_vector_count;
     for (size_t i = 0; i < linear_list_count(); i++) {
       IndexStorage::MemoryBlock head_block;
@@ -2702,10 +2698,12 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
     const IndexStorage::SegmentData writes[] = {
         {vector_loc.offset, size, query}, {key_off, sizeof(key), &key}};
     if (overwrite_state_) {
-      // Positional rows already store id. Other rows return their previous
-      // key from the same pages admitted for the overwrite.
+      // An overwrite of a hole must publish its positional key. Only rows
+      // that may have aliases need to return their previous key.
+      const bool write_key =
+          read_old_key || key_layout_ == FlatKeyLayout::kPositionalWithHoles;
       const int status = segment->try_overwrite_batch(
-          writes, read_old_key ? 2 : 1, read_old_key ? &old_key : nullptr);
+          writes, write_key ? 2 : 1, read_old_key ? &old_key : nullptr);
       if (status != 0) return status;
     } else {
       if (read_old_key &&

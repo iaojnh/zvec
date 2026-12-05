@@ -1512,6 +1512,8 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
   row.fill(1.0f);
   alias_row.fill(2.0f);
 
+  uint64_t dense_candidate_misses = 0;
+  uint64_t nullable_candidate_misses = 0;
   const auto exercise = [&](uint32_t count, FlatKeyLayout layout,
                             bool leave_hole) {
     SCOPED_TRACE(count);
@@ -1582,6 +1584,19 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
     } else {
       EXPECT_GT(misses, 4U);
     }
+    if (count == 512 && !leave_hole) {
+      auto query = streamer->create_context();
+      ASSERT_NE(nullptr, query);
+      query->set_topk(3);
+      const auto before_query = pool->stats().miss;
+      ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(
+                       row.data(), {{0, 128, 256}}, qmeta, query));
+      ASSERT_EQ(3U, query->result().size());
+      auto &candidate_misses = layout == FlatKeyLayout::kDensePositional
+                                   ? dense_candidate_misses
+                                   : nullable_candidate_misses;
+      candidate_misses = pool->stats().miss - before_query;
+    }
     {
       auto provider = streamer->create_provider();
       ASSERT_NE(nullptr, provider);
@@ -1593,19 +1608,24 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
       const auto &expected = generic ? alias_row : row;
       EXPECT_EQ(0, std::memcmp(block.data(), expected.data(), sizeof(row)));
       if (leave_hole) {
-        EXPECT_EQ(IndexError_NoExist, provider->get_vector(count, block));
+        const int hole_status = generic ? IndexError_NoExist : 0;
+        EXPECT_EQ(hole_status, provider->get_vector(count, block));
         const std::array<uint64_t, 2> keys{key, count};
         std::vector<IndexStorage::MemoryBlock> batch;
-        EXPECT_EQ(IndexError_NoExist,
+        EXPECT_EQ(hole_status,
                   provider->get_vectors(keys.data(), keys.size(), batch));
-        EXPECT_TRUE(batch.empty());
+        EXPECT_EQ(generic ? 0U : 2U, batch.size());
         auto query = streamer->create_context();
         ASSERT_NE(nullptr, query);
         query->set_topk(2);
         ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(
                          row.data(), {{count, key}}, qmeta, query));
-        ASSERT_EQ(1U, query->result().size());
+        ASSERT_EQ(generic ? 1U : 2U, query->result().size());
         EXPECT_EQ(key, query->result().front().key());
+        if (!generic) {
+          // Direct positional candidates retain the baseline hole behavior.
+          EXPECT_EQ(count, query->result().back().key());
+        }
       }
     }
     ASSERT_EQ(0, streamer->close());
@@ -1624,6 +1644,14 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
       ASSERT_NE(nullptr, block.data());
       EXPECT_EQ(0, std::memcmp(block.data(), alias_row.data(), sizeof(row)));
       block.reset();
+      auto query = streamer->create_context();
+      ASSERT_NE(nullptr, query);
+      query->set_topk(1);
+      query->set_filter([count](uint64_t id) { return id != count; });
+      ASSERT_EQ(0, streamer->search_bf_impl(alias_row.data(), qmeta, query));
+      ASSERT_EQ(1U, query->result().size());
+      EXPECT_EQ(count, query->result().front().key());
+      query.reset();
       ASSERT_EQ(0, streamer->close());
       ASSERT_EQ(0, storage->close());
     }
@@ -1638,6 +1666,8 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
   ASSERT_NO_FATAL_FAILURE(
       exercise(4096, FlatKeyLayout::kPositionalWithHoles, true));
   ASSERT_NO_FATAL_FAILURE(exercise(512, FlatKeyLayout::kGeneric, true));
+  EXPECT_GT(dense_candidate_misses, 0U);
+  EXPECT_EQ(dense_candidate_misses, nullable_candidate_misses);
 }
 
 TEST_F(FlatStreamerTest, BufferPoolIteratorReadsVectorsOnDemand) {

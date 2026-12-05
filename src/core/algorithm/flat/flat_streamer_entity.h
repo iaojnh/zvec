@@ -802,7 +802,10 @@ class FlatStreamerEntity {
     if (!use_key_info_map_ && key == ordinal) return {};
     std::unique_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
     if (!use_key_info_map_) {
-      has_nonpositional_rows_.store(true, std::memory_order_release);
+      if (key != kInvalidKey ||
+          key_layout_ != FlatKeyLayout::kPositionalWithHoles) {
+        has_nonpositional_rows_.store(true, std::memory_order_release);
+      }
       if (key == kInvalidKey) return {};
     }
     if (key_info_map_.find(key) != key_info_map_.end()) return {};
