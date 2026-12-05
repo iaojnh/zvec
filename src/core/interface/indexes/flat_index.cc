@@ -362,6 +362,15 @@ int FlatIndex::create_and_init_streamer(const BaseIndexParam &param) {
   proxima_index_params_.set(core::PARAM_FLAT_COLUMN_MAJOR_ORDER,
                             param_.major_order == IndexMeta::MO_COLUMN);
   proxima_index_params_.set(core::PARAM_FLAT_USE_ID_MAP, param_.use_id_map);
+  bool assume_dense_positional_keys = false;
+  if (!is_sparse_ &&
+      param_.params.get(core::PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS,
+                        &assume_dense_positional_keys)) {
+    proxima_index_params_.set(core::PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS,
+                              assume_dense_positional_keys);
+  } else {
+    proxima_index_params_.erase(core::PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS);
+  }
   proxima_index_params_.set(core::PARAM_FLAT_USE_EXTERNAL_VECTOR,
                             param_.use_external_vector);
   proxima_index_params_.set(core::PARAM_FLAT_USE_CONTIGUOUS_MEMORY,

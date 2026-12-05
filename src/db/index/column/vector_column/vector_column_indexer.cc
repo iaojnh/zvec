@@ -15,10 +15,21 @@
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/db/status.h>
+#include "core/algorithm/flat/flat_utility.h"
 #include "engine_helper.hpp"
 
 
 namespace zvec {
+
+VectorColumnIndexer::Ptr VectorColumnIndexer::CreateForCollection(
+    const std::string &index_file_path, const FieldSchema &field_schema) {
+  auto indexer =
+      std::make_shared<VectorColumnIndexer>(index_file_path, field_schema);
+  indexer->assume_dense_positional_keys_ =
+      field_schema.index_type() == IndexType::FLAT &&
+      field_schema.is_dense_vector() && !field_schema.nullable();
+  return indexer;
+}
 
 Status VectorColumnIndexer::open(
     const vector_column_params::ReadOptions &read_options) {
@@ -42,6 +53,10 @@ Status VectorColumnIndexer::create_proxima_index(
     return Status::InvalidArgument(index_param_result.error().message());
   }
   auto &index_param = index_param_result.value();
+  if (assume_dense_positional_keys_) {
+    index_param->params.set(core::PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS,
+                            true);
+  }
 
   index = core_interface::IndexFactory::CreateAndInitIndex(*index_param);
   if (index == nullptr) {

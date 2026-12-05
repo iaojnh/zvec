@@ -222,6 +222,7 @@ class FlatStreamer : public IndexStreamer {
   ailego::SharedMutex dump_mutex_{};
   bool column_major_order_{false};
   bool use_key_info_map_{true};
+  bool assume_dense_positional_keys_{false};
   uint32_t read_block_size_{0};
   bool use_contiguous_memory_{false};
   bool use_external_vector_{false};

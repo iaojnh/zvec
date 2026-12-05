@@ -14,10 +14,12 @@
 
 // #include "db/doc.h"
 #include "db/index/column/vector_column/vector_column_indexer.h"
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include "ailego/pattern/scope_guard.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "tests/test_util.h"
@@ -32,6 +34,61 @@
 #endif
 
 using namespace zvec;
+
+TEST(VectorColumnIndexerTest, FlatReopenUsesCollectionLayoutWithoutAMarker) {
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+  constexpr uint32_t kDimension = 128;
+  constexpr uint32_t kRows = 4096;
+  const std::string path = "test_flat_positional_reopen.index";
+  const auto remove_test_file =
+      ailego::ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+  for (const auto [collection, nullable] :
+       {std::pair{true, false}, std::pair{true, true},
+        std::pair{false, false}}) {
+    SCOPED_TRACE(collection);
+    SCOPED_TRACE(nullable);
+    zvec::test_util::RemoveTestFiles(path);
+    FieldSchema field("vector", DataType::VECTOR_FP32, kDimension, nullable,
+                      std::make_shared<FlatIndexParams>(MetricType::L2));
+    auto indexer = collection
+                       ? VectorColumnIndexer::CreateForCollection(path, field)
+                       : std::make_shared<VectorColumnIndexer>(path, field);
+    const bool dense = collection && !nullable;
+    ASSERT_TRUE(indexer->open({false, true, false}).ok());
+    std::array<float, kDimension> row{};
+    for (uint32_t id = 0; id < kRows; ++id) {
+      if (!dense && id == 1) continue;
+      row.fill(static_cast<float>(id));
+      ASSERT_TRUE(
+          indexer->insert({vector_column_params::DenseVector{row.data()}}, id)
+              .ok());
+    }
+    ASSERT_TRUE(indexer->close().ok());
+
+    const auto used = budget.stats().page_used;
+    ASSERT_TRUE(indexer->open({false, false, true}).ok());
+    if (dense) {
+      // The unmarked file's blocks must stay cold during read-only open.
+      EXPECT_LE(budget.stats().page_used, used + (256UL << 10));
+    }
+    auto provider = indexer->create_index_provider();
+    ASSERT_NE(nullptr, provider);
+    core::IndexStorage::MemoryBlock block;
+    ASSERT_EQ(0, provider->get_vector(kRows - 1, block));
+    ASSERT_NE(nullptr, block.data());
+    EXPECT_FLOAT_EQ(kRows - 1, static_cast<const float *>(block.data())[0]);
+    if (!dense) {
+      EXPECT_EQ(core::IndexError_NoExist, provider->get_vector(1, block));
+    }
+    block.reset();
+    provider.reset();
+    ASSERT_TRUE(indexer->destroy().ok());
+  }
+}
 
 
 TEST(VectorColumnIndexerTest, ReusedQueryParametersAndFlatFallback) {

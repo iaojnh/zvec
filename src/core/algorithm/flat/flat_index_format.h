@@ -142,34 +142,12 @@ struct StreamerLinearMeta {
   uint64_t revision_id{0};
   uint32_t segment_count{0};
   uint32_t segment_size{0};
-  uint64_t positional_revision_id{0};
-  uint32_t positional_vector_count{0};
-  uint32_t positional_keys_tag{0};
-  uint8_t reserved_[16] = {0};
+  uint8_t reserved_[32] = {0};
   LinearIndexHeader header;
-
-  bool has_positional_keys() const {
-    return positional_keys_tag == kPositionalKeysTag &&
-           positional_revision_id == revision_id &&
-           positional_vector_count == header.total_vector_count;
-  }
-
-  void record_positional_keys(bool positional) {
-    positional_keys_tag = positional ? kPositionalKeysTag : 0;
-    if (positional) {
-      positional_revision_id = revision_id;
-      positional_vector_count = header.total_vector_count;
-    }
-  }
 
   const char *index_meta_data() const {
     return reinterpret_cast<const char *>(this) + sizeof(*this);
   }
-
- private:
-  // Bind the proof to the metadata version. Older writers preserve reserved
-  // bytes while still advancing the revision or adding rows.
-  static constexpr uint32_t kPositionalKeysTag = 0x46504b31;
 };
 
 static_assert(sizeof(StreamerLinearMeta) == 128,

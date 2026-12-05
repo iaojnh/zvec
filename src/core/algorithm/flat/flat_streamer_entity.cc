@@ -335,7 +335,6 @@ int FlatStreamerEntity::flush_linear_meta() {
 
   meta_.update_time = ailego::Realtime::Seconds();
   meta_.revision_id = stats_.revision_id();
-  meta_.record_positional_keys(!use_key_info_map_ && !has_nonpositional_rows_);
   stats_.set_update_time(meta_.update_time);
   auto segment = storage_->get(FLAT_LINEAR_META_SEG_ID);
   if (ailego_unlikely(!segment)) {
@@ -375,6 +374,9 @@ int FlatStreamerEntity::flush(uint64_t checkpoint) {
 
 int FlatStreamerEntity::add(uint64_t key, const void *vec, size_t size) try {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (assume_dense_positional_keys_ && key != vector_count()) {
+    return IndexError_InvalidArgument;
+  }
   if (filter_same_key_) {
     ResolvedRow existing;
     std::shared_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
@@ -1441,7 +1443,6 @@ int FlatStreamerEntity::init_storage(IndexStorage::Pointer storage) {
   meta_.header.block_count = 0;
   meta_.header.index_meta_size = str.size();
   meta_.header.linear_list_count = 1;
-  meta_.record_positional_keys(!use_key_info_map_);
 
   adjust_segment_size(&meta_);
 
@@ -1581,6 +1582,7 @@ int FlatStreamerEntity::load_linear_meta(IndexStorage::Pointer storage) {
   // Segment Size can be reconfigurable
   auto segment_size = meta_.segment_size;
   std::memcpy(&meta_, mt, sizeof(meta_));
+  std::memset(meta_.reserved_, 0, sizeof(meta_.reserved_));
   meta_.segment_size = segment_size;
   return 0;
 }
@@ -1612,7 +1614,7 @@ int FlatStreamerEntity::load_segment_keys_to_map(BlockLocation block,
         uint64_t{block.block_index} * block_vector_count();
     if (!use_key_info_map_ && header.vector_count != 0) {
       // The block list goes from the last row to the first. Verify coverage
-      // before allowing a legacy index to record a positional proof.
+      // before using direct positional lookups.
       if (first_id + header.vector_count != positional_end)
         has_nonpositional_rows_ = true;
       positional_end = first_id;
@@ -1736,9 +1738,9 @@ int FlatStreamerEntity::load_storage(IndexStorage::Pointer storage) {
   if (meta_.header.total_vector_count > next_position)
     return IndexError_InvalidFormat;
 
-  // A missing or stale proof requires scanning, even with the ID map off:
-  // the same writer can have used arbitrary keys or filled holes.
-  if (use_key_info_map_ || !meta_.has_positional_keys()) {
+  // General callers can use arbitrary keys or leave holes even with the ID
+  // map off. Only callers guaranteeing dense row IDs can skip this scan.
+  if (!assume_dense_positional_keys_) {
     uint64_t positional_end = meta_.header.total_vector_count;
     for (size_t i = 0; i < linear_list_count(); ++i) {
       BlockLocation head{};

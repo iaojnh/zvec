@@ -2,6 +2,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -890,7 +891,7 @@ class FailingFlatStorage : public IndexStorage {
 
 }  // namespace
 
-TEST_F(FlatStreamerTest, PositionalReopenOnlyReadsMetadata) {
+TEST_F(FlatStreamerTest, DensePositionalReopenOnlyReadsMetadata) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();
   ASSERT_EQ(0, budget.init(64UL << 20));
@@ -903,6 +904,7 @@ TEST_F(FlatStreamerTest, PositionalReopenOnlyReadsMetadata) {
   const IndexQueryMeta query_meta(IndexMeta::DT_FP32, kDimension);
   Params params;
   params.set(PARAM_FLAT_USE_ID_MAP, false);
+  params.set(PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS, true);
 
   for (const uint32_t count : {64u, 8192u}) {
     SCOPED_TRACE(count);
@@ -915,6 +917,8 @@ TEST_F(FlatStreamerTest, PositionalReopenOnlyReadsMetadata) {
     ASSERT_EQ(0, streamer->open(storage));
     auto context = streamer->create_context();
     std::array<float, kDimension> row{};
+    ASSERT_EQ(IndexError_InvalidArgument,
+              streamer->add_impl(42, row.data(), query_meta, context));
     for (uint32_t id = 0; id < count; ++id) {
       row.fill(static_cast<float>(id));
       ASSERT_EQ(
@@ -922,8 +926,28 @@ TEST_F(FlatStreamerTest, PositionalReopenOnlyReadsMetadata) {
     }
     context.reset();
     ASSERT_EQ(0, streamer->close());
+    {
+      auto segment = storage->get(FLAT_LINEAR_META_SEG_ID);
+      ASSERT_NE(nullptr, segment);
+      StreamerLinearMeta stored;
+      ASSERT_EQ(sizeof(stored), segment->fetch(0, &stored, sizeof(stored)));
+      EXPECT_TRUE(std::all_of(std::begin(stored.reserved_),
+                              std::end(stored.reserved_),
+                              [](uint8_t byte) { return byte == 0; }));
+      std::vector<char> serialized(stored.header.index_meta_size);
+      ASSERT_EQ(
+          serialized.size(),
+          segment->fetch(sizeof(stored), serialized.data(), serialized.size()));
+      IndexMeta stored_meta;
+      ASSERT_TRUE(
+          stored_meta.deserialize(serialized.data(), serialized.size()));
+      EXPECT_FALSE(stored_meta.streamer_params().has(
+          PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS));
+    }
     ASSERT_EQ(0, storage->close());
 
+    streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, streamer->init(meta, params));
     ASSERT_EQ(0, storage->open(path, false));
     const auto pool = storage->vec_buffer_pool();
     ASSERT_NE(nullptr, pool);
@@ -944,7 +968,7 @@ TEST_F(FlatStreamerTest, PositionalReopenOnlyReadsMetadata) {
   }
 }
 
-TEST_F(FlatStreamerTest, UnprovenPositionKeysStillRebuildAliases) {
+TEST_F(FlatStreamerTest, GenericReopenRebuildsAliasesAndHoles) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();
   ASSERT_EQ(0, budget.init(64UL << 20));
@@ -967,62 +991,48 @@ TEST_F(FlatStreamerTest, UnprovenPositionKeysStillRebuildAliases) {
   auto context = streamer->create_context();
   ASSERT_EQ(0, streamer->add_with_id_impl(0, positional_row.data(), query_meta,
                                           context));
-  ASSERT_EQ(0, streamer->flush(0));
-  auto segment = storage->get(FLAT_LINEAR_META_SEG_ID);
-  ASSERT_NE(nullptr, segment);
-  StreamerLinearMeta original;
-  ASSERT_EQ(sizeof(original), segment->fetch(0, &original, sizeof(original)));
-  ASSERT_TRUE(original.has_positional_keys());
-
   ASSERT_EQ(0,
             streamer->add_impl(kAlias, alias_row.data(), query_meta, context));
   ASSERT_EQ(0, streamer->add_with_id_impl(3, positional_row.data(), query_meta,
                                           context));
+  context.reset();
   ASSERT_EQ(0, streamer->close());
-  StreamerLinearMeta updated;
-  ASSERT_EQ(sizeof(updated), segment->fetch(0, &updated, sizeof(updated)));
-  ASSERT_FALSE(updated.has_positional_keys());
-  segment.reset();
-  ASSERT_EQ(0, storage->close());
 
-  // Legacy metadata has no proof. An older writer may instead preserve a
-  // proof issued before its last append or overwrite.
-  for (int legacy_write = 0; legacy_write < 3; ++legacy_write) {
-    SCOPED_TRACE(legacy_write);
-    auto stored = updated;
-    if (legacy_write != 0) {
-      stored.positional_keys_tag = original.positional_keys_tag;
-      stored.positional_vector_count = legacy_write == 1
-                                           ? original.positional_vector_count
-                                           : updated.header.total_vector_count;
-      stored.positional_revision_id = legacy_write == 1
-                                          ? updated.revision_id
-                                          : original.positional_revision_id;
-    }
-    ASSERT_EQ(0, storage->open(path, true));
-    segment = storage->get(FLAT_LINEAR_META_SEG_ID);
+  {
+    auto segment = storage->get(FLAT_LINEAR_META_SEG_ID);
+    ASSERT_NE(nullptr, segment);
+    StreamerLinearMeta stored;
+    ASSERT_EQ(sizeof(stored), segment->fetch(0, &stored, sizeof(stored)));
+    // The former marker occupied these reserved bytes. Even a matching
+    // revision and count must have no effect on generic reopening.
+    constexpr uint32_t kFormerTag = 0x46504b31;
+    auto *reserved = stored.reserved_;
+    std::memcpy(reserved, &stored.revision_id, sizeof(stored.revision_id));
+    reserved += sizeof(stored.revision_id);
+    std::memcpy(reserved, &stored.header.total_vector_count,
+                sizeof(stored.header.total_vector_count));
+    reserved += sizeof(stored.header.total_vector_count);
+    std::memcpy(reserved, &kFormerTag, sizeof(kFormerTag));
     ASSERT_EQ(sizeof(stored), segment->write(0, &stored, sizeof(stored)));
-    segment.reset();
-    ASSERT_EQ(0, storage->close());
-    ASSERT_EQ(0, storage->open(path, false));
-    ASSERT_EQ(0, streamer->open(storage));
-
-    auto provider = streamer->create_provider();
-    ASSERT_NE(nullptr, provider);
-    IndexStorage::MemoryBlock block;
-    ASSERT_EQ(0, provider->get_vector(kAlias, block));
-    EXPECT_EQ(0,
-              std::memcmp(alias_row.data(), block.data(), sizeof(alias_row)));
-    EXPECT_EQ(IndexError_NoExist, provider->get_vector(1, block));
-    EXPECT_EQ(IndexError_NoExist, provider->get_vector(2, block));
-    ASSERT_EQ(0, provider->get_vector(3, block));
-    EXPECT_EQ(0, std::memcmp(positional_row.data(), block.data(),
-                             sizeof(positional_row)));
-    block.reset();
-    provider.reset();
-    ASSERT_EQ(0, streamer->close());
-    ASSERT_EQ(0, storage->close());
   }
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(path, false));
+  ASSERT_EQ(0, streamer->open(storage));
+
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, provider->get_vector(kAlias, block));
+  EXPECT_EQ(0, std::memcmp(alias_row.data(), block.data(), sizeof(alias_row)));
+  EXPECT_EQ(IndexError_NoExist, provider->get_vector(1, block));
+  EXPECT_EQ(IndexError_NoExist, provider->get_vector(2, block));
+  ASSERT_EQ(0, provider->get_vector(3, block));
+  EXPECT_EQ(0, std::memcmp(positional_row.data(), block.data(),
+                           sizeof(positional_row)));
+  block.reset();
+  provider.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
 }
 
 TEST_F(FlatStreamerTest, WideOverwritePreservesRowAndCanRetry) {

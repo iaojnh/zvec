@@ -181,6 +181,10 @@ class FlatStreamerEntity {
     LOG_DEBUG("use_key_info_map_: %d", (int)use_key_info_map_);
   }
 
+  void set_assume_dense_positional_keys(bool assume) {
+    assume_dense_positional_keys_ = assume && !use_key_info_map_;
+  }
+
   void set_use_external_vector(bool enabled) {
     use_external_vector_ = enabled;
     // Persist the physical layout independently of the logical vector meta.
@@ -638,6 +642,7 @@ class FlatStreamerEntity {
   // Linear metadata only needs rewriting after creation or vector writes.
   bool meta_dirty_{false};
   bool use_key_info_map_{true};
+  bool assume_dense_positional_keys_{false};
   uint32_t vec_unit_size_{0};
   uint32_t vec_cols_{0};
   mutable std::string vec_buf_{};
