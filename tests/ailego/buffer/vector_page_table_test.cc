@@ -3818,6 +3818,57 @@ TEST_F(BufferPoolTest, SmallFragmentBatchRetriesAfterBudgetIsReleased) {
   EXPECT_EQ('Y', second);
 }
 
+TEST_F(BufferPoolTest, ImmediateOverwriteReclaimsOnlyUnpinnedCleanPages) {
+  init_pool(/*capacity_pages=*/512);
+  QueueResidentSampleTestPeer::stop_background();
+  VecBufferPool target(new_file(1), /*writable=*/true);
+  VecBufferPool other(new_file(2), /*writable=*/true);
+  ASSERT_EQ(0, target.init());
+  ASSERT_EQ(0, other.init());
+  ASSERT_EQ(0, other.write_range(0, 1, "D"));
+  ASSERT_NE(nullptr, other.acquire_buffer(1, 0));
+  bool pinned = true;
+  const auto release_pin = ScopeGuard::Make([&] {
+    if (pinned) other.get_handle().release_one(1);
+  });
+  ASSERT_TRUE(other.set_page_priority(1, VecBufferPool::kHighPriority));
+
+  auto &budget = MemoryLimitPool::get_instance();
+  const size_t held = budget.available();
+  ASSERT_GE(held, kVectorPageSize);
+  ASSERT_TRUE(budget.try_charge_external(held));
+  const auto release_budget =
+      ScopeGuard::Make([&] { budget.release_external(held); });
+  const auto waits = budget.stats().capacity_waits;
+  const auto writeback = other.stats();
+  const VecBufferWriteFragment writes[] = {{0, 1, "X"}, {1, 1, "Y"}};
+  char previous_key = 'Z';
+  auto handle = target.get_handle();
+
+  ASSERT_EQ(PageWriteStatus::kNoMemory,
+            handle.try_overwrite_fragments_status(writes, 2, &previous_key));
+  EXPECT_EQ('Z', previous_key);
+  EXPECT_FALSE(target.is_page_resident(0));
+  EXPECT_TRUE(other.is_page_resident(1));
+
+  other.get_handle().release_one(1);
+  pinned = false;
+  ASSERT_EQ(PageWriteStatus::kOk,
+            handle.try_overwrite_fragments_status(writes, 2, &previous_key));
+  EXPECT_EQ(0, previous_key);
+  EXPECT_FALSE(other.is_page_resident(1));
+  EXPECT_TRUE(other.is_page_resident(0));
+  EXPECT_TRUE(other.page_table_.is_block_dirty(0));
+  const auto after = other.stats();
+  EXPECT_EQ(writeback.writeback_requests, after.writeback_requests);
+  EXPECT_EQ(writeback.dirty_flush, after.dirty_flush);
+  EXPECT_EQ(waits, budget.stats().capacity_waits);
+
+  std::array<char, 2> actual;
+  ASSERT_TRUE(handle.read_range_bypass(0, actual.size(), actual.data()));
+  EXPECT_EQ((std::array<char, 2>{'X', 'Y'}), actual);
+}
+
 TEST_F(BufferPoolTest, LargeFragmentBatchHandlesEmptyAndOverlappingWrites) {
   constexpr size_t file_pages = 12;
   init_vec_pool(/*capacity_pages=*/16, file_pages, /*writable=*/true);

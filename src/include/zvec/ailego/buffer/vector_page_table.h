@@ -422,9 +422,11 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
  private:
   friend struct VectorPageTableTestPeer;
   friend class VecBufferPool;
+  friend class BlockEvictionQueue;
 
   // Make one bounded attempt to recover a page without initiating writeback.
-  void try_reclaim_clean_page();
+  bool try_reclaim_clean_page(size_t &remaining_candidates,
+                              size_t *next_page = nullptr);
 
   //! Reclaim loaded entries during teardown without scanning untouched pages.
   void force_evict_all_loaded(bool discard_dirty);
@@ -516,6 +518,8 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   WritebackCallback writeback_callback_{};
   // Scan loaded entries only after a queue insertion failure.
   std::atomic<bool> eviction_recovery_needed_{false};
+  // Only the global clean-page scan changes this cursor, under the owner lock.
+  size_t next_clean_reclaim_page_{kInvalidLoadedBlock};
 
   // Shard relaxed statistics to avoid hot-path cache-line contention.
   static constexpr size_t kCounterShards = 64;  // power of two for masking
@@ -961,10 +965,12 @@ class ZVEC_AILEGO_API VecBufferPool {
   bool read_range_bypass(size_t file_offset, size_t length, char *buffer,
                          bool &allocation_failed);
   enum class PageAdmission { kDefault, kImmediateWrite };
+  static constexpr size_t kImmediateReclaimCandidates = 64;
   char *acquire_buffer(block_id_t page_id, int retry, bool record_reuse,
                        bool *allocation_failed,
                        PageAdmission admission = PageAdmission::kDefault,
-                       block_id_t *read_error_page = nullptr);
+                       block_id_t *read_error_page = nullptr,
+                       size_t *reclaim_candidates = nullptr);
   PageWriteStatus write_range_status(size_t file_offset, size_t length,
                                      const char *src,
                                      size_t *written = nullptr);
