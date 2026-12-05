@@ -121,6 +121,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
     return fetch_vector_;
   }
   auto prepare_group_results(size_t size) {
+    clear_results();
     group_results_.clear();
     group_results_.resize(size);
     decltype(group_results_) result;
@@ -145,6 +146,13 @@ class FlatStreamerContext : public IndexStreamer::Context {
   void clear_group_results() {
     for (auto &result : group_results_) {
       result.clear();
+    }
+  }
+
+  void clear_results() {
+    for (auto &result : results_) {
+      result.clear();
+      if (result.capacity() > 4096) IndexDocumentList().swap(result);
     }
   }
 
@@ -262,10 +270,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
     search_scratch_.batch_topk.release();
     group_topk_heaps_.clear();
     vector_source_ = nullptr;
-    for (auto &it : results_) {
-      it.clear();
-      if (it.capacity() > 4096) IndexDocumentList().swap(it);
-    }
+    clear_results();
     clear_group_results();
   }
 

@@ -468,6 +468,7 @@ int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
                               bf_context->mutable_stats(q),
                               bf_context->search_scratch(), BATCH_SIZE);
     if (ailego_unlikely(ret != 0)) {
+      bf_context->clear_results();
       LOG_ERROR("Failed to search for %s", IndexError::What(ret));
       return ret;
     }
@@ -538,6 +539,7 @@ int FlatStreamer<BATCH_SIZE>::search_bf_by_key_rows(
         entity_->search_by_p_keys(query, p_keys[q], bf_context->filter(), heap,
                                   bf_context->search_scratch(), batch_size);
     if (ailego_unlikely(ret != 0)) {
+      bf_context->clear_results();
       LOG_ERROR("Failed to refine Flat candidates for %s",
                 IndexError::What(ret));
       return ret;

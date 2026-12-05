@@ -1939,20 +1939,32 @@ TEST_F(FlatStreamerTest, NonPositionalResultUsesOneVectorSnapshot) {
   ASSERT_EQ(0, storage->init(Params()));
   ASSERT_EQ(0, storage->open(dir_ + "ordinary_nonpositional_snapshot", true));
   ASSERT_EQ(0, streamer->open(storage));
-  auto context = streamer->create_context();
-  ASSERT_NE(nullptr, context);
-  ASSERT_EQ(0, streamer->add_impl(kKey, row.data(), qmeta, context));
-  context->set_topk(1);
-  context->set_fetch_vector(true);
-  const std::vector<std::vector<uint64_t>> candidates{{kKey}};
+  auto write_context = streamer->create_context();
+  ASSERT_NE(nullptr, write_context);
+  ASSERT_EQ(0, streamer->add_impl(kKey, row.data(), qmeta, write_context));
+  write_context.reset();
+  const std::vector<std::vector<uint64_t>> candidates{{kKey}, {kKey}};
+  std::vector<float> queries = row;
+  queries.insert(queries.end(), row.begin(), row.end());
+  const auto check_document = [&](const IndexDocument &doc) {
+    EXPECT_EQ(kKey, doc.key());
+    EXPECT_FLOAT_EQ(0.0F, doc.score());
+    ASSERT_NE(nullptr, doc.vector());
+    EXPECT_EQ(0, std::memcmp(row.data(), doc.vector(), kRowBytes));
+  };
 
   for (bool by_candidates : {false, true}) {
     SCOPED_TRACE(by_candidates);
-    const auto search = [&] {
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_topk(1);
+    context->set_fetch_vector(true);
+    const auto search = [&](uint32_t count = 1) {
       return by_candidates
-                 ? streamer->search_bf_by_p_keys_impl(row.data(), candidates,
-                                                      qmeta, context)
-                 : streamer->search_bf_impl(row.data(), qmeta, context);
+                 ? streamer->search_bf_by_p_keys_impl(
+                       queries.data(), candidates, qmeta, count, context)
+                 : streamer->search_bf_impl(queries.data(), qmeta, count,
+                                            context);
     };
     for (bool fits : {false, true}) {
       SCOPED_TRACE(fits);
@@ -1968,14 +1980,56 @@ TEST_F(FlatStreamerTest, NonPositionalResultUsesOneVectorSnapshot) {
         ASSERT_EQ(0, search());
         const auto &docs = context->result();
         ASSERT_EQ(1u, docs.size());
-        EXPECT_EQ(kKey, docs[0].key());
-        ASSERT_NE(nullptr, docs[0].vector());
-        EXPECT_EQ(0, std::memcmp(row.data(), docs[0].vector(), kRowBytes));
+        ASSERT_NO_FATAL_FAILURE(check_document(docs[0]));
       } else {
         EXPECT_EQ(IndexError_NoMemory, search());
       }
       context->reset();
     }
+
+    context->set_fetch_vector(false);
+    ASSERT_EQ(0, search(2));
+    context->set_fetch_vector(true);
+    {
+      // Leave room for query metadata and one snapshot.
+      constexpr size_t kHeadroom = kRowBytes + 1536;
+      const size_t available = budget.available();
+      ASSERT_GT(available, kHeadroom);
+      const size_t held = available - kHeadroom;
+      ASSERT_TRUE(budget.try_charge_external(held));
+      const auto release =
+          ScopeGuard::Make([&] { budget.release_external(held); });
+
+      const size_t charged = budget.external_used();
+      EXPECT_EQ(IndexError_NoMemory, search(2));
+      EXPECT_TRUE(context->result(0).empty());
+      EXPECT_TRUE(context->result(1).empty());
+      EXPECT_LE(budget.external_used(), charged);
+
+      ASSERT_EQ(0, search());
+      ASSERT_EQ(1u, context->result().size());
+      ASSERT_NO_FATAL_FAILURE(check_document(context->result()[0]));
+      ASSERT_LT(budget.available(), kRowBytes);
+
+      context->set_group_params(1, 1);
+      context->set_group_by([](uint64_t) { return std::string("group"); });
+      const int ret = search();
+      EXPECT_EQ(0, ret);
+      EXPECT_TRUE(context->result().empty());
+      const auto &groups = context->group_result();
+      if (ret == 0) {
+        ASSERT_EQ(1u, groups.size());
+        ASSERT_EQ(1u, groups[0].docs().size());
+        ASSERT_NO_FATAL_FAILURE(check_document(groups[0].docs()[0]));
+      }
+    }
+    context->set_group_params(0, 0);
+    ASSERT_EQ(0, search(2));
+    for (size_t q = 0; q < 2; ++q) {
+      ASSERT_EQ(1u, context->result(q).size());
+      ASSERT_NO_FATAL_FAILURE(check_document(context->result(q)[0]));
+    }
+    context->reset();
   }
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
