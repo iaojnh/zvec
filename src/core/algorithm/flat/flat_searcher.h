@@ -15,6 +15,7 @@
 #include <memory>
 #include <unordered_map>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_searcher.h>
 #include "utility/legacy_read_buffer.h"
@@ -74,7 +75,7 @@ class FlatSearcher : public IndexSearcher {
     features_segment_ = nullptr;
     keys_block_.reset();
     keys_ = nullptr;
-    key_id_mapping_.clear();
+    key_id_mapping_.reset();
     return 0;
   }
 
@@ -150,8 +151,9 @@ class FlatSearcher : public IndexSearcher {
 
   // Retrieve index id via primary key
   node_id_t get_id(key_t key) const {
-    auto it = key_id_mapping_.find(key);
-    if (it != key_id_mapping_.end()) {
+    if (!key_id_mapping_) return kInvalidNodeId;
+    auto it = key_id_mapping_->find(key);
+    if (it != key_id_mapping_->end()) {
       return it->second;
     } else {
       return kInvalidNodeId;
@@ -217,6 +219,10 @@ class FlatSearcher : public IndexSearcher {
  private:
   friend class FlatSearcherContext<BATCH_SIZE>;
 
+  using KeyIdMap = std::unordered_map<
+      key_t, node_id_t, std::hash<key_t>, std::equal_to<key_t>,
+      ailego::BudgetedAllocator<std::pair<const key_t, node_id_t>>>;
+
   std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>> create_flat_provider()
       const;
 
@@ -226,7 +232,7 @@ class FlatSearcher : public IndexSearcher {
   //! Members
   IndexStorage::MemoryBlock keys_block_{};
   const uint64_t *keys_{nullptr};
-  std::unordered_map<key_t, node_id_t> key_id_mapping_;
+  std::shared_ptr<KeyIdMap> key_id_mapping_;
   uint32_t magic_{IndexContext::GenerateMagic()};
   uint32_t read_block_size_{FLAT_DEFAULT_READ_BLOCK_SIZE};
   bool column_major_order_{false};

@@ -27,6 +27,7 @@
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "ailego/pattern/scope_guard.h"
@@ -501,6 +502,79 @@ static void LoadIndex(const std::string &path,
   ASSERT_EQ(0, searcher->init(params));
   ASSERT_EQ(0, storage->open(path, false));
   ASSERT_EQ(0, searcher->load(storage, IndexMetric::Pointer()));
+}
+
+TEST_F(FlatBuilderTest, ReadOnlyKeyMapUsesBufferPoolBudget) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t original_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(original_capacity)); });
+
+  constexpr uint32_t kRows = 8193;
+  constexpr uint64_t kDuplicateKey = 7;
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  meta.set_major_order(IndexMeta::MO_ROW);
+  const auto path = dir_ + "budgeted-read-only-keys";
+  {
+    auto holder = std::make_shared<OnePassIndexHolder<IndexMeta::DT_FP32>>(1);
+    NumericalVector<float> row(1);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      row[0] = static_cast<float>(i);
+      const auto key = i + 1 == kRows ? kDuplicateKey : i;
+      ASSERT_TRUE(holder->emplace(key, row));
+    }
+    ASSERT_NO_FATAL_FAILURE(BuildIndex(meta, holder, path));
+  }
+
+  auto storage = IndexFactory::CreateStorage("BufferReadStorage");
+  auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, searcher);
+  Params params;
+  params.set("proxima.buffer.read_storage.warmup_mode", "none");
+  ASSERT_EQ(0, storage->init(params));
+  ASSERT_EQ(0, storage->open(path, false));
+  ASSERT_EQ(0, searcher->init({}));
+
+  const size_t key_bytes = kRows * sizeof(uint64_t);
+  {
+    // Leave room for reading the keys, but not for the hash's buckets and
+    // nodes.
+    const size_t headroom = 3 * key_bytes + 4 * kVectorPageSize;
+    const size_t available = pool.available();
+    ASSERT_GT(available, headroom);
+    const size_t held = available - headroom;
+    ASSERT_TRUE(pool.try_charge_external(held));
+    const auto release = ScopeGuard::Make([&] { pool.release_external(held); });
+
+    const auto keys = storage->get(FLAT_SEGMENT_KEYS_SEG_ID);
+    ASSERT_NE(nullptr, keys);
+    IndexStorage::MemoryBlock readback;
+    ASSERT_EQ(key_bytes, keys->read(0, readback, key_bytes));
+    readback.reset();
+    EXPECT_EQ(IndexError_NoMemory, searcher->load(storage, nullptr));
+    EXPECT_EQ(nullptr, searcher->create_provider());
+  }
+
+  const size_t before = pool.external_used();
+  ASSERT_EQ(0, searcher->load(storage, nullptr));
+  EXPECT_GE(pool.external_used(), before + 2 * key_bytes);
+  auto provider = searcher->create_provider();
+  ASSERT_NE(nullptr, provider);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, provider->get_vector(kDuplicateKey, block));
+  ASSERT_NE(nullptr, block.data());
+  EXPECT_FLOAT_EQ(static_cast<float>(kRows - 1),
+                  *static_cast<const float *>(block.data()));
+  EXPECT_NE(0, provider->get_vector(kRows + 1, block));
+  block.reset();
+  provider.reset();
+  const size_t loaded = pool.external_used();
+  ASSERT_EQ(0, searcher->unload());
+  EXPECT_GE(loaded, pool.external_used() + 2 * key_bytes);
+  ASSERT_EQ(0, storage->close());
 }
 
 TEST_F(FlatBuilderTest, FileDumpDoesNotRequireSystemScratch) {
