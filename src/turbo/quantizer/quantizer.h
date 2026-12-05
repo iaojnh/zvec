@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <turbo/serialization.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_meta.h>
@@ -35,6 +37,10 @@ using namespace zvec::core;
 //! DT_UNDEFINED keeps ordinary quantization.
 inline constexpr char QUANTIZER_STORAGE_DATA_TYPE[] =
     "quantizer.storage_data_type";
+
+//! A resident read model is owned separately from the page cache.
+inline constexpr char QUANTIZER_READ_MODEL_PROCESS_RSS_ONLY[] =
+    "quantizer.read_model_process_rss_only";
 
 //! Read storage precision; an absent option preserves the original encoding.
 inline bool GetQuantizerStorageDataType(const ailego::Params &params,
@@ -91,6 +97,14 @@ class Quantizer {
 
   virtual ~Quantizer() = default;
 
+  // Training workspace policy belongs to the index being built, not to
+  // other collections sharing its process-wide memory pool. This runtime
+  // policy does not change the serialized codebook or distance semantics.
+  void set_buffered_training(bool enabled, std::string scratch_prefix = {}) {
+    buffered_training_ = enabled;
+    training_scratch_prefix_ = std::move(scratch_prefix);
+  }
+
   //! Initialize quantizer with index metadata and parameters
   virtual int init(const IndexMeta &meta, const ailego::Params &params) = 0;
 
@@ -140,6 +154,18 @@ class Quantizer {
 
   //! Quantize a datapoint vector
   virtual void quantize_data(const void *input, void *output) const = 0;
+
+  struct QuantizeWorkspace {
+    ailego::BudgetedVector<uint8_t> normalized, centered;
+    ailego::BudgetedVector<float> rotated, rotation_row;
+  };
+
+  //! Builders can reuse scratch and receive errors from pageable encoders.
+  virtual int quantize_data(const void *input, void *output,
+                            QuantizeWorkspace & /*workspace*/) const {
+    quantize_data(input, output);
+    return 0;
+  }
 
   //! Quantize a query vector
   virtual void quantize_query(const void *input, void *output) const = 0;
@@ -245,6 +271,18 @@ class Quantizer {
     return 0;
   }
 
+  virtual size_t serialized_size() const {
+    return 0;
+  }
+  virtual int serialize_to(const SerializationSink &) const {
+    return kErrUnsupported;
+  }
+  int serialize(std::string *out, ailego::MemoryReservation *owner) const {
+    return SerializeString(
+        serialized_size(),
+        [this](const auto &sink) { return serialize_to(sink); }, out, owner);
+  }
+
   //! Deserialize quantizer parameters
   virtual int deserialize(std::string & /*in*/) {
     return 0;
@@ -288,6 +326,8 @@ class Quantizer {
 
   QuantizeType type_;
   uint32_t extra_meta_size_{0};
+  bool buffered_training_{false};
+  std::string training_scratch_prefix_;
 };
 
 }  // namespace turbo

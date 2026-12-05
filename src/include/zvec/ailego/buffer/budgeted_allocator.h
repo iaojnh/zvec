@@ -4,6 +4,7 @@
 #include <chrono>
 #include <limits>
 #include <memory>
+#include <new>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 
 namespace zvec::ailego {
@@ -131,6 +132,60 @@ class OptionalBudgetedAllocator : public BudgetedAllocator<T> {
   T *allocate(size_t n) {
     return this->allocate_with_policy(
         n, MemoryLimitPool::PendingAllocation::Kind::kLockedExternal);
+  }
+};
+// For resident memory independently owned by an index or query.
+template <typename T>
+class ProcessRssAllocator {
+  struct alignas(alignof(T) > alignof(ProcessRssBudget::MaterializationStamp)
+                     ? alignof(T)
+                     : alignof(ProcessRssBudget::MaterializationStamp)) Header {
+    ProcessRssBudget::MaterializationStamp stamp;
+  };
+
+ public:
+  using value_type = T;
+  using is_always_equal = std::true_type;
+
+  ProcessRssAllocator() = default;
+  template <typename U>
+  ProcessRssAllocator(const ProcessRssAllocator<U> &) {}
+
+  size_t max_size() const noexcept {
+    return (std::numeric_limits<size_t>::max() - sizeof(Header)) / sizeof(T);
+  }
+
+  T *allocate(size_t count) {
+    if (count > max_size()) throw std::bad_alloc();
+    const size_t bytes = sizeof(Header) + count * sizeof(T);
+    auto &pool = MemoryLimitPool::get_instance();
+    if (!pool.try_reserve_process_backing(bytes)) throw std::bad_alloc();
+    void *raw =
+        ::operator new(bytes, std::align_val_t{alignof(Header)}, std::nothrow);
+    if (!raw) {
+      pool.finish_process_backing(bytes, false);
+      throw std::bad_alloc();
+    }
+    auto *header = new (raw) Header{pool.finish_process_backing(bytes, true)};
+    return reinterpret_cast<T *>(header + 1);
+  }
+
+  void deallocate(T *data, size_t count) noexcept {
+    if (!data) return;
+    auto *header = reinterpret_cast<Header *>(data) - 1;
+    const auto stamp = header->stamp;
+    ::operator delete(header, std::align_val_t{alignof(Header)});
+    MemoryLimitPool::get_instance().release_heap_process_backing(
+        sizeof(Header) + count * sizeof(T), stamp);
+  }
+
+  template <typename U>
+  bool operator==(const ProcessRssAllocator<U> &) const noexcept {
+    return true;
+  }
+  template <typename U>
+  bool operator!=(const ProcessRssAllocator<U> &) const noexcept {
+    return false;
   }
 };
 }  // namespace zvec::ailego

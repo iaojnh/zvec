@@ -101,6 +101,7 @@ class DiskAnnBuilder : public IndexBuilder {
   constexpr static double kDefaultTrainSampleRatio = 1.0;
 
   std::string data_file_;
+  std::string pq_training_storage_path_;
 
   uint32_t max_degree_{kDefaultMaxDegree};
   uint32_t list_size_{kDefaultListSize};

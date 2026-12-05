@@ -15,12 +15,14 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/utility/file_helper.h>
@@ -1209,6 +1211,75 @@ TEST_F(IVFBuilderTest, RelativeWorkspaceSpillsCentroidsBesideTheIndex) {
   auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
   ASSERT_EQ(0, builder.train(threads, holder_));
   EXPECT_EQ(20u, builder.centroid_index()->centroids_count());
+}
+
+TEST_F(IVFBuilderTest, FailedPostingPqWorkspaceCanBeRetried) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64U << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  prepare_index_holder(0, 64);
+  auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+  Params trainer_params;
+  trainer_params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "4");
+  ASSERT_EQ(0, trainer->init(index_meta_, trainer_params));
+  ASSERT_EQ(0, trainer->train(threads_, holder_));
+
+  const auto root = IVFUtility::GenerateRandomPath("ivf-pq-workspace");
+  auto remove_root = ScopeGuard::Make([&] {
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+  });
+  ASSERT_TRUE(std::ofstream(root).good());
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, root + "/pq");
+  Params quantizer_params;
+  quantizer_params.set("num_chunk", 2U);
+  quantizer_params.set("precompute_sdc", false);
+  index_meta_.set_quantizer("PqInt8Quantizer", 0, quantizer_params);
+  class FailingEncoder : public zvec::turbo::PqInt8Quantizer {
+   public:
+    bool fail_read{false};
+
+    bool uses_paged_training() const {
+      return buffered_training_;
+    }
+
+    int quantize_data(const void *input, void *output,
+                      QuantizeWorkspace &workspace) const override {
+      if (fail_read) return IndexError_ReadData;
+      return PqInt8Quantizer::quantize_data(input, output, workspace);
+    }
+  };
+  auto pq = std::make_shared<FailingEncoder>();
+  ASSERT_EQ(0, pq->init(index_meta_, quantizer_params));
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_, pq));
+  ASSERT_EQ(0, builder.train(trainer));
+  EXPECT_EQ(IndexError_OpenFile, builder.build(threads_, holder_));
+  ASSERT_TRUE(std::filesystem::remove(root));
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  EXPECT_TRUE(pq->uses_paged_training());
+
+  pq->fail_read = true;
+  auto failed_dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, failed_dumper->create(root + "/failed"));
+  EXPECT_EQ(IndexError_ReadData, builder.dump(failed_dumper));
+  ASSERT_EQ(0, failed_dumper->close());
+
+  pq->fail_read = false;
+  auto retry_dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, retry_dumper->create(root + "/retry"));
+  EXPECT_EQ(0, builder.dump(retry_dumper));
+  EXPECT_EQ(0, retry_dumper->close());
+
+  params_.erase(CLUSTER_TRAINING_STORAGE_PATH);
+  IVFBuilder mmap_builder;
+  ASSERT_EQ(0, mmap_builder.init(index_meta_, params_, pq));
+  ASSERT_EQ(0, mmap_builder.train(trainer));
+  ASSERT_EQ(0, mmap_builder.build(threads_, holder_));
+  EXPECT_FALSE(pq->uses_paged_training());
 }
 
 TEST_F(IVFBuilderTest, TestBuildWith2Level) {

@@ -908,13 +908,15 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
   if (turbo_quantizer_) {
     std::string code(turbo_quantizer_->quantized_datapoint_vector_length(),
                      '\0');
+    turbo::Quantizer::QuantizeWorkspace workspace;
     for (size_t i = 0; i < labels_.size(); ++i) {
       for (auto id : labels_[i]) {
         uint64_t key = 0;
         const void *data = nullptr;
         ret = read_vector(id, &key, &data);
         ivf_check_error_code(ret);
-        turbo_quantizer_->quantize_data(data, &code[0]);
+        ret = turbo_quantizer_->quantize_data(data, code.data(), workspace);
+        ivf_check_error_code(ret);
         record_dumped_id(id);
         ret = ivf_dumper->dump_inverted_vector(i, key, code.data());
         ivf_check_error_code(ret);
@@ -1006,6 +1008,8 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
 int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
   if (turbo_quantizer_) {
     if (turbo_quantizer_->require_train()) {
+      turbo_quantizer_->set_buffered_training(!training_storage_path_.empty(),
+                                              training_storage_path_);
       int ret = turbo_quantizer_->train(
           source_holder_ ? source_holder_ : holder_, thread_count_);
       ivf_check_with_msg(ret, "Failed to train Turbo IVF posting quantizer");

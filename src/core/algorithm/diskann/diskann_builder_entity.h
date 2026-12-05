@@ -52,13 +52,15 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
            double memory_limit, uint32_t build_threads);
 
   int dump(IndexHolder::Pointer holder, IndexMeta &meta,
+           const turbo::Quantizer &quantizer,
            const IndexDumper::Pointer &dumper);
 
   int64_t dump_segment(const IndexDumper::Pointer &dumper,
                        const std::string &segment_id, const void *data,
                        size_t size) const;
   int dump_dummy_segment(const IndexDumper::Pointer &dumper) const;
-  int dump_pq_meta_segment(const IndexDumper::Pointer &dumper) const;
+  int dump_pq_meta_segment(const turbo::Quantizer &quantizer,
+                           const IndexDumper::Pointer &dumper) const;
   int dump_pq_data_segment(const IndexDumper::Pointer &dumper) const;
   int dump_key_mapping_segment(const IndexDumper::Pointer &dumper) const;
   int dump_entrypoint_segment(const IndexDumper::Pointer &dumper) const;
@@ -80,10 +82,6 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
 
   size_t neighbor_memory_size() const {
     return neighbor_pool_.memory_size();
-  }
-
-  std::string &pq_quantizer_meta_buffer() {
-    return pq_quantizer_meta_buffer_;
   }
 
   std::vector<uint8_t> &block_compressed_data() {
@@ -113,7 +111,6 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
 
   IndexMeta meta_;
 
-  std::string pq_quantizer_meta_buffer_{};
   std::vector<uint8_t> block_compressed_data_;
 };
 

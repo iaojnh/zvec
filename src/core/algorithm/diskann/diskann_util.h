@@ -343,6 +343,7 @@ class DiskAnnUtil {
     }
     ailego::Params params;
     params.set("num_chunk", chunk_num);
+    params.set(turbo::QUANTIZER_READ_MODEL_PROCESS_RSS_ONLY, true);
     if (quantizer->init(init_meta, params) != 0) {
       LOG_ERROR("Quantizer %s init failed", name);
       return turbo::Quantizer::Pointer();
