@@ -25,6 +25,9 @@
 namespace zvec {
 namespace core {
 
+template <size_t BATCH_SIZE>
+class FlatSearcherContext;
+
 /*! Brute Force Searcher Provider
  */
 template <size_t BATCH_SIZE>
@@ -110,6 +113,8 @@ class FlatSearcherProvider : public IndexProvider {
   }
 
  protected:
+  friend class FlatSearcherContext<BATCH_SIZE>;
+
   /*! Brute Force Provider Iterator
    */
   class Iterator : public IndexProvider::Iterator {

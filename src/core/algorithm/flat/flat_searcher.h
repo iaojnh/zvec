@@ -29,6 +29,9 @@
 namespace zvec {
 namespace core {
 
+template <size_t BATCH_SIZE>
+class FlatSearcherProvider;
+
 /*! Flat Searcher
  */
 template <size_t BATCH_SIZE>
@@ -149,6 +152,8 @@ class FlatSearcher : public IndexSearcher {
   //! Create a searcher provider
   IndexProvider::Pointer create_provider() const override;
   IndexProvider::Pointer create_provider(int &status) const;
+  std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>> create_flat_provider(
+      int &status) const;
 
   //! Retrieve magic number
   uint32_t magic() const {

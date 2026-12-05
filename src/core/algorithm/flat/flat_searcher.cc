@@ -31,7 +31,13 @@ IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider() const {
 
 template <size_t BATCH_SIZE>
 IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider(
-    int &status) const try {
+    int &status) const {
+  return create_flat_provider(status);
+}
+
+template <size_t BATCH_SIZE>
+std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>
+FlatSearcher<BATCH_SIZE>::create_flat_provider(int &status) const try {
   std::lock_guard<std::mutex> lock(mapping_mutex_);
 
   status = 0;
@@ -73,7 +79,8 @@ IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider(
     }
     mapping_loaded_ = true;
   }
-  return IndexProvider::Pointer(new FlatSearcherProvider<BATCH_SIZE>(this));
+  return std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>(
+      new FlatSearcherProvider<BATCH_SIZE>(this));
 } catch (const std::bad_alloc &) {
   status = IndexError_NoMemory;
   return nullptr;
@@ -303,15 +310,12 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
     bf_context->reset(this);
   }
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
-  if (bf_context->group_by_search()) {
-    return bf_context->group_by_search_impl(query, qmeta, 1);
-  } else {
-    bf_context->clear_group_results();
-    error_code = (column_major_order_ ? bf_context->search_column(query, qmeta)
-                                      : bf_context->search_row(query, qmeta));
-    if (error_code == 0) bf_context->materialize_results();
-    return error_code;
-  }
+  const bool grouped = bf_context->group_by_search();
+  return bf_context->run_search(grouped, [&] {
+    if (grouped) return bf_context->group_by_search_impl(query, qmeta, 1);
+    return column_major_order_ ? bf_context->search_column(query, qmeta)
+                               : bf_context->search_row(query, qmeta);
+  });
 } catch (const MetadataReadError &error) {
   return error.status;
 } catch (const std::bad_alloc &) {
@@ -344,16 +348,12 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
 
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
 
-  if (bf_context->group_by_search()) {
-    return bf_context->group_by_search_impl(query, qmeta, count);
-  } else {
-    bf_context->clear_group_results();
-    error_code =
-        (column_major_order_ ? bf_context->search_column(query, qmeta, count)
-                             : bf_context->search_row(query, qmeta, count));
-    if (error_code == 0) bf_context->materialize_results();
-    return error_code;
-  }
+  const bool grouped = bf_context->group_by_search();
+  return bf_context->run_search(grouped, [&] {
+    if (grouped) return bf_context->group_by_search_impl(query, qmeta, count);
+    return column_major_order_ ? bf_context->search_column(query, qmeta, count)
+                               : bf_context->search_row(query, qmeta, count);
+  });
 } catch (const MetadataReadError &error) {
   return error.status;
 } catch (const std::bad_alloc &) {
@@ -397,10 +397,9 @@ int FlatSearcher<BATCH_SIZE>::search_bf_by_key_rows(
 
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
 
-  error_code = bf_context->search_bf_by_key_rows(query, p_keys, qmeta, count);
-  if (error_code == 0 && !bf_context->group_by_search())
-    bf_context->materialize_results();
-  return error_code;
+  return bf_context->run_search(bf_context->group_by_search(), [&] {
+    return bf_context->search_bf_by_key_rows(query, p_keys, qmeta, count);
+  });
 } catch (const MetadataReadError &error) {
   return error.status;
 } catch (const std::bad_alloc &) {
