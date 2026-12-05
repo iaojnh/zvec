@@ -165,8 +165,7 @@ int FlatContiguousStreamerEntity::evaluate_distances(
     }
   } else {
     for (size_t position = 0; position < storage.vector_count; ++position) {
-      if (!storage.deleted_rows.empty() && storage.deleted_rows[position])
-        continue;
+      if (storage.is_deleted(position)) continue;
       const uint64_t vector_key = storage.position_to_key.empty()
                                       ? position
                                       : storage.position_to_key[position];
@@ -979,16 +978,20 @@ int FlatContiguousStreamerEntity::add_vector_with_id(uint32_t id,
 
 const void *FlatContiguousStreamerEntity::get_vector_ptr_by_key(
     const ContiguousStorage &storage, uint64_t key) const {
+  const auto live_vector = [&](size_t position) -> const void * {
+    return storage.is_deleted(position) ? nullptr
+                                        : get_vector_ptr(storage, position);
+  };
   if (storage.position_to_key.empty()) {
-    return key < storage.vector_count ? get_vector_ptr(storage, key) : nullptr;
+    return key < storage.vector_count ? live_vector(key) : nullptr;
   }
   if (!use_key_info_map() && key < storage.position_to_key.size() &&
-      storage.position_to_key[key] == key)
-    return get_vector_ptr(storage, key);
+      storage.position_to_key[key] == key) {
+    if (const void *vector = live_vector(key)) return vector;
+  }
   const auto it = storage.key_to_position.find(key);
-  return it == storage.key_to_position.end()
-             ? nullptr
-             : get_vector_ptr(storage, it->second);
+  return it == storage.key_to_position.end() ? nullptr
+                                             : live_vector(it->second);
 }
 
 const void *FlatContiguousStreamerEntity::get_vector_ptr(

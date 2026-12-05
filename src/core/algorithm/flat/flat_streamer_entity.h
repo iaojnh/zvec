@@ -678,6 +678,10 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
     std::vector<bool> deleted_rows{};
     std::unordered_map<uint64_t, uint32_t> key_to_position{};
     std::vector<uint64_t> position_to_key{};
+
+    bool is_deleted(size_t position) const {
+      return position < deleted_rows.size() && deleted_rows[position];
+    }
   };
 
   // Same lifetime model as HNSW/Vamana contiguous entity clones: a search
