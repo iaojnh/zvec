@@ -154,7 +154,9 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
       for (auto hit = hits.begin(); hit != end; ++hit) {
         const node_id_t id = hit->first;
         const float score = hit->second;
-        const auto key = owner_->key(id);
+        uint64_t key;
+        if (const int ret = owner_->read_key(id, key); ret != 0)
+          return ret;
         if (fetch_vector_) {
           IndexStorage::MemoryBlock block;
           const int ret = provider->get_vector(key, block);
@@ -505,7 +507,10 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
       for (size_t row_offset = 0; row_offset < size;
            row_offset += feature_size_, ++feature_index) {
         if constexpr (Filter) {
-          if (this->filter()(owner_->key(feature_index))) continue;
+          uint64_t key;
+          if (const int ret = owner_->read_key(feature_index, key); ret != 0)
+            return ret;
+          if (this->filter()(key)) continue;
         }
         row_batch_pointers_[pending] = rows + row_offset;
         if (row_extra_size_) {
@@ -526,7 +531,10 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
     for (size_t i = 0; i < row_topk_.size(); ++i) {
       const auto candidate = row_topk_.result(i);
       const auto index = static_cast<uint32_t>(candidate.id);
-      documents.emplace_back(owner_->key(index), candidate.score, index);
+      uint64_t key;
+      if (const int ret = owner_->read_key(index, key); ret != 0)
+        return ret;
+      documents.emplace_back(key, candidate.score, index);
     }
     heap.sort();
     return 0;
@@ -591,7 +599,10 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
       for (size_t row_offset = 0; row_offset < size;
            row_offset += feature_size_, ++feature_index) {
         if constexpr (Filter) {
-          if (this->filter()(owner_->key(feature_index))) continue;
+          uint64_t key;
+          if (const int ret = owner_->read_key(feature_index, key); ret != 0)
+            return ret;
+          if (this->filter()(key)) continue;
         }
         row_batch_pointers_[pending] = rows + row_offset;
         if (row_extra_size_) {
@@ -614,7 +625,10 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
       for (size_t i = 0; i < topk.size(); ++i) {
         const auto candidate = topk.result(i);
         const auto index = static_cast<uint32_t>(candidate.id);
-        documents.emplace_back(owner_->key(index), candidate.score, index);
+        uint64_t key;
+        if (const int ret = owner_->read_key(index, key); ret != 0)
+          return ret;
+        documents.emplace_back(key, candidate.score, index);
       }
       heap.sort();
     }
@@ -651,6 +665,18 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
                               size_t query_count);
 
  private:
+  int finish_result_keys(IndexDocumentHeap &heap) {
+    for (auto &doc : heap.mutable_container()) {
+      uint64_t key;
+      if (const int ret = owner_->read_key(doc.index(), key); ret != 0) {
+        return ret;
+      }
+      doc.set_key(key);
+    }
+    heap.sort();
+    return 0;
+  }
+
   void clear_candidates() override {
     group_topk_heaps_.clear();
   }
@@ -741,11 +767,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_nofilter(
     heap->emplace(0, score, feature_index++);
   }
 
-  for (auto &it : heap->mutable_container()) {
-    it.set_key(owner_->key(it.index()));
-  }
-  heap->sort();
-  return 0;
+  return finish_result_keys(*heap);
 }
 
 template <size_t BATCH_SIZE>
@@ -774,7 +796,9 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
           scores_);
 
       for (size_t i = 0; i != BATCH_SIZE; ++i) {
-        uint64_t feature_key = owner_->key(feature_index);
+        uint64_t feature_key;
+        if (const int ret = owner_->read_key(feature_index, feature_key); ret != 0)
+          return ret;
 
         if (!this->filter()(feature_key)) {
           if (group_by_search()) {
@@ -802,7 +826,9 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
                                             query, qmeta.dimension(), scores_);
 
     for (size_t i = 0; i != BATCH_SIZE; ++i) {
-      uint64_t feature_key = owner_->key(feature_index);
+      uint64_t feature_key;
+      if (const int ret = owner_->read_key(feature_index, feature_key); ret != 0)
+        return ret;
 
       if (!this->filter()(feature_key)) {
         heap->emplace(feature_key, scores_[i], feature_index);
@@ -814,7 +840,9 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
   // Process left single features
   for (size_t offset = left_size_aligned; offset < left_size;
        offset += feature_size_) {
-    uint64_t feature_key = owner_->key(feature_index);
+    uint64_t feature_key;
+    if (const int ret = owner_->read_key(feature_index, feature_key); ret != 0)
+      return ret;
     if (!this->filter()(feature_key)) {
       float score;
       matrix.template distance<1>((const char *)data.data() + offset, query,
@@ -860,11 +888,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_nofilter(
 
   this->enqueue_row_chunk(data.data(), left_size, query, qmeta, &feature_index,
                           heap);
-  for (auto &it : heap->mutable_container()) {
-    it.set_key(owner_->key(it.index()));
-  }
-  heap->sort();
-  return 0;
+  return finish_result_keys(*heap);
 }
 
 template <size_t BATCH_SIZE>
@@ -887,7 +911,9 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_filter(
 
     for (size_t offset = 0; offset < actual_read_size_;
          offset += feature_size_) {
-      uint64_t feature_key = owner_->key(feature_index);
+      uint64_t feature_key;
+      if (const int ret = owner_->read_key(feature_index, feature_key); ret != 0)
+        return ret;
       if (!this->filter()(feature_key)) {
         float score;
         this->feature_distance((const char *)data.data() + offset, query,
@@ -908,7 +934,9 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_filter(
   }
 
   for (size_t offset = 0; offset < left_size; offset += feature_size_) {
-    uint64_t feature_key = owner_->key(feature_index);
+    uint64_t feature_key;
+    if (const int ret = owner_->read_key(feature_index, feature_key); ret != 0)
+      return ret;
     if (!this->filter()(feature_key)) {
       float score;
       this->feature_distance((const char *)data.data() + offset, query,
@@ -979,10 +1007,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_nofilter(
 
   // Normalize results
   for (auto &heap : results_) {
-    for (auto &it : heap.mutable_container()) {
-      it.set_key(owner_->key(it.index()));
-    }
-    heap.sort();
+    if (const int ret = finish_result_keys(heap); ret != 0) return ret;
   }
   return 0;
 }
@@ -1013,7 +1038,10 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
     for (size_t offset = 0; offset < actual_read_size_; offset += block_size) {
       size_t block_mask = 0;
       for (size_t i = 0; i != BATCH_SIZE; ++i) {
-        if (!this->filter()(this->owner_->key(block_index + i))) {
+        uint64_t key;
+        if (const int ret = owner_->read_key(block_index + i, key); ret != 0)
+          return ret;
+        if (!this->filter()(key)) {
           block_mask |= (1 << i);
         }
       }
@@ -1040,7 +1068,10 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
   for (size_t offset = 0; offset != left_size_aligned; offset += block_size) {
     size_t block_mask = 0;
     for (size_t i = 0; i != BATCH_SIZE; ++i) {
-      if (!this->filter()(this->owner_->key(block_index + i))) {
+      uint64_t key;
+      if (const int ret = owner_->read_key(block_index + i, key); ret != 0)
+        return ret;
+      if (!this->filter()(key)) {
         block_mask |= (1 << i);
       }
     }
@@ -1055,7 +1086,10 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
   // Process left single features
   for (size_t offset = left_size_aligned; offset < left_size;
        offset += feature_size_) {
-    if (!this->filter()(owner_->key(block_index))) {
+    uint64_t key;
+    if (const int ret = owner_->read_key(block_index, key); ret != 0)
+      return ret;
+    if (!this->filter()(key)) {
       this->single_enqueue_nofilter<BATCH_SIZE>(
           (const char *)data.data() + offset, block_index, 0, qmeta,
           query_count);
@@ -1065,10 +1099,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
 
   // Normalize results
   for (auto &heap : results_) {
-    for (auto &it : heap.mutable_container()) {
-      it.set_key(owner_->key(it.index()));
-    }
-    heap.sort();
+    if (const int ret = finish_result_keys(heap); ret != 0) return ret;
   }
   return 0;
 }
@@ -1132,10 +1163,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_nofilter(
 
   // Normalize results
   for (auto &heap : results_) {
-    for (auto &it : heap.mutable_container()) {
-      it.set_key(owner_->key(it.index()));
-    }
-    heap.sort();
+    if (const int ret = finish_result_keys(heap); ret != 0) return ret;
   }
   return 0;
 }
@@ -1159,7 +1187,9 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
 
     for (size_t offset = 0; offset < actual_read_size_;
          offset += feature_size_) {
-      uint64_t feature_key = owner_->key(feature_index);
+      uint64_t feature_key;
+      if (const int ret = owner_->read_key(feature_index, feature_key); ret != 0)
+        return ret;
 
       if (!this->filter()(feature_key)) {
         size_t query_offset = 0;
@@ -1188,7 +1218,9 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
 
   // Process left features
   for (size_t offset = 0; offset < left_size; offset += feature_size_) {
-    uint64_t feature_key = owner_->key(feature_index);
+    uint64_t feature_key;
+    if (const int ret = owner_->read_key(feature_index, feature_key); ret != 0)
+      return ret;
 
     if (!this->filter()(feature_key)) {
       size_t query_offset = 0;
@@ -1226,7 +1258,9 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
     this->group_topk_heaps().clear();
 
     for (node_id_t id = 0; id < provider->count(); ++id) {
-      const auto key = owner_->key(id);
+      uint64_t key;
+      if (const int ret = owner_->read_key(id, key); ret != 0)
+        return ret;
       if (!this->filter().is_valid() || !this->filter()(key)) {
         dist_t dist = 0;
         const int ret =

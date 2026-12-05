@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "flat_searcher.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_searcher.h>
 #include "flat_distance_matrix.h"
@@ -170,28 +173,54 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   }
 
   const size_t keys_count = keys_size / sizeof(uint64_t);
-  if (keys_count * meta.element_size() != features_segment->data_size()) {
+  if (keys_count > kInvalidNodeId) return IndexError_InvalidFormat;
+  const size_t feature_size = meta.element_size();
+  const size_t features_size = features_segment->data_size();
+  if (!feature_size || features_size % feature_size != 0 ||
+      features_size / feature_size != keys_count) {
     LOG_ERROR("Invalid data size %zd of features segment",
               features_segment->data_size());
     return IndexError_Mismatch;
   }
 
   IndexStorage::MemoryBlock keys_block;
-  if (keys_segment->read(0, keys_block, keys_size) != keys_size) {
-    const int read_error = keys_segment->read_error();
-    LOG_ERROR("Failed to read data (%zu bytes) from keys segment", keys_size);
-    return read_error;
+  if (keys_size && !cntr->vec_buffer_pool()) {
+    if (keys_segment->read(0, keys_block, keys_size) != keys_size) {
+      LOG_ERROR("Failed to read data (%zu bytes) from keys segment", keys_size);
+      return keys_segment->read_error();
+    }
+    if (!keys_block.data()) return IndexError_ReadData;
   }
-  const auto *keys = static_cast<const uint64_t *>(keys_block.data());
 
   std::shared_ptr<KeyIdMap> key_id_mapping;
   if (keys_count) {
     key_id_mapping =
         std::allocate_shared<KeyIdMap>(ailego::BudgetedAllocator<KeyIdMap>{});
     key_id_mapping->reserve(keys_count);
-    for (size_t i = 0; i < keys_count; ++i) {
-      (*key_id_mapping)[keys[i]] = i;
+  }
+  // Fill the hash in bounded chunks so key reads leave no pins or full copy
+  // competing with its budgeted allocations.
+  std::array<key_t, 512> key_chunk;
+  const auto *mapped_keys = static_cast<const char *>(keys_block.data());
+  for (size_t first = 0; first < keys_count;) {
+    const size_t count = std::min(keys_count - first, key_chunk.size());
+    const size_t offset = first * sizeof(key_t);
+    const char *chunk;
+    if (mapped_keys) {
+      chunk = mapped_keys + offset;
+    } else {
+      const size_t bytes = count * sizeof(key_t);
+      if (keys_segment->fetch(offset, key_chunk.data(), bytes) != bytes) {
+        return keys_segment->read_error();
+      }
+      chunk = reinterpret_cast<const char *>(key_chunk.data());
     }
+    for (size_t i = 0; i < count; ++i) {
+      key_t key;
+      std::memcpy(&key, chunk + i * sizeof(key), sizeof(key));
+      key_id_mapping->insert_or_assign(key, static_cast<node_id_t>(first + i));
+    }
+    first += count;
   }
 
   meta_ = std::move(meta);
@@ -200,8 +229,8 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   distance_matrix_ = std::move(distance_matrix);
   measure_ = std::move(measure);
   features_segment_ = std::move(features_segment);
+  keys_segment_ = std::move(keys_segment);
   keys_block_ = std::move(keys_block);
-  keys_ = keys;
   key_id_mapping_ = std::move(key_id_mapping);
   container_ = std::move(cntr);
   magic_ = IndexContext::GenerateMagic();
@@ -210,6 +239,25 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   return 0;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
+}
+
+template <size_t BATCH_SIZE>
+int FlatSearcher<BATCH_SIZE>::read_key(size_t index, key_t &key) const {
+  if (index >= keys_segment_->data_size() / sizeof(key)) {
+    return IndexError_OutOfRange;
+  }
+  const size_t offset = index * sizeof(key);
+  if (const auto *keys = static_cast<const char *>(keys_block_.data())) {
+    std::memcpy(&key, keys + offset, sizeof(key));
+    return 0;
+  }
+  IndexStorage::MemoryBlock block;
+  if (keys_segment_->read(offset, block, sizeof(key)) != sizeof(key)) {
+    return keys_segment_->read_error();
+  }
+  if (!block.data()) return IndexError_ReadData;
+  std::memcpy(&key, block.data(), sizeof(key));
+  return 0;
 }
 
 template <size_t BATCH_SIZE>

@@ -1538,9 +1538,23 @@ TEST_F(FlatStreamerTest, BufferPoolDumpSpillsWithSmallWorkspace) {
   ASSERT_NE(nullptr, dumper);
   ASSERT_EQ(0, dumper->create(output));
   constexpr size_t kWorkingMemory = 176UL << 10;
+  static_assert(kWorkingMemory < kCount * sizeof(KeyOrderRecord));
   ASSERT_NO_FATAL_FAILURE(
       WithInvalidTemporaryDirectory(dir_ + "not-a-directory", [&] {
         WithColdFlatDumpBudget(*streamer, kWorkingMemory, [&] {
+#if !defined(_WIN32)
+          struct rlimit saved_limit{};
+          ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &saved_limit));
+          const auto restore_limit = ScopeGuard::Make(
+              [&] { EXPECT_EQ(0, setrlimit(RLIMIT_NOFILE, &saved_limit)); });
+          File probe;
+          ASSERT_TRUE(probe.open("/dev/null", true));
+          const struct rlimit one_spare{
+              static_cast<rlim_t>(probe.native_handle()) + 1,
+              saved_limit.rlim_max};
+          ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &one_spare));
+          probe.close();
+#endif
           const auto waits = pool.stats().capacity_waits;
           ASSERT_EQ(0, streamer->dump(dumper));
           EXPECT_EQ(waits, pool.stats().capacity_waits);

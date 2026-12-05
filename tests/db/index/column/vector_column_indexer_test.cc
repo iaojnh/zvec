@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include "ailego/pattern/scope_guard.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/column/vector_column/vector_column_params.h"
@@ -34,6 +35,38 @@
 #endif
 
 using namespace zvec;
+
+TEST(VectorColumnIndexerTest, BufferedOpenReportsBudgetRefusalAndCanRetry) {
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(8UL << 20));
+  const auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  const std::string path = "test_open_budget.index";
+  zvec::test_util::RemoveTestFiles(path);
+  const auto remove_test_file =
+      ailego::ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+  VectorColumnIndexer indexer(
+      path, FieldSchema("test", DataType::VECTOR_FP32, 4, false,
+                        std::make_shared<FlatIndexParams>(MetricType::L2)));
+
+  const size_t headroom = ailego::kVectorPageSize / 8;
+  ASSERT_GT(budget.available(), headroom);
+  {
+    ailego::MemoryReservation pressure;
+    pressure.add(budget.available() - headroom);
+    const auto status = indexer.open({false, true, false});
+    EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED)
+        << status.message();
+    EXPECT_EQ(nullptr, indexer.debug_get_index());
+    EXPECT_FALSE(ailego::File::IsExist(path));
+  }
+
+  const auto retried = indexer.open({false, true, false});
+  ASSERT_TRUE(retried.ok()) << retried.message();
+  EXPECT_TRUE(indexer.destroy().ok());
+}
 
 TEST(VectorColumnIndexerTest, FlatReopenUsesCollectionLayoutWithoutAMarker) {
   auto &budget = ailego::PoolPayloadBudget::get_instance();
@@ -95,15 +128,11 @@ TEST(VectorColumnIndexerTest, FlatReopenUsesCollectionLayoutWithoutAMarker) {
     EXPECT_FLOAT_EQ(kRows - 1, static_cast<const float *>(block.data())[0]);
     ASSERT_TRUE(indexer->fetch(kRows - 1));
     if (has_hole) {
-      if (collection) {
-        // With the ID map off, Collection reads the requested slot directly.
-        ASSERT_EQ(0, provider->get_vector(1, block));
-        ASSERT_NE(nullptr, block.data());
-        EXPECT_FLOAT_EQ(0.0f, static_cast<const float *>(block.data())[0]);
-      } else {
-        EXPECT_EQ(core::IndexError_NoExist, provider->get_vector(1, block));
-        EXPECT_FALSE(indexer->fetch(1));
-      }
+      // With the ID map off, point reads access the requested slot directly.
+      ASSERT_EQ(0, provider->get_vector(1, block));
+      ASSERT_NE(nullptr, block.data());
+      EXPECT_FLOAT_EQ(0.0f, static_cast<const float *>(block.data())[0]);
+      EXPECT_TRUE(indexer->fetch(1));
     }
     block.reset();
     provider.reset();
@@ -115,11 +144,11 @@ TEST(VectorColumnIndexerTest, FlatReopenUsesCollectionLayoutWithoutAMarker) {
         indexer->search({vector_column_params::DenseVector{row.data()}}, query);
     ASSERT_TRUE(results);
     const auto &hits = results.value();
-    ASSERT_EQ(has_hole && !collection ? 1u : 2u, hits->count());
+    ASSERT_EQ(2u, hits->count());
     auto hit = hits->create_iterator();
     ASSERT_TRUE(hit->valid());
     EXPECT_EQ(kRows - 1, hit->doc_id());
-    if (collection && has_hole) {
+    if (has_hole) {
       hit->next();
       ASSERT_TRUE(hit->valid());
       EXPECT_EQ(1u, hit->doc_id());

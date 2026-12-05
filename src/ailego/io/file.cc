@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <limits>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/internal/platform.h>
@@ -958,8 +959,7 @@ bool File::MemoryUnlock(void *addr, size_t len) {
 bool File::create_temporary(const std::string &directory) {
   if (is_valid() || directory.empty()) return false;
   const auto parent = FileHelper::PathFromUtf8(directory);
-#if !defined(_WIN32) && !defined(_WIN64)
-#if defined(O_TMPFILE)
+#if !defined(_WIN32) && !defined(_WIN64) && defined(O_TMPFILE)
   int temporary;
   do {
     temporary = ::open(parent.c_str(), O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC,
@@ -971,26 +971,17 @@ bool File::create_temporary(const std::string &directory) {
     return true;
   }
 #endif
-#if defined(O_SEARCH)
-  constexpr int access = O_SEARCH;
-#elif defined(O_PATH)
-  constexpr int access = O_PATH;
-#else
-  constexpr int access = O_RDONLY;
-#endif
-  const int parent_fd = OpenSafely(parent.c_str(), access | O_DIRECTORY);
-  if (parent_fd == -1) return false;
-  const auto close_parent = ScopeGuard::Make([&] { CloseSafely(parent_fd); });
-#endif
   static std::atomic<uint64_t> sequence{0};
   const auto stamp =
       std::chrono::steady_clock::now().time_since_epoch().count();
-  for (unsigned attempt = 0; attempt < 64; ++attempt) {
+  const auto scratch_name = [stamp] {
     const auto suffix = sequence.fetch_add(1, std::memory_order_relaxed);
-    const auto name =
-        ".zvec-scratch-" + std::to_string(stamp) + "-" + std::to_string(suffix);
+    return ".zvec-scratch-" + std::to_string(stamp) + "-" +
+           std::to_string(suffix);
+  };
 #if defined(_WIN32) || defined(_WIN64)
-    const auto path = parent / name;
+  for (unsigned attempt = 0; attempt < 64; ++attempt) {
+    const auto path = parent / scratch_name();
     const auto handle = ::CreateFileW(
         path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_DELETE,
         nullptr, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
@@ -999,33 +990,64 @@ bool File::create_temporary(const std::string &directory) {
       if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) continue;
       return false;
     }
-#else
-    int handle;
-    do {
-      handle =
-          ::openat(parent_fd, name.c_str(),
-                   O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
-    } while (handle == -1 && errno == EINTR);
-    if (handle == -1) {
-      if (errno == EEXIST) continue;
-      return false;
-    }
-    // Keep the name local to this call. Later I/O and cleanup only need the
-    // file descriptor, including when the parent directory moves.
-    int removed;
-    do {
-      removed = ::unlinkat(parent_fd, name.c_str(), 0);
-    } while (removed == -1 && errno == EINTR);
-    if (removed != 0) {
-      CloseSafely(handle);
-      return false;
-    }
-#endif
     read_only_ = false;
     native_handle_ = handle;
     return true;
   }
   return false;
+#else
+#if defined(O_SEARCH)
+  constexpr int access = O_SEARCH;
+#elif defined(O_PATH)
+  constexpr int access = O_PATH;
+#else
+  constexpr int access = O_RDONLY;
+#endif
+  const auto create_at = [&](int dir_fd, const std::filesystem::path &path) {
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+      const auto name = path / scratch_name();
+      int handle;
+      do {
+        handle =
+            ::openat(dir_fd, name.c_str(),
+                     O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
+      } while (handle == -1 && errno == EINTR);
+      if (handle == -1) {
+        if (errno == EEXIST) continue;
+        return false;
+      }
+      // Later I/O and cleanup only need the file descriptor, including when
+      // the parent directory moves.
+      int removed;
+      do {
+        removed = ::unlinkat(dir_fd, name.c_str(), 0);
+      } while (removed == -1 && errno == EINTR);
+      if (removed != 0) {
+        const int error = errno;
+        CloseSafely(handle);
+        errno = error;
+        return false;
+      }
+      read_only_ = false;
+      native_handle_ = handle;
+      return true;
+    }
+    return false;
+  };
+  const int parent_fd = OpenSafely(parent.c_str(), access | O_DIRECTORY);
+  if (parent_fd != -1) {
+    const auto close_parent = ScopeGuard::Make([&] { CloseSafely(parent_fd); });
+    if (create_at(parent_fd, {})) return true;
+    if (errno != EMFILE && errno != ENFILE) return false;
+  } else if (errno != EMFILE && errno != ENFILE) {
+    return false;
+  }
+  // The name only needs to remain reachable until unlink. Drop the directory
+  // descriptor so one free descriptor is enough for the temporary file.
+  std::error_code error;
+  const auto absolute = std::filesystem::absolute(parent, error);
+  return !error && create_at(AT_FDCWD, absolute);
+#endif
 }
 
 bool File::MemoryLock(void *addr, size_t len) {

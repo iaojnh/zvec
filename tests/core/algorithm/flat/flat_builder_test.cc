@@ -558,9 +558,24 @@ TEST_F(FlatBuilderTest, ReadOnlyKeyMapUsesBufferPoolBudget) {
     EXPECT_EQ(nullptr, searcher->create_provider());
   }
 
+  size_t mapped_hash_bytes;
+  {
+    auto mapped = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_NE(nullptr, mapped);
+    ASSERT_EQ(0, mapped->open(path, false));
+    const size_t before = pool.external_used();
+    ASSERT_EQ(0, searcher->load(mapped, nullptr));
+    mapped_hash_bytes = pool.external_used() - before;
+    ASSERT_EQ(0, searcher->unload());
+    ASSERT_EQ(0, mapped->close());
+  }
+
   const size_t before = pool.external_used();
   ASSERT_EQ(0, searcher->load(storage, nullptr));
   EXPECT_GE(pool.external_used(), before + 2 * key_bytes);
+  // The buffered searcher retains a key segment handle and the same hash as
+  // the mapped one. It should not retain a copy of the entire key segment.
+  EXPECT_LT(pool.external_used() - before, mapped_hash_bytes + key_bytes / 2);
   auto provider = searcher->create_provider();
   ASSERT_NE(nullptr, provider);
   IndexStorage::MemoryBlock block;
@@ -570,6 +585,35 @@ TEST_F(FlatBuilderTest, ReadOnlyKeyMapUsesBufferPoolBudget) {
                   *static_cast<const float *>(block.data()));
   EXPECT_NE(0, provider->get_vector(kRows + 1, block));
   block.reset();
+
+  auto iterator = provider->create_iterator();
+  ASSERT_NE(nullptr, iterator);
+  for (uint32_t i = 0; i < kRows; ++i, iterator->next()) {
+    ASSERT_TRUE(iterator->is_valid()) << i;
+    EXPECT_EQ(i + 1 == kRows ? kDuplicateKey : i, iterator->key());
+    ASSERT_NE(nullptr, iterator->data());
+    EXPECT_FLOAT_EQ(static_cast<float>(i),
+                    *static_cast<const float *>(iterator->data()));
+  }
+  EXPECT_FALSE(iterator->is_valid());
+  EXPECT_EQ(0, iterator->status());
+  iterator.reset();
+
+  auto context = searcher->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+  const float query = static_cast<float>(kRows - 1);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, 1);
+  for (const bool filtered : {false, true}) {
+    if (filtered) {
+      context->set_filter([](uint64_t key) { return key != kDuplicateKey; });
+    }
+    ASSERT_EQ(0, searcher->search_impl(&query, qmeta, context));
+    ASSERT_EQ(1u, context->result().size());
+    EXPECT_EQ(kDuplicateKey, context->result()[0].key());
+    EXPECT_FLOAT_EQ(0, context->result()[0].score());
+  }
+  context.reset();
   provider.reset();
   const size_t loaded = pool.external_used();
   ASSERT_EQ(0, searcher->unload());

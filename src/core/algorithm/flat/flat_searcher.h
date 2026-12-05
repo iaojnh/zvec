@@ -74,7 +74,7 @@ class FlatSearcher : public IndexSearcher {
     legacy_quantizer_layout_ = false;
     features_segment_ = nullptr;
     keys_block_.reset();
-    keys_ = nullptr;
+    keys_segment_.reset();
     key_id_mapping_.reset();
     return 0;
   }
@@ -142,11 +142,6 @@ class FlatSearcher : public IndexSearcher {
   //! Retrieve block size of data read
   uint32_t read_block_size() const {
     return read_block_size_;
-  }
-
-  //! Retrieve primary key via index id
-  uint64_t key(size_t i) const {
-    return keys_[i];
   }
 
   // Retrieve index id via primary key
@@ -218,6 +213,7 @@ class FlatSearcher : public IndexSearcher {
 
  private:
   friend class FlatSearcherContext<BATCH_SIZE>;
+  friend class FlatSearcherProvider<BATCH_SIZE>;
 
   using KeyIdMap = std::unordered_map<
       key_t, node_id_t, std::hash<key_t>, std::equal_to<key_t>,
@@ -229,9 +225,11 @@ class FlatSearcher : public IndexSearcher {
   //! Validate turbo query records, preserving legacy metric assertions.
   int check_query_meta(const IndexQueryMeta &qmeta) const;
 
+  int read_key(size_t index, key_t &key) const;
+
   //! Members
+  IndexStorage::Segment::Pointer keys_segment_;
   IndexStorage::MemoryBlock keys_block_{};
-  const uint64_t *keys_{nullptr};
   std::shared_ptr<KeyIdMap> key_id_mapping_;
   uint32_t magic_{IndexContext::GenerateMagic()};
   uint32_t read_block_size_{FLAT_DEFAULT_READ_BLOCK_SIZE};

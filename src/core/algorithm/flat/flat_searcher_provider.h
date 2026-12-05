@@ -121,7 +121,10 @@ class FlatSearcherProvider : public IndexProvider {
 
     //! Retrieve primary key
     uint64_t key() const override {
-      return is_valid() ? owner_->key(cursor_index_) : kInvalidKey;
+      if (!is_valid()) return kInvalidKey;
+      uint64_t key;
+      status_ = owner_->read_key(cursor_index_, key);
+      return status_ == 0 ? key : kInvalidKey;
     }
 
     int status() const override {
@@ -191,7 +194,7 @@ class FlatSearcherProvider : public IndexProvider {
     const uint8_t *data_{nullptr};
     size_t offset_{0};
     size_t cursor_index_{0};
-    int status_{0};
+    mutable int status_{0};
   };
 
   //! Retrieve a vector via local index
