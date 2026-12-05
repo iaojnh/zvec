@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +19,7 @@
 #include <zvec/core/framework/index_streamer.h>
 #include "ailego/pattern/scope_guard.h"
 #include "flat/flat_index_format.h"
+#include "flat/flat_streamer.h"
 #include "flat/flat_utility.h"
 #include "tests/test_util.h"
 #include "utility/paged_record_sort.h"
@@ -29,6 +32,14 @@
 #include <signal.h>
 #include <unistd.h>
 #endif
+
+namespace zvec::ailego {
+struct VecBufferPoolTestPeer {
+  static VectorPageTable &page_table(VecBufferPool &pool) {
+    return pool.page_table_;
+  }
+};
+}  // namespace zvec::ailego
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -1014,7 +1025,7 @@ TEST_F(FlatStreamerTest, UnprovenPositionKeysStillRebuildAliases) {
   }
 }
 
-TEST_F(FlatStreamerTest, WideOverwritePreservesRowOnNoMemoryAndCanRetry) {
+TEST_F(FlatStreamerTest, WideOverwritePreservesRowAndCanRetry) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();
   ASSERT_EQ(0, budget.init(64UL << 20));
@@ -1052,11 +1063,31 @@ TEST_F(FlatStreamerTest, WideOverwritePreservesRowOnNoMemoryAndCanRetry) {
 
   auto features = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
   ASSERT_NE(nullptr, features);
+  auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+  ASSERT_NE(nullptr, flat);
+  const size_t key_page =
+      (features->data_offset() + flat->entity().block_vector_count() * bytes) /
+      kVectorPageSize;
+  auto &table = VecBufferPoolTestPeer::page_table(*storage->vec_buffer_pool());
+  const auto overwrite = [&] {
+    return streamer->add_with_id_impl(new_key, updated.data(), query_meta,
+                                      context);
+  };
+  const auto revision = streamer->stats().revision_id();
+  const auto check_original = [&] {
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(0, provider->get_vector(old_key, block));
+    EXPECT_EQ(0, std::memcmp(original.data(), block.data(), bytes));
+    EXPECT_EQ(IndexError_NoExist, provider->get_vector(new_key, block));
+    EXPECT_EQ(revision, streamer->stats().revision_id());
+  };
+
   std::vector<float> readback(dimension);
   ASSERT_NO_FATAL_FAILURE(WithTwoAvailableBufferPages([&] {
-    ASSERT_EQ(IndexError_NoMemory,
-              streamer->add_with_id_impl(new_key, updated.data(), query_meta,
-                                         context));
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_EQ(IndexError_NoMemory, overwrite());
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(1));
     auto iterator = provider->create_iterator();
     ASSERT_NE(nullptr, iterator);
     ASSERT_TRUE(iterator->is_valid());
@@ -1067,15 +1098,47 @@ TEST_F(FlatStreamerTest, WideOverwritePreservesRowOnNoMemoryAndCanRetry) {
     ASSERT_EQ(bytes, features->fetch(0, readback.data(), bytes));
     EXPECT_EQ(0, std::memcmp(original.data(), readback.data(), bytes));
   }));
+  ASSERT_NO_FATAL_FAILURE(check_original());
+
+  // Another loader owns the key page. It must still own the claim when the
+  // overwrite returns. Bound the wait so a regression cannot hang this test.
+  if (table.is_loaded(key_page))
+    ASSERT_TRUE(table.reclaim_clean_block(key_page));
+  ASSERT_EQ(VectorPageTable::LoadClaimResult::kClaimed,
+            table.try_claim_block_load(key_page));
+  std::promise<void> finished;
+  auto done = finished.get_future();
+  auto loader = std::async(std::launch::async, [&] {
+    const auto status = done.wait_for(std::chrono::seconds(1));
+    EXPECT_TRUE(table.cancel_block_load(key_page));
+    return status;
+  });
+  const int busy_status = overwrite();
+  finished.set_value();
+  EXPECT_EQ(std::future_status::ready, loader.get());
+  EXPECT_EQ(IndexError_NoMemory, busy_status);
+  ASSERT_NO_FATAL_FAILURE(check_original());
+
+  // Leave the vector readable and force the old key's page read to meet EOF.
+  if (table.is_loaded(key_page))
+    ASSERT_TRUE(table.reclaim_clean_block(key_page));
+  {
+    File file;
+    ASSERT_TRUE(file.open(path, false));
+    const size_t offset = key_page * kVectorPageSize;
+    ASSERT_GT(file.size(), offset);
+    std::vector<char> tail(file.size() - offset);
+    ASSERT_EQ(tail.size(), file.read(offset, tail.data(), tail.size()));
+    ASSERT_TRUE(file.truncate(offset));
+    EXPECT_EQ(IndexError_ReadData, overwrite());
+    ASSERT_EQ(tail.size(), file.write(offset, tail.data(), tail.size()));
+    ASSERT_TRUE(file.flush());
+  }
+  ASSERT_NO_FATAL_FAILURE(check_original());
   features.reset();
 
   IndexStorage::MemoryBlock block;
-  ASSERT_EQ(0, provider->get_vector(old_key, block));
-  EXPECT_EQ(0, std::memcmp(original.data(), block.data(), bytes));
-  EXPECT_EQ(IndexError_NoExist, provider->get_vector(new_key, block));
-
-  ASSERT_EQ(0, streamer->add_with_id_impl(new_key, updated.data(), query_meta,
-                                          context));
+  ASSERT_EQ(0, overwrite());
   auto check_replacement = [&] {
     auto current = streamer->create_provider();
     ASSERT_NE(nullptr, current);

@@ -477,7 +477,13 @@ class FlatStreamerEntity {
 
   int confirm_positional_key(uint64_t key, const VectorLocation &location,
                              size_t key_offset) const;
-  int resolve_key_locked(uint64_t key, VectorLocation *location) const;
+  struct ResolvedRow {
+    VectorLocation vector;
+    // A positional overwrite can remove this alias once the key lock is
+    // released.
+    bool alias;
+  };
+  int resolve_key_locked(uint64_t key, ResolvedRow *row) const;
   bool locate_row(uint64_t id, VectorLocation *location,
                   size_t *key_offset) const;
   uint64_t position_for_location(const VectorLocation &location) const;

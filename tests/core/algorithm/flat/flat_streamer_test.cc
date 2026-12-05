@@ -1790,8 +1790,10 @@ TEST_F(FlatStreamerTest, ProviderTracksKeysAcrossOverwriteAndReopen) {
     // With the legacy bool API, BufferStorage would reopen read-only on false.
     ASSERT_EQ(0, storage->open(path, true));
     ASSERT_EQ(0, streamer->open(storage));
-    ASSERT_EQ(0, provider->get_vector(42, absent));
-    EXPECT_FLOAT_EQ(42.0f, static_cast<const float *>(absent.data())[0]);
+    ASSERT_EQ(0, provider->get_vector(42, single));
+    ASSERT_EQ(0, provider->get_vectors(keys, 2, batch));
+    ASSERT_EQ(2u, batch.size());
+    EXPECT_FLOAT_EQ(42.0f, static_cast<const float *>(single.data())[0]);
     context = streamer->create_context();
     ASSERT_NE(nullptr, context);
     row[0] = 7.0f;
@@ -2281,12 +2283,22 @@ TEST_F(FlatStreamerTest, ContiguousQueryVectorResultBudget) {
                        queries.data(), batch_candidates, qmeta, 2, context)
                  : streamer->search_bf_impl(queries.data(), qmeta, 2, context);
     };
+    unsigned visits = 0;
+    context->set_filter([&](uint64_t) {
+      ++visits;
+      EXPECT_TRUE(context->result(0).empty());
+      const auto *visible = context->mutable_result(0);
+      EXPECT_TRUE(!visible || visible->empty());
+      return false;
+    });
     ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes * 3 / 2, [&](size_t used) {
       ASSERT_EQ(IndexError_NoMemory, search_batch());
       EXPECT_TRUE(context->result(0).empty());
       EXPECT_TRUE(context->result(1).empty());
       EXPECT_EQ(used, budget.external_used());
     }));
+    EXPECT_GE(visits, 2u);
+    context->reset_filter();
     ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes * 2, [&](size_t used) {
       ASSERT_EQ(0, search_batch());
       for (size_t q = 0; q < 2; ++q) {
@@ -2440,7 +2452,12 @@ TEST_F(FlatStreamerTest, GroupBatchReleasesPreviousVectorSnapshots) {
     context = streamer->create_context();
     ASSERT_NE(nullptr, context);
     context->set_group_params(1, 2);
-    context->set_group_by([](uint64_t) { return std::string("group"); });
+    context->set_group_by([&](uint64_t) {
+      EXPECT_TRUE(context->group_result(0).empty());
+      const auto *visible = context->mutable_group_result(0);
+      EXPECT_TRUE(!visible || visible->empty());
+      return std::string("group");
+    });
     context->set_fetch_vector(true);
     if (!by_candidates) context->set_threshold(320.0f);
 
@@ -2458,13 +2475,23 @@ TEST_F(FlatStreamerTest, GroupBatchReleasesPreviousVectorSnapshots) {
       std::fill_n(queries.begin() + two_hits * kDimension, kDimension, 0.25f);
       std::vector<std::vector<uint64_t>> keys{{kFirstKey}, {kFirstKey}};
       keys[two_hits].push_back(kSecondKey);
-      const int ret =
-          by_candidates
-              ? streamer->search_bf_by_p_keys_impl(queries.data(), keys, qmeta,
-                                                   2, context)
-              : streamer->search_bf_impl(queries.data(), qmeta, 2, context);
-      EXPECT_EQ(0, ret);
-      if (ret != 0) continue;
+      const auto search = [&] {
+        return by_candidates ? streamer->search_bf_by_p_keys_impl(
+                                   queries.data(), keys, qmeta, 2, context)
+                             : streamer->search_bf_impl(queries.data(), qmeta,
+                                                        2, context);
+      };
+      if (two_hits == 1) {
+        // Only the first two snapshots fit; the third is in the second query.
+        const size_t one_row = kDimension * sizeof(float);
+        ASSERT_TRUE(budget.try_charge_external(one_row));
+        const auto refund =
+            ScopeGuard::Make([&] { budget.release_external(one_row); });
+        EXPECT_EQ(IndexError_NoMemory, search());
+        EXPECT_TRUE(context->group_result(0).empty());
+        EXPECT_TRUE(context->group_result(1).empty());
+      }
+      ASSERT_EQ(0, search());
       for (size_t q = 0; q < 2; ++q) {
         const auto &groups = context->group_result(q);
         ASSERT_EQ(1U, groups.size());

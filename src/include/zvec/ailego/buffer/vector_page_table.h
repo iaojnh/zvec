@@ -423,6 +423,9 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   friend struct VectorPageTableTestPeer;
   friend class VecBufferPool;
 
+  // Make one bounded attempt to recover a page without initiating writeback.
+  void try_reclaim_clean_page();
+
   //! Reclaim loaded entries during teardown without scanning untouched pages.
   void force_evict_all_loaded(bool discard_dirty);
 
@@ -583,7 +586,7 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
 class VecBufferPool;
 class VecBufferPoolHandle;
 
-enum class PageWriteStatus { kOk, kError, kNoMemory };
+enum class PageWriteStatus { kOk, kError, kNoMemory, kReadError };
 
 struct VecBufferWriteFragment {
   size_t file_offset;
@@ -957,13 +960,17 @@ class ZVEC_AILEGO_API VecBufferPool {
   friend struct VecBufferPoolTestPeer;
   bool read_range_bypass(size_t file_offset, size_t length, char *buffer,
                          bool &allocation_failed);
+  enum class PageAdmission { kDefault, kImmediateWrite };
   char *acquire_buffer(block_id_t page_id, int retry, bool record_reuse,
-                       bool *allocation_failed);
+                       bool *allocation_failed,
+                       PageAdmission admission = PageAdmission::kDefault,
+                       block_id_t *read_error_page = nullptr);
   PageWriteStatus write_range_status(size_t file_offset, size_t length,
                                      const char *src,
                                      size_t *written = nullptr);
   PageWriteStatus write_fragments_status(
-      const VecBufferWriteFragment *fragments, size_t count);
+      const VecBufferWriteFragment *fragments, size_t count,
+      PageAdmission admission, void *previous_last = nullptr);
   struct WriteFragmentLayout {
     block_id_t page_id{0};
     bool has_data{false};
@@ -976,10 +983,13 @@ class ZVEC_AILEGO_API VecBufferPool {
                                       size_t count, PreparedWritePages &pins);
   void write_pinned_fragments(const VecBufferWriteFragment *writes,
                               size_t count, const block_id_t *ids,
-                              char *const *pages, size_t page_count) noexcept;
+                              char *const *pages, size_t page_count,
+                              void *previous_last = nullptr) noexcept;
   bool acquire_pages_impl(const block_id_t *page_ids, size_t count,
                           char **pages, int retry,
-                          bool *allocation_failed = nullptr);
+                          bool *allocation_failed = nullptr,
+                          PageAdmission admission = PageAdmission::kDefault,
+                          block_id_t *read_error_page = nullptr);
   void prefetch_pages_sync(block_id_t first_page, size_t page_count,
                            uint8_t priority);
   bool load_pages_aio(const block_id_t *page_ids, size_t count,
@@ -1168,6 +1178,13 @@ class ZVEC_AILEGO_API VecBufferPoolHandle {
   int write_fragments(const VecBufferWriteFragment *fragments, size_t count);
   PageWriteStatus write_fragments_status(
       const VecBufferWriteFragment *fragments, size_t count);
+
+  // Pin the whole overwrite without waiting for budget or page transitions.
+  // If previous_last is supplied, copy the last fragment's original bytes
+  // there before applying any writes. The caller serializes record access.
+  PageWriteStatus try_overwrite_fragments_status(
+      const VecBufferWriteFragment *fragments, size_t count,
+      void *previous_last);
 
   int write_meta(size_t offset, size_t length, const char *buffer);
 

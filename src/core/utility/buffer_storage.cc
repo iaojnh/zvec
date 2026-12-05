@@ -1077,35 +1077,17 @@ class BufferStorage : public IndexStorage {
         return IndexStorage::Segment::write_batch(writes, count);
       }
 
-      std::shared_lock<std::shared_mutex> latch(
-          owner_->mapping_shards_[owner_->mapping_shard_id()].mtx);
-      if (!active()) return false;
-      if (ailego_unlikely(!owner_->buffer_pool_handle_ ||
-                          !owner_->buffer_pool_ ||
-                          owner_->corrupted_.load(std::memory_order_acquire))) {
-        return false;
-      }
-      if (!owner_->buffer_pool_->writable()) {
-        return true;
-      }
+      buffer_storage_write_error =
+          write_fragments(writes, count, /*overwrite=*/false, nullptr);
+      return buffer_storage_write_error == 0;
+    }
 
-      std::array<ailego::VecBufferWriteFragment, kMaxCoalescedWrites>
-          fragments{};
-      uint64_t write_end = 0;
-      if (!make_write_fragments(writes, count, fragments.data(), write_end))
-        return false;
-
-      if (write_end != 0) {
-        const auto status = owner_->buffer_pool_handle_->write_fragments_status(
-            fragments.data(), count);
-        if (status != ailego::PageWriteStatus::kOk) {
-          if (status == ailego::PageWriteStatus::kNoMemory)
-            buffer_storage_write_error = IndexError_NoMemory;
-          return false;
-        }
-      }
-      publish_written_size(write_end);
-      return true;
+    int try_overwrite_batch(const SegmentData *writes, size_t count,
+                            void *previous_last) override {
+      if (!count) return 0;
+      if (!writes) return IndexError_InvalidArgument;
+      if (count > kMaxCoalescedWrites) return IndexError_Unsupported;
+      return write_fragments(writes, count, /*overwrite=*/true, previous_last);
     }
 
     int prepare_write_batch(const SegmentData *writes, size_t count,
@@ -1301,6 +1283,42 @@ class BufferStorage : public IndexStorage {
       ailego::VecBufferPool::PreparedWritePages pins_;
       uint64_t write_end_{0};
     };
+
+    int write_fragments(const SegmentData *writes, size_t count, bool overwrite,
+                        void *previous_last) {
+      if (!active()) return IndexError_WriteData;
+      std::shared_lock<std::shared_mutex> latch(
+          owner_->mapping_shards_[owner_->mapping_shard_id()].mtx);
+      if (!active() || !owner_->buffer_pool_handle_ || !owner_->buffer_pool_ ||
+          owner_->corrupted_.load(std::memory_order_acquire)) {
+        return IndexError_WriteData;
+      }
+      if (!owner_->buffer_pool_->writable()) {
+        return overwrite ? IndexError_WriteData : 0;
+      }
+      std::array<ailego::VecBufferWriteFragment, kMaxCoalescedWrites>
+          fragments{};
+      uint64_t write_end = 0;
+      if (!make_write_fragments(writes, count, fragments.data(), write_end) ||
+          (overwrite && write_end > data_size())) {
+        return IndexError_WriteData;
+      }
+      if (write_end == 0 && overwrite) return 0;
+      if (write_end != 0) {
+        auto &handle = *owner_->buffer_pool_handle_;
+        const auto status =
+            overwrite ? handle.try_overwrite_fragments_status(
+                            fragments.data(), count, previous_last)
+                      : handle.write_fragments_status(fragments.data(), count);
+        if (status == ailego::PageWriteStatus::kNoMemory)
+          return IndexError_NoMemory;
+        if (status == ailego::PageWriteStatus::kReadError)
+          return IndexError_ReadData;
+        if (status != ailego::PageWriteStatus::kOk) return IndexError_WriteData;
+      }
+      publish_written_size(write_end);
+      return 0;
+    }
 
     bool make_write_fragments(const SegmentData *writes, size_t count,
                               ailego::VecBufferWriteFragment *fragments,

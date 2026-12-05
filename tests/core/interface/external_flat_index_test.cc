@@ -1129,9 +1129,14 @@ TEST_F(ExternalFlatTest, LowLevelBatchQueriesAndMetadataValidation) {
     source.supports_scan = !by_candidates;
     const auto second_scan = source.scans.load() + 2;
     context->set_filter([&](uint64_t id) {
-      if (by_candidates && id == 16) source.fail_read = true;
-      if (!by_candidates && source.scans == second_scan) {
-        source.fail_scan = true;
+      const bool fail_read = by_candidates && id == 16;
+      const bool fail_scan = !by_candidates && source.scans == second_scan;
+      if (fail_read || fail_scan) {
+        EXPECT_TRUE(context->result(0).empty());
+        const auto *visible = context->mutable_result(0);
+        EXPECT_TRUE(!visible || visible->empty());
+        source.fail_read = fail_read;
+        source.fail_scan = fail_scan;
       }
       return false;
     });

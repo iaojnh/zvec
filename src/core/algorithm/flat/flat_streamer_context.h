@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include <ailego/pattern/scope_guard.h>
+#include "flat_query_context.h"
 #include "flat_streamer.h"
 
 namespace zvec {
@@ -23,7 +23,7 @@ namespace core {
 /*! Brute Force Streamer Context
  */
 template <size_t BATCH_SIZE>
-class FlatStreamerContext : public IndexStreamer::Context {
+class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
   using GroupTopkHeap = ailego::KeyValueHeap<key_t, dist_t>;
 
  public:
@@ -41,45 +41,12 @@ class FlatStreamerContext : public IndexStreamer::Context {
     result_heap_.limit(topk);
   }
 
-  //! Retrieve search result
-  const IndexDocumentList &result() const override {
-    return results_[0];
-  }
-
-  //! Retrieve search result with index
-  const IndexDocumentList &result(size_t idx) const override {
-    return results_[idx];
-  }
-
-  //! Retrieve result object for output
-  IndexDocumentList *mutable_result(size_t idx) override {
-    ailego_assert_with(idx < results_.size(), "invalid idx");
-    return &results_[idx];
-  }
-
   inline IndexDocumentHeap *result_heap() {
     return &result_heap_;
   }
 
   FlatSearchScratch *search_scratch() {
     return &search_scratch_;
-  }
-
-  //! Retrieve search group result with index
-  const IndexGroupDocumentList &group_result() const override {
-    return group_results_[0];
-  }
-  //! Retrieve search group result with index
-  const IndexGroupDocumentList &group_result(size_t idx) const override {
-    return group_results_[idx];
-  }
-
-  IndexGroupDocumentList *mutable_group_result() override {
-    return &group_results_[0];
-  }
-
-  IndexGroupDocumentList *mutable_group_result(size_t idx) override {
-    return &group_results_[idx];
   }
 
   //! Update the parameters of context
@@ -110,34 +77,16 @@ class FlatStreamerContext : public IndexStreamer::Context {
     return fetch_vector_;
   }
 
-  void clear_results() {
-    for (auto &result : results_) {
-      result.clear();
+  int attach_external_vectors(size_t query_index, const VectorSource &source) {
+    // The scan lease has ended. Returned vectors borrow from the source.
+    for (auto &doc : results_[query_index]) {
+      const void *vector = source.get_vector(doc.key());
+      if (!vector) return IndexError_NoExist;
+      IndexStorage::MemoryBlock block;
+      block.reset(const_cast<void *>(vector));
+      doc = IndexDocument(doc.key(), doc.score(), doc.index(), block);
     }
-  }
-
-  // Any accepted query replaces the results of the previous query mode.
-  void clear_query_results() {
-    clear_results();
-    for (auto &result : group_results_) {
-      result.clear();
-    }
-  }
-
-  auto discard_incomplete_results(const size_t &completed, size_t count) {
-    return ailego::ScopeGuard::Make([this, &completed, count] {
-      if (completed != count) clear_results();
-    });
-  }
-
-  void reset_group_results(size_t size) {
-    clear_query_results();
-    group_results_.resize(size);
-  }
-
-  void publish_group_results(
-      std::vector<IndexGroupDocumentList> &&results) noexcept {
-    group_results_.swap(results);
+    return 0;
   }
 
   int topk_to_result(uint32_t idx) try {
@@ -192,7 +141,8 @@ class FlatStreamerContext : public IndexStreamer::Context {
     return 0;
   }
 
-  int topk_to_group_result(IndexGroupDocumentList &result) {
+  int topk_to_group_result(size_t query_index) {
+    auto &result = group_results_[query_index];
     auto provider = fetch_vector_ ? owner_->create_provider() : nullptr;
     if (fetch_vector_ && !provider) return IndexError_NoMemory;
 
@@ -294,8 +244,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
 
   //! Reset all the query results
   void reset_results(size_t qnum) {
-    clear_query_results();
-    results_.resize(qnum);
+    prepare_result_rows(qnum, /*grouped=*/false);
     stats_vec_.resize(qnum);
     for (auto &stats : stats_vec_) {
       stats.clear();
@@ -311,6 +260,11 @@ class FlatStreamerContext : public IndexStreamer::Context {
   }
 
  private:
+  void clear_candidates() override {
+    result_heap_.clear();
+    group_topk_heaps_.clear();
+  }
+
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   const VectorSource *vector_source_{nullptr};
   FlatSearchScratch search_scratch_{};
@@ -320,7 +274,6 @@ class FlatStreamerContext : public IndexStreamer::Context {
   uint32_t feature_size_{0};
   uint32_t actual_read_size_{0};
   IndexDocumentHeap result_heap_;
-  std::vector<IndexDocumentList> results_{};
   std::string batch_queries_{};
   float scores_[BATCH_SIZE * BATCH_SIZE];
   bool fetch_vector_{false};
@@ -328,7 +281,6 @@ class FlatStreamerContext : public IndexStreamer::Context {
   uint32_t group_num_{0};
   uint32_t group_topk_{0};
   std::map<std::string, GroupTopkHeap> group_topk_heaps_{};
-  std::vector<IndexGroupDocumentList> group_results_{};
 };
 
 }  // namespace core

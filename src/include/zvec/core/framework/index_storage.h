@@ -805,6 +805,16 @@ class IndexStorage : public IndexModule {
                                     std::unique_ptr<PreparedWrite> *) {
       return IndexError_Unsupported;
     }
+
+    //! Overwrite existing data only after all fragment pages are pinned.
+    //! A busy page or insufficient page budget leaves every fragment intact.
+    //! If provided, previous_last receives the old bytes of the final fragment
+    //! from those same pins. The caller supplies space for that fragment and
+    //! serializes access to the record. Unsupported batches leave it intact.
+    virtual int try_overwrite_batch(const SegmentData *, size_t,
+                                    void * /*previous_last*/ = nullptr) {
+      return IndexError_Unsupported;
+    }
   };
 
   //! Destructor

@@ -240,14 +240,7 @@ class FlatSearcherProvider : public IndexProvider {
         block.reset();
         return ret != 0 ? ret : IndexError_ReadData;
       }
-      if (own_mapped_result &&
-          block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {
-        // Closing storage can unmap a region while its segment handle is
-        // retained. Buffer Pool blocks already own their page pin.
-        auto owned = IndexStorage::MemoryBlock::AllocateOwned(feature_size_);
-        std::memcpy(owned.data_, block.data(), feature_size_);
-        block = std::move(owned);
-      }
+      if (own_mapped_result) OwnMappedVector(block, feature_size_);
     }
     return 0;
   } catch (const std::bad_alloc &) {

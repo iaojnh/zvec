@@ -17,11 +17,11 @@
 #include <algorithm>
 #include <array>
 #include <memory>
-#include <ailego/pattern/scope_guard.h>
 #include <zvec/core/framework/index_document.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/turbo/batch_topk.h>
 #include "flat_index_format.h"
+#include "flat_query_context.h"
 #include "flat_searcher.h"
 #include "flat_searcher_provider.h"
 #include "flat_utility.h"
@@ -33,10 +33,11 @@ namespace core {
 /*! Brute Force Searcher Context
  */
 template <size_t BATCH_SIZE>
-class FlatSearcherContext : public IndexSearcher::Context {
+class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
  public:
   //! Constructor
-  FlatSearcherContext(const FlatSearcher<BATCH_SIZE> *owner) {
+  FlatSearcherContext(const FlatSearcher<BATCH_SIZE> *owner)
+      : FlatQueryContext<IndexDocumentHeap>(1) {
     this->reset(owner);
   }
 
@@ -46,49 +47,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
   //! Set topk of search result
   void set_topk(uint32_t topk) override {
     topk_ = topk;
-  }
-
-  //! Retrieve search result
-  const IndexDocumentList &result() const override {
-    return result(0);
-  }
-
-  //! Retrieve search result with index
-  const IndexDocumentList &result(size_t index) const override {
-    static const IndexDocumentList empty;
-    return !results_pending_ && index < result_heaps_.size()
-               ? result_heaps_[index].container()
-               : empty;
-  }
-
-  //! Retrieve result object for output
-  IndexDocumentList *mutable_result(size_t idx) override {
-    return !results_pending_ && idx < result_heaps_.size()
-               ? &result_heaps_[idx].mutable_container()
-               : nullptr;
-  }
-
-  //! Retrieve search group result with index
-  const IndexGroupDocumentList &group_result() const override {
-    return group_result(0);
-  }
-
-  //! Retrieve search group result with index
-  const IndexGroupDocumentList &group_result(size_t idx) const override {
-    static const IndexGroupDocumentList empty;
-    return !results_pending_ && idx < group_results_.size()
-               ? group_results_[idx]
-               : empty;
-  }
-
-  IndexGroupDocumentList *mutable_group_result() override {
-    return mutable_group_result(0);
-  }
-
-  IndexGroupDocumentList *mutable_group_result(size_t idx) override {
-    return !results_pending_ && idx < group_results_.size()
-               ? &group_results_[idx]
-               : nullptr;
   }
 
   //! Update the parameters of context
@@ -123,13 +81,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
     return fetch_vector_;
   }
 
-  void clear_group_results() {
-    for (auto &result : group_results_) {
-      result.clear();
-    }
-    group_topk_heaps_.clear();
-  }
-
   template <typename Run>
   int run_search(size_t count, const Run &run) try {
     const bool grouped = group_by_search();
@@ -138,28 +89,16 @@ class FlatSearcherContext : public IndexSearcher::Context {
       return IndexError_InvalidArgument;
     }
 
-    reset();
-    // Reuse the context workspace. Its results are inaccessible until the
-    // whole operation succeeds, including from filter and group callbacks.
-    results_pending_ = true;
-    const auto discard_results = ailego::ScopeGuard::Make([this] {
-      if (results_pending_) {
-        reset();
-        results_pending_ = false;
-      }
-    });
-    if (grouped) {
-      group_results_.resize(count);
-    } else {
-      result_heaps_.resize(count);
-      for (auto &heap : result_heaps_) {
+    auto batch = begin_result_batch();
+    prepare_result_rows(count, grouped);
+    if (!grouped) {
+      for (auto &heap : results_) {
         heap.limit(topk_);
         heap.set_threshold(this->threshold());
       }
     }
-    const int ret = run();
-    if (ret == 0) results_pending_ = false;
-    return ret;
+    const int status = run();
+    return status == 0 ? batch.publish() : status;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
   }
@@ -242,10 +181,8 @@ class FlatSearcherContext : public IndexSearcher::Context {
   }
 
   void reset() override {
-    for (auto &heap : result_heaps_) {
-      heap.clear();
-    }
-    clear_group_results();
+    clear_query_results();
+    clear_candidates();
   }
 
   //! Reset the context
@@ -401,7 +338,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
           qmeta.dimension(), scores_);
 
       for (size_t k = 0; k != K; ++k) {
-        IndexDocumentHeap *heap = &result_heaps_[query_index++];
+        IndexDocumentHeap *heap = &results_[query_index++];
         for (size_t j = 0; j != BATCH_SIZE; ++j) {
           heap->emplace(0, scores_[k * BATCH_SIZE + j], block_index + j);
         }
@@ -428,7 +365,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
         block, &batch_queries_[query_index * qmeta.element_size()],
         qmeta.dimension(), scores_);
 
-    IndexDocumentHeap *heap = &result_heaps_[query_index];
+    IndexDocumentHeap *heap = &results_[query_index];
     for (size_t i = 0; i != BATCH_SIZE; ++i) {
       heap->emplace(0, scores_[i], block_index + i);
     }
@@ -448,7 +385,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
           qmeta.dimension(), scores_);
 
       for (size_t k = 0; k != K; ++k) {
-        IndexDocumentHeap *heap = &result_heaps_[query_index++];
+        IndexDocumentHeap *heap = &results_[query_index++];
         for (size_t j = 0; j != BATCH_SIZE; ++j) {
           if ((block_mask & (1 << j)) != 0) {
             heap->emplace(0, scores_[k * BATCH_SIZE + j], block_index + j);
@@ -477,7 +414,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
         block, &batch_queries_[query_index * qmeta.element_size()],
         qmeta.dimension(), scores_);
 
-    IndexDocumentHeap *heap = &result_heaps_[query_index];
+    IndexDocumentHeap *heap = &results_[query_index];
     for (size_t i = 0; i != BATCH_SIZE; ++i) {
       if ((block_mask & (1 << i)) != 0) {
         heap->emplace(0, scores_[i], block_index + i);
@@ -499,7 +436,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
           qmeta.dimension(), scores_);
 
       for (size_t k = 0; k != K; ++k) {
-        result_heaps_[query_index++].emplace(0, scores_[k], feature_index);
+        results_[query_index++].emplace(0, scores_[k], feature_index);
       }
     }
     size_t query_left_count = query_count % K;
@@ -521,7 +458,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
     owner_->distance_matrix().template distance<1>(
         feature, &batch_queries_[query_index * qmeta.element_size()],
         qmeta.dimension(), scores_);
-    result_heaps_[query_index].emplace(0, scores_[0], feature_index);
+    results_[query_index].emplace(0, scores_[0], feature_index);
   }
 
  protected:
@@ -530,7 +467,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
   // until the final selected rows are mapped to primary keys.
   template <bool Filter>
   int search_row_topk(const void *query, const IndexQueryMeta &qmeta) {
-    auto &heap = result_heaps_[0];
+    auto &heap = results_[0];
     row_topk_.reset(heap.limit(), this->threshold());
     size_t feature_index = 0;
     size_t pending = 0;
@@ -605,7 +542,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
     }
     auto *topks = row_topks_.get();
     for (size_t q = 0; q < query_count; ++q) {
-      auto &heap = result_heaps_[q];
+      auto &heap = results_[q];
       topks[q].reset(heap.limit(), this->threshold());
     }
     const auto *queries = static_cast<const char *>(query);
@@ -671,7 +608,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
     for (size_t q = 0; q < query_count; ++q) {
       auto &topk = topks[q];
       topk.finish();
-      auto &heap = result_heaps_[q];
+      auto &heap = results_[q];
       auto &documents = heap.mutable_container();
       documents.reserve(topk.size());
       for (size_t i = 0; i < topk.size(); ++i) {
@@ -714,6 +651,10 @@ class FlatSearcherContext : public IndexSearcher::Context {
                               size_t query_count);
 
  private:
+  void clear_candidates() override {
+    group_topk_heaps_.clear();
+  }
+
   const FlatSearcher<BATCH_SIZE> *owner_{nullptr};
   uint32_t magic_{0};
   uint32_t topk_{0};
@@ -721,8 +662,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
   uint32_t actual_read_size_{0};
   IndexStorage::Segment::Pointer features_segment_{};
   std::shared_ptr<zvec::turbo::Quantizer> quantizer_{};
-  std::vector<IndexDocumentHeap> result_heaps_{1};
-  bool results_pending_{false};
   std::string batch_queries_{};
   turbo::BatchTopK row_topk_;
   IndexMetric::MatrixBatchDistance row_batch_distance_{};
@@ -738,7 +677,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
   // group
   uint32_t group_num_{0}, group_topk_{0};
   std::map<std::string, TopkHeap> group_topk_heaps_{};
-  std::vector<IndexGroupDocumentList> group_results_{};
   std::unique_ptr<turbo::BatchTopK[]> row_topks_;
   size_t row_topks_capacity_{0};
 };
@@ -746,7 +684,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
 template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::search_column_nofilter(
     const void *query, const IndexQueryMeta &qmeta) {
-  IndexDocumentHeap *heap = &result_heaps_[0];
+  IndexDocumentHeap *heap = &results_[0];
 
   size_t left_size = features_segment_->data_size();
   size_t block_size = feature_size_ * BATCH_SIZE;
@@ -813,7 +751,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_nofilter(
 template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
     const void *query, const IndexQueryMeta &qmeta) {
-  IndexDocumentHeap *heap = &result_heaps_[0];
+  IndexDocumentHeap *heap = &results_[0];
 
   size_t left_size = features_segment_->data_size();
   size_t block_size = feature_size_ * BATCH_SIZE;
@@ -892,7 +830,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
 template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::search_row_nofilter(
     const void *query, const IndexQueryMeta &qmeta) {
-  IndexDocumentHeap *heap = &result_heaps_[0];
+  IndexDocumentHeap *heap = &results_[0];
 
   size_t left_size = features_segment_->data_size();
   size_t read_offset = 0;
@@ -932,7 +870,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_nofilter(
 template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::search_row_filter(
     const void *query, const IndexQueryMeta &qmeta) {
-  IndexDocumentHeap *heap = &result_heaps_[0];
+  IndexDocumentHeap *heap = &results_[0];
 
   size_t left_size = features_segment_->data_size();
   size_t read_offset = 0;
@@ -1040,7 +978,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_nofilter(
   }
 
   // Normalize results
-  for (auto &heap : result_heaps_) {
+  for (auto &heap : results_) {
     for (auto &it : heap.mutable_container()) {
       it.set_key(owner_->key(it.index()));
     }
@@ -1126,7 +1064,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
   }
 
   // Normalize results
-  for (auto &heap : result_heaps_) {
+  for (auto &heap : results_) {
     for (auto &it : heap.mutable_container()) {
       it.set_key(owner_->key(it.index()));
     }
@@ -1157,7 +1095,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_nofilter(
       size_t query_offset = 0;
       const void *feature = (const char *)data.data() + offset;
 
-      for (auto &heap : result_heaps_) {
+      for (auto &heap : results_) {
         float score;
         this->feature_distance(feature, (const char *)query + query_offset,
                                qmeta.dimension(), &score);
@@ -1182,7 +1120,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_nofilter(
     size_t query_offset = 0;
     const void *feature = (const char *)data.data() + offset;
 
-    for (auto &heap : result_heaps_) {
+    for (auto &heap : results_) {
       float score;
       this->feature_distance(feature, (const char *)query + query_offset,
                              qmeta.dimension(), &score);
@@ -1193,7 +1131,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_nofilter(
   }
 
   // Normalize results
-  for (auto &heap : result_heaps_) {
+  for (auto &heap : results_) {
     for (auto &it : heap.mutable_container()) {
       it.set_key(owner_->key(it.index()));
     }
@@ -1227,7 +1165,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
         size_t query_offset = 0;
         const void *feature = (const char *)data.data() + offset;
 
-        for (auto &heap : result_heaps_) {
+        for (auto &heap : results_) {
           float score;
           this->feature_distance(feature, (const char *)query + query_offset,
                                  qmeta.dimension(), &score);
@@ -1256,7 +1194,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
       size_t query_offset = 0;
       const void *feature = (const char *)data.data() + offset;
 
-      for (auto &heap : result_heaps_) {
+      for (auto &heap : results_) {
         float score;
         this->feature_distance(feature, (const char *)query + query_offset,
                                qmeta.dimension(), &score);
@@ -1268,7 +1206,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
   }
 
   // Normalize results
-  for (auto &heap : result_heaps_) {
+  for (auto &heap : results_) {
     heap.sort();
   }
   return 0;
@@ -1357,12 +1295,12 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
           dist_t dist = 0;
           const int ret = score_vector(*provider, id, query, &dist);
           if (ret != 0) return ret;
-          result_heaps_[q].emplace(pk, dist, id);
+          results_[q].emplace(pk, dist, id);
         }
       }
       query = static_cast<const char *>(query) + qmeta.element_size();
     }
-    for (auto &heap : result_heaps_) {
+    for (auto &heap : results_) {
       heap.sort();
     }
   }

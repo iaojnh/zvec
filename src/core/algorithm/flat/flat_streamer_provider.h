@@ -76,11 +76,7 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
                  IndexStorage::MemoryBlock &block) const override try {
     const int status = get_vector_by_key(key, block);
     if (status != 0) return status;
-    if (block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {
-      auto snapshot = IndexStorage::MemoryBlock::AllocateOwned(element_size());
-      std::memcpy(snapshot.data_, block.data(), element_size());
-      block = std::move(snapshot);
-    }
+    OwnMappedVector(block, element_size());
     return 0;
   } catch (const std::bad_alloc &) {
     block.reset();

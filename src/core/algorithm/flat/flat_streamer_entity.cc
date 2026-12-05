@@ -44,6 +44,24 @@ int FetchFlatHeader(const IndexStorage::Segment::Pointer &segment,
   return segment->read_error();
 }
 
+ailego_force_inline int ReadFlatVector(
+    IndexStorage::Segment &segment, size_t offset, size_t bytes, bool snapshot,
+    IndexStorage::MemoryBlock &out,
+    const IndexStorage::MemoryBlock *arena = nullptr, size_t arena_offset = 0) {
+  if (snapshot) {
+    auto owned = arena ? arena->share_scratch_slice(arena_offset, bytes)
+                       : IndexStorage::MemoryBlock::AllocateOwned(bytes);
+    if (segment.fetch(offset, owned.data_, bytes) != bytes)
+      return segment.read_error();
+    out = std::move(owned);
+  } else if (segment.read(offset, out, bytes) != bytes) {
+    const int status = segment.read_error();
+    out.reset();
+    return status;
+  }
+  return 0;
+}
+
 // A search may add to a caller-owned heap. Bound the new selection using its
 // current worst score, then merge only the winners through the existing heap.
 void ResetBatchTopK(turbo::BatchTopK *topk, const IndexDocumentHeap &heap) {
@@ -358,7 +376,7 @@ int FlatStreamerEntity::flush(uint64_t checkpoint) {
 int FlatStreamerEntity::add(uint64_t key, const void *vec, size_t size) try {
   std::lock_guard<std::mutex> lock(mutex_);
   if (filter_same_key_) {
-    VectorLocation existing{};
+    ResolvedRow existing;
     std::shared_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
     const int status = resolve_key_locked(key, &existing);
     if (status == 0) {
@@ -1076,18 +1094,20 @@ int FlatStreamerEntity::confirm_positional_key(uint64_t key,
 }
 
 int FlatStreamerEntity::resolve_key_locked(uint64_t key,
-                                           VectorLocation *loc) const {
+                                           ResolvedRow *row) const {
   if (key == kInvalidKey) return IndexError_NoExist;
   const auto mapped = key_info_map_.find(key);
   if (mapped != key_info_map_.end()) {
-    *loc = mapped->second;
+    row->vector = mapped->second;
+    row->alias = !use_key_info_map_;
     return 0;
   }
   if (use_key_info_map_) return IndexError_NoExist;
+  row->alias = false;
   size_t offset;
-  if (!locate_position(key, loc, &offset)) return IndexError_NoExist;
+  if (!locate_position(key, &row->vector, &offset)) return IndexError_NoExist;
   if (!has_nonpositional_rows_) return 0;
-  return confirm_positional_key(key, *loc, offset);
+  return confirm_positional_key(key, row->vector, offset);
 }
 
 int FlatStreamerEntity::get_vector_by_key(
@@ -1095,28 +1115,17 @@ int FlatStreamerEntity::get_vector_by_key(
   block.reset();
   if (!storage_) return IndexError_NoReady;
   if (use_external_vector_) return IndexError_Unsupported;
-  VectorLocation loc{};
+  ResolvedRow row;
   std::shared_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
   const auto overwrite = lock_overwrite_reads();
-  const int status = resolve_key_locked(key, &loc);
+  const int status = resolve_key_locked(key, &row);
   if (status != 0) return status;
-  const bool owns_snapshot =
-      !use_key_info_map_ && key_info_map_.find(key) != key_info_map_.end();
-  if (!owns_snapshot) lock.unlock();
+  if (!row.alias) lock.unlock();
 
-  const auto segment = get_segment(loc.segment_id);
+  const auto segment = get_segment(row.vector.segment_id);
   if (!segment) return IndexError_ReadData;
-  const size_t bytes = index_meta_.element_size();
-  if (owns_snapshot) {
-    auto snapshot = IndexStorage::MemoryBlock::AllocateOwned(bytes);
-    if (segment->fetch(loc.offset, snapshot.data_, bytes) != bytes)
-      return segment->read_error();
-    block = std::move(snapshot);
-  } else if (segment->read(loc.offset, block, bytes) != bytes) {
-    block.reset();
-    return segment->read_error();
-  }
-  return 0;
+  return ReadFlatVector(*segment, row.vector.offset, index_meta_.element_size(),
+                        row.alias, block);
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
 }
@@ -1132,13 +1141,9 @@ int FlatStreamerEntity::get_vectors_by_key(
   if (!count) return 0;
   if (count > blocks.max_size()) return IndexError_NoMemory;
 
-  struct Location {
-    VectorLocation vector;
-    bool snapshot;
-  };
   constexpr size_t kInlineBatch = 128;
-  std::array<Location, kInlineBatch> inline_locations;
-  ailego::BudgetedVector<Location> overflow;
+  std::array<ResolvedRow, kInlineBatch> inline_locations;
+  ailego::BudgetedVector<ResolvedRow> overflow;
   auto *locations = inline_locations.data();
   if (count > inline_locations.size()) {
     overflow.resize(count);
@@ -1151,13 +1156,9 @@ int FlatStreamerEntity::get_vectors_by_key(
   bool holds_nonpositional = false;
   for (uint32_t i = 0; i < count; ++i) {
     auto &location = locations[i];
-    const int resolved = resolve_key_locked(keys[i], &location.vector);
+    const int resolved = resolve_key_locked(keys[i], &location);
     if (resolved != 0) return resolved;
-    const bool nonpositional =
-        !use_key_info_map_ &&
-        key_info_map_.find(keys[i]) != key_info_map_.end();
-    location.snapshot = mapped_storage || nonpositional;
-    holds_nonpositional |= nonpositional;
+    holds_nonpositional |= location.alias;
   }
   if (!holds_nonpositional) lock.unlock();
 
@@ -1191,6 +1192,7 @@ int FlatStreamerEntity::get_vectors_by_key(
 
   IndexStorage::Segment::Pointer segment;
   size_t segment_id = 0;
+  const auto *snapshots = arena.data() ? &arena : nullptr;
   for (uint32_t i = 0; i < count; ++i) {
     const auto &location = locations[i];
     const auto &loc = location.vector;
@@ -1203,23 +1205,14 @@ int FlatStreamerEntity::get_vectors_by_key(
       return IndexError_ReadData;
     }
     IndexStorage::MemoryBlock block;
-    size_t read;
-    if (location.snapshot) {
-      block = arena.data() ? arena.share_scratch_slice(i * stride, bytes)
-                           : IndexStorage::MemoryBlock::AllocateOwned(bytes);
-      read = segment->fetch(loc.offset, block.data_, bytes);
-    } else {
-      read = segment->read(loc.offset, block, bytes);
-      if (read == bytes && block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {
-        auto snapshot = IndexStorage::MemoryBlock::AllocateOwned(bytes);
-        std::memcpy(snapshot.data_, block.data(), bytes);
-        block = std::move(snapshot);
-      }
-    }
-    if (read != bytes) {
+    const int status = ReadFlatVector(*segment, loc.offset, bytes,
+                                      mapped_storage || location.alias, block,
+                                      snapshots, i * stride);
+    if (status != 0) {
       blocks.clear();
-      return segment->read_error();
+      return status;
     }
+    OwnMappedVector(block, bytes);
     blocks.push_back(std::move(block));
   }
   return 0;
@@ -2068,7 +2061,8 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     if (!segment) return IndexError_WriteData;
     std::unique_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
     uint64_t old_key = id;
-    if (use_key_info_map_ || has_nonpositional_rows_) {
+    const bool read_old_key = use_key_info_map_ || has_nonpositional_rows_;
+    if (!overwrite_state_ && read_old_key) {
       const int status = FetchFlatHeader(segment, key_offset, old_key);
       if (status != 0) return status;
     }
@@ -2078,11 +2072,14 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
         {location.offset, size, query},
         {key_offset, sizeof(key), &key},
     };
+    std::unique_lock<std::shared_mutex> overwrite;
     if (overwrite_state_) {
-      std::unique_lock<std::shared_mutex> overwrite(overwrite_state_->mutex);
-      if (!segment->write_batch(writes, old_key == key ? 1 : 2))
-        return segment->write_error();
-      overwrite_state_->revision.fetch_add(1, std::memory_order_release);
+      overwrite = std::unique_lock<std::shared_mutex>(overwrite_state_->mutex);
+      // A positional row already stores id. Resolve other old keys from the
+      // same pages admitted for the vector and its replacement key.
+      const int status = segment->try_overwrite_batch(
+          writes, read_old_key ? 2 : 1, read_old_key ? &old_key : nullptr);
+      if (status != 0) return status;
     } else if (!segment->write_batch(writes, 2)) {
       return segment->write_error();
     }
@@ -2093,6 +2090,8 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
         key_info_map_.erase(mapped);
     }
     publish_key_locked(key, id, location, std::move(pending));
+    if (overwrite_state_)
+      overwrite_state_->revision.fetch_add(1, std::memory_order_release);
   }
   ++*stats_.mutable_added_count();
   stats_.set_revision_id(meta_.revision_id + 1);
