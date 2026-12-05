@@ -183,16 +183,10 @@ class FlatStreamer : public IndexStreamer, public MergeSourceSnapshot {
     return entity_->get_vector_by_key(key);
   }
 
+  //! Keep the storage open and the row stable while using a mapped view.
   int get_vector_by_key(const uint64_t key,
-                        IndexStorage::MemoryBlock &block) const override try {
-    int ret = entity_->get_vector_by_key(key, block);
-    if (ret != 0) return ret;
-    FlatStreamerEntity::own_mapped_vectors(&block, 1, meta_.element_size(),
-                                           nullptr);
-    return 0;
-  } catch (const std::bad_alloc &) {
-    block.reset();
-    return IndexError_NoMemory;
+                        IndexStorage::MemoryBlock &block) const override {
+    return entity_->get_vector_by_key(key, block);
   }
   const void *get_vector_by_id(uint32_t id) const override {
     return get_vector_by_key(id);

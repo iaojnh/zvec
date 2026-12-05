@@ -69,22 +69,14 @@ class FlatStreamerEntity {
     uint64_t generation{0}, count{0};
     size_t block_bytes{0}, row_bytes{0}, rows_per_block{0};
   };
-  // Provider results must outlive the mapped storage or scratch that served
-  // them. Other block types already own their backing.
-  static void own_mapped_vectors(IndexStorage::MemoryBlock *blocks,
-                                 size_t count, size_t bytes,
-                                 class ReusableReadScratch *scratch);
-
   std::unique_ptr<ProviderDirectory> prepare_provider_directory(
       uint64_t count) const;
   int get_directory_vectors(const uint64_t *keys, uint32_t count,
                             std::vector<IndexStorage::MemoryBlock> &blocks,
-                            const ProviderDirectory &directory,
-                            class ReusableReadScratch *scratch) const;
+                            const ProviderDirectory &directory) const;
   int get_directory_vectors(const uint64_t *keys, uint32_t count,
                             IndexProvider::VectorBlocks &blocks,
-                            const ProviderDirectory &directory,
-                            class ReusableReadScratch *scratch) const;
+                            const ProviderDirectory &directory) const;
 
   //! Constructor
   explicit FlatStreamerEntity(IndexStreamer::Stats &stats);
@@ -197,27 +189,18 @@ class FlatStreamerEntity {
                                 IndexStorage::MemoryBlock &block) const;
 
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
-                         std::vector<IndexStorage::MemoryBlock> &blocks,
-                         class ReusableReadScratch *scratch = nullptr) const;
+                         std::vector<IndexStorage::MemoryBlock> &blocks) const;
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
-                         IndexProvider::VectorBlocks &blocks,
-                         class ReusableReadScratch *scratch = nullptr) const;
-
-  bool supports_direct_snapshots() const {
-    return storage_ && (storage_->name() == "MMapFileStorage" ||
-                        storage_->name() == "MMapFileReadStorage");
-  }
+                         IndexProvider::VectorBlocks &blocks) const;
 
  private:
   template <typename Blocks>
   int get_directory_vectors_impl(const uint64_t *keys, uint32_t count,
                                  Blocks &blocks,
-                                 const ProviderDirectory &directory,
-                                 class ReusableReadScratch *scratch) const;
+                                 const ProviderDirectory &directory) const;
   template <typename Blocks>
   int get_vectors_by_key_impl(const uint64_t *keys, uint32_t count,
-                              Blocks &blocks,
-                              class ReusableReadScratch *scratch) const;
+                              Blocks &blocks) const;
 
  public:
   //! Create a new iterator

@@ -323,6 +323,12 @@ TEST_P(FlatMemoryLifetimeTest, CallerBlocksSurviveProviderAndLaterReads) {
   ASSERT_EQ(0, provider->get_vector(key(3), first));
   copy = first;
   ASSERT_EQ(0, provider->get_vector(key(kCount - 1), tail));
+  if (storage_->name() == "MMapFileReadStorage") {
+    EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, tail.type_);
+    if (!std::get<1>(GetParam())) {
+      EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, first.type_);
+    }
+  }
   provider.reset();
   first.reset();
   check_vector(copy.data(), 3);

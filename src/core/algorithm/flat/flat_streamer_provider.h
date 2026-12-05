@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include "utility/reusable_read_scratch.h"
 #include "utility/stable_vector_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
@@ -72,11 +71,13 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
     return this->get_vector_by_key(key);
   }
 
+  //! Keep the storage open and the row stable while using a mapped view.
   int get_vector(const uint64_t key,
                  IndexStorage::MemoryBlock &block) const override {
     return this->get_vector_by_key(key, block);
   }
 
+  //! Mapped batch results follow the same lifetime as a single read.
   int get_vectors(
       const uint64_t *keys, uint32_t count,
       std::vector<IndexStorage::MemoryBlock> &blocks) const override {
@@ -92,24 +93,15 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   int get_vectors_impl(const uint64_t *keys, uint32_t count,
                        Blocks &blocks) const try {
     const auto &entity = owner_->entity();
-    auto *scratch = entity.supports_direct_snapshots() ? &snapshots_ : nullptr;
     int ret = IndexError_NotImplemented;
     if (directory_) {
-      ret = entity.get_directory_vectors(keys, count, blocks, *directory_,
-                                         scratch);
+      ret = entity.get_directory_vectors(keys, count, blocks, *directory_);
       if (ret == IndexError_NotImplemented) blocks.clear();
     }
     if (ret == IndexError_NotImplemented)
-      ret = entity.get_vectors_by_key(keys, count, blocks, scratch);
-    if (ret != 0) {
-      blocks.clear();
-      return ret;
-    }
-    if (!scratch) {
-      FlatStreamerEntity::own_mapped_vectors(blocks.data(), count,
-                                             element_size(), &snapshots_);
-    }
-    return 0;
+      ret = entity.get_vectors_by_key(keys, count, blocks);
+    if (ret != 0) blocks.clear();
+    return ret;
   } catch (const std::bad_alloc &) {
     blocks.clear();
     return IndexError_NoMemory;
@@ -137,7 +129,6 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   std::unique_ptr<FlatStreamerEntity::ProviderDirectory> directory_;
   uint32_t total_vector_count_{0};
-  mutable ReusableReadScratch snapshots_;
 };
 
 }  // namespace core

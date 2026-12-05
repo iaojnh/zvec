@@ -20,37 +20,12 @@
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
 #include "utility/merge_source_file_state.h"
-#include "utility/reusable_read_scratch.h"
 #include "flat_utility.h"
 
 namespace zvec {
 namespace core {
 
 namespace {
-IndexStorage::MemoryBlock AcquireProviderArena(ReusableReadScratch &scratch,
-                                               size_t bytes, size_t count,
-                                               size_t *stride) try {
-  constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
-  if (!bytes || bytes > SIZE_MAX - (alignment - 1)) throw std::bad_alloc();
-  *stride = ailego_align(bytes, alignment);
-  if (count > SIZE_MAX / *stride) throw std::bad_alloc();
-  const size_t arena_bytes = count * *stride;
-  auto allocate = [&] {
-    auto backing = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
-        ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{}, arena_bytes,
-        alignment);
-    return IndexStorage::MemoryBlock::MakeSharedView(backing->data(), backing);
-  };
-  auto arena = ailego::MemoryLimitPool::get_instance().capacity()
-                   ? scratch.acquire(arena_bytes, alignment, true, allocate)
-                   : allocate();
-  arena.scratch_size_ = arena_bytes;
-  return arena;
-} catch (const std::bad_alloc &) {
-  // Optional padding or arena metadata may exceed the remaining budget.
-  return {};
-}
-
 // A provider retains an immutable directory prefix. Live reads use the same
 // layout under segments_mutex_.
 struct RowDirectory {
@@ -79,42 +54,21 @@ struct RowDirectory {
   }
 };
 
-// The directory and the live key map only choose a row. This reader owns
-// the decision to retain the segment result or copy it into stable storage.
-class VectorRead {
- public:
-  VectorRead(size_t bytes, size_t count, ReusableReadScratch *scratch)
-      : bytes_(bytes) {
-    if (scratch && count)
-      arena_ = AcquireProviderArena(*scratch, bytes, count, &stride_);
+ailego_force_inline int ReadFlatVector(IndexStorage::Segment &segment,
+                                       size_t offset, size_t bytes, bool copy,
+                                       IndexStorage::MemoryBlock &out) {
+  if (copy) {
+    auto owned = IndexStorage::MemoryBlock::AllocateOwned(bytes);
+    if (segment.fetch(offset, owned.data_, bytes) != bytes)
+      return segment.read_error();
+    out = std::move(owned);
+  } else if (segment.read(offset, out, bytes) != bytes) {
+    const int status = segment.read_error();
+    out.reset();
+    return status;
   }
-
-  ailego_force_inline IndexStorage::MemoryBlock snapshot(size_t index) const {
-    return arena_.data() ? arena_.share_scratch_slice(index * stride_, bytes_)
-                         : IndexStorage::MemoryBlock::AllocateOwned(bytes_);
-  }
-
-  ailego_force_inline int read(IndexStorage::Segment &segment, size_t offset,
-                               size_t index, bool copy,
-                               IndexStorage::MemoryBlock &out) const {
-    if (copy) {
-      auto owned = snapshot(index);
-      if (segment.fetch(offset, owned.data_, bytes_) != bytes_)
-        return segment.read_error();
-      out = std::move(owned);
-    } else if (segment.read(offset, out, bytes_) != bytes_) {
-      const int status = segment.read_error();
-      out.reset();
-      return status;
-    }
-    return 0;
-  }
-
- private:
-  size_t bytes_;
-  size_t stride_{0};
-  IndexStorage::MemoryBlock arena_;
-};
+  return 0;
+}
 
 template <typename Header>
 int FetchInsertHeader(const IndexStorage::Segment::Pointer &segment,
@@ -1530,23 +1484,6 @@ const void *FlatStreamerEntity::get_vector_by_key(uint64_t key) const {
              : nullptr;
 }
 
-void FlatStreamerEntity::own_mapped_vectors(IndexStorage::MemoryBlock *blocks,
-                                            size_t count, size_t bytes,
-                                            ReusableReadScratch *scratch) {
-  size_t mapped = 0;
-  for (size_t i = 0; i < count; ++i)
-    mapped += blocks[i].type_ == IndexStorage::MemoryBlock::MBT_MMAP;
-  if (!mapped) return;
-  const VectorRead read(bytes, mapped, scratch);
-  size_t index = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (blocks[i].type_ != IndexStorage::MemoryBlock::MBT_MMAP) continue;
-    auto owned = read.snapshot(index++);
-    std::memcpy(owned.data_, blocks[i].data(), bytes);
-    blocks[i] = std::move(owned);
-  }
-}
-
 int FlatStreamerEntity::get_vector_by_key(
     const uint64_t key, IndexStorage::MemoryBlock &block) const try {
   block.reset();
@@ -1560,8 +1497,8 @@ int FlatStreamerEntity::get_vector_by_key(
   if (use_key_info_map_) key_lock.unlock();
   auto segment = get_segment(loc.segment_id);
   if (!segment) return IndexError_ReadData;
-  return VectorRead(index_meta_.element_size(), 1, nullptr)
-      .read(*segment, loc.offset, 0, copy_alias, block);
+  return ReadFlatVector(*segment, loc.offset, index_meta_.element_size(),
+                        copy_alias, block);
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
 }
@@ -1606,14 +1543,13 @@ int FlatStreamerEntity::confirm_positional_key(uint64_t key,
 
 int FlatStreamerEntity::get_vectors_by_key(
     const uint64_t *keys, uint32_t count,
-    std::vector<IndexStorage::MemoryBlock> &blocks,
-    ReusableReadScratch *scratch) const {
-  return get_vectors_by_key_impl(keys, count, blocks, scratch);
+    std::vector<IndexStorage::MemoryBlock> &blocks) const {
+  return get_vectors_by_key_impl(keys, count, blocks);
 }
-int FlatStreamerEntity::get_vectors_by_key(const uint64_t *keys, uint32_t count,
-                                           IndexProvider::VectorBlocks &blocks,
-                                           ReusableReadScratch *scratch) const {
-  return get_vectors_by_key_impl(keys, count, blocks, scratch);
+int FlatStreamerEntity::get_vectors_by_key(
+    const uint64_t *keys, uint32_t count,
+    IndexProvider::VectorBlocks &blocks) const {
+  return get_vectors_by_key_impl(keys, count, blocks);
 }
 
 std::unique_ptr<FlatStreamerEntity::ProviderDirectory>
@@ -1649,19 +1585,19 @@ FlatStreamerEntity::prepare_provider_directory(uint64_t count) const try {
 int FlatStreamerEntity::get_directory_vectors(
     const uint64_t *keys, uint32_t count,
     std::vector<IndexStorage::MemoryBlock> &blocks,
-    const ProviderDirectory &directory, ReusableReadScratch *scratch) const {
-  return get_directory_vectors_impl(keys, count, blocks, directory, scratch);
+    const ProviderDirectory &directory) const {
+  return get_directory_vectors_impl(keys, count, blocks, directory);
 }
 int FlatStreamerEntity::get_directory_vectors(
     const uint64_t *keys, uint32_t count, IndexProvider::VectorBlocks &blocks,
-    const ProviderDirectory &directory, ReusableReadScratch *scratch) const {
-  return get_directory_vectors_impl(keys, count, blocks, directory, scratch);
+    const ProviderDirectory &directory) const {
+  return get_directory_vectors_impl(keys, count, blocks, directory);
 }
 
 template <typename Blocks>
 int FlatStreamerEntity::get_directory_vectors_impl(
     const uint64_t *keys, uint32_t count, Blocks &blocks,
-    const ProviderDirectory &view, ReusableReadScratch *scratch) const try {
+    const ProviderDirectory &view) const try {
   const auto overwrite = lock_overwrite_reads();
   if (use_key_info_map_ || use_external_vector_ || !storage_ ||
       has_nonpositional_rows_.load(std::memory_order_acquire) ||
@@ -1677,13 +1613,12 @@ int FlatStreamerEntity::get_directory_vectors_impl(
   IndexProvider::resize_blocks(blocks, count);
   const RowDirectory rows{view.first_ids, view.segments, view.rows_per_block,
                           view.block_bytes, view.row_bytes};
-  const VectorRead read(view.row_bytes, count, scratch);
   for (uint32_t i = 0; i < count; ++i) {
     size_t offset;
     auto *segment = rows.locate(keys[i], &offset);
     if (!segment) return IndexError_NotImplemented;
     const int ret =
-        read.read(*segment, offset, i, scratch != nullptr, blocks[i]);
+        ReadFlatVector(*segment, offset, view.row_bytes, false, blocks[i]);
     if (ret != 0) return ret;
   }
   return 0;
@@ -1692,9 +1627,9 @@ int FlatStreamerEntity::get_directory_vectors_impl(
 }
 
 template <typename Blocks>
-int FlatStreamerEntity::get_vectors_by_key_impl(
-    const uint64_t *keys, uint32_t count, Blocks &blocks,
-    ReusableReadScratch *scratch) const try {
+int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
+                                                uint32_t count,
+                                                Blocks &blocks) const try {
   if (use_external_vector_) return IndexError_Unsupported;
   const auto overwrite = lock_overwrite_reads();
   // Most graph expansions contain at most the configured degree (100 by
@@ -1786,13 +1721,13 @@ int FlatStreamerEntity::get_vectors_by_key_impl(
   }
 
   IndexProvider::resize_blocks(blocks, count);
-  const VectorRead read(index_meta_.element_size(), count, scratch);
+  const size_t bytes = index_meta_.element_size();
   for (uint32_t i = 0; i < count; ++i) {
     const BatchRow &row = locations[i];
     const auto &segment = segments[row.segment_id];
     if (!segment) return IndexError_ReadData;
-    const int ret = read.read(*segment, row.offset, i,
-                              scratch || row.copy_alias, blocks[i]);
+    const int ret =
+        ReadFlatVector(*segment, row.offset, bytes, row.copy_alias, blocks[i]);
     if (ret != 0) return ret;
   }
   return 0;

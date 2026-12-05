@@ -83,22 +83,11 @@ class FlatSearcherProvider : public IndexProvider {
     return nullptr;
   }
 
+  //! Keep the storage open and the searcher loaded while using a mapped view.
   int get_vector(uint64_t key, IndexStorage::MemoryBlock &block) const override
       try {
     block.reset();
-    const auto index = owner_->get_id(key);
-    const int ret = get_vector_by_index(index, block);
-    if (ret != 0) return ret;
-    if (block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {
-      // Storage close can unmap a region even while its segment is retained.
-      // Returned documents need their own allocation; pooled blocks already
-      // carry a pin and keep their zero-copy path.
-      auto owned = IndexStorage::MemoryBlock::AllocateOwned(feature_size_);
-      std::memcpy(const_cast<void *>(owned.data()), block.data(),
-                  feature_size_);
-      block = std::move(owned);
-    }
-    return 0;
+    return get_vector_by_index(owner_->get_id(key), block);
   } catch (const typename FlatSearcher<BATCH_SIZE>::MetadataReadError &error) {
     block.reset();
     return error.status;

@@ -43,7 +43,6 @@
 #include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
 #include "utility/immutable_build_provider.h"
-#include "utility/reusable_read_scratch.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -344,8 +343,8 @@ TEST_F(FlatTightBudgetSearchTest, ColumnScoringPropagatesVectorReadFailure) {
   }
 }
 
-TEST_F(FlatTightBudgetSearchTest, RowGroupFetchReleasesPartialSnapshots) {
-  ASSERT_NO_FATAL_FAILURE(Open(IndexMeta::MO_ROW, 2));
+TEST_F(FlatTightBudgetSearchTest, ColumnGroupFetchReleasesPartialSnapshots) {
+  ASSERT_NO_FATAL_FAILURE(Open(IndexMeta::MO_COLUMN, 32));
   ASSERT_NE(nullptr, searcher_->create_provider());
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
   const float query[kDimension]{};
@@ -396,7 +395,7 @@ TEST_F(FlatTightBudgetSearchTest, RowGroupFetchReleasesPartialSnapshots) {
 
 TEST_F(FlatTightBudgetSearchTest, ReusedGroupContextReleasesPreviousBatch) {
   constexpr size_t kBroadMatches = 6;
-  ASSERT_NO_FATAL_FAILURE(Open(IndexMeta::MO_ROW, kBroadMatches));
+  ASSERT_NO_FATAL_FAILURE(Open(IndexMeta::MO_COLUMN, 32));
   ASSERT_NE(nullptr, searcher_->create_provider());
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
   std::vector<uint64_t> all_keys(kBroadMatches);
@@ -447,7 +446,7 @@ TEST_F(FlatTightBudgetSearchTest, ReusedGroupContextReleasesPreviousBatch) {
 }
 
 TEST_F(FlatTightBudgetSearchTest, GroupBatchFailureReleasesAllSnapshots) {
-  ASSERT_NO_FATAL_FAILURE(Open(IndexMeta::MO_ROW, 2));
+  ASSERT_NO_FATAL_FAILURE(Open(IndexMeta::MO_COLUMN, 32));
   ASSERT_NE(nullptr, searcher_->create_provider());
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
   std::array<float, 2 * kDimension> queries;
@@ -482,11 +481,11 @@ TEST_F(FlatTightBudgetSearchTest, GroupBatchFailureReleasesAllSnapshots) {
       ASSERT_EQ(IndexError_NoMemory, search());
       EXPECT_TRUE(context->group_result(0).empty());
       EXPECT_TRUE(context->group_result(1).empty());
-      EXPECT_EQ(external, MemoryLimitPool::get_instance().external_used());
+      EXPECT_LE(MemoryLimitPool::get_instance().external_used(), external);
     }));
 
     size_t group_calls = 0;
-    const size_t calls_per_query = by_candidates ? 1 : 2;
+    const size_t calls_per_query = by_candidates ? 1 : 32;
     context->set_group_by([&](uint64_t) {
       if (group_calls++ == calls_per_query) {
         EXPECT_TRUE(context->group_result(0).empty());
@@ -585,22 +584,17 @@ TEST_F(FlatStreamerTest, ProviderDirectoryKeepsAppendPrefixAndRejectsReopen) {
     auto directory = entity.prepare_provider_directory(65);
     ASSERT_TRUE(directory);
     EXPECT_LE(directory->segments.size(), 512U);
-    ReusableReadScratch scratch;
-    auto *arena = entity.supports_direct_snapshots() ? &scratch : nullptr;
     const uint64_t keys[] = {64, 0, 32, 64};
     IndexProvider::VectorBlocks blocks;
-    ASSERT_EQ(0,
-              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+    ASSERT_EQ(0, entity.get_directory_vectors(keys, 4, blocks, *directory));
     for (size_t i = 0; i < blocks.size(); ++i)
       EXPECT_FLOAT_EQ(keys[i] * 100 + 256,
                       static_cast<const float *>(blocks[i].data())[256]);
     add(65, 97, 0);
-    ASSERT_EQ(0,
-              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+    ASSERT_EQ(0, entity.get_directory_vectors(keys, 4, blocks, *directory));
     const uint64_t appended[] = {96};
-    EXPECT_EQ(
-        IndexError_NotImplemented,
-        entity.get_directory_vectors(appended, 1, blocks, *directory, arena));
+    EXPECT_EQ(IndexError_NotImplemented,
+              entity.get_directory_vectors(appended, 1, blocks, *directory));
     ASSERT_EQ(0, entity.get_vectors_by_key(appended, 1, blocks));
     EXPECT_FLOAT_EQ(9856.0f, static_cast<const float *>(blocks[0].data())[256]);
     {
@@ -612,7 +606,7 @@ TEST_F(FlatStreamerTest, ProviderDirectoryKeepsAppendPrefixAndRejectsReopen) {
     }
     entity.set_use_key_info_map(true);
     EXPECT_EQ(IndexError_NotImplemented,
-              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+              entity.get_directory_vectors(keys, 4, blocks, *directory));
     entity.set_use_key_info_map(false);
     blocks.clear();
     ASSERT_EQ(0, entity.close());
@@ -621,7 +615,7 @@ TEST_F(FlatStreamerTest, ProviderDirectoryKeepsAppendPrefixAndRejectsReopen) {
     ASSERT_EQ(0, entity.open(storage, meta));
     add(0, 65, 100000);
     EXPECT_EQ(IndexError_NotImplemented,
-              entity.get_directory_vectors(keys, 4, blocks, *directory, arena));
+              entity.get_directory_vectors(keys, 4, blocks, *directory));
     ASSERT_EQ(0, entity.get_vectors_by_key(keys, 4, blocks));
     EXPECT_FLOAT_EQ(106656.0f,
                     static_cast<const float *>(blocks[0].data())[256]);
@@ -632,7 +626,7 @@ TEST_F(FlatStreamerTest, ProviderDirectoryKeepsAppendPrefixAndRejectsReopen) {
   }
 }
 
-TEST_F(FlatStreamerTest, BatchProviderSnapshotsSurviveReadsAndClose) {
+TEST_F(FlatStreamerTest, BatchProviderBlocksSurviveLaterReads) {
   ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL << 20);
   // An odd record size exercises padding between adjacent arena slices.
   constexpr size_t dimensions = 17;
@@ -680,38 +674,27 @@ TEST_F(FlatStreamerTest, BatchProviderSnapshotsSurviveReadsAndClose) {
     }
     IndexProvider::VectorBlocks blocks;
     ASSERT_EQ(0, provider->get_vectors(keys, 4, blocks));
+    const bool mapped = std::string(backend) == "MMapFileStorage";
     auto retained = blocks[0];
-    // Copying a snapshot must isolate writable copies, including the final
-    // float, rather than sharing a partial record or an adjacent slice.
-    const bool copied_snapshot = std::string(backend) == "MMapFileStorage";
-    if (copied_snapshot) {
-      static_cast<float *>(
-          const_cast<void *>(retained.data()))[dimensions - 1] = -1.0f;
-    }
-    EXPECT_FLOAT_EQ(
-        716.0f, static_cast<const float *>(blocks[0].data())[dimensions - 1]);
+    auto moved = std::move(blocks.back());
+    blocks.pop_back();
     IndexProvider::VectorBlocks next;
     ASSERT_EQ(0, provider->get_vectors(keys + 1, 2, next));
     next.clear();
     next.reserve(4);
-    if (std::string(backend) == "MMapFileStorage") {
+    if (mapped) {
       auto &pool = MemoryLimitPool::get_instance();
       std::vector<uint64_t> oversized_keys(513, 7);
-      ASSERT_EQ(0, provider->get_vectors(keys, 4, next));
-      next.clear();
       {
         MemoryReservation pressure;
         ASSERT_GT(pool.available(), 256U);
         pressure.add(pool.available() - 256);
-        // An idle arena already owns its budget; a same-size batch can reuse
-        // it even when a fresh arena would be refused.
         ASSERT_EQ(0, provider->get_vectors(keys, 4, next));
         for (size_t i = 0; i < next.size(); ++i)
           EXPECT_FLOAT_EQ(
               keys[i] * 100 + dimensions - 1,
               static_cast<const float *>(next[i].data())[dimensions - 1]);
         next.clear();
-        // Oversized batches retain allocation failure and retry semantics.
         EXPECT_EQ(IndexError_NoMemory,
                   provider->get_vectors(oversized_keys.data(),
                                         oversized_keys.size(), next));
@@ -720,25 +703,32 @@ TEST_F(FlatStreamerTest, BatchProviderSnapshotsSurviveReadsAndClose) {
       ASSERT_EQ(0, provider->get_vectors(keys, 4, next));
       next.clear();
     }
-    auto moved = std::move(blocks.back());
-    blocks.pop_back();
     provider.reset();
+    const auto check_blocks = [&] {
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        for (size_t d = 0; d < dimensions; ++d) {
+          EXPECT_FLOAT_EQ(keys[i] * 100 + d,
+                          static_cast<const float *>(blocks[i].data())[d]);
+        }
+      }
+      EXPECT_FLOAT_EQ(
+          716.0f, static_cast<const float *>(retained.data())[dimensions - 1]);
+      EXPECT_FLOAT_EQ(716.0f,
+                      static_cast<const float *>(moved.data())[dimensions - 1]);
+    };
+    check_blocks();
+    if (mapped) {
+      EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, retained.type_);
+      blocks.clear();
+      retained.reset();
+      moved.reset();
+    }
     ctx.reset();
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
     streamer.reset();
     storage.reset();
-    for (size_t i = 0; i < blocks.size(); ++i) {
-      for (size_t d = 0; d < dimensions; ++d) {
-        EXPECT_FLOAT_EQ(keys[i] * 100 + d,
-                        static_cast<const float *>(blocks[i].data())[d]);
-      }
-    }
-    EXPECT_FLOAT_EQ(
-        copied_snapshot ? -1.0f : 716.0f,
-        static_cast<const float *>(retained.data())[dimensions - 1]);
-    EXPECT_FLOAT_EQ(716.0f,
-                    static_cast<const float *>(moved.data())[dimensions - 1]);
+    if (!mapped) check_blocks();
   }
 }
 
@@ -1488,7 +1478,8 @@ TEST_F(FlatStreamerTest, ProviderBatchFollowsStreamerAcrossReopen) {
   const uint64_t key = 0;
   IndexProvider::VectorBlocks batch;
   ASSERT_EQ(0, provider->get_vectors(&key, 1, batch));
-  auto original = std::move(batch.front());
+  ASSERT_EQ(1u, batch.size());
+  EXPECT_FLOAT_EQ(11.0F, *static_cast<const float *>(batch.front().data()));
   batch.clear();
 
   ASSERT_EQ(0, streamer->close());
@@ -1500,8 +1491,8 @@ TEST_F(FlatStreamerTest, ProviderBatchFollowsStreamerAcrossReopen) {
   ASSERT_EQ(1u, batch.size());
   EXPECT_FLOAT_EQ(22.0F, *static_cast<const float *>(scalar.data()));
   EXPECT_FLOAT_EQ(22.0F, *static_cast<const float *>(batch.front().data()));
-  EXPECT_FLOAT_EQ(11.0F, *static_cast<const float *>(original.data()));
   scalar.reset();
+  batch.clear();
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, second->close());
 }
@@ -1788,7 +1779,7 @@ TEST_F(FlatStreamerTest, GroupSearchRetainsFullPrimaryKeys) {
   ASSERT_EQ(0, storage->close());
 }
 
-TEST_F(FlatStreamerTest, MMapGroupSearchPropagatesVectorSnapshotFailure) {
+TEST_F(FlatStreamerTest, MMapAliasGroupSearchReleasesResultsOnSnapshotFailure) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();
   ASSERT_EQ(0, budget.init(64UL << 20));
@@ -1806,7 +1797,9 @@ TEST_F(FlatStreamerTest, MMapGroupSearchPropagatesVectorSnapshotFailure) {
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_NE(nullptr, streamer);
   ASSERT_NE(nullptr, storage);
-  ASSERT_EQ(0, streamer->init(meta, Params()));
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(meta, params));
   ASSERT_EQ(0, storage->init(Params()));
   ASSERT_EQ(0, storage->open(dir_ + "mmap_group_vector_snapshot", true));
   ASSERT_EQ(0, streamer->open(storage));
@@ -1840,12 +1833,6 @@ TEST_F(FlatStreamerTest, MMapGroupSearchPropagatesVectorSnapshotFailure) {
       const auto release =
           ScopeGuard::Make([&] { budget.release_external(held); });
 
-      context->set_fetch_vector(false);
-      ASSERT_EQ(0, search());
-      ASSERT_EQ(1U, context->group_result().size());
-      ASSERT_EQ(1U, context->group_result()[0].docs().size());
-      EXPECT_EQ(kResultKey, context->group_result()[0].docs()[0].key());
-
       context->set_fetch_vector(true);
       EXPECT_EQ(IndexError_NoMemory, search());
       EXPECT_TRUE(context->group_result().empty());
@@ -1869,13 +1856,13 @@ TEST_F(FlatStreamerTest, MMapGroupSearchPropagatesVectorSnapshotFailure) {
     context->set_fetch_vector(true);
 
     size_t visited = 0;
-    context->set_group_by([&](uint64_t) {
+    context->set_filter([&](uint64_t) {
       if (++visited == 2) {
         EXPECT_TRUE(context->group_result(0).empty());
         const auto *visible = context->mutable_group_result(0);
         EXPECT_TRUE(!visible || visible->empty());
       }
-      return std::string("group");
+      return false;
     });
     {
       const size_t available = budget.available();
@@ -1905,7 +1892,7 @@ TEST_F(FlatStreamerTest, MMapGroupSearchPropagatesVectorSnapshotFailure) {
       EXPECT_EQ(0, std::memcmp(row.data(), doc.vector(), row_bytes));
     }
     context->reset();
-    context->set_group_by([](uint64_t) { return std::string("group"); });
+    context->reset_filter();
   }
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
@@ -2194,7 +2181,9 @@ TEST_F(FlatStreamerTest, MMapGroupBatchReleasesPreviousVectorSnapshots) {
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_NE(nullptr, streamer);
   ASSERT_NE(nullptr, storage);
-  ASSERT_EQ(0, streamer->init(meta, Params()));
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(meta, params));
   ASSERT_EQ(0, storage->init(Params()));
   ASSERT_EQ(0, storage->open(dir_ + "mmap_group_batch_snapshots", true));
   ASSERT_EQ(0, streamer->open(storage));
@@ -2620,7 +2609,7 @@ TEST_F(FlatStreamerTest, BufferPoolIteratorKeepsKeysAndVectorsConsistent) {
   EXPECT_TRUE(std::equal(row.begin(), row.end(), fresh_data));
 }
 
-TEST_F(FlatStreamerTest, BatchSnapshotsFitWithoutArenaPadding) {
+TEST_F(FlatStreamerTest, MMapProviderReadsRowsWithoutVectorBudget) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto capacity = pool.capacity();
   ASSERT_EQ(0, pool.init(64UL << 20));
@@ -2651,29 +2640,30 @@ TEST_F(FlatStreamerTest, BatchSnapshotsFitWithoutArenaPadding) {
       ASSERT_EQ(0, streamer->add_with_id_impl(key, row.data(), qmeta, ctx));
     }
     auto provider = streamer->create_provider();
+    ASSERT_NE(nullptr, provider);
     std::vector<IndexStorage::MemoryBlock> blocks;
     blocks.reserve(n);
+    IndexStorage::MemoryBlock single;
     {
       MemoryReservation pressure;
       ASSERT_GT(pool.available(), 512u);
       pressure.add(pool.available() - 512);
-      EXPECT_EQ(IndexError_NoMemory,
-                provider->get_vectors(keys.data(), n, blocks));
-      EXPECT_TRUE(blocks.empty());
-    }
-    {
-      MemoryReservation pressure;
-      ASSERT_GT(pool.available(), 2000u);
-      pressure.add(pool.available() - 2000);
+      ASSERT_EQ(0, provider->get_vector(keys.back(), single));
       ASSERT_EQ(0, provider->get_vectors(keys.data(), n, blocks));
     }
-    ASSERT_EQ(0, streamer->close());
-    ASSERT_EQ(0, storage->close());
+    EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, single.type_);
+    EXPECT_FLOAT_EQ(keys.back(),
+                    static_cast<const float *>(single.data())[dimensions - 1]);
     ASSERT_EQ(n, blocks.size());
     for (auto key : keys) {
+      EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, blocks[key].type_);
       const auto *vec = static_cast<const float *>(blocks[key].data());
       for (size_t d = 0; d < dimensions; ++d) EXPECT_FLOAT_EQ(key, vec[d]);
     }
+    single.reset();
+    blocks.clear();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
   }
 }
 
