@@ -268,13 +268,13 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
     bf_context->reset(this);
   }
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
-  if (bf_context->group_by_search()) {
-    return bf_context->group_by_search_impl(query, qmeta, 1);
-  } else {
-    bf_context->clear_group_results();
-    return (column_major_order_ ? bf_context->search_column(query, qmeta)
-                                : bf_context->search_row(query, qmeta));
-  }
+  return bf_context->run_search(1, [&] {
+    if (bf_context->group_by_search()) {
+      return bf_context->group_by_search_impl(query, qmeta, 1);
+    }
+    return column_major_order_ ? bf_context->search_column(query, qmeta)
+                               : bf_context->search_row(query, qmeta);
+  });
 }
 
 template <size_t BATCH_SIZE>
@@ -302,13 +302,13 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
 
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
 
-  if (bf_context->group_by_search()) {
-    return bf_context->group_by_search_impl(query, qmeta, count);
-  } else {
-    bf_context->clear_group_results();
-    return (column_major_order_ ? bf_context->search_column(query, qmeta, count)
-                                : bf_context->search_row(query, qmeta, count));
-  }
+  return bf_context->run_search(count, [&] {
+    if (bf_context->group_by_search()) {
+      return bf_context->group_by_search_impl(query, qmeta, count);
+    }
+    return column_major_order_ ? bf_context->search_column(query, qmeta, count)
+                               : bf_context->search_row(query, qmeta, count);
+  });
 }
 
 template <size_t BATCH_SIZE>
@@ -341,7 +341,9 @@ int FlatSearcher<BATCH_SIZE>::search_bf_by_p_keys_impl(
 
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
 
-  return bf_context->search_bf_by_p_keys_impl(query, p_keys, qmeta, count);
+  return bf_context->run_search(count, [&] {
+    return bf_context->search_bf_by_p_keys_impl(query, p_keys, qmeta, count);
+  });
 }
 
 template <size_t BATCH_SIZE>

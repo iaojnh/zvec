@@ -330,6 +330,55 @@ TEST_F(FlatSearcherBudgetTest, ColumnScoringPropagatesVectorReadFailure) {
   }
 }
 
+TEST_F(FlatSearcherBudgetTest, OrdinaryCandidateBatchPublishesOnlyOnSuccess) {
+  ASSERT_NO_FATAL_FAILURE(open_index(true, 33));
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  constexpr uint64_t kTailKey = kFirstKey + 32;
+  const std::vector<std::vector<uint64_t>> candidates{{kTailKey}, {kFirstKey}};
+  std::vector<float> queries(2 * kDimension, 1.0f);
+  std::fill_n(queries.begin(), kDimension, 33.0f);
+  auto context = searcher_->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+  context->set_fetch_vector(false);
+
+  const auto search = [&] {
+    return searcher_->search_bf_by_p_keys_impl(queries.data(), candidates,
+                                               qmeta, 2, context);
+  };
+  const auto check_results = [&] {
+    for (size_t q = 0; q < candidates.size(); ++q) {
+      const auto &docs = context->result(q);
+      ASSERT_EQ(1U, docs.size());
+      EXPECT_EQ(candidates[q][0], docs[0].key());
+      EXPECT_FLOAT_EQ(0.0f, docs[0].score());
+    }
+  };
+  ASSERT_EQ(0, search());
+  ASSERT_NO_FATAL_FAILURE(check_results());
+
+  std::vector<uint64_t> checked;
+  context->set_filter([&](uint64_t key) {
+    EXPECT_TRUE(context->result(0).empty());
+    EXPECT_TRUE(context->result(1).empty());
+    checked.push_back(key);
+    return false;
+  });
+  ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes / 2, [&] {
+    const auto used = budget().external_used();
+    EXPECT_EQ(IndexError_NoMemory, search());
+    EXPECT_TRUE(context->result(0).empty());
+    EXPECT_TRUE(context->result(1).empty());
+    EXPECT_EQ(used, budget().external_used());
+  }));
+  EXPECT_EQ((std::vector<uint64_t>{kTailKey, kFirstKey}), checked);
+
+  ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes, [&] {
+    ASSERT_EQ(0, search());
+    ASSERT_NO_FATAL_FAILURE(check_results());
+  }));
+}
+
 TEST_F(FlatSearcherBudgetTest, GroupResultsUseOnlyFinalVectorBytes) {
   ASSERT_NO_FATAL_FAILURE(open_index(false, 2));
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
