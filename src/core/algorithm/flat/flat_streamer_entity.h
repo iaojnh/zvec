@@ -242,6 +242,11 @@ class FlatStreamerEntity {
     return out ? get_key_by_position(id, out) : IndexError_InvalidArgument;
   }
 
+  //! Read keys from one physical block for a logical scan. Deleted rows,
+  //! holes, and rows superseded by another binding yield kInvalidKey.
+  int get_live_keys_in_block(uint64_t first, size_t count,
+                             uint64_t *keys) const;
+
   inline void row_major_distance(const void *query, const void *feature,
                                  size_t fnum, float *out) const {
     const uint8_t *cur_feature = reinterpret_cast<const uint8_t *>(feature);
@@ -465,11 +470,13 @@ class FlatStreamerEntity {
   int load_linear_meta(IndexStorage::Pointer storage);
 
   //! Load keys to keys map
-  int load_segment_keys_to_map(BlockLocation block);
+  int load_segment_keys_to_map(BlockLocation block, uint64_t &positional_end);
 
   bool locate_position(uint64_t id, VectorLocation *location,
                        size_t *key_offset = nullptr) const;
 
+  int confirm_positional_key(uint64_t key, const VectorLocation &location,
+                             size_t key_offset) const;
   int resolve_key_locked(uint64_t key, VectorLocation *location) const;
   bool locate_row(uint64_t id, VectorLocation *location,
                   size_t *key_offset) const;
@@ -620,6 +627,7 @@ class FlatStreamerEntity {
   ailego::BudgetedVector<uint64_t> id_key_vector_{};
   std::atomic<size_t> published_count_{0};
   bool has_nonpositional_rows_{false};
+  bool has_deleted_rows_{false};
   bool filter_same_key_{false};
   // Linear metadata only needs rewriting after creation or vector writes.
   bool meta_dirty_{false};

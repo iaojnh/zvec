@@ -2202,36 +2202,48 @@ TEST_F(FlatStreamerTest, ContiguousQueryVectorResultBudget) {
     EXPECT_EQ(0, std::memcmp(data, row.data(), kRowBytes));
   };
 
-  ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes, [&](size_t used) {
-    SCOPED_TRACE("group to fast candidates");
-    context->set_group_params(1, 1);
-    context->set_group_by([](uint64_t) { return std::string("group"); });
-    context->set_fetch_vector(true);
-    ASSERT_EQ(0, streamer->search_bf_impl(row.data(), qmeta, context));
-    ASSERT_EQ(1U, context->group_result().size());
-    ASSERT_EQ(1U, context->group_result()[0].docs().size());
-    EXPECT_EQ(used + kRowBytes, budget.external_used());
+  enum class PreviousQuery { kGrouped, kFull, kCandidates };
+  context->set_group_by([](uint64_t) { return std::string("group"); });
+  for (auto previous : {PreviousQuery::kGrouped, PreviousQuery::kFull,
+                        PreviousQuery::kCandidates}) {
+    SCOPED_TRACE(static_cast<int>(previous));
+    ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes, [&](size_t used) {
+      if (previous == PreviousQuery::kGrouped) context->set_group_params(1, 1);
+      context->set_fetch_vector(true);
+      if (previous == PreviousQuery::kCandidates) {
+        ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(row.data(), candidates,
+                                                        qmeta, context));
+      } else {
+        ASSERT_EQ(0, streamer->search_bf_impl(row.data(), qmeta, context));
+      }
+      EXPECT_EQ(used + kRowBytes, budget.external_used());
 
-    context->set_group_params(0, 0);
-    context->set_fetch_vector(false);
-    int64_t out_id = -1;
-    float score = -1.0f;
-    EXPECT_EQ(IndexError_InvalidArgument,
-              flat->search_by_p_keys_fast(row.data(), keys, nullptr, &score, 1,
-                                          qmeta, context));
-    EXPECT_EQ(used + kRowBytes, budget.external_used());
-    ASSERT_EQ(0, flat->search_by_p_keys_fast(row.data(), keys, &out_id, &score,
-                                             1, qmeta, context));
-    EXPECT_EQ(kKey, out_id);
-    EXPECT_FLOAT_EQ(0.0f, score);
-    EXPECT_TRUE(context->group_result().empty());
-    EXPECT_EQ(used, budget.external_used());
+      context->set_group_params(0, 0);
+      context->set_fetch_vector(false);
+      int64_t out_id = -1;
+      float score = -1.0f;
+      EXPECT_EQ(IndexError_InvalidArgument,
+                flat->search_by_p_keys_fast(row.data(), keys, nullptr, &score,
+                                            1, qmeta, context));
+      EXPECT_EQ(used + kRowBytes, budget.external_used());
+      ASSERT_EQ(0, flat->search_by_p_keys_fast(row.data(), keys, &out_id,
+                                               &score, 1, qmeta, context));
+      EXPECT_EQ(kKey, out_id);
+      EXPECT_FLOAT_EQ(0.0f, score);
+      if (previous == PreviousQuery::kGrouped) {
+        EXPECT_TRUE(context->group_result().empty());
+      } else {
+        EXPECT_TRUE(context->result().empty());
+      }
+      EXPECT_EQ(used, budget.external_used());
 
-    IndexStorage::MemoryBlock snapshot;
-    const int read = provider->get_vector(kKey, snapshot);
-    EXPECT_EQ(0, read);
-    if (read == 0) ASSERT_NO_FATAL_FAILURE(check_vector(snapshot.data()));
-  }));
+      IndexStorage::MemoryBlock snapshot;
+      const int read = provider->get_vector(kKey, snapshot);
+      EXPECT_EQ(0, read);
+      if (read == 0) ASSERT_NO_FATAL_FAILURE(check_vector(snapshot.data()));
+      context->reset();
+    }));
+  }
 
   for (bool by_candidates : {false, true}) {
     SCOPED_TRACE(by_candidates);
@@ -2546,6 +2558,124 @@ TEST_F(FlatStreamerTest, BufferPoolFullGroupSearchPropagatesKeyReadFailure) {
   vector.reset();
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
+}
+
+TEST_F(FlatStreamerTest, FullGroupSearchVisitsOnlyVisibleKeys) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  constexpr size_t kDimension = 16;
+  constexpr uint64_t kOtherKey = 0;
+  constexpr uint64_t kAliasKey = 2;
+  constexpr uint64_t kOnlyDeletedKey = 3;
+  const std::vector<uint64_t> keys{kOtherKey, kAliasKey};
+  const std::vector<float> other(kDimension, 1.0f);
+  const std::vector<float> alias(kDimension, 3.0f);
+  const std::vector<float> positional(kDimension, 4.0f);
+  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    for (bool use_id_map : {false, true}) {
+      SCOPED_TRACE(use_id_map);
+      // Exercise a stale live alias, a deleted alias, and a deleted
+      // positional owner whose alias is still live.
+      for (uint32_t deleted_slot : {0u, 1u, 2u}) {
+        SCOPED_TRACE(deleted_slot);
+        auto storage = IndexFactory::CreateStorage(backend);
+        auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+        ASSERT_NE(nullptr, storage);
+        ASSERT_NE(nullptr, streamer);
+        auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+        ASSERT_NE(nullptr, flat);
+        const auto path = dir_ + "group_live_keys_" + backend + "_" +
+                          std::to_string(use_id_map) + "_" +
+                          std::to_string(deleted_slot);
+        Params params;
+        params.set(PARAM_FLAT_USE_ID_MAP, use_id_map);
+        ASSERT_EQ(0, streamer->init(meta, params));
+        ASSERT_EQ(0, storage->init(Params()));
+        ASSERT_EQ(0, storage->open(path, true));
+        ASSERT_EQ(0, streamer->open(storage));
+        auto context = streamer->create_context();
+        ASSERT_NE(nullptr, context);
+        ASSERT_EQ(0,
+                  streamer->add_impl(kOtherKey, other.data(), qmeta, context));
+        ASSERT_EQ(0,
+                  streamer->add_impl(kAliasKey, alias.data(), qmeta, context));
+        ASSERT_EQ(0, streamer->add_with_id_impl(kAliasKey, positional.data(),
+                                                qmeta, context));
+        ASSERT_EQ(0, streamer->add_with_id_impl(kOnlyDeletedKey, other.data(),
+                                                qmeta, context));
+        {
+          auto segment = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
+          ASSERT_NE(nullptr, segment);
+          DeletionMap deleted;
+          deleted.set(kOnlyDeletedKey);
+          if (deleted_slot != 0) deleted.set(deleted_slot);
+          const size_t offset = flat->entity().linear_block_size() -
+                                sizeof(BlockHeader) - sizeof(DeletionMap);
+          ASSERT_EQ(sizeof(deleted),
+                    segment->write(offset, &deleted, sizeof(deleted)));
+        }
+        ASSERT_EQ(0, streamer->flush(0));
+        context.reset();
+        ASSERT_EQ(0, streamer->close());
+        ASSERT_EQ(0, storage->close());
+        ASSERT_EQ(0, storage->open(path, false));
+        ASSERT_EQ(0, streamer->open(storage));
+        IndexStorage::MemoryBlock deleted_vector;
+        EXPECT_EQ(IndexError_NoExist,
+                  flat->get_vector(kOnlyDeletedKey, deleted_vector));
+        EXPECT_EQ(nullptr, deleted_vector.data());
+
+        std::vector<uint64_t> filtered_keys;
+        std::vector<uint64_t> grouped_keys;
+        context = streamer->create_context();
+        ASSERT_NE(nullptr, context);
+        context->set_filter([&](uint64_t key) {
+          filtered_keys.push_back(key);
+          return false;
+        });
+        context->set_group_by([&](uint64_t key) {
+          grouped_keys.push_back(key);
+          return std::string("group");
+        });
+        context->set_group_params(1, 2);
+        context->set_fetch_vector(true);
+        const auto &query = deleted_slot == 2 ? alias : positional;
+        ASSERT_EQ(0, streamer->search_bf_impl(query.data(), qmeta, context));
+        EXPECT_EQ(keys, filtered_keys);
+        EXPECT_EQ(keys, grouped_keys);
+        ASSERT_EQ(1U, context->group_result().size());
+        const auto &docs = context->group_result()[0].docs();
+        ASSERT_EQ(2U, docs.size());
+        EXPECT_EQ(kAliasKey, docs[0].key());
+        EXPECT_FLOAT_EQ(0.0f, docs[0].score());
+        ASSERT_NE(nullptr, docs[0].vector());
+        EXPECT_EQ(0, std::memcmp(docs[0].vector(), query.data(),
+                                 kDimension * sizeof(float)));
+        EXPECT_EQ(kOtherKey, docs[1].key());
+
+        if (deleted_slot != 0) {
+          filtered_keys.clear();
+          context->set_group_params(0, 0);
+          context->set_fetch_vector(false);
+          context->set_topk(4);
+          ASSERT_EQ(0, streamer->search_bf_impl(query.data(), qmeta, context));
+          EXPECT_EQ(keys, filtered_keys);
+        }
+        context.reset();
+        ASSERT_EQ(0, streamer->close());
+        ASSERT_EQ(0, storage->close());
+      }
+    }
+  }
 }
 
 TEST_F(FlatStreamerTest, BufferPoolCandidateSearchPropagatesKeyReadFailure) {

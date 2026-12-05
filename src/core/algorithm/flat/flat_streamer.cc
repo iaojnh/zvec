@@ -13,8 +13,8 @@
 // limitations under the License.
 
 #include "flat_streamer.h"
+#include <array>
 #include <limits>
-#include <ailego/pattern/scope_guard.h>
 #include <zvec/core/framework/index_factory.h>
 #include "flat_streamer_context.h"
 #include "flat_streamer_dumper.h"
@@ -421,9 +421,7 @@ int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
 
   bf_context->reset_results(count);
   size_t q = 0;
-  const auto clear_partial_results = ailego::ScopeGuard::Make([&] {
-    if (q != count) bf_context->clear_results();
-  });
+  const auto discard_results = bf_context->discard_incomplete_results(q, count);
   for (; q < count; ++q) {
     auto *heap = bf_context->result_heap();
     // Each query has its own result set; keep the configured threshold but
@@ -478,9 +476,7 @@ int FlatStreamer<BATCH_SIZE>::search_bf_by_p_keys_impl(
 
   bf_context->reset_results(count);
   size_t q = 0;
-  const auto clear_partial_results = ailego::ScopeGuard::Make([&] {
-    if (q != count) bf_context->clear_results();
-  });
+  const auto discard_results = bf_context->discard_incomplete_results(q, count);
   for (; q < count; ++q) {
     auto *heap = bf_context->result_heap();
     heap->clear();
@@ -526,7 +522,9 @@ int FlatStreamer<BATCH_SIZE>::search_external(
       std::max<size_t>(BATCH_SIZE, read_block_size_ / meta_.element_size())));
   auto *scratch = ctx->search_scratch();
 
-  for (uint32_t q = 0; q < count; ++q) {
+  size_t q = 0;
+  const auto discard_results = ctx->discard_incomplete_results(q, count);
+  for (; q < count; ++q) {
     const void *current_query =
         static_cast<const char *>(query) + q * qmeta.element_size();
     auto *heap = ctx->result_heap();
@@ -732,7 +730,7 @@ int FlatStreamer<BATCH_SIZE>::search_by_p_keys_fast(
     return IndexError_InvalidArgument;
   }
   if (flat_context->magic() != magic_) flat_context->reset(this);
-  flat_context->clear_group_results();
+  flat_context->clear_query_results();
   return entity_->search_by_p_keys_fast(query, keys, output_ids, output_scores,
                                         topk, flat_context->search_scratch());
 }
@@ -760,14 +758,24 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return bf_context->group_by()(key);
   };
 
+  std::array<uint64_t, kDefaultBlockVecCount> keys;
+  const size_t block_rows = entity_->block_vector_count();
+  if (block_rows == 0 || block_rows > keys.size())
+    return IndexError_InvalidFormat;
+  const size_t vector_count = entity_->vector_count();
   for (size_t q = 0; q < count; ++q) {
     bf_context->group_topk_heaps().clear();
-    for (node_id_t id = 0; id < entity_->vector_count(); ++id) {
-      uint64_t key;
-      const int key_status = entity_->get_key(id, &key);
+    for (size_t first = 0; first < vector_count; first += block_rows) {
+      const size_t key_count = std::min(block_rows, vector_count - first);
+      const int key_status =
+          entity_->get_live_keys_in_block(first, key_count, keys.data());
       if (key_status != 0) return key_status;
-      if (key == kInvalidKey) continue;
-      if (!bf_context->filter().is_valid() || !bf_context->filter()(key)) {
+      for (size_t slot = 0; slot < key_count; ++slot) {
+        const uint64_t key = keys[slot];
+        if (key == kInvalidKey ||
+            (bf_context->filter().is_valid() && bf_context->filter()(key))) {
+          continue;
+        }
         dist_t dist = 0;
         IndexStorage::MemoryBlock block;
         const int status = entity_->get_vector_by_key(key, block);

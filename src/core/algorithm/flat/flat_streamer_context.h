@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <ailego/pattern/scope_guard.h>
 #include "flat_streamer.h"
 
 namespace zvec {
@@ -115,15 +116,22 @@ class FlatStreamerContext : public IndexStreamer::Context {
     }
   }
 
-  void clear_group_results() {
+  // Any accepted query replaces the results of the previous query mode.
+  void clear_query_results() {
+    clear_results();
     for (auto &result : group_results_) {
       result.clear();
     }
   }
 
+  auto discard_incomplete_results(const size_t &completed, size_t count) {
+    return ailego::ScopeGuard::Make([this, &completed, count] {
+      if (completed != count) clear_results();
+    });
+  }
+
   void reset_group_results(size_t size) {
-    clear_results();
-    clear_group_results();
+    clear_query_results();
     group_results_.resize(size);
   }
 
@@ -262,8 +270,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
 
   void reset() override {
     vector_source_ = nullptr;
-    clear_results();
-    clear_group_results();
+    clear_query_results();
   }
 
   //! Reset the context
@@ -287,8 +294,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
 
   //! Reset all the query results
   void reset_results(size_t qnum) {
-    clear_results();
-    clear_group_results();
+    clear_query_results();
     results_.resize(qnum);
     stats_vec_.resize(qnum);
     for (auto &stats : stats_vec_) {
