@@ -95,8 +95,15 @@ TEST(VectorColumnIndexerTest, FlatReopenUsesCollectionLayoutWithoutAMarker) {
     EXPECT_FLOAT_EQ(kRows - 1, static_cast<const float *>(block.data())[0]);
     ASSERT_TRUE(indexer->fetch(kRows - 1));
     if (has_hole) {
-      EXPECT_EQ(core::IndexError_NoExist, provider->get_vector(1, block));
-      EXPECT_FALSE(indexer->fetch(1));
+      if (collection) {
+        // With the ID map off, Collection reads the requested slot directly.
+        ASSERT_EQ(0, provider->get_vector(1, block));
+        ASSERT_NE(nullptr, block.data());
+        EXPECT_FLOAT_EQ(0.0f, static_cast<const float *>(block.data())[0]);
+      } else {
+        EXPECT_EQ(core::IndexError_NoExist, provider->get_vector(1, block));
+        EXPECT_FALSE(indexer->fetch(1));
+      }
     }
     block.reset();
     provider.reset();
@@ -108,18 +115,41 @@ TEST(VectorColumnIndexerTest, FlatReopenUsesCollectionLayoutWithoutAMarker) {
         indexer->search({vector_column_params::DenseVector{row.data()}}, query);
     ASSERT_TRUE(results);
     const auto &hits = results.value();
-    ASSERT_EQ(has_hole ? 1u : 2u, hits->count());
+    ASSERT_EQ(has_hole && !collection ? 1u : 2u, hits->count());
     auto hit = hits->create_iterator();
     ASSERT_TRUE(hit->valid());
     EXPECT_EQ(kRows - 1, hit->doc_id());
     if (collection && has_hole) {
+      hit->next();
+      ASSERT_TRUE(hit->valid());
+      EXPECT_EQ(1u, hit->doc_id());
+
+      // A full scan still observes the invalid key and skips the hole.
+      query.bf_pks.clear();
+      row.fill(0.0f);
+      auto scan = indexer->search(
+          {vector_column_params::DenseVector{row.data()}}, query);
+      ASSERT_TRUE(scan);
+      auto scan_hit = scan.value()->create_iterator();
+      ASSERT_TRUE(scan_hit->valid());
+      EXPECT_EQ(0u, scan_hit->doc_id());
+      scan_hit->next();
+      ASSERT_TRUE(scan_hit->valid());
+      EXPECT_EQ(2u, scan_hit->doc_id());
+
       ASSERT_TRUE(indexer->close().ok());
       ASSERT_TRUE(indexer->open({use_mmap, false, false}).ok());
       row.fill(1.0f);
       ASSERT_TRUE(
           indexer->insert({vector_column_params::DenseVector{row.data()}}, 1)
               .ok());
-      EXPECT_TRUE(indexer->fetch(1));
+      query.topk = 1;
+      auto filled = indexer->search(
+          {vector_column_params::DenseVector{row.data()}}, query);
+      ASSERT_TRUE(filled);
+      auto filled_hit = filled.value()->create_iterator();
+      ASSERT_TRUE(filled_hit->valid());
+      EXPECT_EQ(1u, filled_hit->doc_id());
     }
     ASSERT_TRUE(indexer->destroy().ok());
   }

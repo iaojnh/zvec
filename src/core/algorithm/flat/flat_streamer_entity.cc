@@ -1724,12 +1724,9 @@ int FlatStreamerEntity::load_storage(IndexStorage::Pointer storage) {
   if (meta_.header.total_vector_count > next_position)
     return IndexError_InvalidFormat;
 
-  // When slots may be empty, check the stored key and deletion bit on lookup
-  // instead of reading every block at open. Generic callers may have aliases.
-  if (key_layout_ == FlatKeyLayout::kPositionalWithHoles) {
-    has_nonpositional_rows_ = true;
-    has_deleted_rows_ = true;
-  } else if (key_layout_ == FlatKeyLayout::kGeneric) {
+  // Collection owns the positional layout when the ID map is disabled.
+  // Generic callers can use aliases and need to rebuild those bindings.
+  if (key_layout_ == FlatKeyLayout::kGeneric) {
     uint64_t positional_end = meta_.header.total_vector_count;
     for (size_t i = 0; i < linear_list_count(); ++i) {
       BlockLocation head{};
@@ -1934,6 +1931,8 @@ FlatStreamerEntity::KeyMap::node_type FlatStreamerEntity::prepare_key_locked(
 void FlatStreamerEntity::publish_key_locked(uint64_t key, uint64_t position,
                                             const VectorLocation &location,
                                             KeyMap::node_type pending) {
+  if (key == kInvalidKey && key_layout_ == FlatKeyLayout::kPositionalWithHoles)
+    return;
   if (!use_key_info_map_) {
     if (key == position) {
       if (has_nonpositional_rows_) key_info_map_.erase(key);
@@ -2053,6 +2052,9 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     std::unique_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
     uint64_t old_key = id;
     const bool read_old_key = use_key_info_map_ || has_nonpositional_rows_;
+    // A nullable positional overwrite may fill a hole and publish its key.
+    const bool write_key =
+        read_old_key || key_layout_ == FlatKeyLayout::kPositionalWithHoles;
     if (!overwrite_state_ && read_old_key) {
       const int status = FetchFlatHeader(segment, key_offset, old_key);
       if (status != 0) return status;
@@ -2066,10 +2068,10 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     std::unique_lock<std::shared_mutex> overwrite;
     if (overwrite_state_) {
       overwrite = std::unique_lock<std::shared_mutex>(overwrite_state_->mutex);
-      // A positional row already stores id. Resolve other old keys from the
-      // same pages admitted for the vector and its replacement key.
+      // Resolve existing aliases from the pages admitted for the vector and
+      // its replacement key.
       const int status = segment->try_overwrite_batch(
-          writes, read_old_key ? 2 : 1, read_old_key ? &old_key : nullptr);
+          writes, write_key ? 2 : 1, read_old_key ? &old_key : nullptr);
       if (status != 0) return status;
     } else if (!segment->write_batch(writes, 2)) {
       return segment->write_error();

@@ -969,13 +969,27 @@ TEST_F(FlatStreamerTest, PositionalReopenOnlyReadsMetadata) {
     // Reading the linear metadata is independent of the number of blocks.
     EXPECT_LE(pool->stats().miss - before, 4u);
 
+    context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_topk(1);
+    const auto before_search = pool->stats().miss;
+    ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(row.data(), {{0}},
+                                                    query_meta, 1, context));
+    // The first vector and its key are on different pages.
+    EXPECT_LE(pool->stats().miss - before_search, 1u);
+    ASSERT_EQ(1u, context->result().size());
+    EXPECT_EQ(0u, context->result().front().key());
+    context.reset();
+
     auto provider = streamer->create_provider();
     ASSERT_NE(nullptr, provider);
     IndexStorage::MemoryBlock block;
     ASSERT_EQ(0, provider->get_vector(count - 1, block));
     EXPECT_EQ(0, std::memcmp(row.data(), block.data(), sizeof(row)));
     if (has_hole) {
-      EXPECT_EQ(IndexError_NoExist, provider->get_vector(1, block));
+      ASSERT_EQ(0, provider->get_vector(1, block));
+      ASSERT_NE(nullptr, block.data());
+      EXPECT_FLOAT_EQ(0.0f, static_cast<const float *>(block.data())[0]);
     }
     block.reset();
     provider.reset();
