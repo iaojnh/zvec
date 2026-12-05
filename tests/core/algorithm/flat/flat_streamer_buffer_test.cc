@@ -1117,6 +1117,7 @@ class FlatWideOverwriteTest : public FlatStreamerTest {
     streamer_ = IndexFactory::CreateStreamer("FlatStreamer");
     ASSERT_NE(nullptr, storage_);
     ASSERT_NE(nullptr, streamer_);
+    use_key_map_ = use_key_map;
     Params params;
     params.set(PARAM_FLAT_USE_ID_MAP, use_key_map);
     ASSERT_EQ(0, storage_->init({}));
@@ -1171,8 +1172,14 @@ class FlatWideOverwriteTest : public FlatStreamerTest {
     EXPECT_EQ(0, std::memcmp(value.data(), block.data(),
                              value.size() * sizeof(float)));
     if (old_key_ != 0) {
-      const auto missing = key == 0 ? old_key_ : 0;
-      EXPECT_EQ(IndexError_NoExist, provider->get_vector(missing, block));
+      if (key == 0 || use_key_map_) {
+        const auto missing = key == 0 ? old_key_ : 0;
+        EXPECT_EQ(IndexError_NoExist, provider->get_vector(missing, block));
+      } else {
+        ASSERT_EQ(0, provider->get_vector(0, block));
+        EXPECT_EQ(0, std::memcmp(value.data(), block.data(),
+                                 value.size() * sizeof(float)));
+      }
     }
   }
 
@@ -1218,6 +1225,7 @@ class FlatWideOverwriteTest : public FlatStreamerTest {
   std::vector<block_id_t> row_pages_;
   block_id_t key_page_{};
   uint64_t old_key_{};
+  bool use_key_map_{false};
   size_t revision_{};
 };
 

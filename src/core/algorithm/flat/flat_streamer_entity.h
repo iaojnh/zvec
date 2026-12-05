@@ -573,7 +573,8 @@ class FlatStreamerEntity {
 
   // Positions are derived from block layout; only one prefix per segment.
   int resolve_key_locked(uint64_t key, VectorLocation *loc,
-                         bool *copy_alias = nullptr) const;
+                         bool *copy_alias = nullptr,
+                         bool verify_position = false) const;
   int confirm_positional_key(uint64_t key, const VectorLocation &loc,
                              size_t key_offset) const;
 

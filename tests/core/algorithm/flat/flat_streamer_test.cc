@@ -1353,8 +1353,10 @@ TEST_F(FlatStreamerTest, NonPositionalKeysWithoutIdMap) {
               streamer->add_impl(2, original.data(), qmeta, context));
     auto provider = streamer->create_provider();
     IndexStorage::MemoryBlock block;
-    EXPECT_EQ(IndexError_NoExist, provider->get_vector(0, block));
-    EXPECT_EQ(IndexError_NoExist, provider->get_vector(1, block));
+    ASSERT_EQ(0, provider->get_vector(0, block));
+    EXPECT_FLOAT_EQ(original[0], *static_cast<const float *>(block.data()));
+    ASSERT_EQ(0, provider->get_vector(1, block));
+    EXPECT_FLOAT_EQ(0.0f, *static_cast<const float *>(block.data()));
     const uint64_t keys[] = {key, 2};
     IndexProvider::VectorBlocks rows;
     ASSERT_EQ(0, provider->get_vectors(keys, 2, rows));
@@ -1608,24 +1610,22 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
       const auto &expected = generic ? alias_row : row;
       EXPECT_EQ(0, std::memcmp(block.data(), expected.data(), sizeof(row)));
       if (leave_hole) {
-        const int hole_status = generic ? IndexError_NoExist : 0;
-        EXPECT_EQ(hole_status, provider->get_vector(count, block));
+        ASSERT_EQ(0, provider->get_vector(count, block));
+        EXPECT_FLOAT_EQ(0.0f, *static_cast<const float *>(block.data()));
         const std::array<uint64_t, 2> keys{key, count};
         std::vector<IndexStorage::MemoryBlock> batch;
-        EXPECT_EQ(hole_status,
-                  provider->get_vectors(keys.data(), keys.size(), batch));
-        EXPECT_EQ(generic ? 0U : 2U, batch.size());
+        ASSERT_EQ(0, provider->get_vectors(keys.data(), keys.size(), batch));
+        ASSERT_EQ(2U, batch.size());
+        EXPECT_FLOAT_EQ(0.0f, *static_cast<const float *>(batch[1].data()));
         auto query = streamer->create_context();
         ASSERT_NE(nullptr, query);
         query->set_topk(2);
         ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(
-                         row.data(), {{count, key}}, qmeta, query));
-        ASSERT_EQ(generic ? 1U : 2U, query->result().size());
+                         expected.data(), {{count, key}}, qmeta, query));
+        ASSERT_EQ(2U, query->result().size());
         EXPECT_EQ(key, query->result().front().key());
-        if (!generic) {
-          // Direct positional candidates retain the baseline hole behavior.
-          EXPECT_EQ(count, query->result().back().key());
-        }
+        EXPECT_FLOAT_EQ(0.0f, query->result().front().score());
+        EXPECT_EQ(count, query->result().back().key());
       }
     }
     ASSERT_EQ(0, streamer->close());
@@ -2465,14 +2465,27 @@ TEST_F(FlatStreamerTest, FullGroupSearchVisitsOnlyWinningLiveRows) {
     context = streamer->create_context();
     ASSERT_NE(nullptr, context);
 
-    IndexStorage::MemoryBlock missing;
-    EXPECT_EQ(IndexError_NoExist, streamer->get_vector(kDeletedKey, missing));
-    EXPECT_EQ(nullptr, missing.data());
+    IndexStorage::MemoryBlock deleted_vector;
+    const int deleted_status = use_id_map ? IndexError_NoExist : 0;
+    ASSERT_EQ(deleted_status,
+              streamer->get_vector(kDeletedKey, deleted_vector));
     auto provider = streamer->create_provider();
     ASSERT_NE(nullptr, provider);
-    IndexProvider::VectorBlocks missing_vectors;
-    EXPECT_EQ(IndexError_NoExist,
-              provider->get_vectors(&kDeletedKey, 1, missing_vectors));
+    IndexProvider::VectorBlocks deleted_batch;
+    ASSERT_EQ(deleted_status,
+              provider->get_vectors(&kDeletedKey, 1, deleted_batch));
+    if (use_id_map) {
+      EXPECT_EQ(nullptr, deleted_vector.data());
+      EXPECT_TRUE(deleted_batch.empty());
+    } else {
+      EXPECT_EQ(
+          0, std::memcmp(other.data(), deleted_vector.data(), sizeof(other)));
+      ASSERT_EQ(1U, deleted_batch.size());
+      EXPECT_EQ(
+          0, std::memcmp(other.data(), deleted_batch[0].data(), sizeof(other)));
+    }
+    deleted_vector.reset();
+    deleted_batch.clear();
     provider.reset();
 
     std::vector<uint64_t> filtered;
@@ -2517,7 +2530,7 @@ TEST_F(FlatStreamerTest, FullGroupSearchVisitsOnlyWinningLiveRows) {
   }
 }
 
-TEST_F(FlatStreamerTest, BufferPoolCandidateSearchPropagatesKeyReadFailure) {
+TEST_F(FlatStreamerTest, BufferPoolPositionalCandidatesDoNotReadKeyPage) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();
   ASSERT_EQ(0, budget.init(64UL << 20));
@@ -2560,14 +2573,22 @@ TEST_F(FlatStreamerTest, BufferPoolCandidateSearchPropagatesKeyReadFailure) {
     BlockEvictionQueue::get_instance().reclaim_for_allocation(1UL << 20);
   }
 
-  // Pin just the vector page. The candidate lookup must still read a separate
-  // key page to distinguish a positional hit from a hole in the index.
+  // A resident vector is sufficient for a positional candidate, even when
+  // there is no budget to load its separate key page.
   const auto segment = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
   ASSERT_NE(nullptr, segment);
+  const auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+  ASSERT_NE(nullptr, flat);
   const size_t row_bytes = meta.element_size();
+  const size_t key_page = (segment->data_offset() +
+                           flat->entity().block_vector_count() * row_bytes) /
+                          kVectorPageSize;
+  const auto pool = storage->vec_buffer_pool();
+  ASSERT_NE(nullptr, pool);
   IndexStorage::MemoryBlock vector;
   ASSERT_EQ(row_bytes,
             segment->read_immutable(2 * row_bytes, vector, row_bytes));
+  ASSERT_FALSE(pool->is_page_resident(key_page));
   const std::vector<std::vector<uint64_t>> missing{{3}};
   const std::vector<std::vector<uint64_t>> candidates{{3, 2}};
   {
@@ -2581,24 +2602,33 @@ TEST_F(FlatStreamerTest, BufferPoolCandidateSearchPropagatesKeyReadFailure) {
     for (auto *ctx : {&context, &grouped}) {
       EXPECT_EQ(0, streamer->search_bf_by_p_keys_impl(row.data(), missing,
                                                       qmeta, *ctx));
-      EXPECT_EQ(IndexError_NoMemory, streamer->search_bf_by_p_keys_impl(
-                                         row.data(), candidates, qmeta, *ctx));
+      EXPECT_EQ(0, streamer->search_bf_by_p_keys_impl(row.data(), candidates,
+                                                      qmeta, *ctx));
     }
+    ASSERT_EQ(1U, context->result().size());
+    EXPECT_EQ(2U, context->result()[0].key());
+    ASSERT_EQ(1U, grouped->group_result().size());
+    const auto &docs = grouped->group_result()[0].docs();
+    ASSERT_EQ(1U, docs.size());
+    EXPECT_EQ(2U, docs[0].key());
+    EXPECT_FALSE(pool->is_page_resident(key_page));
   }
 
   const std::vector<std::vector<uint64_t>> retry{{1, 2, 3}};
   ASSERT_EQ(
       0, streamer->search_bf_by_p_keys_impl(row.data(), retry, qmeta, context));
-  ASSERT_EQ(1U, context->result().size());
+  ASSERT_EQ(2U, context->result().size());
   EXPECT_EQ(2U, context->result()[0].key());
   EXPECT_FLOAT_EQ(0.0f, context->result()[0].score());
+  EXPECT_EQ(1U, context->result()[1].key());
   ASSERT_EQ(
       0, streamer->search_bf_by_p_keys_impl(row.data(), retry, qmeta, grouped));
   ASSERT_EQ(1U, grouped->group_result().size());
   const auto &docs = grouped->group_result()[0].docs();
-  ASSERT_EQ(1U, docs.size());
+  ASSERT_EQ(2U, docs.size());
   EXPECT_EQ(2U, docs[0].key());
   EXPECT_FLOAT_EQ(0.0f, docs[0].score());
+  EXPECT_EQ(1U, docs[1].key());
   vector.reset();
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());

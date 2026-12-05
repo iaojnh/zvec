@@ -459,7 +459,9 @@ int FlatStreamerEntity::add(uint64_t key, const void *vec, size_t size) try {
   if (filter_same_key_ && key != kInvalidKey) {
     VectorLocation existing{};
     std::shared_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
-    const int status = resolve_key_locked(key, &existing);
+    const int status =
+        resolve_key_locked(key, &existing, /*copy_alias=*/nullptr,
+                           /*verify_position=*/true);
     if (status == 0) return IndexError_Duplicate;
     if (status != IndexError_NoExist) return status;
   }
@@ -1537,7 +1539,8 @@ int FlatStreamerEntity::get_vector_by_key(
 }
 
 int FlatStreamerEntity::resolve_key_locked(uint64_t key, VectorLocation *loc,
-                                           bool *copy_alias) const {
+                                           bool *copy_alias,
+                                           bool verify_position) const {
   if (copy_alias) *copy_alias = false;
   if (key == kInvalidKey) return IndexError_NoExist;
   const auto mapped = key_info_map_.find(key);
@@ -1548,10 +1551,15 @@ int FlatStreamerEntity::resolve_key_locked(uint64_t key, VectorLocation *loc,
     return 0;
   }
   if (use_key_info_map_) return IndexError_NoExist;
+  // Reads use the ordinal directly. Writers checking for duplicates need to
+  // distinguish a live key from an occupied or empty slot.
+  const bool verify = verify_position &&
+                      has_nonpositional_rows_.load(std::memory_order_acquire);
   size_t key_offset;
-  if (!locate_position(key, loc, &key_offset)) return IndexError_NoExist;
-  if (!has_nonpositional_rows_.load(std::memory_order_acquire)) return 0;
-  return confirm_positional_key(key, *loc, key_offset);
+  if (!locate_position(key, loc, verify ? &key_offset : nullptr)) {
+    return IndexError_NoExist;
+  }
+  return verify ? confirm_positional_key(key, *loc, key_offset) : 0;
 }
 
 int FlatStreamerEntity::confirm_positional_key(uint64_t key,
