@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #pragma once
+#include <ailego/pattern/scope_guard.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include "utility/group_topk_heap.h"
 #include "flat_streamer.h"
@@ -121,8 +122,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
     return fetch_vector_;
   }
   auto prepare_group_results(size_t size) {
-    clear_results();
-    group_results_.clear();
+    clear_query_results();
     group_results_.resize(size);
     decltype(group_results_) result;
     result.swap(group_results_);
@@ -145,7 +145,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
 
   void clear_group_results() {
     for (auto &result : group_results_) {
-      result.clear();
+      IndexGroupDocumentList().swap(result);
     }
   }
 
@@ -154,6 +154,17 @@ class FlatStreamerContext : public IndexStreamer::Context {
       result.clear();
       if (result.capacity() > 4096) IndexDocumentList().swap(result);
     }
+  }
+
+  void clear_query_results() {
+    clear_results();
+    clear_group_results();
+  }
+
+  auto discard_incomplete_results(const size_t &completed, size_t count) {
+    return ailego::ScopeGuard::Make([this, &completed, count] {
+      if (completed != count) clear_results();
+    });
   }
 
   void topk_to_result(uint32_t idx) {
@@ -270,8 +281,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
     search_scratch_.batch_topk.release();
     group_topk_heaps_.clear();
     vector_source_ = nullptr;
-    clear_results();
-    clear_group_results();
+    clear_query_results();
   }
 
   //! Reset the context
@@ -295,13 +305,10 @@ class FlatStreamerContext : public IndexStreamer::Context {
 
   //! Reset all the query results
   void reset_results(size_t qnum) {
-    clear_group_results();
+    clear_query_results();
     results_.resize(qnum);
     stats_vec_.resize(qnum);
-    for (size_t i = 0; i < qnum; ++i) {
-      results_[i].clear();
-      stats_vec_[i].clear();
-    }
+    for (auto &stats : stats_vec_) stats.clear();
     result_heap_.clear();
     result_heap_.limit(topk_);
     result_heap_.set_threshold(this->threshold());

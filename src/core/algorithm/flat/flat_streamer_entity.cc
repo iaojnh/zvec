@@ -399,6 +399,7 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
   }
   key_info_map_.clear();
   has_nonpositional_rows_.store(false, std::memory_order_relaxed);
+  has_deleted_rows_ = false;
   external_keys_.clear();
   segment_first_id_.clear();
 
@@ -492,6 +493,7 @@ int FlatStreamerEntity::close() {
   key_info_map_lock_.reset();
   key_info_map_.clear();
   has_nonpositional_rows_.store(false, std::memory_order_relaxed);
+  has_deleted_rows_ = false;
   external_keys_.clear();
   segment_first_id_.clear();
   meta_.create_time = 0;
@@ -522,6 +524,9 @@ int FlatStreamerEntity::flush_linear_meta() {
 
   meta_.update_time = ailego::Realtime::Seconds();
   meta_.revision_id = stats_.revision_id();
+  meta_.record_positional_keys(
+      !use_key_info_map_ &&
+      !has_nonpositional_rows_.load(std::memory_order_relaxed));
   stats_.set_update_time(meta_.update_time);
   auto segment = storage_->get(FLAT_LINEAR_META_SEG_ID);
   if (ailego_unlikely(!segment)) {
@@ -875,10 +880,8 @@ int FlatStreamerEntity::search_block(const void *query, const BlockLocation &bl,
   if (!vecs || !keys) return IndexError_ReadData;
   DeletionMap keeps;
   for (size_t k = 0; k < hd->vector_count; ++k) {
-    const bool condition1 = !deletion_map->test(k);
-    const bool condition2 = filter.is_valid() ? !filter(keys[k]) : true;
-    const bool condition3 = keys[k] != kInvalidKey;
-    if (condition1 && condition2 && condition3) {
+    if (!deletion_map->test(k) && keys[k] != kInvalidKey &&
+        (!filter.is_valid() || !filter(keys[k]))) {
       keeps.set(k);
     }
   }
@@ -958,6 +961,7 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
     entity->has_nonpositional_rows_.store(
         has_nonpositional_rows_.load(std::memory_order_acquire),
         std::memory_order_relaxed);
+    entity->has_deleted_rows_ = has_deleted_rows_;
   }
   entity->segment_first_id_ = std::move(first_ids);
   entity->use_key_info_map_ = this->use_key_info_map_;
@@ -1288,16 +1292,62 @@ int FlatStreamerEntity::get_deletion_map_by_position(
                            get_block_deletion_map_offset(block), deleted);
 }
 
+int FlatStreamerEntity::get_live_keys_in_block(uint64_t first, size_t count,
+                                               uint64_t *keys) const {
+  const size_t rows = block_vector_count();
+  const uint64_t total = vector_count();
+  if (!keys || rows == 0 || count == 0 || count > rows || first % rows ||
+      first >= total || count > total - first) {
+    return IndexError_InvalidArgument;
+  }
+  int status = 0;
+  const auto overwrite = lock_overwrite_reads(status);
+  if (status != 0) return status;
+  VectorLocation location{};
+  size_t key_offset;
+  if (!locate_position(first, &location, &key_offset)) {
+    return IndexError_ReadData;
+  }
+  const auto segment = get_segment(location.segment_id);
+  const auto block = location.offset / linear_block_size();
+  DeletionMap deleted;
+  status =
+      FetchInsertHeader(segment, get_block_deletion_map_offset(block), deleted);
+  if (status != 0) return status;
+  const size_t key_bytes = count * sizeof(*keys);
+  if (segment->fetch(key_offset, keys, key_bytes) != key_bytes) {
+    return segment->read_error();
+  }
+
+  std::shared_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
+  const size_t stride = stored_vector_size();
+  for (size_t row = 0; row < count; ++row) {
+    const VectorLocation position(location.segment_id, false,
+                                  location.offset + row * stride);
+    if (deleted.test(row) || keys[row] == kInvalidKey ||
+        !key_selects_location_locked(keys[row], first + row, position)) {
+      keys[row] = kInvalidKey;
+    }
+  }
+  return 0;
+}
+
+bool FlatStreamerEntity::key_selects_location_locked(
+    uint64_t key, uint64_t id, const VectorLocation &location) const {
+  const auto found = key_info_map_.find(key);
+  return found == key_info_map_.end() ? !use_key_info_map_ && key == id
+                                      : found->second == location;
+}
+
 bool FlatStreamerEntity::key_selects_position(uint64_t key, uint32_t id) const {
   if (!use_key_info_map_ &&
       !has_nonpositional_rows_.load(std::memory_order_acquire)) {
     return key == id;
   }
   std::shared_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
-  const auto found = key_info_map_.find(key);
-  if (found == key_info_map_.end()) return !use_key_info_map_ && key == id;
   VectorLocation location{};
-  return locate_position(id, &location) && found->second == location;
+  return locate_position(id, &location) &&
+         key_selects_location_locked(key, id, location);
 }
 
 int FlatContiguousStreamerEntity::search(
@@ -1639,12 +1689,27 @@ int FlatStreamerEntity::resolve_key_locked(uint64_t key,
   size_t key_offset;
   if (!locate_position(key, loc, &key_offset)) return IndexError_NoExist;
   if (!has_nonpositional_rows_.load(std::memory_order_acquire)) return 0;
-  const auto segment = get_segment(loc->segment_id);
+  return confirm_positional_key(key, *loc, key_offset);
+}
+
+int FlatStreamerEntity::confirm_positional_key(uint64_t key,
+                                               const VectorLocation &loc,
+                                               size_t key_offset) const {
+  const auto segment = get_segment(loc.segment_id);
   uint64_t stored_key;
-  if (!segment || segment->fetch(key_offset, &stored_key, sizeof(stored_key)) !=
-                      sizeof(stored_key))
-    return segment ? segment->read_error() : IndexError_ReadData;
-  return stored_key == key ? 0 : IndexError_NoExist;
+  const int status = FetchInsertHeader(segment, key_offset, stored_key);
+  if (status != 0) return status;
+  if (stored_key != key) return IndexError_NoExist;
+  if (!has_deleted_rows_) return 0;
+
+  const size_t block = loc.offset / linear_block_size();
+  const size_t slot =
+      (key_offset - get_block_key_offset(block, 0)) / sizeof(stored_key);
+  DeletionMap deleted;
+  const int deletion_status =
+      FetchInsertHeader(segment, get_block_deletion_map_offset(block), deleted);
+  if (deletion_status != 0) return deletion_status;
+  return deleted.test(slot) ? IndexError_NoExist : 0;
 }
 
 int FlatStreamerEntity::get_vectors_by_key(
@@ -2147,6 +2212,7 @@ int FlatStreamerEntity::init_storage(IndexStorage::Pointer storage) {
   meta_.header.block_count = 0;
   meta_.header.index_meta_size = str.size();
   meta_.header.linear_list_count = 1;
+  meta_.record_positional_keys(!use_key_info_map_);
 
   adjust_segment_size(&meta_);
 
@@ -2290,7 +2356,8 @@ int FlatStreamerEntity::load_linear_meta(IndexStorage::Pointer storage) {
   return 0;
 }
 
-int FlatStreamerEntity::load_segment_keys_to_map(BlockLocation block) {
+int FlatStreamerEntity::load_segment_keys_to_map(BlockLocation block,
+                                                 uint64_t &positional_end) {
   while (this->is_valid_block(block)) {
     if (block.segment_id >= segments_.size()) return IndexError_InvalidFormat;
     const auto &segment = segments_[block.segment_id];
@@ -2314,10 +2381,17 @@ int FlatStreamerEntity::load_segment_keys_to_map(BlockLocation block) {
     const auto *deletion_map =
         static_cast<const DeletionMap *>(deletion_map_block.data());
     if (!deletion_map) return segment->read_error();
+    has_deleted_rows_ = has_deleted_rows_ || deletion_map->is_dirty();
 
     const uint64_t first_id =
         segment_first_id_[block.segment_id] +
         uint64_t{block.block_index} * block_vector_count();
+    if (!use_key_info_map_ && hd->vector_count != 0) {
+      if (first_id + hd->vector_count != positional_end) {
+        has_nonpositional_rows_.store(true, std::memory_order_relaxed);
+      }
+      positional_end = first_id;
+    }
     for (uint32_t i = 0; i < hd->vector_count; ++i) {
       const auto key = keys[i];
       if (!use_key_info_map_) {
@@ -2417,20 +2491,27 @@ int FlatStreamerEntity::load_storage(IndexStorage::Pointer storage) {
     first_id += seg->data_size() / linear_block_size() * block_vector_count();
     segments_.emplace_back(std::move(seg));
   }
+  if (meta_.header.total_vector_count > first_id)
+    return IndexError_InvalidFormat;
 
-  for (size_t i = 0; i < linear_list_count(); i++) {
-    IndexStorage::MemoryBlock head_block;
-    this->get_head_block(head_block);
-    const BlockLocation *bl =
-        reinterpret_cast<const BlockLocation *>(head_block.data());
-    if (ailego_unlikely(bl == nullptr)) {
-      LOG_ERROR("Failed to get block loc");
-      return IndexError_ReadData;
+  if (use_key_info_map_ || !meta_.has_positional_keys()) {
+    uint64_t positional_end = meta_.header.total_vector_count;
+    for (size_t i = 0; i < linear_list_count(); i++) {
+      IndexStorage::MemoryBlock head_block;
+      this->get_head_block(head_block);
+      const BlockLocation *bl =
+          reinterpret_cast<const BlockLocation *>(head_block.data());
+      if (ailego_unlikely(bl == nullptr)) {
+        LOG_ERROR("Failed to get block loc");
+        return IndexError_ReadData;
+      }
+      ret = this->load_segment_keys_to_map(*bl, positional_end);
+      if (ailego_unlikely(ret != 0)) {
+        return ret;
+      }
     }
-    BlockLocation block = *bl;
-    ret = this->load_segment_keys_to_map(block);
-    if (ailego_unlikely(ret != 0)) {
-      return ret;
+    if (!use_key_info_map_ && positional_end != 0) {
+      has_nonpositional_rows_.store(true, std::memory_order_relaxed);
     }
   }
 
@@ -2442,23 +2523,12 @@ int FlatStreamerEntity::load_storage(IndexStorage::Pointer storage) {
       size_t key_offset;
       if (id < meta_.header.total_vector_count &&
           locate_row_locked(id, &loc, &key_offset)) {
-        const auto &segment = segments_[loc.segment_id];
-        uint64_t stored_key;
-        ret = FetchInsertHeader(segment, key_offset, stored_key);
-        if (ret != 0) return ret;
-        if (stored_key == id) {
-          const auto block = key_offset / linear_block_size();
-          const auto slot =
-              (key_offset - get_block_key_offset(block, 0)) / sizeof(uint64_t);
-          DeletionMap deleted;
-          ret = FetchInsertHeader(segment, get_block_deletion_map_offset(block),
-                                  deleted);
-          if (ret != 0) return ret;
-          if (!deleted.test(slot)) {
-            it = key_info_map_.erase(it);
-            continue;
-          }
+        ret = confirm_positional_key(id, loc, key_offset);
+        if (ret == 0) {
+          it = key_info_map_.erase(it);
+          continue;
         }
+        if (ret != IndexError_NoExist) return ret;
       }
       ++it;
     }

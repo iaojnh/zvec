@@ -334,6 +334,11 @@ class FlatStreamerEntity {
     return result;
   }
 
+  // Read the live, authoritative keys of a physical block. Deleted or
+  // superseded rows and positional holes return kInvalidKey.
+  int get_live_keys_in_block(uint64_t first, size_t count,
+                             uint64_t *keys) const;
+
   inline void row_major_distance(const void *query, const void *feature,
                                  size_t fnum, float *out) const {
     const uint8_t *cur_feature = reinterpret_cast<const uint8_t *>(feature);
@@ -412,6 +417,9 @@ class FlatStreamerEntity {
   int recover_pending_overwrite();
 
   std::shared_lock<std::shared_mutex> lock_overwrite_reads(int &status) const;
+
+  bool key_selects_location_locked(uint64_t key, uint64_t id,
+                                   const VectorLocation &location) const;
 
   int read_block_payload(const BlockLocation &block,
                          IndexStorage::MemoryBlock &vectors,
@@ -586,10 +594,12 @@ class FlatStreamerEntity {
   int load_linear_meta(IndexStorage::Pointer storage);
 
   //! Load keys to keys map
-  int load_segment_keys_to_map(BlockLocation block);
+  int load_segment_keys_to_map(BlockLocation block, uint64_t &positional_end);
 
   // Positions are derived from block layout; only one prefix per segment.
   int resolve_key_locked(uint64_t key, VectorLocation *loc) const;
+  int confirm_positional_key(uint64_t key, const VectorLocation &loc,
+                             size_t key_offset) const;
 
   bool locate_position(uint64_t id, VectorLocation *loc,
                        size_t *key_offset = nullptr) const;
@@ -797,6 +807,8 @@ class FlatStreamerEntity {
   // With the full map disabled, only non-positional keys need map entries.
   KeyMap key_info_map_{};
   std::atomic<bool> has_nonpositional_rows_{false};
+  // Set while loading, and then immutable until the entity is closed.
+  bool has_deleted_rows_{false};
   // Only external sources need an ordered directory for bounded random reads.
   // Mapped backing stays charged until the directory storage is released.
   std::vector<uint64_t, ailego::RetainedBlockAllocator<uint64_t>>
