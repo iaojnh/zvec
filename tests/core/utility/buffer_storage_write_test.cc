@@ -387,8 +387,6 @@ TEST_F(BufferStorageWriteTest, BudgetRefusedReopenPreservesPublishedState) {
   ASSERT_EQ(sizeof(actual), original->fetch(0, actual, sizeof(actual)));
   EXPECT_STREQ(payload, actual);
   const auto original_pool = storage->vec_buffer_pool();
-  const auto original_resolved_path = storage->resolved_file_path();
-  ASSERT_FALSE(original_resolved_path.empty());
 
   const std::string candidate_path = file_path_ + "-candidate";
   AILEGO_DEFER([&] { ailego::File::Delete(candidate_path); });
@@ -396,9 +394,6 @@ TEST_F(BufferStorageWriteTest, BudgetRefusedReopenPreservesPublishedState) {
   ASSERT_NE(nullptr, candidate);
   ASSERT_EQ(0, candidate->init(ailego::Params{}));
   ASSERT_EQ(0, candidate->open(candidate_path, true));
-  const auto candidate_resolved_path = candidate->resolved_file_path();
-  ASSERT_FALSE(candidate_resolved_path.empty());
-  ASSERT_NE(original_resolved_path, candidate_resolved_path);
   ASSERT_EQ(0, candidate->append("new", 4096));
   ASSERT_EQ(0, candidate->close());
 
@@ -410,7 +405,6 @@ TEST_F(BufferStorageWriteTest, BudgetRefusedReopenPreservesPublishedState) {
   ASSERT_EQ(IndexError_NoMemory, ret);
   ASSERT_EQ(original_pool, storage->vec_buffer_pool());
   EXPECT_EQ(file_path_, storage->file_path());
-  EXPECT_EQ(original_resolved_path, storage->resolved_file_path());
   EXPECT_TRUE(storage->has("old"));
   ASSERT_EQ(sizeof(actual), original->fetch(0, actual, sizeof(actual)));
   EXPECT_STREQ(payload, actual);
@@ -418,11 +412,9 @@ TEST_F(BufferStorageWriteTest, BudgetRefusedReopenPreservesPublishedState) {
 
   ASSERT_EQ(0, storage->open(candidate_path, false));
   EXPECT_EQ(candidate_path, storage->file_path());
-  EXPECT_EQ(candidate_resolved_path, storage->resolved_file_path());
   EXPECT_TRUE(storage->has("new"));
   EXPECT_FALSE(storage->has("old"));
   EXPECT_EQ(0, storage->close());
-  EXPECT_TRUE(storage->resolved_file_path().empty());
 }
 
 TEST_F(BufferStorageWriteTest, SameFileReopenKeepsExistingSegmentAndBorrow) {

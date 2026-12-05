@@ -25,6 +25,7 @@
 #include "utility/group_candidate_collector.h"
 #include "utility/group_topk_heap.h"
 #include "flat_index_format.h"
+#include "flat_query_context.h"
 #include "flat_searcher.h"
 #include "flat_searcher_provider.h"
 #include "flat_utility.h"
@@ -36,7 +37,7 @@ namespace core {
 /*! Brute Force Searcher Context
  */
 template <size_t BATCH_SIZE>
-class FlatSearcherContext : public IndexSearcher::Context {
+class FlatSearcherContext : public FlatQueryContext {
  public:
   //! Constructor
   FlatSearcherContext(const FlatSearcher<BATCH_SIZE> *owner) {
@@ -51,18 +52,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
     topk_ = topk;
   }
 
-  //! Retrieve search result
-  const IndexDocumentList &result() const override {
-    return result(0);
-  }
-
-  //! Retrieve search result with index
-  const IndexDocumentList &result(size_t index) const override {
-    static const IndexDocumentList empty;
-    return !results_pending_ && index < results_.size() ? results_[index]
-                                                        : empty;
-  }
-
   template <typename Search>
   int run_search(bool grouped, Search &&search) {
     if (grouped && !this->group_by().is_valid()) {
@@ -70,14 +59,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
       return IndexError_InvalidArgument;
     }
 
-    // The context owns the work buffers during scoring. Publish only after
-    // every query in the batch has succeeded and its output is ready.
-    results_pending_ = true;
-    const auto cleanup = ailego::ScopeGuard::Make([this, grouped] {
-      // Group staging rolls its own documents back, retaining empty slots.
-      if (results_pending_ && !grouped) reset();
-      results_pending_ = false;
-    });
+    ResultBatch batch(*this, grouped);
     if (grouped) {
       clear_ordinary_results();
     } else {
@@ -86,17 +68,15 @@ class FlatSearcherContext : public IndexSearcher::Context {
     const int status = search();
     if (status != 0) return status;
     if (!grouped) materialize_results();
-    results_pending_ = false;
-    return 0;
-  }
-
-  //! Retrieve result object for output
-  IndexDocumentList *mutable_result(size_t idx) override {
-    return !results_pending_ && idx < results_.size() ? &results_[idx]
-                                                      : nullptr;
+    return batch.publish();
   }
 
  private:
+  void finish_result_batch(bool grouped, bool published) override {
+    group_topk_heaps_.clear();
+    if (!grouped && !published) reset();
+  }
+
   void materialize_results() {
     const bool reuse = reuse_top_one_buffers(result_heaps_.size());
     results_.resize(result_heaps_.size());
@@ -112,29 +92,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
   }
 
  public:
-  //! Retrieve search group result with index
-  const IndexGroupDocumentList &group_result() const override {
-    return group_result(0);
-  }
-
-  //! Retrieve search group result with index
-  const IndexGroupDocumentList &group_result(size_t idx) const override {
-    static const IndexGroupDocumentList empty;
-    return !results_pending_ && idx < group_results_.size()
-               ? group_results_[idx]
-               : empty;
-  }
-
-  IndexGroupDocumentList *mutable_group_result() override {
-    return mutable_group_result(0);
-  }
-
-  IndexGroupDocumentList *mutable_group_result(size_t idx) override {
-    return !results_pending_ && idx < group_results_.size()
-               ? &group_results_[idx]
-               : nullptr;
-  }
-
   //! Update the parameters of context
   int update(const ailego::Params & /*params*/) override {
     return 0;
@@ -165,23 +122,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
 
   bool fetch_vector() const override {
     return fetch_vector_;
-  }
-
-  auto prepare_group_results(size_t size) {
-    group_results_.clear();
-    group_results_.resize(size);
-    decltype(group_results_) result;
-    result.swap(group_results_);
-    return result;
-  }
-
-  void discard_group_results(
-      ailego::BudgetedVector<IndexGroupDocumentList> &result) {
-    if (result.empty()) return;
-    for (auto &query : result) {
-      IndexGroupDocumentList().swap(query);
-    }
-    group_results_.swap(result);
   }
 
   void clear_group_results() {
@@ -249,7 +189,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
     matrix_scratch_ = {};
     decltype(row_query_buffer_)().swap(row_query_buffer_);
     clear_group_results();
-    results_pending_ = false;
   }
 
   //! Reset the context
@@ -812,7 +751,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
   std::vector<BudgetedIndexCandidateHeap,
               ailego::BudgetedAllocator<BudgetedIndexCandidateHeap>>
       result_heaps_{};
-  ailego::BudgetedVector<IndexDocumentList> results_;
   std::vector<char, ailego::BudgetedAllocator<char>> batch_queries_{};
   size_t query_base_{0};
   turbo::BatchTopK row_topk_;
@@ -826,12 +764,10 @@ class FlatSearcherContext : public IndexSearcher::Context {
   std::array<uint64_t, BATCH_SIZE> row_batch_indices_{};
   float scores_[BATCH_SIZE * BATCH_SIZE];
   bool fetch_vector_{false};
-  bool results_pending_{false};
 
   // group
   uint32_t group_num_{0}, group_topk_{0};
   GroupTopkMap<node_id_t, dist_t> group_topk_heaps_{};
-  ailego::BudgetedVector<IndexGroupDocumentList> group_results_{};
 };
 
 template <size_t BATCH_SIZE>
@@ -1420,11 +1356,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
 template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
     const void *query, const IndexQueryMeta &qmeta, uint32_t count) {
-  auto batch = this->prepare_group_results(count);
-  const auto cleanup = ailego::ScopeGuard::Make([&] {
-    discard_group_results(batch);
-    group_topk_heaps_.clear();
-  });
+  reset_group_rows(count);
 
   std::function<std::string(uint64_t)> group_by = [&](uint64_t key) {
     return this->group_by()(key);
@@ -1456,10 +1388,9 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
           groups.finish_heaps(this->group_topk_heaps(), this->group_topk());
       if (ret != 0) return ret;
     }
-    this->materialize_group_result(batch[q]);
+    this->materialize_group_result(group_results_[q]);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
-  group_results_.swap(batch);
   return 0;
 }
 
@@ -1468,14 +1399,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_key_rows(
     const void *query, const std::vector<uint64_t> *p_keys,
     const IndexQueryMeta &qmeta, uint32_t count) {
   const bool grouped = this->group_by_search();
-  decltype(group_results_) batch;
-  if (grouped) {
-    batch = this->prepare_group_results(count);
-  }
-  const auto cleanup = ailego::ScopeGuard::Make([&] {
-    discard_group_results(batch);
-    group_topk_heaps_.clear();
-  });
+  if (grouped) reset_group_rows(count);
   int provider_status = 0;
   auto provider = owner_->create_flat_provider(provider_status);
   if (!provider) return provider_status;
@@ -1505,10 +1429,9 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_key_rows(
             groups.finish_heaps(this->group_topk_heaps(), this->group_topk());
         if (ret != 0) return ret;
       }
-      this->materialize_group_result(batch[q]);
+      this->materialize_group_result(group_results_[q]);
       query = static_cast<const char *>(query) + qmeta.element_size();
     }
-    group_results_.swap(batch);
   } else {
     results_.clear();
     prepare_result_heaps(count);

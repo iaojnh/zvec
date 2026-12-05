@@ -29,8 +29,6 @@
 namespace zvec {
 namespace core {
 
-class RollbackFile;
-
 /*! Index Storage
  */
 class IndexStorage : public IndexModule {
@@ -831,6 +829,16 @@ class IndexStorage : public IndexModule {
                                     std::unique_ptr<PreparedWrite> *) {
       return IndexError_Unsupported;
     }
+
+    //! Overwrite existing data only after all fragment pages are pinned.
+    //! A busy page or insufficient page budget leaves every fragment intact.
+    //! If provided, previous_last receives the old bytes of the final fragment
+    //! from those same pins. The caller supplies space for that fragment and
+    //! serializes access to the record. Unsupported batches leave it intact.
+    virtual int try_overwrite_batch(const SegmentData *, size_t,
+                                    void * /*previous_last*/ = nullptr) {
+      return IndexError_Unsupported;
+    }
   };
 
   //! Destructor
@@ -937,17 +945,6 @@ class IndexStorage : public IndexModule {
   virtual int open_temporary(const std::string &path,
                              ailego::File::Identity *) {
     return open(path, true);
-  }
-
- public:
-  //! Return the current index location for sibling scratch, if available.
-  virtual std::string resolved_file_path() const {
-    return "";
-  }
-
-  //! Open temporary rollback storage near the live index, if possible.
-  virtual bool create_rollback_file(RollbackFile *) const {
-    return false;
   }
 };
 

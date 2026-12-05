@@ -18,7 +18,6 @@
 #include <cassert>
 #include <cinttypes>
 #include <cstring>
-#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -27,7 +26,6 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -45,7 +43,6 @@
 #include "merge_source_file_state.h"
 #include "resident_read_scope.h"
 #include "reusable_read_scratch.h"
-#include "rollback_file.h"
 #include "utility_params.h"
 
 #if defined(_MSC_VER)
@@ -1114,35 +1111,17 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
         return IndexStorage::Segment::write_batch(writes, count);
       }
 
-      std::shared_lock<std::shared_mutex> latch(
-          owner_->mapping_shards_[owner_->mapping_shard_id()].mtx);
-      if (!active()) return false;
-      if (ailego_unlikely(!owner_->buffer_pool_handle_ ||
-                          !owner_->buffer_pool_ ||
-                          owner_->corrupted_.load(std::memory_order_acquire))) {
-        return false;
-      }
-      if (!owner_->buffer_pool_->writable()) {
-        return true;
-      }
+      buffer_storage_write_error =
+          write_fragments(writes, count, /*overwrite=*/false, nullptr);
+      return buffer_storage_write_error == 0;
+    }
 
-      std::array<ailego::VecBufferWriteFragment, kMaxCoalescedWrites>
-          fragments{};
-      uint64_t write_end = 0;
-      if (!make_write_fragments(writes, count, fragments.data(), write_end))
-        return false;
-
-      if (write_end != 0) {
-        const auto status = owner_->buffer_pool_handle_->write_fragments_status(
-            fragments.data(), count);
-        if (status != ailego::PageWriteStatus::kOk) {
-          if (status == ailego::PageWriteStatus::kNoMemory)
-            buffer_storage_write_error = IndexError_NoMemory;
-          return false;
-        }
-      }
-      publish_written_size(write_end);
-      return true;
+    int try_overwrite_batch(const SegmentData *writes, size_t count,
+                            void *previous_last) override {
+      if (!count) return 0;
+      if (!writes) return IndexError_InvalidArgument;
+      if (count > kMaxCoalescedWrites) return IndexError_Unsupported;
+      return write_fragments(writes, count, /*overwrite=*/true, previous_last);
     }
 
     int prepare_write_batch(const SegmentData *writes, size_t count,
@@ -1339,6 +1318,42 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
       uint64_t write_end_{0};
     };
 
+    int write_fragments(const SegmentData *writes, size_t count, bool overwrite,
+                        void *previous_last) {
+      if (!active()) return IndexError_WriteData;
+      std::shared_lock<std::shared_mutex> latch(
+          owner_->mapping_shards_[owner_->mapping_shard_id()].mtx);
+      if (!active() || !owner_->buffer_pool_handle_ || !owner_->buffer_pool_ ||
+          owner_->corrupted_.load(std::memory_order_acquire)) {
+        return IndexError_WriteData;
+      }
+      if (!owner_->buffer_pool_->writable()) {
+        return overwrite ? IndexError_WriteData : 0;
+      }
+      std::array<ailego::VecBufferWriteFragment, kMaxCoalescedWrites>
+          fragments{};
+      uint64_t write_end = 0;
+      if (!make_write_fragments(writes, count, fragments.data(), write_end) ||
+          (overwrite && write_end > data_size())) {
+        return IndexError_WriteData;
+      }
+      if (write_end == 0 && overwrite) return 0;
+      if (write_end != 0) {
+        auto &handle = *owner_->buffer_pool_handle_;
+        const auto status =
+            overwrite ? handle.try_overwrite_fragments_status(
+                            fragments.data(), count, previous_last)
+                      : handle.write_fragments_status(fragments.data(), count);
+        if (status == ailego::PageWriteStatus::kNoMemory)
+          return IndexError_NoMemory;
+        if (status == ailego::PageWriteStatus::kReadError)
+          return IndexError_ReadData;
+        if (status != ailego::PageWriteStatus::kOk) return IndexError_WriteData;
+      }
+      publish_written_size(write_end);
+      return 0;
+    }
+
     bool make_write_fragments(const SegmentData *writes, size_t count,
                               ailego::VecBufferWriteFragment *fragments,
                               uint64_t &write_end) const {
@@ -1512,43 +1527,6 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
     return file_name_;
   }
 
-  std::string resolved_file_path() const override {
-    if (!buffer_pool_) return {};
-    const auto handle = BackingFileHandle(buffer_pool_->file_descriptor());
-    std::string path;
-    if (!ailego::FileHelper::GetFilePath(handle, &path) ||
-        !(ailego::File::IdentifyPath(path) == ailego::File::Identify(handle))) {
-      return {};
-    }
-    const auto target = ailego::FileHelper::PathFromUtf8(path);
-    if (!target.is_absolute()) return {};
-    if (!staged_file_) return path;
-
-    // Until publication the descriptor points inside a private sibling.
-    // Keep rollback scratch beside it so publishing can remove that sibling.
-    return ailego::FileHelper::PathToUtf8(target.parent_path().parent_path() /
-                                          target.filename());
-  }
-
-  bool create_rollback_file(RollbackFile *scratch) const override {
-    if (!buffer_pool_) return false;
-#if !defined(_WIN32)
-    if ((staged_file_ || rollback_parent_.matches(
-                             FileIdentity(buffer_pool_->file_descriptor()))) &&
-        scratch->create(rollback_parent_)) {
-      return true;
-    }
-#endif
-    // If the cached descriptor was released or the file moved to a different
-    // directory, discover the current path from the open file.
-    const auto path = ailego::FileHelper::PathFromUtf8(resolved_file_path());
-#if !defined(_WIN32)
-    // A long or unnamed file can still use the directory verified at open.
-    if (path.empty()) return scratch->create(rollback_parent_);
-#endif
-    return scratch->create(path.parent_path());
-  }
-
   ailego::File::Identity shared_file_identity() const override {
     return buffer_pool_ ? FileIdentity(buffer_pool_->file_descriptor())
                         : ailego::File::Identity{};
@@ -1624,9 +1602,6 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
     }
     file_name_.swap(candidate.file_name_);
     staged_file_.swap(candidate.staged_file_);
-#if !defined(_WIN32)
-    rollback_parent_.swap(candidate.rollback_parent_);
-#endif
     buffer_pool_.swap(candidate.buffer_pool_);
     buffer_pool_handle_.swap(candidate.buffer_pool_handle_);
     segments_.swap(candidate.segments_);
@@ -1754,23 +1729,8 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
 
     try {
       const auto &io_path = staged_file_ ? staged_file_->path() : path;
-#if !defined(_WIN32)
-      std::shared_ptr<ailego::VecBufferPool> candidate_pool;
-      while (!candidate_pool) {
-        try {
-          candidate_pool = std::make_shared<ailego::VecBufferPool>(
-              io_path, writable, staged_file_ != nullptr);
-        } catch (const std::system_error &error) {
-          if (!RollbackDirectory::release_cached_descriptor(
-                  error.code().value())) {
-            throw;
-          }
-        }
-      }
-#else
       auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
           io_path, writable, staged_file_ != nullptr);
-#endif
       // Admission and parsing may release this pool before it is published.
       if (temporary_) candidate_pool->discard_on_close();
       if (created_file->valid &&
@@ -1778,13 +1738,6 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
         LOG_ERROR("Index file was replaced during creation %s", path.c_str());
         return IndexError_OpenFile;
       }
-#if !defined(_WIN32)
-      if (writable) {
-        rollback_parent_.open_for_file(
-            io_path, FileIdentity(candidate_pool->file_descriptor()),
-            staged_file_ ? path : std::string{});
-      }
-#endif
       auto candidate_handle =
           std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
       auto generation = std::allocate_shared<DirectoryGeneration>(
@@ -2410,9 +2363,6 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
     buffer_pool_handle_.reset();
     buffer_pool_.reset();
     staged_file_.reset();
-#if !defined(_WIN32)
-    rollback_parent_.reset();
-#endif
     cache_enabled_ = false;
     prepared_writes_.reset();
     refreshed_during_writeback_ = false;
@@ -2852,9 +2802,6 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
   // buffer manager
   std::string file_name_;
   std::unique_ptr<ailego::StagedPath> staged_file_;
-#if !defined(_WIN32)
-  RollbackDirectory rollback_parent_;
-#endif
   using SegmentMap =
       std::unordered_map<std::string_view, SegmentState,
                          std::hash<std::string_view>,

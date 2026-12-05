@@ -1372,7 +1372,6 @@ TEST_F(FlatStreamerTest, NonPositionalKeysWithoutIdMap) {
     EXPECT_FLOAT_EQ(original[0], *static_cast<const float *>(rows[0].data()));
     EXPECT_FLOAT_EQ(replacement[0],
                     *static_cast<const float *>(rows[1].data()));
-    rows.clear();
     EXPECT_EQ(3u, provider->count());
     if (!create) {
       IndexStorage::MemoryBlock original_row;
@@ -1381,9 +1380,11 @@ TEST_F(FlatStreamerTest, NonPositionalKeysWithoutIdMap) {
           0, streamer->add_with_id_impl(0, replacement.data(), qmeta, context));
       EXPECT_FLOAT_EQ(original[0],
                       *static_cast<const float *>(original_row.data()));
+      EXPECT_FLOAT_EQ(original[0], *static_cast<const float *>(rows[0].data()));
       EXPECT_EQ(IndexError_NoExist, provider->get_vector(key, block));
       EXPECT_EQ(0, streamer->add_impl(key, original.data(), qmeta, context));
     }
+    rows.clear();
     provider.reset();
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
@@ -1861,7 +1862,11 @@ TEST_F(FlatStreamerTest, MMapGroupSearchPropagatesVectorSnapshotFailure) {
 
     size_t visited = 0;
     context->set_group_by([&](uint64_t) {
-      if (++visited == 2) EXPECT_TRUE(context->group_result(0).empty());
+      if (++visited == 2) {
+        EXPECT_TRUE(context->group_result(0).empty());
+        const auto *visible = context->mutable_group_result(0);
+        EXPECT_TRUE(!visible || visible->empty());
+      }
       return std::string("group");
     });
     {
@@ -2133,6 +2138,20 @@ TEST_F(FlatStreamerTest, NonPositionalResultUsesOneVectorSnapshot) {
       }
     }
     context->set_group_params(0, 0);
+    size_t visited = 0;
+    context->set_filter([&](uint64_t) {
+      if (++visited == 2) {
+        EXPECT_TRUE(context->result(0).empty());
+        const auto *visible = context->mutable_result(0);
+        EXPECT_TRUE(!visible || visible->empty());
+        throw FlatStreamerEntity::ReadError{IndexError_ReadData};
+      }
+      return false;
+    });
+    EXPECT_EQ(IndexError_ReadData, search(2));
+    EXPECT_EQ(2u, visited);
+    EXPECT_TRUE(context->result(0).empty());
+    EXPECT_TRUE(context->result(1).empty());
     ASSERT_EQ(0, search(2));
     for (size_t q = 0; q < 2; ++q) {
       ASSERT_EQ(1u, context->result(q).size());

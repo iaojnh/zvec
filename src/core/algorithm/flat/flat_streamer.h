@@ -187,13 +187,8 @@ class FlatStreamer : public IndexStreamer, public MergeSourceSnapshot {
                         IndexStorage::MemoryBlock &block) const override try {
     int ret = entity_->get_vector_by_key(key, block);
     if (ret != 0) return ret;
-    if (block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {
-      auto owned =
-          IndexStorage::MemoryBlock::AllocateOwned(meta_.element_size());
-      std::memcpy(const_cast<void *>(owned.data()), block.data(),
-                  meta_.element_size());
-      block = std::move(owned);
-    }
+    FlatStreamerEntity::own_mapped_vectors(&block, 1, meta_.element_size(),
+                                           nullptr);
     return 0;
   } catch (const std::bad_alloc &) {
     block.reset();

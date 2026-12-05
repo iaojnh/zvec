@@ -15,7 +15,6 @@
 #include "flat_streamer.h"
 #include <array>
 #include <limits>
-#include <ailego/pattern/scope_guard.h>
 #include <zvec/core/framework/index_factory.h>
 #include "utility/group_candidate_collector.h"
 #include "flat_streamer_context.h"
@@ -443,25 +442,23 @@ int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
     return IndexError_InvalidArgument;
   }
 
-  auto release_candidates = ailego::ScopeGuard::Make([&] {
-    bf_context->result_heap()->release();
-    bf_context->group_topk_heaps().clear();
-  });
   if (bf_context->magic() != magic_) {
     bf_context->reset(this);
   }
 
-  if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
+  if (!bf_context->threshold_is_valid()) {
+    bf_context->release_candidates();
+    return IndexError_NoReady;
+  }
 
   if (bf_context->group_by_search()) {
     return group_by_search_impl(query, qmeta, count, context);
   }
 
+  FlatQueryContext::ResultBatch results(*bf_context, /*grouped=*/false);
   bf_context->reset_results(count);
-  size_t q = 0;
-  auto discard_results = bf_context->discard_incomplete_results(q, count);
 
-  for (; q < count; ++q) {
+  for (size_t q = 0; q < count; ++q) {
     auto *heap = bf_context->result_heap();
     // Each query has its own result set; keep the configured threshold but
     // discard candidates (and heap ordering) from the previous query.
@@ -478,7 +475,7 @@ int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
     bf_context->topk_to_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
-  return 0;
+  return results.publish();
 } catch (const FlatStreamerEntity::ReadError &error) {
   if (context) context->reset();
   return error.status;
@@ -515,25 +512,23 @@ int FlatStreamer<BATCH_SIZE>::search_bf_by_key_rows(
     return IndexError_InvalidArgument;
   }
 
-  auto release_candidates = ailego::ScopeGuard::Make([&] {
-    bf_context->result_heap()->release();
-    bf_context->group_topk_heaps().clear();
-  });
   if (bf_context->magic() != magic_) {
     bf_context->reset(this);
   }
 
-  if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
+  if (!bf_context->threshold_is_valid()) {
+    bf_context->release_candidates();
+    return IndexError_NoReady;
+  }
 
   if (bf_context->group_by_search()) {
     return group_by_search_key_rows(query, p_keys, qmeta, count, context);
   }
 
+  FlatQueryContext::ResultBatch results(*bf_context, /*grouped=*/false);
   bf_context->reset_results(count);
-  size_t q = 0;
-  auto discard_results = bf_context->discard_incomplete_results(q, count);
 
-  for (; q < count; ++q) {
+  for (size_t q = 0; q < count; ++q) {
     auto *heap = bf_context->result_heap();
     heap->clear();
     // Candidate searches are already bounded by p_keys. Let the metric choose
@@ -550,7 +545,7 @@ int FlatStreamer<BATCH_SIZE>::search_bf_by_key_rows(
     bf_context->take_topk_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
-  return 0;
+  return results.publish();
 } catch (const FlatStreamerEntity::ReadError &error) {
   if (context) context->reset();
   return error.status;
@@ -574,23 +569,24 @@ int FlatStreamer<BATCH_SIZE>::search_external(const void *query,
     return IndexError_InvalidArgument;
   }
   if (ctx->magic() != magic_) ctx->reset(this);
-  auto release_candidates = ailego::ScopeGuard::Make([&] {
-    ctx->result_heap()->release();
-    ctx->group_topk_heaps().clear();
-  });
   const auto *source = ctx->vector_source();
-  if (!source || !ctx->threshold_is_valid()) return IndexError_NoReady;
-  if (ctx->group_by_search()) return IndexError_Unsupported;
+  if (!source || !ctx->threshold_is_valid()) {
+    ctx->release_candidates();
+    return IndexError_NoReady;
+  }
+  if (ctx->group_by_search()) {
+    ctx->release_candidates();
+    return IndexError_Unsupported;
+  }
+  FlatQueryContext::ResultBatch results(*ctx, /*grouped=*/false);
   ctx->reset_results(count);
-  size_t q = 0;
-  auto discard_results = ctx->discard_incomplete_results(q, count);
   // Bound both pointer scratch space and per-request pinned vector bytes.
   const uint32_t batch_limit = static_cast<uint32_t>(std::min<size_t>(
       1024,
       std::max<size_t>(BATCH_SIZE, read_block_size_ / meta_.element_size())));
   auto *scratch = ctx->search_scratch();
 
-  for (; q < count; ++q) {
+  for (size_t q = 0; q < count; ++q) {
     const void *current_query =
         static_cast<const char *>(query) + q * qmeta.element_size();
     auto *heap = ctx->result_heap();
@@ -759,18 +755,11 @@ int FlatStreamer<BATCH_SIZE>::search_external(const void *query,
     clear_batch();
     ctx->take_topk_result(q);
     if (ctx->fetch_vector()) {
-      // Match HNSW's borrowed random-access result contract. Scan pages have
-      // already been released, so result pointers must come from the source.
-      for (auto &doc : *ctx->mutable_result(q)) {
-        const void *vector = source->get_vector(doc.key());
-        if (!vector) return IndexError_NoExist;
-        IndexStorage::MemoryBlock block;
-        block.reset(const_cast<void *>(vector));
-        doc = IndexDocument(doc.key(), doc.score(), doc.index(), block);
-      }
+      const int ret = ctx->attach_external_vectors(q, *source);
+      if (ret != 0) return ret;
     }
   }
-  return 0;
+  return results.publish();
 } catch (const FlatStreamerEntity::ReadError &error) {
   if (context) context->reset();
   return error.status;
@@ -824,9 +813,8 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return IndexError_InvalidArgument;
   }
 
-  auto results = bf_context->prepare_group_results(count);
-  const auto discard_results = ailego::ScopeGuard::Make(
-      [&] { bf_context->discard_group_results(results); });
+  FlatQueryContext::ResultBatch results(*bf_context, /*grouped=*/true);
+  bf_context->reset_group_results(count);
   if (!bf_context->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
@@ -872,11 +860,10 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     int ret = groups.finish_heaps(bf_context->group_topk_heaps(),
                                   bf_context->group_topk());
     if (ret != 0) return ret;
-    bf_context->topk_to_group_result(results[q]);
+    bf_context->topk_to_group_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
-  bf_context->commit_group_results(results);
-  return 0;
+  return results.publish();
 }
 
 template <size_t BATCH_SIZE>
@@ -901,9 +888,8 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_key_rows(
     return IndexError_InvalidArgument;
   }
 
-  auto results = bf_context->prepare_group_results(count);
-  const auto discard_results = ailego::ScopeGuard::Make(
-      [&] { bf_context->discard_group_results(results); });
+  FlatQueryContext::ResultBatch results(*bf_context, /*grouped=*/true);
+  bf_context->reset_group_results(count);
   if (!bf_context->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
@@ -935,11 +921,10 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_key_rows(
     int ret = groups.finish_heaps(bf_context->group_topk_heaps(),
                                   bf_context->group_topk());
     if (ret != 0) return ret;
-    bf_context->topk_to_group_result(results[q]);
+    bf_context->topk_to_group_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
-  bf_context->commit_group_results(results);
-  return 0;
+  return results.publish();
 }
 
 // The direct operation is not virtual on the streamer.

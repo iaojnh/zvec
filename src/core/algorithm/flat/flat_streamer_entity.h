@@ -41,8 +41,6 @@
 namespace zvec {
 namespace core {
 
-class FlatOverwriteState;
-
 template <typename Snapshot>
 class MergeSourceFileState;
 
@@ -71,11 +69,11 @@ class FlatStreamerEntity {
     uint64_t generation{0}, count{0};
     size_t block_bytes{0}, row_bytes{0}, rows_per_block{0};
   };
-  // Shared aligned snapshot storage for provider batches and direct reads.
-  // Failure requests exact-size row allocations from the caller.
-  static IndexStorage::MemoryBlock acquire_provider_arena(
-      class ReusableReadScratch &scratch, size_t bytes, size_t count,
-      size_t *stride);
+  // Provider results must outlive the mapped storage or scratch that served
+  // them. Other block types already own their backing.
+  static void own_mapped_vectors(IndexStorage::MemoryBlock *blocks,
+                                 size_t count, size_t bytes,
+                                 class ReusableReadScratch *scratch);
 
   std::unique_ptr<ProviderDirectory> prepare_provider_directory(
       uint64_t count) const;
@@ -199,24 +197,16 @@ class FlatStreamerEntity {
                                 IndexStorage::MemoryBlock &block) const;
 
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
-                         std::vector<IndexStorage::MemoryBlock> &blocks) const;
-
+                         std::vector<IndexStorage::MemoryBlock> &blocks,
+                         class ReusableReadScratch *scratch = nullptr) const;
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
-                         IndexProvider::VectorBlocks &blocks) const;
+                         IndexProvider::VectorBlocks &blocks,
+                         class ReusableReadScratch *scratch = nullptr) const;
 
   bool supports_direct_snapshots() const {
     return storage_ && (storage_->name() == "MMapFileStorage" ||
                         storage_->name() == "MMapFileReadStorage");
   }
-
-  // Provider snapshots can read directly into their final, budgeted arena.
-  // NotImplemented requests the existing path when optional admission fails.
-  int get_vector_snapshots(const uint64_t *keys, uint32_t count,
-                           std::vector<IndexStorage::MemoryBlock> &blocks,
-                           class ReusableReadScratch &scratch) const;
-  int get_vector_snapshots(const uint64_t *keys, uint32_t count,
-                           IndexProvider::VectorBlocks &blocks,
-                           class ReusableReadScratch &scratch) const;
 
  private:
   template <typename Blocks>
@@ -225,9 +215,9 @@ class FlatStreamerEntity {
                                  const ProviderDirectory &directory,
                                  class ReusableReadScratch *scratch) const;
   template <typename Blocks>
-  int get_vectors_by_key_impl(
-      const uint64_t *keys, uint32_t count, Blocks &blocks,
-      class ReusableReadScratch *scratch = nullptr) const;
+  int get_vectors_by_key_impl(const uint64_t *keys, uint32_t count,
+                              Blocks &blocks,
+                              class ReusableReadScratch *scratch) const;
 
  public:
   //! Create a new iterator
@@ -414,9 +404,7 @@ class FlatStreamerEntity {
   FlatStreamerEntity &operator=(const FlatStreamerEntity &) = delete;
 
  private:
-  int recover_pending_overwrite();
-
-  std::shared_lock<std::shared_mutex> lock_overwrite_reads(int &status) const;
+  std::shared_lock<std::shared_mutex> lock_overwrite_reads() const;
 
   bool key_selects_location_locked(uint64_t key, uint64_t id,
                                    const VectorLocation &location) const;
@@ -597,7 +585,8 @@ class FlatStreamerEntity {
   int load_segment_keys_to_map(BlockLocation block, uint64_t &positional_end);
 
   // Positions are derived from block layout; only one prefix per segment.
-  int resolve_key_locked(uint64_t key, VectorLocation *loc) const;
+  int resolve_key_locked(uint64_t key, VectorLocation *loc,
+                         bool *copy_alias = nullptr) const;
   int confirm_positional_key(uint64_t key, const VectorLocation &loc,
                              size_t key_offset) const;
 
@@ -607,7 +596,7 @@ class FlatStreamerEntity {
   bool locate_position_locked(uint64_t id, VectorLocation *loc,
                               size_t *key_offset = nullptr) const;
   bool locate_row_locked(uint64_t id, VectorLocation *loc,
-                         size_t *key_offset) const;
+                         size_t *key_offset = nullptr) const;
 
   Pointer clone_impl(bool copy_key_map, bool propagate_oom = false) const;
 
@@ -776,7 +765,12 @@ class FlatStreamerEntity {
 
   mutable std::mutex mutex_{};
   std::shared_ptr<MergeSnapshotState> merge_snapshot_state_;
-  std::shared_ptr<FlatOverwriteState> overwrite_state_;
+  // Clones share the row publication lock and the revision of cached keys.
+  struct OverwriteState {
+    std::shared_mutex mutex;
+    std::atomic<uint64_t> revision{0};
+  };
+  std::shared_ptr<OverwriteState> overwrite_state_;
   // Protects the append-only segment directory and positional prefixes.
   // Loaded reads share the lock; reserve, publication and lazy fill exclude
   // other readers, independently of the serialized add path.
