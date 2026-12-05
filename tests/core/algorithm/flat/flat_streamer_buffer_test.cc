@@ -998,7 +998,7 @@ TEST_F(FlatStreamerTest, PositionalReopenOnlyReadsMetadata) {
   }
 }
 
-TEST_F(FlatStreamerTest, GenericReopenRebuildsAliasesAndHoles) {
+TEST_F(FlatStreamerTest, GenericReopenPreservesAliasesAndPositionalReads) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();
   ASSERT_EQ(0, budget.init(64UL << 20));
@@ -1054,8 +1054,11 @@ TEST_F(FlatStreamerTest, GenericReopenRebuildsAliasesAndHoles) {
   IndexStorage::MemoryBlock block;
   ASSERT_EQ(0, provider->get_vector(kAlias, block));
   EXPECT_EQ(0, std::memcmp(alias_row.data(), block.data(), sizeof(alias_row)));
-  EXPECT_EQ(IndexError_NoExist, provider->get_vector(1, block));
-  EXPECT_EQ(IndexError_NoExist, provider->get_vector(2, block));
+  ASSERT_EQ(0, provider->get_vector(1, block));
+  EXPECT_EQ(0, std::memcmp(alias_row.data(), block.data(), sizeof(alias_row)));
+  ASSERT_EQ(0, provider->get_vector(2, block));
+  const std::array<float, dim> hole{};
+  EXPECT_EQ(0, std::memcmp(hole.data(), block.data(), sizeof(hole)));
   ASSERT_EQ(0, provider->get_vector(3, block));
   EXPECT_EQ(0, std::memcmp(positional_row.data(), block.data(),
                            sizeof(positional_row)));
@@ -1118,7 +1121,11 @@ TEST_F(FlatStreamerTest, WideOverwritePreservesRowAndCanRetry) {
     IndexStorage::MemoryBlock block;
     ASSERT_EQ(0, provider->get_vector(old_key, block));
     EXPECT_EQ(0, std::memcmp(original.data(), block.data(), bytes));
-    EXPECT_EQ(IndexError_NoExist, provider->get_vector(new_key, block));
+    uint64_t stored_key = kInvalidKey;
+    ASSERT_EQ(0, flat->entity().get_key(new_key, &stored_key));
+    EXPECT_EQ(old_key, stored_key);
+    ASSERT_EQ(0, provider->get_vector(new_key, block));
+    EXPECT_EQ(0, std::memcmp(original.data(), block.data(), bytes));
     EXPECT_EQ(revision, streamer->stats().revision_id());
   };
 

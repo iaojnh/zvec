@@ -383,7 +383,8 @@ int FlatStreamerEntity::add(uint64_t key, const void *vec, size_t size) try {
   if (filter_same_key_) {
     ResolvedRow existing;
     std::shared_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
-    const int status = resolve_key_locked(key, &existing);
+    const int status =
+        resolve_key_locked(key, &existing, /*verify_position=*/true);
     if (status == 0) {
       LOG_WARN("Try to add duplicate key, drop it");
       return IndexError_Duplicate;
@@ -1098,8 +1099,8 @@ int FlatStreamerEntity::confirm_positional_key(uint64_t key,
   return deleted.test(slot) ? IndexError_NoExist : 0;
 }
 
-int FlatStreamerEntity::resolve_key_locked(uint64_t key,
-                                           ResolvedRow *row) const {
+int FlatStreamerEntity::resolve_key_locked(uint64_t key, ResolvedRow *row,
+                                           bool verify_position) const {
   if (key == kInvalidKey) return IndexError_NoExist;
   const auto mapped = key_info_map_.find(key);
   if (mapped != key_info_map_.end()) {
@@ -1109,10 +1110,14 @@ int FlatStreamerEntity::resolve_key_locked(uint64_t key,
   }
   if (use_key_info_map_) return IndexError_NoExist;
   row->alias = false;
+  // Positional reads use the slot directly. Insertion must distinguish an
+  // existing key from a hole or an alias stored at that position.
+  const bool check_key = verify_position && has_nonpositional_rows_;
   size_t offset;
-  if (!locate_position(key, &row->vector, &offset)) return IndexError_NoExist;
-  if (!has_nonpositional_rows_) return 0;
-  return confirm_positional_key(key, row->vector, offset);
+  if (!locate_position(key, &row->vector, check_key ? &offset : nullptr)) {
+    return IndexError_NoExist;
+  }
+  return check_key ? confirm_positional_key(key, row->vector, offset) : 0;
 }
 
 int FlatStreamerEntity::get_vector_by_key(

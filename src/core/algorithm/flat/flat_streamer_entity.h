@@ -485,7 +485,8 @@ class FlatStreamerEntity {
     // released.
     bool alias;
   };
-  int resolve_key_locked(uint64_t key, ResolvedRow *row) const;
+  int resolve_key_locked(uint64_t key, ResolvedRow *row,
+                         bool verify_position = false) const;
   bool locate_row(uint64_t id, VectorLocation *location,
                   size_t *key_offset) const;
   uint64_t position_for_location(const VectorLocation &location) const;
