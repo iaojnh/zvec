@@ -14,6 +14,7 @@
 
 #include "flat_streamer.h"
 #include <limits>
+#include <ailego/pattern/scope_guard.h>
 #include <zvec/core/framework/index_factory.h>
 #include "flat_streamer_context.h"
 #include "flat_streamer_dumper.h"
@@ -419,8 +420,11 @@ int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
   }
 
   bf_context->reset_results(count);
-
-  for (size_t q = 0; q < count; ++q) {
+  size_t q = 0;
+  const auto clear_partial_results = ailego::ScopeGuard::Make([&] {
+    if (q != count) bf_context->clear_results();
+  });
+  for (; q < count; ++q) {
     auto *heap = bf_context->result_heap();
     // Each query has its own result set; keep the configured threshold but
     // discard candidates (and heap ordering) from the previous query.
@@ -473,8 +477,11 @@ int FlatStreamer<BATCH_SIZE>::search_bf_by_p_keys_impl(
   }
 
   bf_context->reset_results(count);
-
-  for (size_t q = 0; q < count; ++q) {
+  size_t q = 0;
+  const auto clear_partial_results = ailego::ScopeGuard::Make([&] {
+    if (q != count) bf_context->clear_results();
+  });
+  for (; q < count; ++q) {
     auto *heap = bf_context->result_heap();
     heap->clear();
     // Candidate searches are already bounded by p_keys. Let the metric choose

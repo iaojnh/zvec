@@ -108,6 +108,13 @@ class FlatStreamerContext : public IndexStreamer::Context {
   bool fetch_vector() const override {
     return fetch_vector_;
   }
+
+  void clear_results() {
+    for (auto &result : results_) {
+      result.clear();
+    }
+  }
+
   void clear_group_results() {
     for (auto &result : group_results_) {
       result.clear();
@@ -115,6 +122,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
   }
 
   void reset_group_results(size_t size) {
+    clear_results();
     clear_group_results();
     group_results_.resize(size);
   }
@@ -254,9 +262,7 @@ class FlatStreamerContext : public IndexStreamer::Context {
 
   void reset() override {
     vector_source_ = nullptr;
-    for (auto &it : results_) {
-      it.clear();
-    }
+    clear_results();
     clear_group_results();
   }
 
@@ -281,12 +287,12 @@ class FlatStreamerContext : public IndexStreamer::Context {
 
   //! Reset all the query results
   void reset_results(size_t qnum) {
+    clear_results();
     clear_group_results();
     results_.resize(qnum);
     stats_vec_.resize(qnum);
-    for (size_t i = 0; i < qnum; ++i) {
-      results_[i].clear();
-      stats_vec_[i].clear();
+    for (auto &stats : stats_vec_) {
+      stats.clear();
     }
     result_heap_.clear();
     result_heap_.limit(topk_);

@@ -2146,10 +2146,12 @@ TEST_F(FlatStreamerTest, ContiguousQueryVectorResultBudget) {
   constexpr size_t kDimension = 512;
   constexpr size_t kRowBytes = kDimension * sizeof(float);
   constexpr uint64_t kKey = 10;
+  constexpr uint64_t kNextKey = 11;
   IndexMeta meta(IndexMeta::DT_FP32, kDimension);
   meta.set_metric("SquaredEuclidean", 0, Params());
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
   const std::vector<float> row(kDimension, 2.0f);
+  const std::vector<float> next_row(kDimension, 3.0f);
   auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_NE(nullptr, streamer);
@@ -2164,6 +2166,7 @@ TEST_F(FlatStreamerTest, ContiguousQueryVectorResultBudget) {
   auto context = streamer->create_context();
   ASSERT_NE(nullptr, context);
   ASSERT_EQ(0, streamer->add_impl(kKey, row.data(), qmeta, context));
+  ASSERT_EQ(0, streamer->add_impl(kNextKey, next_row.data(), qmeta, context));
   ASSERT_EQ(0, streamer->flush(0));
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, streamer->open(storage));
@@ -2181,6 +2184,9 @@ TEST_F(FlatStreamerTest, ContiguousQueryVectorResultBudget) {
 
   const std::vector<uint64_t> keys{kKey};
   const std::vector<std::vector<uint64_t>> candidates{keys};
+  const std::vector<std::vector<uint64_t>> batch_candidates{keys, {kNextKey}};
+  auto queries = row;
+  queries.insert(queries.end(), next_row.begin(), next_row.end());
   const auto with_budget = [&](size_t headroom, const auto &run) {
     const size_t available = budget.available();
     ASSERT_GT(available, headroom);
@@ -2256,7 +2262,54 @@ TEST_F(FlatStreamerTest, ContiguousQueryVectorResultBudget) {
       EXPECT_TRUE(context->result().empty());
       EXPECT_EQ(used, budget.external_used());
     }));
+
+    const auto search_batch = [&] {
+      return by_candidates
+                 ? streamer->search_bf_by_p_keys_impl(
+                       queries.data(), batch_candidates, qmeta, 2, context)
+                 : streamer->search_bf_impl(queries.data(), qmeta, 2, context);
+    };
+    ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes * 3 / 2, [&](size_t used) {
+      ASSERT_EQ(IndexError_NoMemory, search_batch());
+      EXPECT_TRUE(context->result(0).empty());
+      EXPECT_TRUE(context->result(1).empty());
+      EXPECT_EQ(used, budget.external_used());
+    }));
+    ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes * 2, [&](size_t used) {
+      ASSERT_EQ(0, search_batch());
+      for (size_t q = 0; q < 2; ++q) {
+        const auto &docs = context->result(q);
+        ASSERT_EQ(1U, docs.size());
+        EXPECT_EQ(batch_candidates[q][0], docs[0].key());
+        EXPECT_FLOAT_EQ(0.0f, docs[0].score());
+        ASSERT_NE(nullptr, docs[0].vector());
+        EXPECT_EQ(0, std::memcmp(docs[0].vector(),
+                                 queries.data() + q * kDimension, kRowBytes));
+      }
+      EXPECT_EQ(used + kRowBytes * 2, budget.external_used());
+    }));
+
+    context->reset();
+    ASSERT_NO_FATAL_FAILURE(with_budget(kRowBytes, [&](size_t used) {
+      ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(row.data(), candidates,
+                                                      qmeta, context));
+      ASSERT_EQ(1U, context->result().size());
+      ASSERT_EQ(used + kRowBytes, budget.external_used());
+      context->set_group_params(1, 1);
+      const int ret = search();
+      EXPECT_EQ(0, ret);
+      if (ret != 0) return;
+      EXPECT_TRUE(context->result().empty());
+      ASSERT_EQ(1U, context->group_result().size());
+      const auto &docs = context->group_result()[0].docs();
+      ASSERT_EQ(1U, docs.size());
+      EXPECT_EQ(kKey, docs[0].key());
+      ASSERT_NO_FATAL_FAILURE(check_vector(docs[0].vector()));
+      EXPECT_EQ(used + kRowBytes, budget.external_used());
+    }));
+    context->set_group_params(0, 0);
   }
+  context->reset();
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
 }
