@@ -82,10 +82,7 @@ class FlatSearcher : public IndexSearcher {
     legacy_quantizer_layout_ = false;
     features_segment_ = nullptr;
     keys_ = {};
-    mapping_ = {};
-    mapping_loaded_ = false;
-    paged_metadata_ = false;
-    decltype(key_id_mapping_)().swap(key_id_mapping_);
+    key_id_mapping_.reset();
     return 0;
   }
 
@@ -180,44 +177,13 @@ class FlatSearcher : public IndexSearcher {
 
   // Retrieve index id via primary key
   node_id_t get_id(key_t key) const {
-    if (paged_metadata_) {
-      // The index already persists ids sorted by key. Reuse that table rather
-      // than building an unbudgeted hash with one node per document.
-      size_t lo = 0, hi = mapping_.size() / sizeof(uint32_t);
-      while (lo < hi) {
-        const size_t mid = lo + (hi - lo) / 2;
-        if (this->key(local_index(mid)) < key)
-          lo = mid + 1;
-        else
-          hi = mid;
-      }
-      node_id_t result = kInvalidNodeId;
-      for (; lo < mapping_.size() / sizeof(uint32_t); ++lo) {
-        const auto id = local_index(lo);
-        if (this->key(id) != key) break;
-        // Preserve the old hash's last-id-wins behavior for duplicate keys.
-        if (result == kInvalidNodeId || id > result) result = id;
-      }
-      return result;
-    }
-    auto it = key_id_mapping_.find(key);
-    if (it != key_id_mapping_.end()) {
+    if (!key_id_mapping_) return kInvalidNodeId;
+    const auto it = key_id_mapping_->find(key);
+    if (it != key_id_mapping_->end()) {
       return it->second;
     } else {
       return kInvalidNodeId;
     }
-  }
-
-  //! Retrieve primary key via index id
-  uint32_t local_index(size_t i) const {
-    uint32_t value = 0;
-    if (i >= mapping_.size() / sizeof(value))
-      throw MetadataReadError{IndexError_OutOfRange};
-    const int ret = mapping_.read(i * sizeof(value), &value, sizeof(value));
-    if (ret != 0) throw MetadataReadError{ret};
-    if (value >= keys_.size() / sizeof(uint64_t))
-      throw MetadataReadError{IndexError_InvalidFormat};
-    return value;
   }
 
   //! Retrieve primary key via index id
@@ -324,10 +290,10 @@ class FlatSearcher : public IndexSearcher {
   };
   mutable std::shared_ptr<LegacyReaders> legacy_readers_;
   ImmutableSegmentView keys_;
-  std::unordered_map<
+  using KeyIdMap = std::unordered_map<
       key_t, node_id_t, std::hash<key_t>, std::equal_to<key_t>,
-      ailego::BudgetedAllocator<std::pair<const key_t, node_id_t>>>
-      key_id_mapping_;
+      ailego::BudgetedAllocator<std::pair<const key_t, node_id_t>>>;
+  std::shared_ptr<KeyIdMap> key_id_mapping_;
   uint32_t magic_{IndexContext::GenerateMagic()};
   uint32_t read_block_size_{FLAT_DEFAULT_READ_BLOCK_SIZE};
   bool column_major_order_{false};
@@ -338,10 +304,6 @@ class FlatSearcher : public IndexSearcher {
   turbo::Quantizer::Pointer quantizer_{};
   ailego::Params params_{};
   IndexStorage::Segment::Pointer features_segment_{};
-  mutable ImmutableSegmentView mapping_;
-  mutable bool mapping_loaded_{false};
-  bool paged_metadata_{false};
-  mutable std::mutex mapping_mutex_{};
   FlatDistanceMatrix<BATCH_SIZE> distance_matrix_{};
   IndexSearcher::Stats stats_{};
 };

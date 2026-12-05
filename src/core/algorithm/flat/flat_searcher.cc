@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "flat_searcher.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_scan_windows.h>
 #include <zvec/core/framework/index_searcher.h>
@@ -38,46 +41,28 @@ IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider(
 template <size_t BATCH_SIZE>
 std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>
 FlatSearcher<BATCH_SIZE>::create_flat_provider(int &status) const try {
-  std::lock_guard<std::mutex> lock(mapping_mutex_);
-
   status = 0;
   if (!container_) {
     status = IndexError_NoReady;
     return nullptr;
   }
-  if (!mapping_loaded_) {
-    auto mapping_segment = container_->get(FLAT_SEGMENT_MAPPING_SEG_ID);
-    if (!mapping_segment) {
-      LOG_ERROR("Failed to fetch segment %s",
-                FLAT_SEGMENT_MAPPING_SEG_ID.c_str());
-      status = IndexError_NoExist;
-      return nullptr;
-    }
-
-    if (mapping_segment->data_size() % sizeof(uint32_t) != 0) {
-      LOG_ERROR("Invalid data size %zu of mapping segment",
-                mapping_segment->data_size());
-      status = IndexError_InvalidLength;
-      return nullptr;
-    }
-
-    size_t mapping_count = mapping_segment->data_size() / sizeof(uint32_t);
-    if (mapping_count * meta_.element_size() !=
-        features_segment_->data_size()) {
-      LOG_ERROR("Invalid data size %zd of mapping segment",
-                features_segment_->data_size());
-      status = IndexError_Mismatch;
-      return nullptr;
-    }
-
-    status = mapping_.load(container_, FLAT_SEGMENT_MAPPING_SEG_ID, 0,
-                           mapping_segment->data_size());
-    if (status != 0) {
-      LOG_ERROR("Failed to read data (%zu bytes) from mapping segment",
-                mapping_segment->data_size());
-      return nullptr;
-    }
-    mapping_loaded_ = true;
+  const auto mapping_segment = container_->get(FLAT_SEGMENT_MAPPING_SEG_ID);
+  if (!mapping_segment) {
+    LOG_ERROR("Failed to fetch segment %s",
+              FLAT_SEGMENT_MAPPING_SEG_ID.c_str());
+    status = IndexError_NoExist;
+    return nullptr;
+  }
+  const size_t mapping_bytes = mapping_segment->data_size();
+  if (mapping_bytes % sizeof(uint32_t) != 0) {
+    LOG_ERROR("Invalid data size %zu of mapping segment", mapping_bytes);
+    status = IndexError_InvalidLength;
+    return nullptr;
+  }
+  if (mapping_bytes / sizeof(uint32_t) != keys_.size() / sizeof(key_t)) {
+    LOG_ERROR("Invalid data size %zu of mapping segment", mapping_bytes);
+    status = IndexError_Mismatch;
+    return nullptr;
   }
   return std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>(
       new FlatSearcherProvider<BATCH_SIZE>(this));
@@ -90,12 +75,16 @@ template <size_t BATCH_SIZE>
 int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
                                    IndexMetric::Pointer measure) try {
   ailego::ElapsedTime stamp;
+  if (!cntr) {
+    return IndexError_InvalidArgument;
+  }
   {
     std::lock_guard<std::mutex> lock(vector_provider_mutex_);
     legacy_readers_.reset();
-  }
-  if (!cntr) {
-    return IndexError_InvalidArgument;
+    container_.reset();
+    features_segment_.reset();
+    keys_ = {};
+    key_id_mapping_.reset();
   }
 
   int error_code = IndexHelper::DeserializeFromStorage(cntr.get(), &meta_);
@@ -194,9 +183,10 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     LOG_ERROR("Failed to fetch segment %s", FLAT_SEGMENT_KEYS_SEG_ID.c_str());
     return IndexError_NoExist;
   }
-  features_segment_ = cntr->get(FLAT_SEGMENT_FEATURES_SEG_ID);
-  if (!features_segment_) {
-    LOG_ERROR("Failed to fetch segment %s", FLAT_SEGMENT_KEYS_SEG_ID.c_str());
+  auto features_segment = cntr->get(FLAT_SEGMENT_FEATURES_SEG_ID);
+  if (!features_segment) {
+    LOG_ERROR("Failed to fetch segment %s",
+              FLAT_SEGMENT_FEATURES_SEG_ID.c_str());
     return IndexError_NoExist;
   }
 
@@ -206,49 +196,71 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     return IndexError_InvalidLength;
   }
 
-  size_t keys_count = keys_segment->data_size() / sizeof(uint64_t);
-  if (keys_count * meta_.element_size() != features_segment_->data_size()) {
+  const size_t keys_count = keys_segment->data_size() / sizeof(key_t);
+  if (keys_count > kInvalidNodeId) return IndexError_InvalidFormat;
+  if (keys_count * meta_.element_size() != features_segment->data_size()) {
     LOG_ERROR("Invalid data size %zd of features segment",
-              features_segment_->data_size());
+              features_segment->data_size());
     return IndexError_Mismatch;
   }
 
   const uint32_t window = scan_window_size();
   if (!window) return IndexError_InvalidArgument;
   if (!column_major_order_) {
-    if (auto *reader =
-            dynamic_cast<IndexScanWindows *>(features_segment_.get()))
-      reader->hint_scan_windows(0, features_segment_->data_size(), window);
+    if (auto *reader = dynamic_cast<IndexScanWindows *>(features_segment.get()))
+      reader->hint_scan_windows(0, features_segment->data_size(), window);
   }
 
+  ImmutableSegmentView keys;
   const int keys_status =
-      keys_.load(cntr, FLAT_SEGMENT_KEYS_SEG_ID, 0, keys_segment->data_size());
+      keys.load(cntr, FLAT_SEGMENT_KEYS_SEG_ID, 0, keys_segment->data_size());
   if (keys_status != 0) {
     LOG_ERROR("Failed to read data (%zu bytes) from keys segment",
               keys_segment->data_size());
     return keys_status;
   }
-  mapping_ = {};
-  mapping_loaded_ = false;
-  decltype(key_id_mapping_)().swap(key_id_mapping_);
-  paged_metadata_ =
-      cntr->memory_block_type() == IndexStorage::MemoryBlock::MBT_BUFFERPOOL;
-  if (paged_metadata_) {
+  if (cntr->memory_block_type() == IndexStorage::MemoryBlock::MBT_BUFFERPOOL) {
     const auto segment = cntr->get(FLAT_SEGMENT_MAPPING_SEG_ID);
     if (!segment || segment->data_size() / sizeof(uint32_t) != keys_count ||
         segment->data_size() % sizeof(uint32_t) != 0)
       return IndexError_InvalidFormat;
-    const int ret = mapping_.load(cntr, FLAT_SEGMENT_MAPPING_SEG_ID, 0,
-                                  segment->data_size());
-    if (ret != 0) return ret;
-    mapping_loaded_ = true;
-  } else {
-    for (size_t i = 0; i < keys_count; i++) {
-      key_id_mapping_[key(i)] = i;
-    }
   }
 
-  container_ = cntr;
+  std::shared_ptr<KeyIdMap> key_id_mapping;
+  if (keys_count) {
+    key_id_mapping =
+        std::allocate_shared<KeyIdMap>(ailego::BudgetedAllocator<KeyIdMap>{});
+    key_id_mapping->reserve(keys_count);
+  }
+  // Copy paged keys a chunk at a time into caller-owned storage, so hash
+  // allocations can reclaim pages and no second full key array is needed.
+  std::array<key_t, 512> key_chunk;
+  const auto *mapped_keys = static_cast<const char *>(keys.data());
+  for (size_t first = 0; first < keys_count;) {
+    const size_t count = std::min(keys_count - first, key_chunk.size());
+    const size_t offset = first * sizeof(key_t);
+    const char *chunk;
+    if (mapped_keys) {
+      chunk = mapped_keys + offset;
+    } else {
+      const size_t bytes = count * sizeof(key_t);
+      if (keys_segment->fetch(offset, key_chunk.data(), bytes) != bytes) {
+        return keys_segment->read_error();
+      }
+      chunk = reinterpret_cast<const char *>(key_chunk.data());
+    }
+    for (size_t i = 0; i < count; ++i) {
+      key_t key;
+      std::memcpy(&key, chunk + i * sizeof(key), sizeof(key));
+      key_id_mapping->insert_or_assign(key, static_cast<node_id_t>(first + i));
+    }
+    first += count;
+  }
+
+  features_segment_ = std::move(features_segment);
+  keys_ = std::move(keys);
+  key_id_mapping_ = std::move(key_id_mapping);
+  container_ = std::move(cntr);
   magic_ = IndexContext::GenerateMagic();
   stats_.set_loaded_count(keys_count);
   stats_.set_loaded_costtime(stamp.milli_seconds());
