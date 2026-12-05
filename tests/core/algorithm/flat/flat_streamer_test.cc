@@ -1776,6 +1776,10 @@ TEST_F(FlatStreamerTest, ProviderTracksKeysAcrossOverwriteAndReopen) {
     IndexStorage::MemoryBlock absent;
     EXPECT_EQ(IndexError_NoExist, provider->get_vector(0, absent));
     EXPECT_EQ(IndexError_NoExist, provider->get_vector(1, absent));
+    EXPECT_FLOAT_EQ(42.0f, static_cast<const float *>(single.data())[0]);
+    EXPECT_FLOAT_EQ(42.0f, static_cast<const float *>(batch[1].data())[0]);
+    single.reset();
+    batch.clear();
 
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
@@ -1784,8 +1788,6 @@ TEST_F(FlatStreamerTest, ProviderTracksKeysAcrossOverwriteAndReopen) {
     EXPECT_EQ(IndexError_NoReady, provider->get_vectors(keys, 2, closed));
     EXPECT_TRUE(closed.empty());
     EXPECT_EQ(nullptr, provider->create_iterator());
-    EXPECT_FLOAT_EQ(42.0f, static_cast<const float *>(single.data())[0]);
-    EXPECT_FLOAT_EQ(42.0f, static_cast<const float *>(batch[1].data())[0]);
 
     // With the legacy bool API, BufferStorage would reopen read-only on false.
     ASSERT_EQ(0, storage->open(path, true));
@@ -2062,7 +2064,9 @@ TEST_F(FlatStreamerTest, MMapGroupSearchPropagatesVectorSnapshotFailure) {
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_NE(nullptr, streamer);
   ASSERT_NE(nullptr, storage);
-  ASSERT_EQ(0, streamer->init(meta, Params()));
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(meta, params));
   ASSERT_EQ(0, storage->init(Params()));
   ASSERT_EQ(0, storage->open(dir_ + "group_vector_snapshot", true));
   ASSERT_EQ(0, streamer->open(storage));
@@ -2356,7 +2360,9 @@ TEST_F(FlatStreamerTest, OrdinarySearchReleasesGroupedVectorSnapshots) {
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_NE(nullptr, streamer);
   ASSERT_NE(nullptr, storage);
-  ASSERT_EQ(0, streamer->init(meta, Params()));
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(meta, params));
   ASSERT_EQ(0, storage->init(Params()));
   ASSERT_EQ(0, storage->open(dir_ + "ordinary_after_group_snapshot", true));
   ASSERT_EQ(0, streamer->open(storage));
@@ -2438,7 +2444,9 @@ TEST_F(FlatStreamerTest, GroupBatchReleasesPreviousVectorSnapshots) {
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_NE(nullptr, streamer);
   ASSERT_NE(nullptr, storage);
-  ASSERT_EQ(0, streamer->init(meta, Params()));
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(meta, params));
   ASSERT_EQ(0, storage->init(Params()));
   ASSERT_EQ(0, storage->open(dir_ + "group_batch_snapshot", true));
   ASSERT_EQ(0, streamer->open(storage));

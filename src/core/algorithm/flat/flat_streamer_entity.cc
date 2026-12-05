@@ -20,7 +20,6 @@
 #include <shared_mutex>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
-#include "utility/reusable_read_scratch.h"
 #include "flat_utility.h"
 
 namespace zvec {
@@ -34,6 +33,11 @@ class FlatOverwriteState {
 };
 
 namespace {
+bool IsMappedFileStorage(const IndexStorage &storage) {
+  return storage.name() == "MMapFileStorage" ||
+         storage.name() == "MMapFileReadStorage";
+}
+
 template <typename Header>
 int FetchFlatHeader(const IndexStorage::Segment::Pointer &segment,
                     size_t offset, Header &header) {
@@ -44,13 +48,12 @@ int FetchFlatHeader(const IndexStorage::Segment::Pointer &segment,
   return segment->read_error();
 }
 
-ailego_force_inline int ReadFlatVector(
-    IndexStorage::Segment &segment, size_t offset, size_t bytes, bool snapshot,
-    IndexStorage::MemoryBlock &out,
-    const IndexStorage::MemoryBlock *arena = nullptr, size_t arena_offset = 0) {
+ailego_force_inline int ReadFlatVector(IndexStorage::Segment &segment,
+                                       size_t offset, size_t bytes,
+                                       bool snapshot,
+                                       IndexStorage::MemoryBlock &out) {
   if (snapshot) {
-    auto owned = arena ? arena->share_scratch_slice(arena_offset, bytes)
-                       : IndexStorage::MemoryBlock::AllocateOwned(bytes);
+    auto owned = IndexStorage::MemoryBlock::AllocateOwned(bytes);
     if (segment.fetch(offset, owned.data_, bytes) != bytes)
       return segment.read_error();
     out = std::move(owned);
@@ -1134,8 +1137,7 @@ int FlatStreamerEntity::get_vector_by_key(
 
 int FlatStreamerEntity::get_vectors_by_key(
     const uint64_t *keys, uint32_t count,
-    std::vector<IndexStorage::MemoryBlock> &blocks,
-    ReusableReadScratch &scratch) const try {
+    std::vector<IndexStorage::MemoryBlock> &blocks) const try {
   blocks.clear();
   if (!storage_) return IndexError_NoReady;
   if (use_external_vector_) return IndexError_Unsupported;
@@ -1153,8 +1155,6 @@ int FlatStreamerEntity::get_vectors_by_key(
   }
   std::shared_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
   const auto overwrite = lock_overwrite_reads();
-  const bool mapped_storage = storage_->name() == "MMapFileStorage" ||
-                              storage_->name() == "MMapFileReadStorage";
   bool holds_nonpositional = false;
   for (uint32_t i = 0; i < count; ++i) {
     auto &location = locations[i];
@@ -1165,36 +1165,20 @@ int FlatStreamerEntity::get_vectors_by_key(
   if (!holds_nonpositional) lock.unlock();
 
   if (count > blocks.capacity()) {
-    ailego::MemoryReservation reservation;
-    reservation.add_for_allocation(sizeof(blocks.front()) * count,
-                                   [&] { blocks.reserve(count); });
-  }
-  const size_t bytes = index_meta_.element_size();
-  constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
-  const size_t stride = ailego_align(bytes, alignment);
-  IndexStorage::MemoryBlock arena;
-  // Per-row ownership remains available when the optional arena does not fit.
-  if (mapped_storage && stride &&
-      count <= ReusableReadScratch::kMaxBytes / stride) {
-    const size_t arena_bytes = count * stride;
-    const auto allocate = [&] {
-      auto backing = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
-          ailego::OptionalBudgetedAllocator<ailego::BudgetedAlignedBuffer>{});
-      backing->resize_optional(arena_bytes, alignment);
-      return IndexStorage::MemoryBlock::MakeSharedView(backing->data(),
-                                                       backing);
-    };
-    try {
-      arena = scratch.acquire<false>(arena_bytes, alignment, true, allocate);
-      arena.scratch_size_ = arena_bytes;
-    } catch (const std::bad_alloc &) {
-      // A compact owned row can still fit without the arena's padding.
+    if (count <= kInlineBatch && !holds_nonpositional &&
+        IsMappedFileStorage(*storage_)) {
+      // Small mapped batches only need the caller's vector of views.
+      blocks.reserve(count);
+    } else {
+      ailego::MemoryReservation reservation;
+      reservation.add_for_allocation(sizeof(blocks.front()) * count,
+                                     [&] { blocks.reserve(count); });
     }
   }
+  const size_t bytes = index_meta_.element_size();
 
   IndexStorage::Segment::Pointer segment;
   size_t segment_id = 0;
-  const auto *snapshots = arena.data() ? &arena : nullptr;
   for (uint32_t i = 0; i < count; ++i) {
     const auto &location = locations[i];
     const auto &loc = location.vector;
@@ -1207,14 +1191,12 @@ int FlatStreamerEntity::get_vectors_by_key(
       return IndexError_ReadData;
     }
     IndexStorage::MemoryBlock block;
-    const int status = ReadFlatVector(*segment, loc.offset, bytes,
-                                      mapped_storage || location.alias, block,
-                                      snapshots, i * stride);
+    const int status =
+        ReadFlatVector(*segment, loc.offset, bytes, location.alias, block);
     if (status != 0) {
       blocks.clear();
       return status;
     }
-    OwnMappedVector(block, bytes);
     blocks.push_back(std::move(block));
   }
   return 0;
@@ -1228,9 +1210,7 @@ int FlatStreamerEntity::retain_stable_data(
   if (!lifetime) return IndexError_InvalidArgument;
   // MBT_MMAP also describes caller-managed scratch, so its tag alone cannot
   // establish that iterator data remains valid across reads.
-  if (use_external_vector_ || !storage_ ||
-      (storage_->name() != "MMapFileStorage" &&
-       storage_->name() != "MMapFileReadStorage")) {
+  if (use_external_vector_ || !storage_ || !IsMappedFileStorage(*storage_)) {
     return IndexError_NotImplemented;
   }
   *lifetime = storage_;

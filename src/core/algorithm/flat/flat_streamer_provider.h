@@ -14,8 +14,6 @@
 
 #pragma once
 
-#include <cstring>
-#include "utility/reusable_read_scratch.h"
 #include "utility/stable_vector_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
@@ -72,17 +70,13 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
     return this->get_vector_by_key(key);
   }
 
+  //! Keep the storage open and the row stable while using a mapped view.
   int get_vector(const uint64_t key,
-                 IndexStorage::MemoryBlock &block) const override try {
-    const int status = get_vector_by_key(key, block);
-    if (status != 0) return status;
-    OwnMappedVector(block, element_size());
-    return 0;
-  } catch (const std::bad_alloc &) {
-    block.reset();
-    return IndexError_NoMemory;
+                 IndexStorage::MemoryBlock &block) const override {
+    return this->get_vector_by_key(key, block);
   }
 
+  //! Mapped rows have the same lifetime as single reads.
   int get_vectors(
       const uint64_t *keys, uint32_t count,
       std::vector<IndexStorage::MemoryBlock> &blocks) const override {
@@ -90,7 +84,7 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
       blocks.clear();
       return IndexError_NoReady;
     }
-    return owner_->entity().get_vectors_by_key(keys, count, blocks, scratch_);
+    return owner_->entity().get_vectors_by_key(keys, count, blocks);
   }
 
   //! Retrieve the owner class
@@ -113,7 +107,6 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   uint32_t total_vector_count_{0};
-  mutable ReusableReadScratch scratch_;
 };
 
 }  // namespace core

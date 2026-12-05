@@ -13,7 +13,6 @@
 // limitations under the License.
 #pragma once
 
-#include <cstring>
 #include <mutex>
 #include <ailego/utility/matrix_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
@@ -49,15 +48,6 @@ static const std::string PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS(
     "proxima.flat.assume_dense_positional_keys");
 static const std::string PARAM_FLAT_USE_CONTIGUOUS_MEMORY(
     "proxima.flat.use_contiguous_memory");
-
-// Returned provider rows must survive storage close and reuse of mapped
-// scratch.
-inline void OwnMappedVector(IndexStorage::MemoryBlock &block, size_t bytes) {
-  if (block.type_ != IndexStorage::MemoryBlock::MBT_MMAP) return;
-  auto owned = IndexStorage::MemoryBlock::AllocateOwned(bytes);
-  std::memcpy(owned.data_, block.data(), bytes);
-  block = std::move(owned);
-}
 
 //! Determines if a number is equal to two to the power of n.
 template <size_t K>

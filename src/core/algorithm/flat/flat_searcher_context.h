@@ -266,7 +266,7 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
   int score_vector(const FlatSearcherProvider<BATCH_SIZE> &provider,
                    node_id_t id, const void *query, dist_t *dist) const {
     IndexStorage::MemoryBlock feature;
-    const int ret = provider.get_vector_by_index(id, feature, false);
+    const int ret = provider.get_vector_by_index(id, feature);
     if (ret != 0) return ret;
     if (quantizer_) {
       *dist = quantizer_->calc_distance_dp_query(feature.data(), query);

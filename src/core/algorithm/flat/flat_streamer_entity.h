@@ -37,7 +37,6 @@
 namespace zvec {
 namespace core {
 
-class ReusableReadScratch;
 class FlatOverwriteState;
 
 //! Reusable request-local buffers for storage-specific Flat search paths.
@@ -164,8 +163,7 @@ class FlatStreamerEntity {
                                 IndexStorage::MemoryBlock &block) const;
 
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
-                         std::vector<IndexStorage::MemoryBlock> &blocks,
-                         ReusableReadScratch &scratch) const;
+                         std::vector<IndexStorage::MemoryBlock> &blocks) const;
 
   //! Create a new iterator
   IndexProvider::Iterator::Pointer creater_iterator() const;

@@ -71,16 +71,17 @@ class FlatSearcherProvider : public IndexProvider {
   const void *get_vector(uint64_t key) const override {
     if (magic_ != owner_->magic()) return nullptr;
     IndexStorage::MemoryBlock block;
-    return get_vector_by_index(owner_->get_id(key), block, false) == 0
+    return get_vector_by_index(owner_->get_id(key), block) == 0
                ? legacy_buffer_.assign(block, feature_size_)
                : nullptr;
   }
 
+  //! Keep the storage open and the row stable while using a mapped view.
   int get_vector(uint64_t key,
                  IndexStorage::MemoryBlock &block) const override {
     block.reset();
     if (magic_ != owner_->magic()) return IndexError_NoReady;
-    return get_vector_by_index(owner_->get_id(key), block, true);
+    return get_vector_by_index(owner_->get_id(key), block);
   }
 
   //! Retrieve the owner class
@@ -194,8 +195,8 @@ class FlatSearcherProvider : public IndexProvider {
   };
 
   //! Retrieve a vector via local index
-  int get_vector_by_index(uint32_t index, IndexStorage::MemoryBlock &block,
-                          bool own_mapped_result) const try {
+  int get_vector_by_index(uint32_t index,
+                          IndexStorage::MemoryBlock &block) const try {
     if (magic_ != owner_->magic()) return IndexError_NoReady;
     if (index >= total_vector_count_) {
       LOG_ERROR("Failed to get vector by Invalid Id.");
@@ -240,7 +241,6 @@ class FlatSearcherProvider : public IndexProvider {
         block.reset();
         return ret != 0 ? ret : IndexError_ReadData;
       }
-      if (own_mapped_result) OwnMappedVector(block, feature_size_);
     }
     return 0;
   } catch (const std::bad_alloc &) {

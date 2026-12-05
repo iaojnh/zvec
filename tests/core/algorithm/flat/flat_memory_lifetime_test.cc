@@ -19,6 +19,7 @@
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_framework.h>
 #include "ailego/pattern/scope_guard.h"
+#include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
@@ -122,26 +123,17 @@ TEST_P(FlatMemoryLifetimeTest, CallerBlocksSurviveProviderAndLaterReads) {
   EXPECT_EQ(nullptr, direct.data());
 }
 
-TEST_P(FlatMemoryLifetimeTest, ReturnedProviderBlocksSurviveStorageClose) {
-  IndexStorage::MemoryBlock first, tail;
+TEST_P(FlatMemoryLifetimeTest, ProviderRejectsReadsAfterUnload) {
   auto provider = searcher_->create_provider();
   ASSERT_NE(nullptr, provider);
-  ASSERT_EQ(0, provider->get_vector(key(3), first));
-  ASSERT_EQ(0, provider->get_vector(key(kCount - 1), tail));
-
   ASSERT_EQ(0, searcher_->unload());
-  IndexStorage::MemoryBlock stale;
-  EXPECT_EQ(IndexError_NoReady, provider->get_vector(key(3), stale));
-  EXPECT_EQ(nullptr, provider->create_iterator());
-  provider.reset();
-  ASSERT_EQ(0, storage_->close());
-  storage_.reset();
 
-  check_vector(first.data(), 3);
-  check_vector(tail.data(), kCount - 1);
+  IndexStorage::MemoryBlock block;
+  EXPECT_EQ(IndexError_NoReady, provider->get_vector(key(3), block));
+  EXPECT_EQ(nullptr, provider->create_iterator());
 }
 
-TEST_P(FlatMemoryLifetimeTest, GroupResultsOwnVectorsAndUsePrimaryKeys) {
+TEST_P(FlatMemoryLifetimeTest, GroupResultsRetainVectorsAndUsePrimaryKeys) {
   auto context = searcher_->create_context();
   ASSERT_NE(nullptr, context);
   context->set_group_params(3, 3);
@@ -156,8 +148,8 @@ TEST_P(FlatMemoryLifetimeTest, GroupResultsOwnVectorsAndUsePrimaryKeys) {
   auto groups = context->group_result();
   ASSERT_EQ(3u, groups.size());
 
-  // Neither subsequent reads nor destruction of the search context can own the
-  // returned documents' storage-backed or transposed vector buffers.
+  // Returned vectors survive later reads and context destruction while the
+  // storage stays open.
   for (size_t id = 0; id < kCount; ++id) {
     check_vector(searcher_->get_vector(key(id)), id);
   }
@@ -379,8 +371,28 @@ TEST_F(FlatSearcherBudgetTest, OrdinaryCandidateBatchPublishesOnlyOnSuccess) {
   }));
 }
 
-TEST_F(FlatSearcherBudgetTest, GroupResultsUseOnlyFinalVectorBytes) {
+TEST_F(FlatSearcherBudgetTest, RowMajorMMapResultsBorrowVectors) {
   ASSERT_NO_FATAL_FAILURE(open_index(false, 2));
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  const std::vector<float> query(kDimension, 1.0f);
+  const std::vector<std::vector<uint64_t>> candidates{{kFirstKey, kSecondKey}};
+  auto context = searcher_->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_group_params(1, 2);
+  context->set_group_by([](uint64_t) { return std::string("group"); });
+  context->set_fetch_vector(true);
+
+  ASSERT_NO_FATAL_FAILURE(with_budget(0, [&] {
+    ASSERT_EQ(0, searcher_->search_impl(query.data(), qmeta, context));
+    ASSERT_NO_FATAL_FAILURE(check_group(context->group_result(), 2));
+    ASSERT_EQ(0, searcher_->search_bf_by_p_keys_impl(query.data(), candidates,
+                                                     qmeta, context));
+    ASSERT_NO_FATAL_FAILURE(check_group(context->group_result(), 2));
+  }));
+}
+
+TEST_F(FlatSearcherBudgetTest, GroupResultsUseOnlyFinalVectorBytes) {
+  ASSERT_NO_FATAL_FAILURE(open_index(true, 32));
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
   const std::vector<float> query(kDimension, 1.0f);
   const std::vector<std::vector<uint64_t>> candidates{{kFirstKey, kSecondKey}};
@@ -411,7 +423,7 @@ TEST_F(FlatSearcherBudgetTest, GroupResultsUseOnlyFinalVectorBytes) {
 }
 
 TEST_F(FlatSearcherBudgetTest, GroupBatchPublishesSnapshotsOnlyOnSuccess) {
-  ASSERT_NO_FATAL_FAILURE(open_index(false, 1));
+  ASSERT_NO_FATAL_FAILURE(open_index(true, 32));
   IndexMeta meta(IndexMeta::DT_FP32, kDimension);
   meta.set_metric("SquaredEuclidean", 0, Params());
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
@@ -424,7 +436,9 @@ TEST_F(FlatSearcherBudgetTest, GroupBatchPublishesSnapshotsOnlyOnSuccess) {
   ASSERT_NE(nullptr, streamer);
   ASSERT_EQ(0, storage->init(Params()));
   ASSERT_EQ(0, storage->open("flat_searcher_budget_test/stream", true));
-  ASSERT_EQ(0, streamer->init(meta, Params()));
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(meta, params));
   ASSERT_EQ(0, streamer->open(storage));
   {
     auto context = streamer->create_context();
@@ -471,7 +485,7 @@ TEST_F(FlatSearcherBudgetTest, GroupBatchPublishesSnapshotsOnlyOnSuccess) {
 }
 
 TEST_F(FlatSearcherBudgetTest, GroupBatchReleasesPreviousSnapshots) {
-  ASSERT_NO_FATAL_FAILURE(open_index(false, 2));
+  ASSERT_NO_FATAL_FAILURE(open_index(true, 32));
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
   for (bool by_candidates : {false, true}) {
     SCOPED_TRACE(by_candidates);
