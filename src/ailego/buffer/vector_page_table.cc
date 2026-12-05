@@ -93,6 +93,15 @@ const size_t kVectorPageSize = MemoryHelper::PageSize();
 namespace {
 constexpr size_t kBlockingAioBatchSize = VecBufferPool::kWritebackBatchPages;
 
+template <typename Log>
+void LogWritebackFailure(Log log) noexcept {
+  try {
+    log();
+  } catch (...) {
+    // A failing log sink must not interrupt page ownership cleanup.
+  }
+}
+
 size_t CachePageCount(size_t end) {
   return end == 0 ? 0 : 1 + (end - 1) / kVectorPageSize;
 }
@@ -200,8 +209,13 @@ VecBufferPool::~VecBufferPool() {
   // away. The synchronous pass below catches any prior writeback error.
   stop_writeback();
   if (!discard_on_close_) {
-    (void)this->flush_all();
-    log_stats();
+    try {
+      (void)this->flush_all();
+      log_stats();
+    } catch (...) {
+      // Diagnostics can throw during rollback. Still release the pages and
+      // backing-file handles.
+    }
   }
   page_table_.force_evict_all_loaded(discard_on_close_);
   size_t writable_metadata_bytes = writeback_io_staging_charge_;
@@ -869,6 +883,29 @@ bool VectorPageTable::reclaim_clean_block(block_id_t block_id) {
   return true;
 }
 
+bool VectorPageTable::try_reclaim_clean_page(size_t &remaining_candidates,
+                                             size_t *next_page) {
+  const size_t head = loaded_head_.load(std::memory_order_acquire);
+  size_t id =
+      next_page && *next_page != kInvalidLoadedBlock ? *next_page : head;
+  // A large table must leave enough probes to visit other owners.
+  constexpr size_t kGlobalProbesPerOwner = 16;
+  const size_t limit =
+      next_page ? std::min(remaining_candidates, kGlobalProbesPerOwner)
+                : remaining_candidates;
+  for (size_t i = 0; i < limit && id != kInvalidLoadedBlock; ++i) {
+    const size_t next = next_loaded_block(id);
+    --remaining_candidates;
+    if (reclaim_clean_block(id)) {
+      if (next_page) *next_page = next;
+      return true;
+    }
+    id = next;
+  }
+  if (next_page) *next_page = id;
+  return false;
+}
+
 void VectorPageTable::force_evict_all_loaded(bool discard_dirty) {
   size_t block_id = loaded_head_.load(std::memory_order_acquire);
   while (block_id != kInvalidLoadedBlock) {
@@ -994,10 +1031,12 @@ bool VectorPageTable::do_evict_block(block_id_t block_id, bool force) {
         try {
           scheduled = writeback_callback_(block_id);
         } catch (...) {
-          LOG_ERROR(
-              "VectorPageTable::evict_block: writeback callback threw for "
-              "block_id=%zu",
-              static_cast<size_t>(block_id));
+          LogWritebackFailure([&] {
+            LOG_ERROR(
+                "VectorPageTable::evict_block: writeback callback threw for "
+                "block_id=%zu",
+                static_cast<size_t>(block_id));
+          });
         }
         if (scheduled) {
           // Persistence belongs to the pool's writeback worker. Keep this
@@ -1022,16 +1061,20 @@ bool VectorPageTable::do_evict_block(block_id_t block_id, bool force) {
           flush_rc = flush_callback_(block_id, buffer, kVectorPageSize,
                                      metadata.file_offset);
         } catch (...) {
-          LOG_ERROR(
-              "VectorPageTable::evict_block: flush callback threw for "
-              "block_id=%zu",
-              static_cast<size_t>(block_id));
+          LogWritebackFailure([&] {
+            LOG_ERROR(
+                "VectorPageTable::evict_block: flush callback threw for "
+                "block_id=%zu",
+                static_cast<size_t>(block_id));
+          });
         }
       } else {
-        LOG_ERROR(
-            "VectorPageTable::evict_block: dirty block %zu has no flush "
-            "callback",
-            static_cast<size_t>(block_id));
+        LogWritebackFailure([&] {
+          LOG_ERROR(
+              "VectorPageTable::evict_block: dirty block %zu has no flush "
+              "callback",
+              static_cast<size_t>(block_id));
+        });
       }
       if (flush_rc != 0 && !force) {
         // Keep a dirty page resident when writeback fails.
@@ -1052,10 +1095,12 @@ bool VectorPageTable::do_evict_block(block_id_t block_id, bool force) {
         metadata.is_dirty.store(false, std::memory_order_relaxed);
         inc_dirty_flush();
       } else {
-        LOG_ERROR(
-            "VectorPageTable::force_evict_block: discarding dirty block %zu "
-            "after flush failure during teardown",
-            static_cast<size_t>(block_id));
+        LogWritebackFailure([&] {
+          LOG_ERROR(
+              "VectorPageTable::force_evict_block: discarding dirty block %zu "
+              "after flush failure during teardown",
+              static_cast<size_t>(block_id));
+        });
       }
     }
     buffer = e.buffer.exchange(nullptr, std::memory_order_acq_rel);
@@ -1506,9 +1551,9 @@ void VecBufferPool::drain_writeback() {
 }
 
 void VecBufferPool::writeback_loop() {
-  std::vector<block_id_t> page_ids;
-  page_ids.reserve(kBlockingAioBatchSize);
+  std::array<block_id_t, kBlockingAioBatchSize> page_ids;
   while (true) {
+    size_t count = 0;
     {
       std::unique_lock<std::mutex> lock(writeback_mutex_);
       writeback_cv_.wait(lock, [this] {
@@ -1520,38 +1565,38 @@ void VecBufferPool::writeback_loop() {
         }
         continue;
       }
-      page_ids.clear();
-      while (!writeback_queue_.empty() &&
-             page_ids.size() < kBlockingAioBatchSize) {
-        page_ids.push_back(writeback_queue_.front());
+      while (!writeback_queue_.empty() && count < page_ids.size()) {
+        page_ids[count++] = writeback_queue_.front();
         writeback_queue_.pop_front();
       }
-      writeback_inflight_ += page_ids.size();
+      writeback_inflight_ += count;
     }
 
     try {
       std::lock_guard<std::mutex> flush_lock(writeback_flush_mutex_);
-      flush_writeback_batch(page_ids, writeback_staging_);
+      flush_writeback_batch(page_ids.data(), count, writeback_staging_);
     } catch (...) {
-      writeback_failures_.fetch_add(page_ids.size(), std::memory_order_relaxed);
+      writeback_failures_.fetch_add(count, std::memory_order_relaxed);
       int expected = 0;
       (void)writeback_error_.compare_exchange_strong(
           expected, EIO, std::memory_order_release, std::memory_order_relaxed);
-      LOG_ERROR("VecBufferPool writeback threw: file[%s], pages[%zu]",
-                file_name_.c_str(), page_ids.size());
+      LogWritebackFailure([&] {
+        LOG_ERROR("VecBufferPool writeback threw: file[%s], pages[%zu]",
+                  file_name_.c_str(), count);
+      });
     }
 
-    for (block_id_t page_id : page_ids) {
-      page_table_.clear_writeback_pending(page_id);
+    for (size_t i = 0; i < count; ++i) {
+      page_table_.clear_writeback_pending(page_ids[i]);
     }
-    writeback_pending_.fetch_sub(page_ids.size(), std::memory_order_relaxed);
-    for (block_id_t page_id : page_ids) {
-      (void)page_table_.reclaim_clean_block(page_id);
+    writeback_pending_.fetch_sub(count, std::memory_order_relaxed);
+    for (size_t i = 0; i < count; ++i) {
+      (void)page_table_.reclaim_clean_block(page_ids[i]);
     }
 
     {
       std::lock_guard<std::mutex> lock(writeback_mutex_);
-      writeback_inflight_ -= page_ids.size();
+      writeback_inflight_ -= count;
       if (writeback_queue_.empty() && writeback_inflight_ == 0) {
         writeback_drained_cv_.notify_all();
       }
@@ -1566,21 +1611,32 @@ void VecBufferPool::writeback_loop() {
   }
 }
 
-char *VecBufferPool::acquire_writeback_block(block_id_t page_id, bool *failed) {
+char *VecBufferPool::acquire_writeback_block(block_id_t page_id, bool *failed,
+                                             bool wait) {
   *failed = false;
-  char *buffer = page_table_.acquire_block(page_id, /*record_reuse=*/false);
-  if (buffer != nullptr || !page_table_.is_block_dirty(page_id)) {
-    return buffer;
-  }
-  // A dirty page that cannot be pinned is usually mid-eviction: the evictor
-  // is about to flush it directly or queue it for this pool's writeback
-  // worker. Wait out the transition instead of skipping the page and letting
-  // flush_all() report its dirty data as persisted.
-  if (page_table_.wait_for_block_transition(page_id)) {
-    buffer = page_table_.acquire_block(page_id, /*record_reuse=*/false);
-  }
-  if (buffer != nullptr || !page_table_.is_block_dirty(page_id)) {
-    return buffer;
+  while (true) {
+    char *buffer = page_table_.acquire_block(page_id, /*record_reuse=*/false);
+    if (buffer != nullptr || !page_table_.is_block_dirty(page_id)) {
+      return buffer;
+    }
+
+    const auto claim = page_table_.try_claim_block_load(page_id);
+    if (claim == VectorPageTable::LoadClaimResult::kResident) {
+      continue;
+    }
+    if (claim == VectorPageTable::LoadClaimResult::kClaimed) {
+      // Stabilize an unloaded page before diagnosing lost dirty data. A
+      // separate residency check could race with a reload and rewrite.
+      const bool dirty = page_table_.is_block_dirty(page_id);
+      (void)page_table_.cancel_block_load(page_id);
+      if (!dirty) return nullptr;
+      break;
+    }
+    // A completed transition does not reserve the page: another evictor can
+    // select it again before the next pin. Recheck until pinned or clean.
+    // A batch holding other page latches must submit those pages first.
+    if (!wait) return nullptr;
+    if (!page_table_.wait_for_block_transition(page_id)) break;
   }
   // Still dirty but not pinnable (e.g. evicted without a successful
   // writeback, or a stuck transition). Surface the failure rather than
@@ -1726,38 +1782,38 @@ bool VecBufferPool::flush_shared_page(block_id_t page_id) {
   return false;
 }
 
-bool VecBufferPool::flush_writeback_batch(std::vector<block_id_t> &page_ids,
+bool VecBufferPool::flush_writeback_batch(block_id_t *page_ids, size_t count,
                                           char *staging) {
   if (writeback_quarantined()) return false;
-  std::sort(page_ids.begin(), page_ids.end());
-  page_ids.erase(std::unique(page_ids.begin(), page_ids.end()), page_ids.end());
+  // The queue admits at most one pending write per page. The foreground
+  // scan visits each page once.
+  std::sort(page_ids, page_ids + count);
 
   const size_t writeback_end = committed_end_.load(std::memory_order_acquire);
   const size_t physical_end = file_size();
   if (writeback_end >= physical_end &&
       !has_unaligned_metadata_.load(std::memory_order_acquire)) {
-    return flush_whole_pages(page_ids.data(), page_ids.size(), staging);
+    return flush_whole_pages(page_ids, count, staging);
   }
   // Keep pages shared with metadata or the uncommitted tail out of whole-page
   // writes, including contiguous runs and io_uring batches.
   bool all_ok = true;
   size_t first = 0;
-  for (size_t i = 0; i < page_ids.size(); ++i) {
+  for (size_t i = 0; i < count; ++i) {
     const size_t offset = page_ids[i] * kVectorPageSize;
     if (std::min(offset + kVectorPageSize, physical_end) <= writeback_end &&
         !page_overlaps_metadata(offset)) {
       continue;
     }
     if (i != first &&
-        !flush_whole_pages(page_ids.data() + first, i - first, staging)) {
+        !flush_whole_pages(page_ids + first, i - first, staging)) {
       all_ok = false;
     }
     if (!flush_shared_page(page_ids[i])) all_ok = false;
     first = i + 1;
   }
-  if (first != page_ids.size() &&
-      !flush_whole_pages(page_ids.data() + first, page_ids.size() - first,
-                         staging)) {
+  if (first != count &&
+      !flush_whole_pages(page_ids + first, count - first, staging)) {
     all_ok = false;
   }
   return all_ok;
@@ -1803,13 +1859,15 @@ bool VecBufferPool::flush_whole_pages(const block_id_t *page_ids, size_t count,
         }
 
         bool acquire_failed = false;
-        char *buffer = acquire_writeback_block(page_id, &acquire_failed);
+        char *buffer = acquire_writeback_block(page_id, &acquire_failed,
+                                               /*wait=*/selected == 0);
         if (acquire_failed) {
           all_ok = false;
           ++pos;
           continue;
         }
         if (buffer == nullptr) {
+          if (selected != 0 && page_table_.is_block_dirty(page_id)) break;
           ++pos;
           continue;
         }
@@ -1936,7 +1994,8 @@ bool VecBufferPool::flush_whole_pages(const block_id_t *page_ids, size_t count,
         break;
       }
       bool acquire_failed = false;
-      char *buffer = acquire_writeback_block(page_id, &acquire_failed);
+      char *buffer = acquire_writeback_block(page_id, &acquire_failed,
+                                             /*wait=*/run_count == 0);
       if (acquire_failed) {
         all_ok = false;
         skip_failed_page = true;
@@ -2016,9 +2075,12 @@ char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
 }
 
 char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
-                                    bool record_reuse,
-                                    bool *allocation_failed) {
+                                    bool record_reuse, bool *allocation_failed,
+                                    PageAdmission admission,
+                                    block_id_t *read_error_page,
+                                    size_t *reclaim_candidates) {
   assert(page_id < page_table_.entry_num());
+  const bool immediate = admission == PageAdmission::kImmediateWrite;
   while (true) {
     char *buffer = page_table_.acquire_block(page_id, record_reuse);
     if (buffer) {
@@ -2029,6 +2091,10 @@ char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
     if (claim != VectorPageTable::LoadClaimResult::kClaimed) {
       if (claim == VectorPageTable::LoadClaimResult::kResident) {
         continue;
+      }
+      if (immediate) {
+        if (allocation_failed) *allocation_failed = (writeback_error() == 0);
+        return nullptr;
       }
       if (claim == VectorPageTable::LoadClaimResult::kLoading) {
         singleflight_waits_.fetch_add(1, std::memory_order_relaxed);
@@ -2042,7 +2108,7 @@ char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
 
     // A required writable page may use remaining RSS headroom while optional
     // cache growth is paused. The backing admission still enforces the limit.
-    const bool required = writable_ && retry > 0;
+    const bool required = writable_ && (immediate || retry > 0);
     // Ownership transfers to publish_claimed_block only on success. Any
     // exception or early return otherwise releases the buffer and the load
     // claim, so the next reader never waits on an abandoned Loading state.
@@ -2057,7 +2123,16 @@ char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
 
     bool found = MemoryLimitPool::get_instance().try_acquire_buffer(
         kVectorPageSize, buffer, required);
-    if (!found && required) {
+    if (!found && immediate) {
+      size_t local_candidates = kImmediateReclaimCandidates;
+      if (!page_table_.try_reclaim_clean_page(local_candidates) &&
+          reclaim_candidates) {
+        BlockEvictionQueue::get_instance().reclaim_clean_page(
+            &page_table_, *reclaim_candidates);
+      }
+      found = MemoryLimitPool::get_instance().try_acquire_buffer(
+          kVectorPageSize, buffer, required);
+    } else if (!found && required) {
       int no_progress_waits = 0;
       uint64_t completed = writeback_pages_.load(std::memory_order_relaxed);
       while (!found && no_progress_waits < retry) {
@@ -2108,10 +2183,11 @@ char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
       }
     }
     if (!found) {
-      const auto memory_stats = MemoryLimitPool::get_instance().stats();
-      const auto page_stats = page_table_.stats();
       const int error = writeback_error();
       if (allocation_failed) *allocation_failed = (error == 0);
+      if (immediate && error == 0) return nullptr;
+      const auto memory_stats = MemoryLimitPool::get_instance().stats();
+      const auto page_stats = page_table_.stats();
       if (error != 0) {
         LOG_ERROR(
             "Buffer pool allocation stopped after writeback failure: "
@@ -2119,7 +2195,7 @@ char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
             "committed[%zu], free_buffers[%zu]",
             file_name_.c_str(), page_id, error, memory_stats.used,
             memory_stats.committed, memory_stats.free_buffers);
-      } else if (writable_ && retry > 0) {
+      } else if (required) {
         const auto queue_stats = BlockEvictionQueue::get_instance().stats();
         LOG_ERROR(
             "Buffer pool allocation made no progress: file[%s], "
@@ -2183,6 +2259,7 @@ char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
             "page_id[%zu], offset[%zu], expected[%zu], got[%zd]",
             file_name_.c_str(), page_id, page_offset, required_bytes,
             read_bytes);
+        if (read_error_page) *read_error_page = page_id;
         return nullptr;
       }
     }
@@ -2261,7 +2338,9 @@ void VecBufferPool::complete_read_page(block_id_t id, char *buffer,
 
 bool VecBufferPool::acquire_pages_impl(const block_id_t *page_ids, size_t count,
                                        char **pages, int retry,
-                                       bool *allocation_failed) {
+                                       bool *allocation_failed,
+                                       PageAdmission admission,
+                                       block_id_t *read_error_page) {
   if (count == 0) return true;
   if (!page_ids || !pages) return false;
 
@@ -2281,7 +2360,8 @@ bool VecBufferPool::acquire_pages_impl(const block_id_t *page_ids, size_t count,
   for (size_t i = 0; i < count; ++i) {
     if (page_ids[i] >= page_table_.entry_num()) return false;
     pages[i] = try_acquire_buffer(page_ids[i]);
-    if (!pages[i]) {
+    // Batch prepopulation can wait for an in-flight loader.
+    if (!pages[i] && admission != PageAdmission::kImmediateWrite) {
       miss_batch[miss_count++] = page_ids[i];
       if (miss_count == miss_batch.size()) {
         (void)load_pages_aio(miss_batch.data(), miss_count, kLowPriority);
@@ -2294,6 +2374,7 @@ bool VecBufferPool::acquire_pages_impl(const block_id_t *page_ids, size_t count,
   }
 
   // Resolve and pin every output, including duplicates, after population.
+  size_t reclaim_candidates = kImmediateReclaimCandidates;
   for (size_t i = 0; i < count; ++i) {
     if (pages[i]) continue;
     // Population releases its installation pin before this resolution pass.
@@ -2303,7 +2384,8 @@ bool VecBufferPool::acquire_pages_impl(const block_id_t *page_ids, size_t count,
     // one bounded foreground reclaim attempt here so a capacity miss does not
     // leave the page in kLoadingRefCount while scanning the global queue.
     pages[i] = acquire_buffer(page_ids[i], retry, /*record_reuse=*/false,
-                              allocation_failed);
+                              allocation_failed, admission, read_error_page,
+                              &reclaim_candidates);
     if (!pages[i]) return false;
   }
   acquired_all = true;
@@ -2647,12 +2729,6 @@ PageWriteStatus VecBufferPool::write_range_status(size_t file_offset,
   return PageWriteStatus::kNoMemory;
 }
 
-int VecBufferPool::write_fragments(const VecBufferWriteFragment *fragments,
-                                   size_t count) {
-  const auto status = write_fragments_status(fragments, count);
-  return status == PageWriteStatus::kOk ? 0 : -1;
-}
-
 bool VecBufferPool::validate_write_fragments(
     const VecBufferWriteFragment *fragments, size_t count,
     WriteFragmentLayout &layout) const {
@@ -2687,21 +2763,40 @@ PageWriteStatus VecBufferPool::prepare_write_fragments(
                          : PageWriteStatus::kOk;
 }
 
-PageWriteStatus VecBufferPool::pin_write_fragments(
-    const VecBufferWriteFragment *fragments, size_t count,
-    PreparedWritePages &pins) try {
-  // Admission and reads finish before any destination bytes are changed.
-  auto &ids = pins.ids_;
+namespace {
+template <typename Visit>
+bool VisitWriteFragmentPages(const VecBufferWriteFragment *fragments,
+                             size_t count, Visit visit) {
   for (size_t i = 0; i < count; ++i) {
     const auto &fragment = fragments[i];
     if (!fragment.length) continue;
     const size_t last =
         (fragment.file_offset + fragment.length - 1) / kVectorPageSize;
-    for (size_t id = fragment.file_offset / kVectorPageSize; id <= last; ++id)
-      ids.push_back(id);
+    for (size_t id = fragment.file_offset / kVectorPageSize; id <= last; ++id) {
+      if (!visit(id)) return false;
+    }
   }
+  return true;
+}
+
+template <typename Ids>
+void CollectWriteFragmentPages(const VecBufferWriteFragment *fragments,
+                               size_t count, Ids &ids) {
+  VisitWriteFragmentPages(fragments, count, [&](block_id_t id) {
+    ids.push_back(id);
+    return true;
+  });
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+}
+}  // namespace
+
+PageWriteStatus VecBufferPool::pin_write_fragments(
+    const VecBufferWriteFragment *fragments, size_t count,
+    PreparedWritePages &pins) try {
+  // Admission and reads finish before any destination bytes are changed.
+  auto &ids = pins.ids_;
+  CollectWriteFragmentPages(fragments, count, ids);
   pins.pages_.resize(ids.size());
   pins.pool_ = this;
 
@@ -2729,11 +2824,16 @@ void VecBufferPool::commit_write_fragments(
 
 void VecBufferPool::write_pinned_fragments(
     const VecBufferWriteFragment *fragments, size_t count,
-    const block_id_t *ids, char *const *pages, size_t page_count) noexcept {
+    const block_id_t *ids, char *const *pages, size_t page_count,
+    void *previous_last) noexcept {
+  const auto *read = previous_last && count ? &fragments[count - 1] : nullptr;
   if (page_count == 1) {
     const auto page_id = ids[0];
     std::unique_lock<std::shared_mutex> lock(
         block_mutexes_[page_id % block_mutex_count_]);
+    if (read && read->length)
+      std::memcpy(previous_last, pages[0] + read->file_offset % kVectorPageSize,
+                  read->length);
     for (size_t i = 0; i < count; ++i) {
       const auto &fragment = fragments[i];
       if (fragment.length)
@@ -2743,8 +2843,8 @@ void VecBufferPool::write_pinned_fragments(
     page_table_.mark_dirty(page_id);
     return;
   }
-  for (size_t i = 0; i < count; ++i) {
-    const auto &fragment = fragments[i];
+
+  const auto visit = [&](const VecBufferWriteFragment &fragment, auto copy) {
     size_t copied = 0;
     while (copied < fragment.length) {
       const size_t offset = fragment.file_offset + copied;
@@ -2753,23 +2853,95 @@ void VecBufferPool::write_pinned_fragments(
       const size_t bytes =
           std::min(fragment.length - copied, kVectorPageSize - intra);
       const size_t index = std::lower_bound(ids, ids + page_count, id) - ids;
-      std::unique_lock<std::shared_mutex> lock(
-          block_mutexes_[id % block_mutex_count_]);
-      std::memcpy(pages[index] + intra, fragment.src + copied, bytes);
-      page_table_.mark_dirty(id);
+      copy(id, pages[index] + intra, copied, bytes);
       copied += bytes;
     }
+  };
+  if (read) {
+    visit(*read, [&](block_id_t id, const char *page, size_t offset,
+                     size_t bytes) {
+      std::shared_lock<std::shared_mutex> lock(
+          block_mutexes_[id % block_mutex_count_]);
+      std::memcpy(static_cast<char *>(previous_last) + offset, page, bytes);
+    });
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const auto &fragment = fragments[i];
+    visit(fragment, [&](block_id_t id, char *page, size_t offset,
+                        size_t bytes) {
+      std::unique_lock<std::shared_mutex> lock(
+          block_mutexes_[id % block_mutex_count_]);
+      const char *src = fragment.src + offset;
+      if (&fragment == read && std::memcmp(page, src, bytes) == 0) return;
+      std::memcpy(page, src, bytes);
+      page_table_.mark_dirty(id);
+    });
   }
 }
 
 PageWriteStatus VecBufferPool::write_fragments_status(
-    const VecBufferWriteFragment *fragments, size_t count) {
+    const VecBufferWriteFragment *fragments, size_t count,
+    PageAdmission admission, void *previous_last) try {
   WriteFragmentLayout layout;
   if (!validate_write_fragments(fragments, count, layout))
     return PageWriteStatus::kError;
   if (!layout.has_data) return PageWriteStatus::kOk;
 
+  bool allocation_failed = false;
+  block_id_t read_error_page = VectorPageTable::kMaxEntries;
+  const auto admission_error = [&] {
+    if (allocation_failed) return PageWriteStatus::kNoMemory;
+    if (previous_last) {
+      const auto &last = fragments[count - 1];
+      if (last.length &&
+          read_error_page >= last.file_offset / kVectorPageSize &&
+          read_error_page <=
+              (last.file_offset + last.length - 1) / kVectorPageSize)
+        return PageWriteStatus::kReadError;
+    }
+    return PageWriteStatus::kError;
+  };
   if (!layout.single_page) {
+    // Most synchronous batches touch only the payload and a few metadata
+    // pages. Keep their pins on the stack until the batch has been committed.
+    constexpr size_t kInlinePages = 8;
+    std::array<block_id_t, kInlinePages> ids;
+    size_t page_count = 0;
+    const bool fits =
+        VisitWriteFragmentPages(fragments, count, [&](block_id_t id) {
+          auto end = ids.begin() + page_count;
+          auto pos = std::lower_bound(ids.begin(), end, id);
+          if (pos != end && *pos == id) return true;
+          if (page_count == ids.size()) return false;
+          std::move_backward(pos, end, end + 1);
+          *pos = id;
+          ++page_count;
+          return true;
+        });
+    const auto apply = [&](const block_id_t *page_ids, size_t n, char **pages) {
+      if (!acquire_pages_impl(page_ids, n, pages, 50, &allocation_failed,
+                              admission, &read_error_page)) {
+        return admission_error();
+      }
+      const auto release =
+          ScopeGuard::Make([&] { release_pages(page_ids, n); });
+      write_pinned_fragments(fragments, count, page_ids, pages, n,
+                             previous_last);
+      return PageWriteStatus::kOk;
+    };
+    if (fits) {
+      std::array<char *, kInlinePages> pages;
+      return apply(ids.data(), page_count, pages.data());
+    }
+    if (admission == PageAdmission::kImmediateWrite) {
+      // The overwrite lock also covers descriptor allocation for wide rows.
+      std::vector<block_id_t, OptionalBudgetedAllocator<block_id_t>> wide_ids;
+      CollectWriteFragmentPages(fragments, count, wide_ids);
+      std::vector<char *, OptionalBudgetedAllocator<char *>> pages(
+          wide_ids.size());
+      return apply(wide_ids.data(), wide_ids.size(), pages.data());
+    }
+
     PreparedWritePages pins;
     const auto status = pin_write_fragments(fragments, count, pins);
     if (status == PageWriteStatus::kOk)
@@ -2777,16 +2949,17 @@ PageWriteStatus VecBufferPool::write_fragments_status(
     return status;
   }
 
-  bool allocation_failed = false;
-  char *page = acquire_buffer(layout.page_id, 50,
-                              /*record_reuse=*/true, &allocation_failed);
-  if (page == nullptr) {
-    return allocation_failed ? PageWriteStatus::kNoMemory
-                             : PageWriteStatus::kError;
-  }
-  write_pinned_fragments(fragments, count, &layout.page_id, &page, 1);
+  size_t reclaim_candidates = kImmediateReclaimCandidates;
+  char *page = acquire_buffer(layout.page_id, 50, /*record_reuse=*/true,
+                              &allocation_failed, admission, &read_error_page,
+                              &reclaim_candidates);
+  if (page == nullptr) return admission_error();
+  write_pinned_fragments(fragments, count, &layout.page_id, &page, 1,
+                         previous_last);
   page_table_.release_block(layout.page_id);
   return PageWriteStatus::kOk;
+} catch (const std::bad_alloc &) {
+  return PageWriteStatus::kNoMemory;
 }
 
 int VecBufferPool::write_meta(size_t offset, size_t length,
@@ -2841,21 +3014,22 @@ int VecBufferPool::flush_all() {
   int rc = 0;
   size_t total_dirty = 0;
   size_t failed_batches = 0;
-  std::vector<block_id_t> dirty_pages;
-  dirty_pages.reserve(kBlockingAioBatchSize);
+  // A writable pool may be destroyed while handling an allocation failure.
+  std::array<block_id_t, kBlockingAioBatchSize> dirty_pages;
+  size_t count = 0;
   for (size_t page_id = 0; page_id < total; ++page_id) {
     if (page_table_.is_block_dirty(page_id)) {
-      dirty_pages.push_back(page_id);
+      dirty_pages[count++] = page_id;
     }
-    if (dirty_pages.size() == kBlockingAioBatchSize ||
-        (page_id + 1 == total && !dirty_pages.empty())) {
-      total_dirty += dirty_pages.size();
-      if (!flush_writeback_batch(dirty_pages, writeback_staging_)) {
+    if (count == dirty_pages.size() || (page_id + 1 == total && count != 0)) {
+      total_dirty += count;
+      if (!flush_writeback_batch(dirty_pages.data(), count,
+                                 writeback_staging_)) {
         rc = -1;
         ++failed_batches;
         if (writeback_quarantined()) break;
       }
-      dirty_pages.clear();
+      count = 0;
     }
   }
 
@@ -3330,14 +3504,18 @@ int VecBufferPoolHandle::write_range(size_t file_offset, size_t len,
   return pool_.write_range(file_offset, len, src, written);
 }
 
-int VecBufferPoolHandle::write_fragments(
-    const VecBufferWriteFragment *fragments, size_t count) {
-  return pool_.write_fragments(fragments, count);
-}
-
 PageWriteStatus VecBufferPoolHandle::write_fragments_status(
     const VecBufferWriteFragment *fragments, size_t count) {
-  return pool_.write_fragments_status(fragments, count);
+  return pool_.write_fragments_status(fragments, count,
+                                      VecBufferPool::PageAdmission::kDefault);
+}
+
+PageWriteStatus VecBufferPoolHandle::try_overwrite_fragments_status(
+    const VecBufferWriteFragment *fragments, size_t count,
+    void *previous_last) {
+  return pool_.write_fragments_status(
+      fragments, count, VecBufferPool::PageAdmission::kImmediateWrite,
+      previous_last);
 }
 
 int VecBufferPoolHandle::write_meta(size_t offset, size_t length,

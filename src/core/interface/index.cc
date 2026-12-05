@@ -680,11 +680,13 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
   if (ret != 0) {
     return ret;
   }
-  if (!pending_quantizer_training_ &&
-      (streamer_ == nullptr ||
-       streamer_->open(storage_, storage_options.read_only) != 0)) {
-    LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
-    return core::IndexError_Runtime;
+  if (!pending_quantizer_training_) {
+    ret = streamer_ ? streamer_->open(storage_, storage_options.read_only)
+                    : core::IndexError_Runtime;
+    if (ret != 0) {
+      LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+    }
   }
 
   // If a converter exists but reformer was not created during init() because
@@ -770,9 +772,9 @@ int Index::close() {
        param_.index_type == IndexType::kIVFRabitq ||
        param_.index_type == IndexType::kDiskAnn);
   if (!is_read_only_ && !pending_quantizer_training_ && !abandon_build) {
-    if (ailego_unlikely(flush() != 0)) {
+    if (const int ret = flush(); ailego_unlikely(ret != 0)) {
       LOG_ERROR("Failed to cleanup streamer");
-      return core::IndexError_Runtime;
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
   }
   if (streamer_ && ailego_unlikely(streamer_->cleanup() != 0)) {
@@ -822,13 +824,13 @@ int Index::flush() {
     return core::IndexError_Runtime;
   }
   if (buffered_input_ && !is_trained_) return buffered_input_->flush();
-  if (ailego_unlikely(streamer_->flush(0) != 0)) {
+  if (const int ret = streamer_->flush(0); ailego_unlikely(ret != 0)) {
     LOG_ERROR("Failed to flush streamer");
-    return core::IndexError_Runtime;
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
-  if (ailego_unlikely(storage_->flush() != 0)) {
+  if (const int ret = storage_->flush(); ailego_unlikely(ret != 0)) {
     LOG_ERROR("Failed to flush storage");
-    return core::IndexError_Runtime;
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
   return 0;
 }
@@ -1089,16 +1091,18 @@ int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
     return core::IndexError_Runtime;
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector_data.vector);
+  const auto add = [&](const void *data, const core::IndexQueryMeta &meta) {
+    const int ret = streamer_->add_with_id_impl(doc_id, data, meta, context);
+    if (ret == 0) return 0;
+    LOG_ERROR("Failed to add vector");
+    if (param_.index_type == IndexType::kFlat) return ret;
+    return static_cast<int>(core::IndexError_Runtime);
+  };
   if (turbo_quantizer_ != nullptr) {
     auto *new_vector = context->mutable_features();
     new_vector->resize(turbo_quantizer_->quantized_datapoint_vector_length());
     turbo_quantizer_->quantize_data(dense_vector.data, new_vector->data());
-    if (streamer_->add_with_id_impl(doc_id, new_vector->data(),
-                                    streamer_vector_meta_, context) != 0) {
-      LOG_ERROR("Failed to add vector");
-      return core::IndexError_Runtime;
-    }
-    return 0;
+    return add(new_vector->data(), streamer_vector_meta_);
   }
   if (reformer_ != nullptr) {
     core::IndexQueryMeta new_meta;
@@ -1110,21 +1114,9 @@ int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
       LOG_ERROR("Failed to convert vector");
       return core::IndexError_Runtime;
     }
-    ret = streamer_->add_with_id_impl(doc_id, new_vector->data(), new_meta,
-                                      context);
-    if (ret != 0) {
-      LOG_ERROR("Failed to add vector");
-      return core::IndexError_Runtime;
-    }
-  } else {
-    int ret = streamer_->add_with_id_impl(doc_id, dense_vector.data,
-                                          input_vector_meta_, context);
-    if (ret != 0) {
-      LOG_ERROR("Failed to add vector");
-      return core::IndexError_Runtime;
-    }
+    return add(new_vector->data(), new_meta);
   }
-  return 0;
+  return add(dense_vector.data, input_vector_meta_);
 }
 
 

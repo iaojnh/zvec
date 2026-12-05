@@ -52,6 +52,10 @@ class VectorColumnIndexer {
 
   virtual ~VectorColumnIndexer() = default;
 
+  // Collection keys each occupied vector slot by its block-local document ID.
+  static Ptr CreateForCollection(const std::string &index_file_path,
+                                 const FieldSchema &field_schema);
+
  public:
   Status open(const vector_column_params::ReadOptions &read_options);
 
@@ -135,6 +139,7 @@ class VectorColumnIndexer {
   // build proxima index
   Status create_proxima_index(
       const vector_column_params::ReadOptions &read_options);
+  bool use_positional_flat_layout_{false};
 
  protected:
   friend ProximaEngineHelper;

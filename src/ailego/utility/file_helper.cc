@@ -285,13 +285,13 @@ bool FileHelper::GetSelfPath(std::string *path) {
 bool FileHelper::GetFilePath(NativeHandle handle, std::string *path) {
 #if defined(_WIN32) || defined(_WIN64)
   DWORD need = GetFinalPathNameByHandleW(static_cast<HANDLE>(handle), nullptr,
-                                         0, FILE_NAME_OPENED);
+                                         0, FILE_NAME_NORMALIZED);
   if (need == 0) {
     return false;
   }
   std::wstring wbuf(static_cast<size_t>(need) + 1, L'\0');
   DWORD got = GetFinalPathNameByHandleW(
-      static_cast<HANDLE>(handle), wbuf.data(), need + 1, FILE_NAME_OPENED);
+      static_cast<HANDLE>(handle), wbuf.data(), need + 1, FILE_NAME_NORMALIZED);
   if (got == 0 || got > need) {
     return false;
   }
@@ -303,6 +303,7 @@ bool FileHelper::GetFilePath(NativeHandle handle, std::string *path) {
   char src[32];
   snprintf(src, sizeof(src), "/proc/self/fd/%d", handle);
   ssize_t len = readlink(src, buf, PATH_MAX);
+  if (len == PATH_MAX) return false;
 #else
   char buf[PATH_MAX];
   size_t len = 0;

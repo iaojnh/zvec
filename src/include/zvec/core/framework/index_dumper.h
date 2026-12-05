@@ -56,6 +56,11 @@ class IndexDumper : public IndexModule {
   virtual size_t size() const {
     return 0;
   }
+
+  //! Return a directory for temporary work required to produce this dump.
+  virtual std::string scratch_directory() const {
+    return {};
+  }
 };
 
 /*! Index Segment Dumper

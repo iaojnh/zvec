@@ -125,7 +125,12 @@ class IndexStorage : public IndexModule {
     }
 
     bool can_reuse_scratch(size_t bytes, size_t alignment) const noexcept {
-      if (scratch_lease_) return scratch_lease_->reusable(bytes, alignment);
+      // A slice owns a lease but cannot use the full arena's writable extent
+      // or alignment from its own starting address.
+      if (scratch_lease_) {
+        return type_ == MBT_REUSABLE_SCRATCH &&
+               scratch_lease_->reusable(bytes, alignment);
+      }
       return type_ == MBT_HEAP_SCRATCH && data_ && scratch_capacity_ >= bytes &&
              (!alignment ||
               reinterpret_cast<uintptr_t>(data_) % alignment == 0);
@@ -153,6 +158,23 @@ class IndexStorage : public IndexModule {
       mb.scratch_owner_ = owner;
       mb.scratch_deep_copy_ = deep_copy;
       return mb;
+    }
+
+    // A bounded scratch slice and its copies keep the backing alive.
+    MemoryBlock share_scratch_slice(size_t offset, size_t bytes) const {
+      if ((type_ != MBT_SHARED_SCRATCH && type_ != MBT_REUSABLE_SCRATCH) ||
+          (!scratch_owner_ && !scratch_lease_) || !data_ ||
+          offset > scratch_size_ || bytes > scratch_size_ - offset) {
+        return {};
+      }
+      MemoryBlock slice;
+      slice.type_ = MBT_SHARED_SCRATCH;
+      slice.data_ = static_cast<char *>(data_) + offset;
+      slice.scratch_owner_ = scratch_owner_;
+      slice.scratch_size_ = bytes;
+      slice.scratch_lease_ = scratch_lease_;
+      if (slice.scratch_lease_) slice.scratch_lease_->retain();
+      return slice;
     }
 
     MemoryBlock(const MemoryBlock &rhs) {
@@ -778,6 +800,16 @@ class IndexStorage : public IndexModule {
     // Keep the storage open until all prepared write results are destroyed.
     virtual int prepare_write_batch(const SegmentData *, size_t,
                                     std::unique_ptr<PreparedWrite> *) {
+      return IndexError_Unsupported;
+    }
+
+    //! Overwrite existing data only after all fragment pages are pinned.
+    //! A busy page or insufficient page budget leaves every fragment intact.
+    //! If provided, previous_last receives the old bytes of the final fragment
+    //! from those same pins. The caller supplies space for that fragment and
+    //! serializes access to the record. Unsupported batches leave it intact.
+    virtual int try_overwrite_batch(const SegmentData *, size_t,
+                                    void * /*previous_last*/ = nullptr) {
       return IndexError_Unsupported;
     }
   };
