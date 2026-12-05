@@ -111,19 +111,33 @@ class IVFCentroidIndex {
       typedef std::unique_ptr<Iterator> Pointer;
 
       //! Constructor
-      Iterator(std::vector<const void *> *features) : features_(features) {}
+      Iterator(const CentroidsIndexHolder &holder)
+          : features_(holder.features_),
+            scratch_(holder.has_stored_features_ ? holder.element_size_ : 0,
+                     64) {}
 
       //! Destructor
       ~Iterator() override = default;
 
       //! Retrieve pointer of data
       const void *data() const override {
-        return (*features_)[id_];
+        if (!is_valid()) return nullptr;
+        const auto &centroid = *features_[id_];
+        if (!centroid.feature_stored()) return centroid.feature();
+        if (!loaded_) {
+          status_ = centroid.read_feature(scratch_.data(), scratch_.size());
+          loaded_ = true;
+        }
+        return status_ == 0 ? scratch_.data() : nullptr;
       }
 
       //! Test if the iterator is valid
       bool is_valid() const override {
-        return id_ < features_->size();
+        return status_ == 0 && id_ < features_.size();
+      }
+
+      int status() const override {
+        return status_;
       }
 
       //! Retrieve primary key
@@ -134,12 +148,16 @@ class IVFCentroidIndex {
       //! Next iterator
       void next() override {
         ++id_;
+        loaded_ = false;
       }
 
      private:
       //! Members
-      std::vector<const void *> *features_{nullptr};
-      uint32_t id_{0};
+      const ailego::BudgetedVector<const IndexCluster::Centroid *> &features_;
+      mutable ailego::BudgetedAlignedBuffer scratch_;
+      mutable int status_{0};
+      mutable bool loaded_{false};
+      size_t id_{0};
     };
 
     //! Constructor
@@ -157,7 +175,8 @@ class IVFCentroidIndex {
             }
             for (const auto &it : cents) {
               if (it.subitems().empty()) {
-                features_.emplace_back(it.feature());
+                features_.push_back(&it);
+                has_stored_features_ |= it.feature_stored();
               } else {
                 get_leaf_features(it.subitems());
               }
@@ -194,13 +213,13 @@ class IVFCentroidIndex {
 
     //! Create a new iterator
     IndexHolder::Iterator::Pointer create_iterator() override {
-      return IndexHolder::Iterator::Pointer(
-          new CentroidsIndexHolder::Iterator(&features_));
+      return std::make_unique<Iterator>(*this);
     }
 
    private:
     //! Members
-    std::vector<const void *> features_{};
+    ailego::BudgetedVector<const IndexCluster::Centroid *> features_;
+    bool has_stored_features_{false};
     size_t dimension_{0};
     size_t element_size_{0};
     IndexMeta::DataType data_type_{IndexMeta::DataType::DT_UNDEFINED};
@@ -214,7 +233,7 @@ class IVFCentroidIndex {
       const IndexCluster::CentroidList &centroid_list);
 
   //! Quantize the centroid vectors in holder
-  IndexHolder::Pointer quantize_holder(const IndexHolder::Pointer &holder);
+  int quantize_holder(IndexHolder::Pointer *holder);
 
 
  private:
