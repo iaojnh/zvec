@@ -52,7 +52,7 @@ class VectorColumnIndexer {
 
   virtual ~VectorColumnIndexer() = default;
 
-  // Collection assigns dense block-local document IDs to required fields.
+  // Collection keys each occupied vector slot by its block-local document ID.
   static Ptr CreateForCollection(const std::string &index_file_path,
                                  const FieldSchema &field_schema);
 
@@ -139,7 +139,7 @@ class VectorColumnIndexer {
   // build proxima index
   Status create_proxima_index(
       const vector_column_params::ReadOptions &read_options);
-  bool assume_dense_positional_keys_{false};
+  bool use_positional_flat_layout_{false};
 
  protected:
   friend ProximaEngineHelper;

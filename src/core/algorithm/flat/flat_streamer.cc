@@ -46,11 +46,13 @@ int FlatStreamer<BATCH_SIZE>::init(const IndexMeta &imeta,
                                    const ailego::Params &params) {
   meta_ = imeta;
   auto persisted_params = params;
-  persisted_params.erase(PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS);
+  persisted_params.erase(PARAM_FLAT_KEY_LAYOUT);
   meta_.set_streamer("FlatStreamer", 0U, std::move(persisted_params));
-  assume_dense_positional_keys_ = false;
-  params.get(PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS,
-             &assume_dense_positional_keys_);
+  uint32_t key_layout = static_cast<uint32_t>(FlatKeyLayout::kGeneric);
+  params.get(PARAM_FLAT_KEY_LAYOUT, &key_layout);
+  if (key_layout > static_cast<uint32_t>(FlatKeyLayout::kPositionalWithHoles))
+    return IndexError_InvalidArgument;
+  key_layout_ = static_cast<FlatKeyLayout>(key_layout);
 
   // With a turbo quantizer the distances are computed by the quantizer's
   // SIMD kernels; the metric cannot describe the quantized layout
@@ -206,7 +208,7 @@ int FlatStreamer<BATCH_SIZE>::open(IndexStorage::Pointer stg) {
   entity_->set_linear_list_count(1);
   entity_->set_use_key_info_map(use_key_info_map_);
   entity_->set_use_external_vector(use_external_vector_);
-  entity_->set_assume_dense_positional_keys(assume_dense_positional_keys_);
+  entity_->set_key_layout(key_layout_);
   entity_->set_quantizer(quantizer_);
   *entity_->mutable_meta() = meta_;
 

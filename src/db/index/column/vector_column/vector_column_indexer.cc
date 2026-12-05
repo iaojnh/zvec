@@ -25,9 +25,9 @@ VectorColumnIndexer::Ptr VectorColumnIndexer::CreateForCollection(
     const std::string &index_file_path, const FieldSchema &field_schema) {
   auto indexer =
       std::make_shared<VectorColumnIndexer>(index_file_path, field_schema);
-  indexer->assume_dense_positional_keys_ =
+  indexer->use_positional_flat_layout_ =
       field_schema.index_type() == IndexType::FLAT &&
-      field_schema.is_dense_vector() && !field_schema.nullable();
+      field_schema.is_dense_vector();
   return indexer;
 }
 
@@ -53,9 +53,12 @@ Status VectorColumnIndexer::create_proxima_index(
     return Status::InvalidArgument(index_param_result.error().message());
   }
   auto &index_param = index_param_result.value();
-  if (assume_dense_positional_keys_) {
-    index_param->params.set(core::PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS,
-                            true);
+  if (use_positional_flat_layout_) {
+    const auto key_layout = field_schema_.nullable()
+                                ? core::FlatKeyLayout::kPositionalWithHoles
+                                : core::FlatKeyLayout::kDensePositional;
+    index_param->params.set(core::PARAM_FLAT_KEY_LAYOUT,
+                            static_cast<uint32_t>(key_layout));
   }
 
   index = core_interface::IndexFactory::CreateAndInitIndex(*index_param);

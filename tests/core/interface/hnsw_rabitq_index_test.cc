@@ -205,7 +205,8 @@ TEST(HnswRabitqMergeTest, MappedRawVectorsFitBelowOneVectorOfBudget) {
   }
 
   constexpr uint32_t dimension = 512;
-  constexpr uint32_t count = 128;
+  constexpr uint32_t degree = 256;
+  constexpr uint32_t count = degree + 1;
   constexpr size_t merge_budget = 1024;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
   auto &budget = ailego::PoolPayloadBudget::get_instance();
@@ -258,8 +259,8 @@ TEST(HnswRabitqMergeTest, MappedRawVectorsFitBelowOneVectorOfBudget) {
                           .with_metric_type(MetricType::kL2sq)
                           .with_data_type(DataType::DT_FP32)
                           .with_dimension(dimension)
-                          .with_m(5)
-                          .with_ef_construction(32)
+                          .with_m(degree)
+                          .with_ef_construction(2 * degree)
                           .with_total_bits(kTotalBits)
                           .with_provider(provider)
                           .with_reformer(reformer)
@@ -282,6 +283,24 @@ TEST(HnswRabitqMergeTest, MappedRawVectorsFitBelowOneVectorOfBudget) {
   }
 
   EXPECT_EQ(count, target->get_doc_count());
+  auto context = target->index_searcher()->create_context();
+  const auto *graph =
+      dynamic_cast<const core::HnswRabitqContext *>(context.get());
+  ASSERT_NE(nullptr, graph);
+  const auto &entity = graph->get_entity();
+  ASSERT_EQ(degree, entity.get_key(degree));
+  // An incomplete neighbor search can leave the graph sparse despite a
+  // successful merge. The last node should connect to all existing nodes.
+  const auto neighbors = entity.get_neighbors(0, degree);
+  ASSERT_EQ(degree, neighbors.size());
+  std::vector<bool> seen(degree);
+  for (size_t i = 0; i < neighbors.size(); ++i) {
+    const auto key = entity.get_key(neighbors[i]);
+    ASSERT_LT(key, degree);
+    EXPECT_FALSE(seen[key]);
+    seen[key] = true;
+  }
+
   auto query_param =
       HNSWRabitqQueryParamBuilder().with_topk(1).with_ef_search(64).build();
   for (uint32_t id : {0U, count / 2, count - 1}) {

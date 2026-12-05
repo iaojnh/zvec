@@ -1714,6 +1714,67 @@ TEST_F(FlatStreamerTest, BufferPoolIteratorKeepsKeysAndVectorsConsistent) {
   expect_consistent(fresh, 2, 2);
 }
 
+TEST_F(FlatStreamerTest, MappedProviderReadsLargeBatchesInRequestOrder) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const auto previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  constexpr uint32_t kCount = 255;
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  const auto path = dir_ + "mapped_batch";
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  for (const bool read_only : {false, true}) {
+    SCOPED_TRACE(read_only);
+    const auto *backend = read_only ? "MMapFileReadStorage" : "MMapFileStorage";
+    auto storage = IndexFactory::CreateStorage(backend);
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, !read_only));
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    if (!read_only) {
+      auto context = streamer->create_context();
+      std::array<float, dim> row{};
+      for (uint32_t id = 0; id < kCount; ++id) {
+        row.fill(static_cast<float>(id));
+        ASSERT_EQ(
+            0, streamer->add_with_id_impl(id, row.data(), query_meta, context));
+      }
+    }
+
+    {
+      auto provider = streamer->create_provider();
+      std::array<uint64_t, kCount> keys;
+      for (uint32_t i = 0; i < kCount; ++i) keys[i] = kCount - 1 - i;
+      keys[1] = keys[0];
+      ASSERT_GT(budget.available(), 1024u);
+      const auto held = budget.available() - 1024;
+      ASSERT_TRUE(budget.try_charge_external(held));
+      const auto release =
+          ScopeGuard::Make([&] { budget.release_external(held); });
+      const auto waits = budget.stats().capacity_waits;
+      for (const uint32_t count : {128u, 129u, kCount}) {
+        SCOPED_TRACE(count);
+        std::vector<IndexStorage::MemoryBlock> blocks;
+        ASSERT_EQ(0, provider->get_vectors(keys.data(), count, blocks));
+        ASSERT_EQ(count, blocks.size());
+        for (uint32_t i = 0; i < count; ++i) {
+          EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, blocks[i].type_);
+          ASSERT_NE(nullptr, blocks[i].data());
+          EXPECT_FLOAT_EQ(static_cast<float>(keys[i]),
+                          static_cast<const float *>(blocks[i].data())[0]);
+        }
+      }
+      EXPECT_EQ(waits, budget.stats().capacity_waits);
+    }
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
 TEST_F(FlatStreamerTest, BufferPoolProviderDropsFailedBatchResults) {
   ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(64UL << 20));
   auto streamer = IndexFactory::CreateStreamer("FlatStreamer");

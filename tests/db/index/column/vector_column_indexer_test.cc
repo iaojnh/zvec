@@ -46,32 +46,44 @@ TEST(VectorColumnIndexerTest, FlatReopenUsesCollectionLayoutWithoutAMarker) {
   const std::string path = "test_flat_positional_reopen.index";
   const auto remove_test_file =
       ailego::ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
-  for (const auto [collection, nullable] :
-       {std::pair{true, false}, std::pair{true, true},
-        std::pair{false, false}}) {
+  struct ReopenCase {
+    bool collection;
+    bool nullable;
+    bool has_hole;
+    bool use_mmap;
+  };
+  const ReopenCase cases[] = {
+      {true, false, false, false}, {true, true, false, false},
+      {true, true, true, false},   {true, true, true, true},
+      {false, false, true, false},
+  };
+  for (const auto [collection, nullable, has_hole, use_mmap] : cases) {
     SCOPED_TRACE(collection);
     SCOPED_TRACE(nullable);
+    SCOPED_TRACE(has_hole);
+    SCOPED_TRACE(use_mmap);
     zvec::test_util::RemoveTestFiles(path);
     FieldSchema field("vector", DataType::VECTOR_FP32, kDimension, nullable,
                       std::make_shared<FlatIndexParams>(MetricType::L2));
-    auto indexer = collection
-                       ? VectorColumnIndexer::CreateForCollection(path, field)
-                       : std::make_shared<VectorColumnIndexer>(path, field);
-    const bool dense = collection && !nullable;
-    ASSERT_TRUE(indexer->open({false, true, false}).ok());
+    // Generate the existing layout without a Collection open hint.
+    auto indexer = std::make_shared<VectorColumnIndexer>(path, field);
+    ASSERT_TRUE(indexer->open({use_mmap, true, false}).ok());
     std::array<float, kDimension> row{};
     for (uint32_t id = 0; id < kRows; ++id) {
-      if (!dense && id == 1) continue;
+      if (has_hole && id == 1) continue;
       row.fill(static_cast<float>(id));
       ASSERT_TRUE(
           indexer->insert({vector_column_params::DenseVector{row.data()}}, id)
               .ok());
     }
     ASSERT_TRUE(indexer->close().ok());
+    if (collection) {
+      indexer = VectorColumnIndexer::CreateForCollection(path, field);
+    }
 
     const auto used = budget.stats().page_used;
-    ASSERT_TRUE(indexer->open({false, false, true}).ok());
-    if (dense) {
+    ASSERT_TRUE(indexer->open({use_mmap, false, true}).ok());
+    if (collection && !use_mmap) {
       // The unmarked file's blocks must stay cold during read-only open.
       EXPECT_LE(budget.stats().page_used, used + (256UL << 10));
     }
@@ -81,11 +93,34 @@ TEST(VectorColumnIndexerTest, FlatReopenUsesCollectionLayoutWithoutAMarker) {
     ASSERT_EQ(0, provider->get_vector(kRows - 1, block));
     ASSERT_NE(nullptr, block.data());
     EXPECT_FLOAT_EQ(kRows - 1, static_cast<const float *>(block.data())[0]);
-    if (!dense) {
+    ASSERT_TRUE(indexer->fetch(kRows - 1));
+    if (has_hole) {
       EXPECT_EQ(core::IndexError_NoExist, provider->get_vector(1, block));
+      EXPECT_FALSE(indexer->fetch(1));
     }
     block.reset();
     provider.reset();
+
+    vector_column_params::QueryParams query;
+    query.topk = 2;
+    query.bf_pks = {{1, kRows - 1}};
+    auto results =
+        indexer->search({vector_column_params::DenseVector{row.data()}}, query);
+    ASSERT_TRUE(results);
+    const auto &hits = results.value();
+    ASSERT_EQ(has_hole ? 1u : 2u, hits->count());
+    auto hit = hits->create_iterator();
+    ASSERT_TRUE(hit->valid());
+    EXPECT_EQ(kRows - 1, hit->doc_id());
+    if (collection && has_hole) {
+      ASSERT_TRUE(indexer->close().ok());
+      ASSERT_TRUE(indexer->open({use_mmap, false, false}).ok());
+      row.fill(1.0f);
+      ASSERT_TRUE(
+          indexer->insert({vector_column_params::DenseVector{row.data()}}, 1)
+              .ok());
+      EXPECT_TRUE(indexer->fetch(1));
+    }
     ASSERT_TRUE(indexer->destroy().ok());
   }
 }

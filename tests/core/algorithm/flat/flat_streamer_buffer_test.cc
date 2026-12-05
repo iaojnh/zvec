@@ -891,7 +891,7 @@ class FailingFlatStorage : public IndexStorage {
 
 }  // namespace
 
-TEST_F(FlatStreamerTest, DensePositionalReopenOnlyReadsMetadata) {
+TEST_F(FlatStreamerTest, PositionalReopenOnlyReadsMetadata) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();
   ASSERT_EQ(0, budget.init(64UL << 20));
@@ -904,11 +904,24 @@ TEST_F(FlatStreamerTest, DensePositionalReopenOnlyReadsMetadata) {
   const IndexQueryMeta query_meta(IndexMeta::DT_FP32, kDimension);
   Params params;
   params.set(PARAM_FLAT_USE_ID_MAP, false);
-  params.set(PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS, true);
 
-  for (const uint32_t count : {64u, 8192u}) {
+  struct ReopenCase {
+    FlatKeyLayout layout;
+    uint32_t count;
+    bool has_hole;
+  };
+  const ReopenCase cases[] = {
+      {FlatKeyLayout::kDensePositional, 64, false},
+      {FlatKeyLayout::kDensePositional, 8192, false},
+      {FlatKeyLayout::kPositionalWithHoles, 64, false},
+      {FlatKeyLayout::kPositionalWithHoles, 8192, true},
+  };
+  for (const auto &[layout, count, has_hole] : cases) {
     SCOPED_TRACE(count);
-    const auto path = dir_ + std::to_string(count);
+    SCOPED_TRACE(has_hole);
+    params.set(PARAM_FLAT_KEY_LAYOUT, static_cast<uint32_t>(layout));
+    const auto path = dir_ + std::to_string(static_cast<uint32_t>(layout)) +
+                      "_" + std::to_string(count);
     auto storage = IndexFactory::CreateStorage("BufferStorage");
     auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
     ASSERT_EQ(0, storage->init({}));
@@ -920,6 +933,7 @@ TEST_F(FlatStreamerTest, DensePositionalReopenOnlyReadsMetadata) {
     ASSERT_EQ(IndexError_InvalidArgument,
               streamer->add_impl(42, row.data(), query_meta, context));
     for (uint32_t id = 0; id < count; ++id) {
+      if (has_hole && id == 1) continue;
       row.fill(static_cast<float>(id));
       ASSERT_EQ(
           0, streamer->add_with_id_impl(id, row.data(), query_meta, context));
@@ -941,8 +955,7 @@ TEST_F(FlatStreamerTest, DensePositionalReopenOnlyReadsMetadata) {
       IndexMeta stored_meta;
       ASSERT_TRUE(
           stored_meta.deserialize(serialized.data(), serialized.size()));
-      EXPECT_FALSE(stored_meta.streamer_params().has(
-          PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS));
+      EXPECT_FALSE(stored_meta.streamer_params().has(PARAM_FLAT_KEY_LAYOUT));
     }
     ASSERT_EQ(0, storage->close());
 
@@ -961,6 +974,9 @@ TEST_F(FlatStreamerTest, DensePositionalReopenOnlyReadsMetadata) {
     IndexStorage::MemoryBlock block;
     ASSERT_EQ(0, provider->get_vector(count - 1, block));
     EXPECT_EQ(0, std::memcmp(row.data(), block.data(), sizeof(row)));
+    if (has_hole) {
+      EXPECT_EQ(IndexError_NoExist, provider->get_vector(1, block));
+    }
     block.reset();
     provider.reset();
     ASSERT_EQ(0, streamer->close());

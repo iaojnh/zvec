@@ -377,7 +377,7 @@ int FlatStreamerEntity::flush(uint64_t checkpoint) {
 
 int FlatStreamerEntity::add(uint64_t key, const void *vec, size_t size) try {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (assume_dense_positional_keys_ && key != vector_count()) {
+  if (key_layout_ != FlatKeyLayout::kGeneric && key != vector_count()) {
     return IndexError_InvalidArgument;
   }
   if (filter_same_key_) {
@@ -1145,13 +1145,20 @@ int FlatStreamerEntity::get_vectors_by_key(
   if (!count) return 0;
   if (count > blocks.max_size()) return IndexError_NoMemory;
 
+  const bool mapped_storage = IsMappedFileStorage(*storage_);
   constexpr size_t kInlineBatch = 128;
   std::array<ResolvedRow, kInlineBatch> inline_locations;
-  ailego::BudgetedVector<ResolvedRow> overflow;
+  std::vector<ResolvedRow> mapped_locations;
+  ailego::BudgetedVector<ResolvedRow> budgeted_locations;
   auto *locations = inline_locations.data();
   if (count > inline_locations.size()) {
-    overflow.resize(count);
-    locations = overflow.data();
+    if (mapped_storage) {
+      mapped_locations.resize(count);
+      locations = mapped_locations.data();
+    } else {
+      budgeted_locations.resize(count);
+      locations = budgeted_locations.data();
+    }
   }
   std::shared_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
   const auto overwrite = lock_overwrite_reads();
@@ -1165,9 +1172,8 @@ int FlatStreamerEntity::get_vectors_by_key(
   if (!holds_nonpositional) lock.unlock();
 
   if (count > blocks.capacity()) {
-    if (count <= kInlineBatch && !holds_nonpositional &&
-        IsMappedFileStorage(*storage_)) {
-      // Small mapped batches only need the caller's vector of views.
+    if (mapped_storage) {
+      // Growing the caller's vector of mapped views does not need BP admission.
       blocks.reserve(count);
     } else {
       ailego::MemoryReservation reservation;
@@ -1718,9 +1724,12 @@ int FlatStreamerEntity::load_storage(IndexStorage::Pointer storage) {
   if (meta_.header.total_vector_count > next_position)
     return IndexError_InvalidFormat;
 
-  // General callers can use arbitrary keys or leave holes even with the ID
-  // map off. Only callers guaranteeing dense row IDs can skip this scan.
-  if (!assume_dense_positional_keys_) {
+  // When slots may be empty, check the stored key and deletion bit on lookup
+  // instead of reading every block at open. Generic callers may have aliases.
+  if (key_layout_ == FlatKeyLayout::kPositionalWithHoles) {
+    has_nonpositional_rows_ = true;
+    has_deleted_rows_ = true;
+  } else if (key_layout_ == FlatKeyLayout::kGeneric) {
     uint64_t positional_end = meta_.header.total_vector_count;
     for (size_t i = 0; i < linear_list_count(); ++i) {
       BlockLocation head{};
