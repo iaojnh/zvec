@@ -42,6 +42,8 @@ static const std::string PARAM_FLAT_BATCH_SIZE("proxima.flat.batch_size");
 static const std::string PARAM_FLAT_READ_BLOCK_SIZE(
     "proxima.flat.read_block_size");
 static const std::string PARAM_FLAT_USE_ID_MAP("proxima.flat.use_id_map");
+static const std::string PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS(
+    "proxima.flat.assume_dense_positional_keys");
 static const std::string PARAM_FLAT_USE_CONTIGUOUS_MEMORY(
     "proxima.flat.use_contiguous_memory");
 static const std::string PARAM_FLAT_PAGED_KEY_SORT(

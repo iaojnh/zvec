@@ -46,7 +46,9 @@ template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::init(const IndexMeta &imeta,
                                    const ailego::Params &params) {
   meta_ = imeta;
-  meta_.set_streamer("FlatStreamer", 0U, params);
+  auto persisted_params = params;
+  persisted_params.erase(PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS);
+  meta_.set_streamer("FlatStreamer", 0U, std::move(persisted_params));
 
   // With a turbo quantizer the distances are computed by the quantizer's
   // SIMD kernels; the metric cannot describe the quantized layout
@@ -110,6 +112,9 @@ int FlatStreamer<BATCH_SIZE>::init(const IndexMeta &imeta,
   read_block_size_ = FLAT_DEFAULT_READ_BLOCK_SIZE;
   params.get(PARAM_FLAT_READ_BLOCK_SIZE, &read_block_size_);
   params.get(PARAM_FLAT_USE_ID_MAP, &use_key_info_map_);
+  assume_dense_positional_keys_ = false;
+  params.get(PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS,
+             &assume_dense_positional_keys_);
   params.get(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, &use_contiguous_memory_);
 
   use_external_vector_ = false;
@@ -207,6 +212,7 @@ int FlatStreamer<BATCH_SIZE>::open(IndexStorage::Pointer stg) try {
   entity_->set_linear_list_count(1);
   entity_->set_use_key_info_map(use_key_info_map_);
   entity_->set_use_external_vector(use_external_vector_);
+  entity_->set_assume_dense_positional_keys(assume_dense_positional_keys_);
   entity_->set_quantizer(quantizer_);
   *entity_->mutable_meta() = meta_;
 

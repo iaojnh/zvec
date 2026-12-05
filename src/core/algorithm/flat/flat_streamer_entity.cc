@@ -426,9 +426,7 @@ int FlatStreamerEntity::flush_linear_meta() {
 
   meta_.update_time = ailego::Realtime::Seconds();
   meta_.revision_id = stats_.revision_id();
-  meta_.record_positional_keys(
-      !use_key_info_map_ &&
-      !has_nonpositional_rows_.load(std::memory_order_relaxed));
+  std::memset(meta_.reserved_, 0, sizeof(meta_.reserved_));
   stats_.set_update_time(meta_.update_time);
   auto segment = storage_->get(FLAT_LINEAR_META_SEG_ID);
   if (ailego_unlikely(!segment)) {
@@ -468,6 +466,9 @@ int FlatStreamerEntity::flush(uint64_t checkpoint) {
 
 int FlatStreamerEntity::add(uint64_t key, const void *vec, size_t size) try {
   std::lock_guard<std::mutex> lock(mutation_mutex());
+  if (assume_dense_positional_keys_ && key != vector_count()) {
+    return IndexError_InvalidArgument;
+  }
   if (filter_same_key_ && key != kInvalidKey) {
     VectorLocation existing{};
     std::shared_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
@@ -861,6 +862,7 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
   }
   entity->segment_first_id_ = std::move(first_ids);
   entity->use_key_info_map_ = this->use_key_info_map_;
+  entity->assume_dense_positional_keys_ = this->assume_dense_positional_keys_;
   entity->filter_same_key_ = this->filter_same_key_;
   entity->vec_unit_size_ = this->vec_unit_size_;
   entity->vec_cols_ = this->vec_cols_;
@@ -2057,7 +2059,6 @@ int FlatStreamerEntity::init_storage(IndexStorage::Pointer storage) {
   meta_.header.block_count = 0;
   meta_.header.index_meta_size = str.size();
   meta_.header.linear_list_count = 1;
-  meta_.record_positional_keys(!use_key_info_map_);
 
   adjust_segment_size(&meta_);
 
@@ -2332,7 +2333,8 @@ int FlatStreamerEntity::load_storage(IndexStorage::Pointer storage) {
   if (meta_.header.total_vector_count > first_id)
     return IndexError_InvalidFormat;
 
-  if (use_key_info_map_ || !meta_.has_positional_keys()) {
+  // Collection supplies this contract for its non-nullable dense fields.
+  if (!assume_dense_positional_keys_) {
     uint64_t positional_end = meta_.header.total_vector_count;
     for (size_t i = 0; i < linear_list_count(); i++) {
       IndexStorage::MemoryBlock head_block;

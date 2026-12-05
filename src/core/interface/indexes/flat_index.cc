@@ -387,6 +387,16 @@ int FlatIndex::create_and_init_streamer(const BaseIndexParam &param) {
                             param_.use_external_vector);
   proxima_index_params_.set(core::PARAM_FLAT_USE_CONTIGUOUS_MEMORY,
                             param_.use_contiguous_memory);
+  bool assume_dense_positional_keys = false;
+  if (!is_sparse_ &&
+      param_.params.get(core::PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS,
+                        &assume_dense_positional_keys) &&
+      assume_dense_positional_keys) {
+    proxima_index_params_.set(core::PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS,
+                              true);
+  } else {
+    proxima_index_params_.erase(core::PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS);
+  }
   if (is_sparse_) {
     streamer_ = core::IndexFactory::CreateStreamer("FlatSparseStreamer");
   } else {

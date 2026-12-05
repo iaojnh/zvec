@@ -2397,7 +2397,7 @@ Result<VectorColumnIndexer::Ptr> SegmentImpl::merge_vector_indexer(
     if (!retained) FileHelper::RemoveFile(index_file_path);
   });
   VectorColumnIndexer::Ptr vector_indexer =
-      std::make_shared<VectorColumnIndexer>(index_file_path, field);
+      VectorColumnIndexer::CreateForCollection(index_file_path, field);
 
   vector_column_params::ReadOptions options{options_.enable_mmap_, true};
 
@@ -2699,7 +2699,7 @@ Status SegmentImpl::drop_vector_index(
   std::string index_file_path = FileHelper::MakeVectorIndexPath(
       path_, column, segment_meta_->id(), block_id);
 
-  auto new_vector_indexer = std::make_shared<VectorColumnIndexer>(
+  auto new_vector_indexer = VectorColumnIndexer::CreateForCollection(
       index_file_path, *field_with_default_index);
   vector_column_params::ReadOptions options{options_.enable_mmap_, true};
 
@@ -5717,8 +5717,8 @@ Status SegmentImpl::load_vector_index_blocks() {
             path_, column, segment_meta_->id(), block.id_);
       }
 
-      auto vector_indexer =
-          std::make_shared<VectorColumnIndexer>(index_path, new_field_params);
+      auto vector_indexer = VectorColumnIndexer::CreateForCollection(
+          index_path, new_field_params);
       auto s = vector_indexer->open(vector_column_params::ReadOptions{
           options_.enable_mmap_, false, true});
       CHECK_RETURN_STATUS(s);
@@ -5772,7 +5772,7 @@ Result<VectorColumnIndexer::Ptr> SegmentImpl::create_vector_indexer(
 
   pending_files->push_back(index_file_path);
   auto vector_indexer =
-      std::make_shared<VectorColumnIndexer>(index_file_path, field);
+      VectorColumnIndexer::CreateForCollection(index_file_path, field);
   vector_column_params::ReadOptions options{options_.enable_mmap_, true};
   auto status = vector_indexer->open(options);
   if (!status.ok()) {
@@ -6235,7 +6235,7 @@ Status SegmentImpl::finish_memory_components(
       if (!reopen_for_serving) continue;
       auto reader = writer;
       if (!options_.enable_mmap_) {
-        reader = std::make_shared<VectorColumnIndexer>(
+        reader = VectorColumnIndexer::CreateForCollection(
             writer->index_file_path(), writer->field_schema());
         auto status = reader->open({false, false, true});
         CHECK_RETURN_STATUS(status);

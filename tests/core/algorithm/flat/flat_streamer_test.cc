@@ -1517,23 +1517,27 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
   IndexMeta meta(IndexMeta::DT_FP32, kDimension);
   meta.set_metric("SquaredEuclidean", 0, Params());
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
-  Params params;
-  params.set(PARAM_FLAT_USE_ID_MAP, false);
   std::array<float, kDimension> row, alias_row;
   row.fill(1.0f);
   alias_row.fill(2.0f);
 
-  enum class Layout { kPositional, kLegacyPositional, kLegacyAppend };
-  const auto exercise = [&](uint32_t count, Layout layout) {
+  const auto exercise = [&](uint32_t count, bool dense_positional) {
     SCOPED_TRACE(count);
-    SCOPED_TRACE(static_cast<int>(layout));
+    SCOPED_TRACE(dense_positional);
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, false);
+    if (dense_positional) {
+      params.set(PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS, true);
+    }
     auto storage = IndexFactory::CreateStorage("BufferStorage");
     auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
     ASSERT_NE(nullptr, storage);
     ASSERT_NE(nullptr, streamer);
     const std::string path = dir_ + "reopen_" + std::to_string(count) + "_" +
-                             std::to_string(static_cast<int>(layout));
+                             std::to_string(dense_positional);
     ASSERT_EQ(0, streamer->init(meta, params));
+    EXPECT_FALSE(streamer->meta().streamer_params().has(
+        PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS));
     ASSERT_EQ(0, storage->init(Params()));
     ASSERT_EQ(0, storage->open(path, true));
     ASSERT_EQ(0, streamer->open(storage));
@@ -1542,23 +1546,25 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
     for (uint32_t id = 0; id < count; ++id) {
       ASSERT_EQ(0, streamer->add_with_id_impl(id, row.data(), qmeta, context));
     }
-    if (layout == Layout::kLegacyAppend) {
+    if (dense_positional) {
+      EXPECT_EQ(IndexError_InvalidArgument,
+                streamer->add_impl(kAlias, alias_row.data(), qmeta, context));
+    } else {
+      ASSERT_EQ(
+          0, streamer->add_with_id_impl(count + 1, row.data(), qmeta, context));
       ASSERT_EQ(0,
                 streamer->add_impl(kAlias, alias_row.data(), qmeta, context));
     }
     ASSERT_EQ(0, streamer->flush(0));
     context.reset();
     ASSERT_EQ(0, streamer->close());
-    if (layout != Layout::kPositional) {
+    if (!dense_positional) {
+      // Earlier writers may leave unused bytes set in this part of the file.
       auto metadata = storage->get(FLAT_LINEAR_META_SEG_ID);
       ASSERT_NE(nullptr, metadata);
       StreamerLinearMeta header;
       ASSERT_EQ(sizeof(header), metadata->fetch(0, &header, sizeof(header)));
-      header.record_positional_keys(layout == Layout::kLegacyAppend);
-      if (layout == Layout::kLegacyAppend) {
-        // An older writer may leave the proof from before its append intact.
-        --header.positional_vector_count;
-      }
+      std::fill_n(header.reserved_, sizeof(header.reserved_), 0xa5);
       ASSERT_EQ(sizeof(header), metadata->write(0, &header, sizeof(header)));
     }
     ASSERT_EQ(0, storage->close());
@@ -1569,7 +1575,7 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
     const uint64_t before = pool->stats().miss;
     ASSERT_EQ(0, streamer->open(storage));
     const uint64_t misses = pool->stats().miss - before;
-    if (layout == Layout::kPositional) {
+    if (dense_positional) {
       EXPECT_LE(misses, 4U);
     } else {
       EXPECT_GT(misses, 4U);
@@ -1578,20 +1584,22 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
       auto provider = streamer->create_provider();
       ASSERT_NE(nullptr, provider);
       IndexStorage::MemoryBlock block;
-      const bool aliased = layout == Layout::kLegacyAppend;
-      ASSERT_EQ(0, provider->get_vector(aliased ? kAlias : count - 1, block));
+      ASSERT_EQ(0, provider->get_vector(dense_positional ? count - 1 : kAlias,
+                                        block));
       ASSERT_NE(nullptr, block.data());
-      const auto &expected = aliased ? alias_row : row;
+      const auto &expected = dense_positional ? row : alias_row;
       EXPECT_EQ(0, std::memcmp(block.data(), expected.data(), sizeof(row)));
+      if (!dense_positional) {
+        EXPECT_EQ(IndexError_NoExist, provider->get_vector(count, block));
+      }
     }
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
   };
 
-  ASSERT_NO_FATAL_FAILURE(exercise(512, Layout::kPositional));
-  ASSERT_NO_FATAL_FAILURE(exercise(4096, Layout::kPositional));
-  ASSERT_NO_FATAL_FAILURE(exercise(512, Layout::kLegacyPositional));
-  ASSERT_NO_FATAL_FAILURE(exercise(512, Layout::kLegacyAppend));
+  ASSERT_NO_FATAL_FAILURE(exercise(512, true));
+  ASSERT_NO_FATAL_FAILURE(exercise(4096, true));
+  ASSERT_NO_FATAL_FAILURE(exercise(512, false));
 }
 
 TEST_F(FlatStreamerTest, BufferPoolIteratorReadsVectorsOnDemand) {

@@ -901,7 +901,7 @@ Status SegmentHelper::MergeWithOptionalReuse(
     merge_options.write_concurrency = concurrency;
   }
   auto vector_indexer =
-      std::make_shared<VectorColumnIndexer>(output_index_path, index_field);
+      VectorColumnIndexer::CreateForCollection(output_index_path, index_field);
   bool reused_base_index = false;
   Status s;
 
