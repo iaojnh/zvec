@@ -30,40 +30,22 @@ IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider() const {
 template <size_t BATCH_SIZE>
 std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>
 FlatSearcher<BATCH_SIZE>::create_flat_provider() const {
-  std::lock_guard<std::mutex> lock(mapping_mutex_);
   if (!container_ || !meta_.element_size()) return nullptr;
 
-  if (mapping_.empty()) {
-    auto mapping_segment = container_->get(FLAT_SEGMENT_MAPPING_SEG_ID);
-    if (!mapping_segment) {
-      LOG_ERROR("Failed to fetch segment %s",
-                FLAT_SEGMENT_MAPPING_SEG_ID.c_str());
-      return nullptr;
-    }
-
-    if (mapping_segment->data_size() % sizeof(uint32_t) != 0) {
-      LOG_ERROR("Invalid data size %zu of mapping segment",
-                mapping_segment->data_size());
-      return nullptr;
-    }
-
-    size_t mapping_count = mapping_segment->data_size() / sizeof(uint32_t);
-    if (mapping_count * meta_.element_size() !=
-        features_segment_->data_size()) {
-      LOG_ERROR("Invalid data size %zd of mapping segment",
-                features_segment_->data_size());
-      return nullptr;
-    }
-
-    mapping_.resize(mapping_count);
-    if (mapping_segment->fetch(0, mapping_.data(),
-                               mapping_segment->data_size()) !=
-        mapping_segment->data_size()) {
-      LOG_ERROR("Failed to read data (%zu bytes) from mapping segment",
-                mapping_segment->data_size());
-      mapping_.clear();
-      return nullptr;
-    }
+  const auto mapping_segment = container_->get(FLAT_SEGMENT_MAPPING_SEG_ID);
+  if (!mapping_segment) {
+    LOG_ERROR("Failed to fetch segment %s",
+              FLAT_SEGMENT_MAPPING_SEG_ID.c_str());
+    return nullptr;
+  }
+  // Providers resolve keys through key_id_mapping_. Only the stored segment
+  // shape is needed here.
+  const size_t mapping_bytes = mapping_segment->data_size();
+  if (mapping_bytes % sizeof(uint32_t) != 0 ||
+      mapping_bytes / sizeof(uint32_t) !=
+          features_segment_->data_size() / meta_.element_size()) {
+    LOG_ERROR("Invalid data size %zu of mapping segment", mapping_bytes);
+    return nullptr;
   }
   auto features = this->clone_features_segment();
   if (!features) return nullptr;

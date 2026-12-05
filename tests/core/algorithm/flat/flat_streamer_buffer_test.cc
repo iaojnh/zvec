@@ -1403,18 +1403,6 @@ TEST_F(FlatStreamerTest, MmapDumpDoesNotRequireSystemScratch) {
 }
 
 TEST_F(FlatStreamerTest, BufferPoolDumpSpillsToOutputWhenBudgetIsTight) {
-  class RecordingSegmentDumper : public IndexSegmentDumper {
-   public:
-    using IndexSegmentDumper::IndexSegmentDumper;
-
-    std::string scratch_directory() const override {
-      ++scratch_requests;
-      return IndexSegmentDumper::scratch_directory();
-    }
-
-    mutable size_t scratch_requests{0};
-  };
-
   auto &pool = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = pool.capacity();
   ASSERT_EQ(0, pool.init(64UL << 20));
@@ -1461,8 +1449,6 @@ TEST_F(FlatStreamerTest, BufferPoolDumpSpillsToOutputWhenBudgetIsTight) {
     auto dumper = IndexFactory::CreateDumper("FileDumper");
     ASSERT_NE(nullptr, dumper);
     ASSERT_EQ(0, dumper->create(output));
-    auto segment_dumper =
-        std::make_shared<RecordingSegmentDumper>(dumper, "flat");
     const bool limit_memory = count > 2;
     if (limit_memory) {
       ASSERT_EQ(0, streamer->flush(0));
@@ -1481,12 +1467,22 @@ TEST_F(FlatStreamerTest, BufferPoolDumpSpillsToOutputWhenBudgetIsTight) {
         held = available - working_memory;
         EXPECT_LE(pool.available(), working_memory);
       }
-      ASSERT_EQ(0, streamer->dump(segment_dumper));
+      {
+        // A memory output cannot supply scratch when the system directory
+        // is unavailable. Its result distinguishes in-memory sort from spill.
+        const auto memory_output = output + "-memory";
+        const auto remove_memory = ScopeGuard::Make(
+            [&] { IndexMemory::Instance()->remove(memory_output); });
+        auto memory_dumper = IndexFactory::CreateDumper("MemoryDumper");
+        ASSERT_NE(nullptr, memory_dumper);
+        ASSERT_EQ(0, memory_dumper->create(memory_output));
+        ASSERT_EQ(limit_memory ? IndexError_OpenFile : 0,
+                  streamer->dump(memory_dumper));
+      }
+      ASSERT_EQ(0, streamer->dump(dumper));
     };
     ASSERT_NO_FATAL_FAILURE(
         WithInvalidTemporaryDirectory(dir_ + "not-a-directory", dump));
-    EXPECT_EQ(limit_memory ? 1u : 0u, segment_dumper->scratch_requests);
-    ASSERT_EQ(0, segment_dumper->close());
     ASSERT_EQ(0, dumper->close());
     EXPECT_EQ(
         1, std::distance(std::filesystem::directory_iterator(output_directory),
@@ -1499,12 +1495,9 @@ TEST_F(FlatStreamerTest, BufferPoolDumpSpillsToOutputWhenBudgetIsTight) {
     ASSERT_NE(nullptr, read_storage);
     ASSERT_EQ(0, read_storage->init({}));
     ASSERT_EQ(0, read_storage->open(output, false));
-    auto flat =
-        std::make_shared<IndexSegmentStorage>(read_storage->get("flat"));
-    ASSERT_EQ(0, flat->open("", false));
     const auto position_at = [count](uint32_t i) { return count - 1 - i; };
     ASSERT_NO_FATAL_FAILURE(
-        CheckFlatDump(flat, count, kDimension, key_at, position_at));
+        CheckFlatDump(read_storage, count, kDimension, key_at, position_at));
   }
 }
 

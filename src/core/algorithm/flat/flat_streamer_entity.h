@@ -642,9 +642,6 @@ class FlatStreamerEntity {
   bool meta_dirty_{false};
   bool use_key_info_map_{true};
   FlatKeyLayout key_layout_{FlatKeyLayout::kGeneric};
-  uint32_t vec_unit_size_{0};
-  uint32_t vec_cols_{0};
-  mutable std::string vec_buf_{};
   StreamerLinearMeta meta_{};
 };
 

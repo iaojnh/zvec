@@ -3768,7 +3768,8 @@ TEST_F(BufferPoolTest, CrossPageWriteAdmissionFailurePreservesAllBytes) {
   value.fill('X');
   const VecBufferWriteFragment writes[] = {
       {kVectorPageSize - 16, value.size(), value.data()}};
-  EXPECT_NE(0, pool.write_fragments(writes, 1));
+  auto handle = pool.get_handle();
+  EXPECT_NE(PageWriteStatus::kOk, handle.write_fragments_status(writes, 1));
   EXPECT_EQ(0, first[kVectorPageSize - 1]);
   // Refuse growth directly, without testing the mandatory-read retry timer.
   budget.set_memory_pressure(ProcessRssBudget::PressureLevel::kNormal);
@@ -3776,7 +3777,7 @@ TEST_F(BufferPoolTest, CrossPageWriteAdmissionFailurePreservesAllBytes) {
   ASSERT_TRUE(pool.read_range_bypass(kVectorPageSize, old_second.size(),
                                      old_second.data()));
   EXPECT_EQ(1, old_second[0]);
-  ASSERT_EQ(0, pool.write_fragments(writes, 1));
+  ASSERT_EQ(PageWriteStatus::kOk, handle.write_fragments_status(writes, 1));
   EXPECT_EQ('X', first[kVectorPageSize - 1]);
   pool.page_table_.release_block(0);
   std::array<char, 32> actual;

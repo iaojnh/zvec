@@ -229,11 +229,6 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
     this->reset();
     vector_source_ = source;
     magic_ = owner->magic();
-    feature_size_ = owner->meta().element_size();
-
-    uint32_t block_size = feature_size_ * BATCH_SIZE;
-    actual_read_size_ =
-        (owner->read_block_size() + block_size - 1) / block_size * block_size;
     owner_ = owner;
     if (owner->quantizer()) {
       this->update_index_quantizer(owner->quantizer());
@@ -271,11 +266,7 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
   std::vector<Stats> stats_vec_{};
   uint32_t magic_{0};
   uint32_t topk_{0};
-  uint32_t feature_size_{0};
-  uint32_t actual_read_size_{0};
   IndexDocumentHeap result_heap_;
-  std::string batch_queries_{};
-  float scores_[BATCH_SIZE * BATCH_SIZE];
   bool fetch_vector_{false};
   // group
   uint32_t group_num_{0};

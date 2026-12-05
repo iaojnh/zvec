@@ -237,8 +237,6 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
         ailego::BudgetedAllocator<FlatOverwriteState>{});
   }
 
-  vec_unit_size_ = IndexMeta::AlignSizeof(index_meta_.data_type());
-  vec_cols_ = index_meta_.element_size() / vec_unit_size_;
   meta_.header.block_size =
       ailego_align(sizeof(BlockHeader) + sizeof(DeletionMap) +
                        (stored_vector_size() + sizeof(uint64_t)) *

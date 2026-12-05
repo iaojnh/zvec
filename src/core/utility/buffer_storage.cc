@@ -471,8 +471,8 @@ class BufferStorage : public IndexStorage {
         }
         const auto &range = ranges[i];
         if (range.copy_offset != kMaxArenaBytes) {
-          *reads[i].block = copy.share_scratch_slice(
-              range.copy_offset, reads[i].length, /*deep_copy=*/false);
+          *reads[i].block =
+              copy.share_scratch_slice(range.copy_offset, reads[i].length);
           continue;
         }
         owner_->buffer_pool_handle_->acquire_one(range.first_page);

@@ -134,10 +134,6 @@ class IndexSegmentDumper : public IndexDumper {
     return packer_.magic();
   }
 
-  std::string scratch_directory() const override {
-    return dumper_->scratch_directory();
-  }
-
  protected:
   //! Write data to dumper
   size_t write_to_dumper(const void *data, size_t len) {

@@ -191,11 +191,6 @@ class FlatStreamer : public IndexStreamer {
     return state_ == STATE_OPENED;
   }
 
-  //! Retrieve block size of data read
-  uint32_t read_block_size() const {
-    return read_block_size_;
-  }
-
  private:
   int search_external(const void *query, const IndexQueryMeta &qmeta,
                       uint32_t count,
@@ -205,20 +200,15 @@ class FlatStreamer : public IndexStreamer {
   //! Constants
   static constexpr uint32_t kDefaultBlockVecCount = 32u;
   static constexpr uint32_t kDefaultSegmentSize = 4 * 1024 * 1024u;
-  static constexpr float kDefaultDocsSoftLimitRatio = 0.9f;
 
   enum State { STATE_INIT = 0, STATE_INITED = 1, STATE_OPENED = 2 };
 
   //! Members
   uint32_t magic_{0};
-  uint32_t docs_hard_limit_{std::numeric_limits<uint32_t>::max()};
-  uint32_t docs_soft_limit_{0};
   IndexMeta meta_{};
-  std::vector<std::vector<std::string>> data_;
   IndexStreamer::Stats stats_{};
   IndexMetric::Pointer metric_{};
   State state_{STATE_INIT};
-  mutable std::mutex mapping_mutex_{};
   ailego::SharedMutex dump_mutex_{};
   bool column_major_order_{false};
   bool use_key_info_map_{true};
