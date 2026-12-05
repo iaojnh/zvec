@@ -1512,23 +1512,25 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
   row.fill(1.0f);
   alias_row.fill(2.0f);
 
-  const auto exercise = [&](uint32_t count, bool dense_positional) {
+  const auto exercise = [&](uint32_t count, FlatKeyLayout layout,
+                            bool leave_hole) {
     SCOPED_TRACE(count);
-    SCOPED_TRACE(dense_positional);
+    SCOPED_TRACE(static_cast<uint32_t>(layout));
+    SCOPED_TRACE(leave_hole);
+    const bool generic = layout == FlatKeyLayout::kGeneric;
     Params params;
     params.set(PARAM_FLAT_USE_ID_MAP, false);
-    if (dense_positional) {
-      params.set(PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS, true);
+    if (layout == FlatKeyLayout::kDensePositional) {
+      params.set(PARAM_FLAT_KEY_LAYOUT, static_cast<uint32_t>(layout));
     }
     auto storage = IndexFactory::CreateStorage("BufferStorage");
     auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
     ASSERT_NE(nullptr, storage);
     ASSERT_NE(nullptr, streamer);
     const std::string path = dir_ + "reopen_" + std::to_string(count) + "_" +
-                             std::to_string(dense_positional);
+                             std::to_string(static_cast<uint32_t>(layout)) +
+                             "_" + std::to_string(leave_hole);
     ASSERT_EQ(0, streamer->init(meta, params));
-    EXPECT_FALSE(streamer->meta().streamer_params().has(
-        PARAM_FLAT_ASSUME_DENSE_POSITIONAL_KEYS));
     ASSERT_EQ(0, storage->init(Params()));
     ASSERT_EQ(0, storage->open(path, true));
     ASSERT_EQ(0, streamer->open(storage));
@@ -1537,19 +1539,21 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
     for (uint32_t id = 0; id < count; ++id) {
       ASSERT_EQ(0, streamer->add_with_id_impl(id, row.data(), qmeta, context));
     }
-    if (dense_positional) {
-      EXPECT_EQ(IndexError_InvalidArgument,
-                streamer->add_impl(kAlias, alias_row.data(), qmeta, context));
-    } else {
+    if (leave_hole) {
       ASSERT_EQ(
           0, streamer->add_with_id_impl(count + 1, row.data(), qmeta, context));
+    }
+    if (layout == FlatKeyLayout::kDensePositional) {
+      EXPECT_EQ(IndexError_InvalidArgument,
+                streamer->add_impl(kAlias, alias_row.data(), qmeta, context));
+    } else if (generic) {
       ASSERT_EQ(0,
                 streamer->add_impl(kAlias, alias_row.data(), qmeta, context));
     }
     ASSERT_EQ(0, streamer->flush(0));
     context.reset();
     ASSERT_EQ(0, streamer->close());
-    if (!dense_positional) {
+    if (layout != FlatKeyLayout::kDensePositional) {
       // Earlier writers may leave unused bytes set in this part of the file.
       auto metadata = storage->get(FLAT_LINEAR_META_SEG_ID);
       ASSERT_NE(nullptr, metadata);
@@ -1560,13 +1564,20 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
     }
     ASSERT_EQ(0, storage->close());
 
+    // Reopen without any positional layout metadata written to the file.
+    if (!generic)
+      params.set(PARAM_FLAT_KEY_LAYOUT, static_cast<uint32_t>(layout));
+    streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_NE(nullptr, streamer);
+    ASSERT_EQ(0, streamer->init(meta, params));
+    EXPECT_FALSE(streamer->meta().streamer_params().has(PARAM_FLAT_KEY_LAYOUT));
     ASSERT_EQ(0, storage->open(path, false));
     const auto pool = storage->vec_buffer_pool();
     ASSERT_NE(nullptr, pool);
     const uint64_t before = pool->stats().miss;
     ASSERT_EQ(0, streamer->open(storage));
     const uint64_t misses = pool->stats().miss - before;
-    if (dense_positional) {
+    if (!generic) {
       EXPECT_LE(misses, 4U);
     } else {
       EXPECT_GT(misses, 4U);
@@ -1575,22 +1586,58 @@ TEST_F(FlatStreamerTest, BufferPoolPositionalReopenReadsOnlyMetadata) {
       auto provider = streamer->create_provider();
       ASSERT_NE(nullptr, provider);
       IndexStorage::MemoryBlock block;
-      ASSERT_EQ(0, provider->get_vector(dense_positional ? count - 1 : kAlias,
-                                        block));
+      const uint64_t last_key = leave_hole ? count + 1 : count - 1;
+      const uint64_t key = generic ? kAlias : last_key;
+      ASSERT_EQ(0, provider->get_vector(key, block));
       ASSERT_NE(nullptr, block.data());
-      const auto &expected = dense_positional ? row : alias_row;
+      const auto &expected = generic ? alias_row : row;
       EXPECT_EQ(0, std::memcmp(block.data(), expected.data(), sizeof(row)));
-      if (!dense_positional) {
+      if (leave_hole) {
         EXPECT_EQ(IndexError_NoExist, provider->get_vector(count, block));
+        const std::array<uint64_t, 2> keys{key, count};
+        std::vector<IndexStorage::MemoryBlock> batch;
+        EXPECT_EQ(IndexError_NoExist,
+                  provider->get_vectors(keys.data(), keys.size(), batch));
+        EXPECT_TRUE(batch.empty());
+        auto query = streamer->create_context();
+        ASSERT_NE(nullptr, query);
+        query->set_topk(2);
+        ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(
+                         row.data(), {{count, key}}, qmeta, query));
+        ASSERT_EQ(1U, query->result().size());
+        EXPECT_EQ(key, query->result().front().key());
       }
     }
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
+    if (layout == FlatKeyLayout::kPositionalWithHoles && leave_hole) {
+      ASSERT_EQ(0,
+                storage->open(path, IndexStorage::OpenOptions{false, false}));
+      ASSERT_EQ(0, streamer->open(storage));
+      auto writer = streamer->create_context();
+      ASSERT_NE(nullptr, writer);
+      ASSERT_EQ(0, streamer->add_with_id_impl(count, alias_row.data(), qmeta,
+                                              writer));
+      writer.reset();
+      IndexStorage::MemoryBlock block;
+      ASSERT_EQ(0, streamer->get_vector_by_id(count, block));
+      ASSERT_NE(nullptr, block.data());
+      EXPECT_EQ(0, std::memcmp(block.data(), alias_row.data(), sizeof(row)));
+      block.reset();
+      ASSERT_EQ(0, streamer->close());
+      ASSERT_EQ(0, storage->close());
+    }
   };
 
-  ASSERT_NO_FATAL_FAILURE(exercise(512, true));
-  ASSERT_NO_FATAL_FAILURE(exercise(4096, true));
-  ASSERT_NO_FATAL_FAILURE(exercise(512, false));
+  ASSERT_NO_FATAL_FAILURE(
+      exercise(512, FlatKeyLayout::kDensePositional, false));
+  ASSERT_NO_FATAL_FAILURE(
+      exercise(4096, FlatKeyLayout::kDensePositional, false));
+  ASSERT_NO_FATAL_FAILURE(
+      exercise(512, FlatKeyLayout::kPositionalWithHoles, false));
+  ASSERT_NO_FATAL_FAILURE(
+      exercise(4096, FlatKeyLayout::kPositionalWithHoles, true));
+  ASSERT_NO_FATAL_FAILURE(exercise(512, FlatKeyLayout::kGeneric, true));
 }
 
 TEST_F(FlatStreamerTest, BufferPoolIteratorReadsVectorsOnDemand) {
@@ -2614,12 +2661,13 @@ TEST_F(FlatStreamerTest, MMapProviderReadsRowsWithoutVectorBudget) {
   const auto capacity = pool.capacity();
   ASSERT_EQ(0, pool.init(64UL << 20));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
-  constexpr size_t n = 64, dimensions = 4;
+  constexpr size_t n = 255, dimensions = 4;
   IndexMeta meta(IndexMeta::DT_FP32, dimensions);
   meta.set_metric("SquaredEuclidean", 0, Params{});
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimensions);
   std::array<uint64_t, n> keys;
-  std::iota(keys.begin(), keys.end(), 0);
+  std::iota(keys.rbegin(), keys.rend(), 0);
+  keys[7] = keys.front();
   for (bool use_id_map : {false, true}) {
     SCOPED_TRACE(use_id_map);
     auto storage = IndexFactory::CreateStorage("MMapFileStorage");
@@ -2634,34 +2682,39 @@ TEST_F(FlatStreamerTest, MMapProviderReadsRowsWithoutVectorBudget) {
     ASSERT_EQ(0, streamer->open(storage));
     auto ctx = streamer->create_context();
     ASSERT_NE(nullptr, ctx);
-    for (auto key : keys) {
+    for (uint32_t key = 0; key < n; ++key) {
       std::array<float, dimensions> row;
       row.fill(static_cast<float>(key));
       ASSERT_EQ(0, streamer->add_with_id_impl(key, row.data(), qmeta, ctx));
     }
     auto provider = streamer->create_provider();
     ASSERT_NE(nullptr, provider);
-    std::vector<IndexStorage::MemoryBlock> blocks;
-    blocks.reserve(n);
     IndexStorage::MemoryBlock single;
     {
       MemoryReservation pressure;
       ASSERT_GT(pool.available(), 512u);
       pressure.add(pool.available() - 512);
+      const uint64_t waits = pool.stats().capacity_waits;
       ASSERT_EQ(0, provider->get_vector(keys.back(), single));
-      ASSERT_EQ(0, provider->get_vectors(keys.data(), n, blocks));
+      for (uint32_t count : {128u, 129u, 255u}) {
+        SCOPED_TRACE(count);
+        std::vector<IndexStorage::MemoryBlock> blocks;
+        ASSERT_EQ(0, provider->get_vectors(keys.data(), count, blocks));
+        ASSERT_EQ(count, blocks.size());
+        for (size_t i = 0; i < count; ++i) {
+          EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, blocks[i].type_);
+          const auto *vec = static_cast<const float *>(blocks[i].data());
+          ASSERT_NE(nullptr, vec);
+          for (size_t d = 0; d < dimensions; ++d)
+            EXPECT_FLOAT_EQ(keys[i], vec[d]);
+        }
+      }
+      EXPECT_EQ(waits, pool.stats().capacity_waits);
     }
     EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, single.type_);
     EXPECT_FLOAT_EQ(keys.back(),
                     static_cast<const float *>(single.data())[dimensions - 1]);
-    ASSERT_EQ(n, blocks.size());
-    for (auto key : keys) {
-      EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, blocks[key].type_);
-      const auto *vec = static_cast<const float *>(blocks[key].data());
-      for (size_t d = 0; d < dimensions; ++d) EXPECT_FLOAT_EQ(key, vec[d]);
-    }
     single.reset();
-    blocks.clear();
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
   }

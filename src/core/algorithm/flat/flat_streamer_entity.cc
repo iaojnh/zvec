@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <map>
 #include <numeric>
+#include <type_traits>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
 #include "utility/merge_source_file_state.h"
@@ -26,6 +27,38 @@ namespace zvec {
 namespace core {
 
 namespace {
+bool IsMappedFileStorage(const IndexStorage *storage) {
+  return storage && (storage->name() == "MMapFileStorage" ||
+                     storage->name() == "MMapFileReadStorage");
+}
+
+template <typename Blocks>
+bool UsesMappedBatchHeap(const IndexStorage *storage) {
+  // An explicitly budgeted result container retains its admission policy.
+  return !std::is_same_v<Blocks, IndexProvider::VectorBlocks> &&
+         IsMappedFileStorage(storage);
+}
+
+template <typename T>
+T *ResizeBatchWorkspace(std::vector<T> &heap, ailego::BudgetedVector<T> &budget,
+                        uint32_t count, bool mapped_heap) {
+  if (mapped_heap) {
+    heap.resize(count);
+    return heap.data();
+  }
+  budget.resize(count);
+  return budget.data();
+}
+
+template <typename Blocks>
+void ResizeFlatBatchResults(Blocks &blocks, uint32_t count, bool mapped_heap) {
+  if (mapped_heap) {
+    blocks.resize(count);
+  } else {
+    IndexProvider::resize_blocks(blocks, count);
+  }
+}
+
 // A provider retains an immutable directory prefix. Live reads use the same
 // layout under segments_mutex_.
 struct RowDirectory {
@@ -420,7 +453,7 @@ int FlatStreamerEntity::flush(uint64_t checkpoint) {
 
 int FlatStreamerEntity::add(uint64_t key, const void *vec, size_t size) try {
   std::lock_guard<std::mutex> lock(mutation_mutex());
-  if (assume_dense_positional_keys_ && key != vector_count()) {
+  if (key_layout_ != FlatKeyLayout::kGeneric && key != vector_count()) {
     return IndexError_InvalidArgument;
   }
   if (filter_same_key_ && key != kInvalidKey) {
@@ -816,7 +849,7 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
   }
   entity->segment_first_id_ = std::move(first_ids);
   entity->use_key_info_map_ = this->use_key_info_map_;
-  entity->assume_dense_positional_keys_ = this->assume_dense_positional_keys_;
+  entity->key_layout_ = key_layout_;
   entity->filter_same_key_ = this->filter_same_key_;
   entity->vec_unit_size_ = this->vec_unit_size_;
   entity->vec_cols_ = this->vec_cols_;
@@ -1610,7 +1643,8 @@ int FlatStreamerEntity::get_directory_vectors_impl(
     return IndexError_NotImplemented;
   for (uint32_t i = 0; i < count; ++i)
     if (keys[i] >= view.count) return IndexError_NotImplemented;
-  IndexProvider::resize_blocks(blocks, count);
+  ResizeFlatBatchResults(blocks, count,
+                         UsesMappedBatchHeap<Blocks>(storage_.get()));
   const RowDirectory rows{view.first_ids, view.segments, view.rows_per_block,
                           view.block_bytes, view.row_bytes};
   for (uint32_t i = 0; i < count; ++i) {
@@ -1632,9 +1666,9 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
                                                 Blocks &blocks) const try {
   if (use_external_vector_) return IndexError_Unsupported;
   const auto overwrite = lock_overwrite_reads();
-  // Most graph expansions contain at most the configured degree (100 by
-  // default). A bounded inline workspace avoids process-budget admission on
-  // every batch; unusually large public batches retain the charged fallback.
+  const bool mapped_heap = UsesMappedBatchHeap<Blocks>(storage_.get());
+  // Ordinary mapped batches use heap metadata when they outgrow the inline
+  // workspace. Buffer Pool reads and explicitly budgeted results stay charged.
   constexpr size_t kInlineBatch = 128;
   struct BatchRow {
     uint32_t segment_id;
@@ -1643,11 +1677,12 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
   };
   static_assert(sizeof(BatchRow) <= sizeof(VectorLocation));
   std::array<BatchRow, kInlineBatch> inline_locations;
+  std::vector<BatchRow> mapped_locations;
   ailego::BudgetedVector<BatchRow> overflow_locations;
   auto *locations = inline_locations.data();
   if (count > kInlineBatch) {
-    overflow_locations.resize(count);
-    locations = overflow_locations.data();
+    locations = ResizeBatchWorkspace(mapped_locations, overflow_locations,
+                                     count, mapped_heap);
   }
   std::shared_lock<ailego::SharedMutex> key_lock(*key_info_map_lock_);
   const bool lookup_keys = use_key_info_map_ || has_nonpositional_rows_.load(
@@ -1664,11 +1699,12 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
   }
 
   std::array<IndexStorage::Segment::Pointer, kInlineBatch> inline_segments;
+  std::vector<IndexStorage::Segment::Pointer> mapped_segments;
   ailego::BudgetedVector<IndexStorage::Segment::Pointer> overflow_segments;
   auto *segments = inline_segments.data();
   if (count > kInlineBatch) {
-    overflow_segments.resize(count);
-    segments = overflow_segments.data();
+    segments = ResizeBatchWorkspace(mapped_segments, overflow_segments, count,
+                                    mapped_heap);
   }
   // A small, direct-mapped cache avoids repeated shared_ptr increments when
   // rows share a segment. Collisions only retain an extra owner (as before),
@@ -1720,7 +1756,7 @@ int FlatStreamerEntity::get_vectors_by_key_impl(const uint64_t *keys,
     }
   }
 
-  IndexProvider::resize_blocks(blocks, count);
+  ResizeFlatBatchResults(blocks, count, mapped_heap);
   const size_t bytes = index_meta_.element_size();
   for (uint32_t i = 0; i < count; ++i) {
     const BatchRow &row = locations[i];
@@ -1742,8 +1778,7 @@ int FlatStreamerEntity::retain_stable_data(
   if (use_external_vector_) return IndexError_NotImplemented;
   // MBT_MMAP also describes caller-managed scratch, so its tag alone cannot
   // establish that iterator data remains valid across reads.
-  if (!storage_ || (storage_->name() != "MMapFileStorage" &&
-                    storage_->name() != "MMapFileReadStorage")) {
+  if (!IsMappedFileStorage(storage_.get())) {
     return IndexError_NotImplemented;
   }
   *lifetime = storage_;
@@ -2268,8 +2303,11 @@ int FlatStreamerEntity::load_storage(IndexStorage::Pointer storage) {
   if (meta_.header.total_vector_count > first_id)
     return IndexError_InvalidFormat;
 
-  // Collection supplies this contract for its non-nullable dense fields.
-  if (!assume_dense_positional_keys_) {
+  if (key_layout_ == FlatKeyLayout::kPositionalWithHoles) {
+    // Check the requested slot and its deletion bit on demand.
+    has_nonpositional_rows_.store(true, std::memory_order_relaxed);
+    has_deleted_rows_ = true;
+  } else if (key_layout_ == FlatKeyLayout::kGeneric) {
     uint64_t positional_end = meta_.header.total_vector_count;
     for (size_t i = 0; i < linear_list_count(); i++) {
       IndexStorage::MemoryBlock head_block;

@@ -217,8 +217,8 @@ class FlatStreamerEntity {
     LOG_DEBUG("use_key_info_map_: %d", (int)use_key_info_map_);
   }
 
-  void set_assume_dense_positional_keys(bool enabled) {
-    assume_dense_positional_keys_ = enabled && !use_key_info_map_;
+  void set_key_layout(FlatKeyLayout layout) {
+    key_layout_ = use_key_info_map_ ? FlatKeyLayout::kGeneric : layout;
   }
 
   void set_use_external_vector(bool enabled) {
@@ -787,6 +787,7 @@ class FlatStreamerEntity {
                              std::pair<const uint64_t, VectorLocation>>>;
   // With the full map disabled, only non-positional keys need map entries.
   KeyMap key_info_map_{};
+  // Aliases and missing slots require checking the stored key on lookup.
   std::atomic<bool> has_nonpositional_rows_{false};
   // Set while loading, and then immutable until the entity is closed.
   bool has_deleted_rows_{false};
@@ -858,7 +859,7 @@ class FlatStreamerEntity {
   // Linear metadata only needs rewriting after creation or vector writes.
   bool meta_dirty_{false};
   bool use_key_info_map_{true};
-  bool assume_dense_positional_keys_{false};
+  FlatKeyLayout key_layout_{FlatKeyLayout::kGeneric};
   uint32_t vec_unit_size_{0};
   uint32_t vec_cols_{0};
   mutable std::string vec_buf_{};

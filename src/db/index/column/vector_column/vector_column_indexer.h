@@ -141,7 +141,7 @@ class VectorColumnIndexer {
   // build proxima index
   Status create_proxima_index(
       const vector_column_params::ReadOptions &read_options);
-  bool assume_dense_positional_keys_{false};
+  bool collection_positional_keys_{false};
 
  protected:
   friend ProximaEngineHelper;
