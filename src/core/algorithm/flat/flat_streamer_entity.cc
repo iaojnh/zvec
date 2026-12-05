@@ -296,8 +296,6 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
   external_keys_.clear();
   segment_first_id_.clear();
 
-  vec_unit_size_ = IndexMeta::AlignSizeof(index_meta_.data_type());
-  vec_cols_ = index_meta_.element_size() / vec_unit_size_;
   meta_.header.block_size =
       ailego_align(sizeof(BlockHeader) + sizeof(DeletionMap) +
                        (stored_vector_size() + sizeof(uint64_t)) *
@@ -853,8 +851,6 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
   entity->use_key_info_map_ = this->use_key_info_map_;
   entity->key_layout_ = key_layout_;
   entity->filter_same_key_ = this->filter_same_key_;
-  entity->vec_unit_size_ = this->vec_unit_size_;
-  entity->vec_cols_ = this->vec_cols_;
   return FlatStreamerEntity::Pointer(std::move(entity));
 } catch (const std::bad_alloc &) {
   if (propagate_oom) throw;

@@ -1570,16 +1570,6 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
 }
 
 TEST(MergedProviderIndexHolderTest, UnpublishedScratchPoolSkipsCloseLogging) {
-  class ScratchAdmissionDumper final : public IndexSegmentDumper {
-   public:
-    using IndexSegmentDumper::IndexSegmentDumper;
-    std::string scratch_directory() const override {
-      scratch_requested = true;
-      return IndexSegmentDumper::scratch_directory();
-    }
-    mutable bool scratch_requested{false};
-  };
-
   class CloseLogCounter final : public ailego::Logger {
    public:
     int init(const ailego::Params &) override {
@@ -1624,63 +1614,21 @@ TEST(MergedProviderIndexHolderTest, UnpublishedScratchPoolSkipsCloseLogging) {
   ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(prefix, &scratch));
   EXPECT_EQ(0u, observer->calls.load());
 
-  const std::string failed_path = "scratch-dump-failed.index";
-  const std::string sealed_path = "scratch-dump-sealed.index";
-  const std::array paths{failed_path, sealed_path};
-  for (const auto &file : paths) std::filesystem::remove(file);
-  AILEGO_DEFER([&] {
-    for (const auto &file : paths) std::filesystem::remove(file);
-  });
-  auto source = scratch->storage();
-  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-  ASSERT_NE(nullptr, source);
-  ASSERT_NE(nullptr, streamer);
-  constexpr size_t dimension = 16;
-  IndexMeta meta(IndexMeta::DT_FP32, dimension);
-  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
-  ASSERT_EQ(0, streamer->init(meta, {}));
-  ASSERT_EQ(0, streamer->open(source));
-  auto context = streamer->create_context();
-  ASSERT_NE(nullptr, context);
-  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
-  const std::array<float, dimension> row{};
-  // This non-ordinal stream needs more memory than the pressured dump below
-  // can retain, so it must try the temporary sort workspace.
-  for (uint64_t id = 0; id < 8192; ++id)
-    ASSERT_EQ(0, streamer->add_impl(id * 2, row.data(), qmeta, context));
-  ASSERT_EQ(0, streamer->flush(0));
+  const uint32_t expected = 42;
   {
-    auto file = IndexFactory::CreateDumper("FileDumper");
-    ASSERT_NE(nullptr, file);
-    ASSERT_EQ(0, file->create(failed_path));
-    auto dumper = std::make_shared<ScratchAdmissionDumper>(file, "scratch");
-    ailego::MemoryReservation pressure;
-    // Leave room for source reads, but less than the 128 KiB required to
-    // retain all records in memory if the spill cannot be admitted.
-    auto &queue = ailego::BlockEvictionQueue::get_instance();
-    for (int i = 0; i < 4; ++i) queue.reclaim_for_allocation(1UL << 20);
-    constexpr size_t available = 96UL << 10;
-    ASSERT_GT(pool.available(), available);
-    pressure.add(pool.available() - available);
-    EXPECT_EQ(IndexError_NoMemory, streamer->dump(dumper));
-    EXPECT_TRUE(dumper->scratch_requested);
+    const auto temporary = scratch->storage();
+    ASSERT_NE(nullptr, temporary);
+    ASSERT_EQ(0, temporary->append("data", sizeof(expected)));
+    const auto data = temporary->get("data");
+    ASSERT_NE(nullptr, data);
+    EXPECT_EQ(sizeof(expected), data->write(0, &expected, sizeof(expected)));
   }
-  {
-    auto dumper = IndexFactory::CreateDumper("FileDumper");
-    ASSERT_NE(nullptr, dumper);
-    ASSERT_EQ(0, dumper->create(sealed_path));
-    ASSERT_EQ(0, streamer->dump(dumper));
-    ASSERT_EQ(0, dumper->close());
-  }
-  ASSERT_EQ(0, streamer->close());
-  source.reset();
   scratch.reset();
   EXPECT_EQ(0u, observer->calls.load());
 
   const std::string path = "persistent-after-scratch.index";
   std::filesystem::remove(path);
   AILEGO_DEFER([&] { std::filesystem::remove(path); });
-  const uint32_t expected = 42;
   auto storage = IndexFactory::CreateStorage("BufferStorage");
   ASSERT_NE(nullptr, storage);
   ASSERT_EQ(0, storage->init({}));

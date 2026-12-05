@@ -159,12 +159,9 @@ class IndexStorage : public IndexModule {
       return mb;
     }
 
-    // Share a bounded slice of shared/reusable scratch. Each slice owns its
-    // reader lease. Snapshot callers deep-copy by default, while immutable
-    // batch callers can preserve shared ownership on copy.
+    // A bounded scratch slice and its copies keep the backing alive.
     // Unsupported backing and out-of-range slices return an empty block.
-    MemoryBlock share_scratch_slice(size_t offset, size_t bytes,
-                                    bool deep_copy = true) const {
+    MemoryBlock share_scratch_slice(size_t offset, size_t bytes) const {
       if ((type_ != MBT_SHARED_SCRATCH && type_ != MBT_REUSABLE_SCRATCH) ||
           (!scratch_owner_ && !scratch_lease_) || !data_ ||
           offset > scratch_size_ || bytes > scratch_size_ - offset)
@@ -174,7 +171,6 @@ class IndexStorage : public IndexModule {
       slice.data_ = static_cast<char *>(data_) + offset;
       slice.scratch_owner_ = scratch_owner_;
       slice.scratch_size_ = bytes;
-      slice.scratch_deep_copy_ = deep_copy;
       slice.scratch_lease_ = scratch_lease_;
       if (slice.scratch_lease_) slice.scratch_lease_->retain();
       return slice;

@@ -127,18 +127,19 @@ TEST(MemoryBlockSharedView, DestructionReleasesLastSlice) {
   EXPECT_TRUE(lifetime.expired());
 }
 
-TEST(MemoryBlockSharedSlice, BoundsOwnershipAndFullRecordCopies) {
+TEST(MemoryBlockSharedSlice, BoundsOwnershipAndCopies) {
   using Block = IndexStorage::MemoryBlock;
   auto backing = std::make_shared<std::vector<char>>(256, 'x');
   std::weak_ptr<std::vector<char>> lifetime = backing;
   auto arena = Block::MakeSharedView(backing->data(), backing);
   arena.scratch_size_ = backing->size();
   auto slice = arena.share_scratch_slice(65, 17);
-  ASSERT_NE(nullptr, slice.data());
+  ASSERT_EQ(backing->data() + 65, slice.data());
   auto copy = slice;
-  static_cast<char *>(copy.data_)[16] = 'y';
-  EXPECT_EQ('x', static_cast<const char *>(slice.data())[16]);
-  EXPECT_EQ('y', static_cast<const char *>(copy.data())[16]);
+  Block assigned;
+  assigned = slice;
+  EXPECT_EQ(slice.data(), copy.data());
+  EXPECT_EQ(slice.data(), assigned.data());
   EXPECT_EQ(nullptr, arena.share_scratch_slice(256, 1).data());
   EXPECT_EQ(nullptr, arena.share_scratch_slice(SIZE_MAX, 1).data());
   EXPECT_EQ(nullptr, arena.share_scratch_slice(1, SIZE_MAX).data());
@@ -152,8 +153,11 @@ TEST(MemoryBlockSharedSlice, BoundsOwnershipAndFullRecordCopies) {
   EXPECT_FALSE(lifetime.expired());
   EXPECT_EQ('x', static_cast<const char *>(moved.data())[16]);
   moved.reset();
+  copy.reset();
+  EXPECT_FALSE(lifetime.expired());
+  EXPECT_EQ('x', static_cast<const char *>(assigned.data())[16]);
+  assigned.reset();
   EXPECT_TRUE(lifetime.expired());
-  EXPECT_EQ('y', static_cast<const char *>(copy.data())[16]);
 }
 
 TEST(MemoryBlockSharedSlice, ReusableSlicesSurviveNextBatchClearAndThreadExit) {
@@ -164,7 +168,7 @@ TEST(MemoryBlockSharedSlice, ReusableSlicesSurviveNextBatchClearAndThreadExit) {
     auto backing = std::make_shared<std::vector<char>>(256, 'a');
     return Block::MakeSharedView(backing->data(), backing);
   };
-  auto arena = cache.acquire(256, 0, true, allocate);
+  auto arena = cache.acquire(256, 0, /*deep_copy=*/false, allocate);
   ASSERT_EQ(Block::MBT_REUSABLE_SCRATCH, arena.type_);
   arena.scratch_size_ = 256;
   auto slice = arena.share_scratch_slice(192, 64);
@@ -172,7 +176,7 @@ TEST(MemoryBlockSharedSlice, ReusableSlicesSurviveNextBatchClearAndThreadExit) {
   // The remaining reader owns only an interior slice, not the entire arena's
   // writable capacity, even though the cache reports 256 bytes of backing.
   EXPECT_FALSE(slice.can_reuse_scratch(256, 0));
-  auto next = cache.acquire(256, 0, true, allocate);
+  auto next = cache.acquire(256, 0, /*deep_copy=*/false, allocate);
   std::memset(next.data_, 'b', 256);
   next.reset();
   cache.clear();
