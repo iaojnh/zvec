@@ -434,7 +434,8 @@ int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
       return ret;
     }
     heap->sort();
-    bf_context->topk_to_result(q);
+    ret = bf_context->topk_to_result(q);
+    if (ret != 0) return ret;
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
   return 0;
@@ -487,7 +488,8 @@ int FlatStreamer<BATCH_SIZE>::search_bf_by_p_keys_impl(
                 IndexError::What(ret));
       return ret;
     }
-    bf_context->take_topk_result(q);
+    ret = bf_context->take_topk_result(q);
+    if (ret != 0) return ret;
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
   return 0;
@@ -678,7 +680,8 @@ int FlatStreamer<BATCH_SIZE>::search_external(
       }
     }
     clear_batch();
-    ctx->take_topk_result(q);
+    const int result_status = ctx->take_topk_result(q);
+    if (result_status != 0) return result_status;
     if (ctx->fetch_vector()) {
       // Match HNSW's borrowed random-access result contract. Scan pages have
       // already been released, so result pointers must come from the source.
@@ -722,6 +725,7 @@ int FlatStreamer<BATCH_SIZE>::search_by_p_keys_fast(
     return IndexError_InvalidArgument;
   }
   if (flat_context->magic() != magic_) flat_context->reset(this);
+  flat_context->clear_group_results();
   return entity_->search_by_p_keys_fast(query, keys, output_ids, output_scores,
                                         topk, flat_context->search_scratch());
 }
@@ -729,7 +733,7 @@ int FlatStreamer<BATCH_SIZE>::search_by_p_keys_fast(
 template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     const void *query, const IndexQueryMeta &qmeta, uint32_t count,
-    Context::Pointer &context) const {
+    Context::Pointer &context) const try {
   if (use_external_vector_) return IndexError_Unsupported;
   FlatStreamerContext<BATCH_SIZE> *bf_context =
       dynamic_cast<FlatStreamerContext<BATCH_SIZE> *>(context.get());
@@ -743,6 +747,7 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return IndexError_InvalidArgument;
   }
   bf_context->reset_group_results(count);
+  std::vector<IndexGroupDocumentList> group_results(count);
 
   std::function<std::string(uint64_t)> group_by = [&](uint64_t key) {
     return bf_context->group_by()(key);
@@ -771,18 +776,21 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
         topk_heap.emplace(key, dist);
       }
     }
-    const int ret = bf_context->topk_to_group_result(q);
+    const int ret = bf_context->topk_to_group_result(group_results[q]);
     if (ret != 0) return ret;
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
+  bf_context->publish_group_results(std::move(group_results));
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
     const void *query, const std::vector<std::vector<uint64_t>> &p_keys,
     const IndexQueryMeta &qmeta, uint32_t count,
-    Context::Pointer &context) const {
+    Context::Pointer &context) const try {
   if (use_external_vector_) return IndexError_Unsupported;
   if (count == 0 || count > p_keys.size()) return IndexError_InvalidArgument;
   FlatStreamerContext<BATCH_SIZE> *bf_context =
@@ -797,6 +805,7 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
     return IndexError_InvalidArgument;
   }
   bf_context->reset_group_results(count);
+  std::vector<IndexGroupDocumentList> group_results(count);
 
   std::function<std::string(uint64_t)> group_by = [&](uint64_t key) {
     return bf_context->group_by()(key);
@@ -822,11 +831,14 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
         topk_heap.emplace(key, dist);
       }
     }
-    const int ret = bf_context->topk_to_group_result(q);
+    const int ret = bf_context->topk_to_group_result(group_results[q]);
     if (ret != 0) return ret;
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
+  bf_context->publish_group_results(std::move(group_results));
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 // The direct operation is not virtual on the streamer.

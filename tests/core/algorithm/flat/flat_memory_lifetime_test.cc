@@ -361,6 +361,66 @@ TEST_F(FlatSearcherBudgetTest, GroupResultsUseOnlyFinalVectorBytes) {
   }
 }
 
+TEST_F(FlatSearcherBudgetTest, GroupBatchPublishesSnapshotsOnlyOnSuccess) {
+  ASSERT_NO_FATAL_FAILURE(open_index(false, 1));
+  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  const std::vector<float> queries(2 * kDimension, 1.0f);
+  const std::vector<std::vector<uint64_t>> candidates(2, {kFirstKey});
+
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open("flat_searcher_budget_test/stream", true));
+  ASSERT_EQ(0, streamer->init(meta, Params()));
+  ASSERT_EQ(0, streamer->open(storage));
+  {
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    ASSERT_EQ(0, streamer->add_impl(kFirstKey, queries.data(), qmeta, context));
+  }
+
+  for (const auto &runner :
+       {IndexRunner::Pointer(searcher_), IndexRunner::Pointer(streamer)}) {
+    SCOPED_TRACE(runner->name());
+    for (bool by_candidates : {false, true}) {
+      SCOPED_TRACE(by_candidates);
+      auto context = runner->create_context();
+      ASSERT_NE(nullptr, context);
+      context->set_group_params(1, 1);
+      context->set_group_by([&](uint64_t) {
+        EXPECT_TRUE(context->group_result(0).empty());
+        EXPECT_TRUE(context->group_result(1).empty());
+        return std::string("group");
+      });
+      context->set_fetch_vector(true);
+      const auto search = [&] {
+        return by_candidates
+                   ? runner->search_bf_by_p_keys_impl(
+                         queries.data(), candidates, qmeta, 2, context)
+                   : runner->search_impl(queries.data(), qmeta, 2, context);
+      };
+      ASSERT_NO_FATAL_FAILURE(with_budget(3 * kRowBytes / 2, [&] {
+        const size_t used = budget().external_used();
+        EXPECT_EQ(IndexError_NoMemory, search());
+        EXPECT_TRUE(context->group_result(0).empty());
+        EXPECT_TRUE(context->group_result(1).empty());
+        EXPECT_EQ(used, budget().external_used());
+      }));
+      ASSERT_NO_FATAL_FAILURE(with_budget(2 * kRowBytes, [&] {
+        ASSERT_EQ(0, search());
+        ASSERT_NO_FATAL_FAILURE(check_group(context->group_result(0), 1));
+        ASSERT_NO_FATAL_FAILURE(check_group(context->group_result(1), 1));
+      }));
+    }
+  }
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 TEST_F(FlatSearcherBudgetTest, GroupBatchReleasesPreviousSnapshots) {
   ASSERT_NO_FATAL_FAILURE(open_index(false, 2));
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);

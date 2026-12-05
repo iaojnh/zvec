@@ -124,9 +124,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
     group_results_.resize(size);
   }
 
-  int topk_to_group_result(uint32_t idx) {
-    ailego_assert_with(idx < group_results_.size(), "invalid idx");
-
+  int topk_to_group_result(IndexGroupDocumentList &result) {
     auto provider = fetch_vector_ ? owner_->create_provider() : nullptr;
     if (fetch_vector_ && !provider) {
       return IndexError_NoReady;
@@ -161,8 +159,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
           std::make_pair(group_id, group_topk_heaps_[group_id]));
     }
 
-    // On failure the local documents release their vector blocks.
-    IndexGroupDocumentList result(group_topk_list.size());
+    result.resize(group_topk_list.size());
 
     for (uint32_t i = 0; i < group_topk_list.size(); ++i) {
       const std::string &group_id = group_topk_list[i].first;
@@ -189,7 +186,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
         }
       }
     }
-    result.swap(group_results_[idx]);
     return 0;
   }
 
@@ -1297,6 +1293,7 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
     return IndexError_InvalidArgument;
   }
   this->reset_group_results(count);
+  std::vector<IndexGroupDocumentList> group_results(count);
 
   std::function<std::string(uint64_t)> group_by = [&](uint64_t key) {
     return this->group_by()(key);
@@ -1324,10 +1321,11 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
         topk_heap.emplace(id, dist);
       }
     }
-    int ret = this->topk_to_group_result(q);
+    const int ret = this->topk_to_group_result(group_results[q]);
     if (ret != 0) return ret;
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
+  group_results_.swap(group_results);
   return 0;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
@@ -1343,6 +1341,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
       return IndexError_InvalidArgument;
     }
     this->reset_group_results(count);
+    std::vector<IndexGroupDocumentList> group_results(count);
     auto provider = owner_->create_flat_provider();
     if (!provider) return IndexError_NoReady;
 
@@ -1369,10 +1368,11 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
           topk_heap.emplace(id, dist);
         }
       }
-      int ret = this->topk_to_group_result(q);
+      const int ret = this->topk_to_group_result(group_results[q]);
       if (ret != 0) return ret;
       query = static_cast<const char *>(query) + qmeta.element_size();
     }
+    group_results_.swap(group_results);
   } else {
     clear_group_results();
     auto provider = owner_->create_flat_provider();

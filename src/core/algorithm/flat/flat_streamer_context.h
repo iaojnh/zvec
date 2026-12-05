@@ -108,45 +108,58 @@ class FlatStreamerContext : public IndexStreamer::Context {
   bool fetch_vector() const override {
     return fetch_vector_;
   }
+  void clear_group_results() {
+    for (auto &result : group_results_) {
+      result.clear();
+    }
+  }
+
   void reset_group_results(size_t size) {
     clear_group_results();
     group_results_.resize(size);
   }
 
-  void topk_to_result(uint32_t idx) {
-    if (ailego_unlikely(result_heap_.size() == 0)) {
-      return;
-    }
+  void publish_group_results(
+      std::vector<IndexGroupDocumentList> &&results) noexcept {
+    group_results_.swap(results);
+  }
 
+  int topk_to_result(uint32_t idx) try {
     ailego_assert_with(idx < results_.size(), "invalid idx");
-    int size = std::min(topk_, static_cast<uint32_t>(result_heap_.size()));
-    result_heap_.sort();
-    results_[idx].clear();
-    for (int i = 0; i < size; ++i) {
-      auto score = result_heap_[i].score();
-      if (score > this->threshold()) {
-        break;
-      }
+    IndexDocumentList docs;
+    docs.swap(results_[idx]);
+    docs.clear();
 
-      key_t key = result_heap_[i].key();
+    result_heap_.sort();
+    const auto &hits = result_heap_.container();
+    const size_t limit = std::min<size_t>(topk_, hits.size());
+    const auto end = std::find_if(
+        hits.begin(), hits.begin() + limit,
+        [this](const auto &hit) { return hit.score() > this->threshold(); });
+    docs.reserve(end - hits.begin());
+    for (auto hit = hits.begin(); hit != end; ++hit) {
+      const auto key = hit->key();
+      const auto score = hit->score();
       if (fetch_vector_ && !owner_->use_external_vector()) {
         IndexStorage::MemoryBlock block;
-        owner_->entity().get_vector_by_key(key, block);
-        results_[idx].emplace_back(key, score, key, block);
+        const int ret = owner_->entity().get_vector_by_key(key, block);
+        if (ret != 0) return ret;
+        docs.emplace_back(key, score, key, std::move(block));
       } else {
-        results_[idx].emplace_back(key, score, key);
+        docs.emplace_back(key, score, key);
       }
     }
+    results_[idx].swap(docs);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   // Candidate searches consume their heap once. Transfer its document buffer
   // when vectors are not requested; keep the regular materialization path
   // when storage blocks must be pinned for fetch_vector.
-  void take_topk_result(uint32_t idx) {
-    if (fetch_vector_) {
-      topk_to_result(idx);
-      return;
-    }
+  int take_topk_result(uint32_t idx) {
+    if (fetch_vector_) return topk_to_result(idx);
     ailego_assert_with(idx < results_.size(), "invalid idx");
     result_heap_.sort();
     auto &documents = result_heap_.mutable_container();
@@ -160,14 +173,10 @@ class FlatStreamerContext : public IndexStreamer::Context {
     documents.resize(size);
     results_[idx].clear();
     results_[idx].swap(documents);
+    return 0;
   }
 
-  int topk_to_group_result(uint32_t idx) {
-    ailego_assert_with(idx < group_results_.size(), "invalid idx");
-    // Reuse the result buffer, but expose it only after all vectors were read.
-    IndexGroupDocumentList result;
-    result.swap(group_results_[idx]);
-    result.clear();
+  int topk_to_group_result(IndexGroupDocumentList &result) {
     auto provider = fetch_vector_ ? owner_->create_provider() : nullptr;
     if (fetch_vector_ && !provider) return IndexError_NoMemory;
 
@@ -221,7 +230,6 @@ class FlatStreamerContext : public IndexStreamer::Context {
         }
       }
     }
-    result.swap(group_results_[idx]);
     return 0;
   }
 
@@ -291,12 +299,6 @@ class FlatStreamerContext : public IndexStreamer::Context {
   }
 
  private:
-  void clear_group_results() {
-    for (auto &result : group_results_) {
-      result.clear();
-    }
-  }
-
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   const VectorSource *vector_source_{nullptr};
   FlatSearchScratch search_scratch_{};
