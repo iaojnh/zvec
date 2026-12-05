@@ -293,6 +293,7 @@ class FlatStreamerEntity {
                              IndexStorage::MemoryBlock &block) const;
 
   int get_key_by_position(uint32_t id, uint64_t *key) const;
+  int get_deletion_map_by_position(uint32_t id, DeletionMap &deleted) const;
 
   void copy_key_positions(
       std::unordered_map<uint64_t, uint32_t> &positions) const;
@@ -673,6 +674,8 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
     std::shared_ptr<char> vector_memory{};
     size_t vector_stride{0};
     size_t vector_count{0};
+    size_t deleted_count{0};
+    std::vector<bool> deleted_rows{};
     std::unordered_map<uint64_t, uint32_t> key_to_position{};
     std::vector<uint64_t> position_to_key{};
   };

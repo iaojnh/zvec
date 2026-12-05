@@ -98,7 +98,8 @@ int FlatContiguousStreamerEntity::evaluate_distances(
   vector_ptrs.reserve(batch_size);
   if (has_extra_values) extra_values.reserve(batch_size);
   vector_keys.reserve(batch_size);
-  const size_t candidate_count = p_keys ? p_keys->size() : storage.vector_count;
+  const size_t candidate_count =
+      p_keys ? p_keys->size() : storage.vector_count - storage.deleted_count;
   const bool use_topk = heap->limit() < candidate_count;
   auto &topk = scratch->batch_topk;
   if (use_topk) ResetBatchTopK(&topk, *heap);
@@ -164,11 +165,12 @@ int FlatContiguousStreamerEntity::evaluate_distances(
     }
   } else {
     for (size_t position = 0; position < storage.vector_count; ++position) {
+      if (!storage.deleted_rows.empty() && storage.deleted_rows[position])
+        continue;
       const uint64_t vector_key = storage.position_to_key.empty()
                                       ? position
                                       : storage.position_to_key[position];
-      // Cache reconstruction omits deleted rows. Reject invalid keys before
-      // invoking the user filter and count each remaining rejected row once.
+      // Reject invalid keys before the user filter and count each rejection.
       if (vector_key == kInvalidKey ||
           (filter.is_valid() && filter(vector_key))) {
         if (context_stats) {
@@ -722,6 +724,15 @@ int FlatStreamerEntity::get_key_by_position(uint32_t id, uint64_t *key) const {
   return FetchFlatHeader(get_segment(loc.segment_id), offset, *key);
 }
 
+int FlatStreamerEntity::get_deletion_map_by_position(
+    uint32_t id, DeletionMap &deleted) const {
+  VectorLocation loc{};
+  if (!locate_position(id, &loc)) return IndexError_NoExist;
+  return FetchFlatHeader(
+      get_segment(loc.segment_id),
+      get_block_deletion_map_offset(loc.offset / linear_block_size()), deleted);
+}
+
 int FlatContiguousStreamerEntity::search(
     const void *query, const IndexFilter &filter, uint32_t *scan_count,
     IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
@@ -740,7 +751,7 @@ int FlatContiguousStreamerEntity::search(
     batch_size = block_vector_count();
   }
   if (scan_count) {
-    *scan_count += storage->vector_count;
+    *scan_count += storage->vector_count - storage->deleted_count;
   }
   return evaluate_distances(*storage, query, nullptr, filter, batch_size,
                             scratch, context_stats, heap);
@@ -875,7 +886,20 @@ int FlatContiguousStreamerEntity::build_contiguous_memory() {
   storage->vector_stride = stride;
   storage->vector_count = count;
 
+  const size_t block_rows = block_vector_count();
+  DeletionMap deleted;
   for (uint32_t id = 0; id < count; ++id) {
+    const size_t slot = id % block_rows;
+    if (slot == 0) {
+      const int ret = get_deletion_map_by_position(id, deleted);
+      if (ret != 0) return ret;
+    }
+    if (deleted.test(slot)) {
+      if (storage->deleted_rows.empty()) storage->deleted_rows.resize(count);
+      storage->deleted_rows[id] = true;
+      ++storage->deleted_count;
+    }
+
     IndexStorage::MemoryBlock block;
     uint64_t vector_key = kInvalidKey;
     int ret = get_key(id, &vector_key);
