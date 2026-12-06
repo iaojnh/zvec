@@ -50,7 +50,7 @@ class Comparison {
     return runs_.length() == 0;
   }
 
-  arrow::Status Visit(bool right, int16_t def, int16_t rep) {
+  arrow::Status visit(bool right, int16_t def, int16_t rep) {
     if (rep > common_.rep) return arrow::Status::OK();
     const auto shared_def = std::min(def, common_.def);
     Run run{};
@@ -121,12 +121,12 @@ class ObservedPages final : public parquet::PageReader {
                   page->type() != parquet::PageType::DATA_PAGE_V2))
       return page;
     const auto &data = static_cast<const parquet::DataPage &>(*page);
-    if (data.num_values() > 0) PARQUET_THROW_NOT_OK(Observe(data));
+    if (data.num_values() > 0) PARQUET_THROW_NOT_OK(observe(data));
     return page;
   }
 
  private:
-  arrow::Status Observe(const parquet::DataPage &page) {
+  arrow::Status observe(const parquet::DataPage &page) {
     const int32_t count = page.num_values();
     const auto *data = page.data();
     if (page.type() == parquet::PageType::DATA_PAGE_V2) {
@@ -158,8 +158,8 @@ class ObservedPages final : public parquet::PageReader {
         return arrow::Status::Invalid("Truncated Parquet parent levels");
       for (int i = 0; i < n; ++i) {
         if (previous_)
-          ARROW_RETURN_NOT_OK(previous_->Visit(true, defs[i], reps[i]));
-        if (next_) ARROW_RETURN_NOT_OK(next_->Visit(false, defs[i], reps[i]));
+          ARROW_RETURN_NOT_OK(previous_->visit(true, defs[i], reps[i]));
+        if (next_) ARROW_RETURN_NOT_OK(next_->visit(false, defs[i], reps[i]));
       }
       left -= n;
     }
@@ -188,7 +188,7 @@ class SharedLevels final : public ParquetSharedLevels,
         sides_.emplace_back(CommonAncestor(*schema.Column(i - 1), c), pool);
     }
   }
-  std::unique_ptr<parquet::PageReader> Observe(
+  std::unique_ptr<parquet::PageReader> observe(
       int leaf, std::unique_ptr<parquet::PageReader> pages) override {
     auto *previous =
         leaf && sides_[leaf - 1].needed() ? &sides_[leaf - 1] : nullptr;
@@ -199,7 +199,7 @@ class SharedLevels final : public ParquetSharedLevels,
     return std::make_unique<ObservedPages>(std::move(pages), leaves_[leaf],
                                            previous, next, shared_from_this());
   }
-  arrow::Status Finish() const override {
+  arrow::Status finish() const override {
     for (const auto &pair : sides_)
       if (!pair.empty())
         return arrow::Status::Invalid("Missing shared Parquet parent levels");

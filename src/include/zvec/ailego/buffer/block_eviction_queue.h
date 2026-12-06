@@ -506,7 +506,9 @@ class ZVEC_AILEGO_API MemoryLimitPool {
     std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
     const size_t bytes = std::min(estimate, native_available());
     return bytes && try_charge_fixed_once(bytes, &external_used_size_,
-                                         Backing::kPlan, 0, nullptr) ? bytes : 0;
+                                          Backing::kPlan, 0, nullptr)
+               ? bytes
+               : 0;
   }
 
   //! Reserve non-evictable buffer-pool metadata capacity.

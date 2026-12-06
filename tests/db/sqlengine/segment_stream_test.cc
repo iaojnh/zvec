@@ -147,7 +147,8 @@ TEST(SegmentStreamTest, FetchVectorFinishPropagatesOutOfMemory) {
    public:
     explicit TestIndexer(bool dense) : dense_(dense) {}
 
-    Result<vector_column_params::VectorDataBuffer> fetch(uint32_t) const override {
+    Result<vector_column_params::VectorDataBuffer> fetch(
+        uint32_t) const override {
       std::string bytes(128, '\0');
       if (dense_) {
         return vector_column_params::VectorDataBuffer{
@@ -183,8 +184,8 @@ TEST(SegmentStreamTest, FetchVectorFinishPropagatesOutOfMemory) {
     EXPECT_EQ(0, pool.bytes_allocated());
 
     pool.reject_shrink = false;
-    status = FetchVectorOp::FetchVectorFunction(
-        &kernel_context, cp::ExecSpan(input), &output);
+    status = FetchVectorOp::FetchVectorFunction(&kernel_context,
+                                                cp::ExecSpan(input), &output);
     EXPECT_TRUE(status.ok()) << status.ToString();
   }
 }
@@ -259,7 +260,8 @@ TEST(SegmentStreamTest, DeliveryErrorWaitsForOutstandingPrefetch) {
     const arrow::compute::Ordering &ordering() const override {
       return inputs_[0]->ordering();
     }
-    arrow::Status InputReceived(ExecNode *, arrow::compute::ExecBatch) override {
+    arrow::Status InputReceived(ExecNode *,
+                                arrow::compute::ExecBatch) override {
       if (deliveries_.fetch_add(1) != 63) return arrow::Status::OK();
       if (!prefetch_started_.Wait(3))
         return arrow::Status::Invalid(
@@ -304,8 +306,8 @@ TEST(SegmentStreamTest, DeliveryErrorWaitsForOutstandingPrefetch) {
   auto schema = arrow::schema({arrow::field("row", arrow::int32())});
   arrow::Int32Builder builder;
   ASSERT_TRUE(builder.AppendValues(std::vector<int32_t>(1024, 42)).ok());
-  auto batch = arrow::RecordBatch::Make(schema, 1024,
-                                        {builder.Finish().ValueOrDie()});
+  auto batch =
+      arrow::RecordBatch::Make(schema, 1024, {builder.Finish().ValueOrDie()});
   RejectOptions reject;
   auto started = reject.prefetch_started;
   auto gate = arrow::Future<Batch>::Make();
@@ -420,7 +422,8 @@ TEST(SegmentStreamTest, NestedTableReadsFromManagedIoPool) {
       return arrow::schema({arrow::field("row", arrow::int32())});
     }
 
-    arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch> *batch) override {
+    arrow::Status ReadNext(
+        std::shared_ptr<arrow::RecordBatch> *batch) override {
       if (!executor_->OwnsThisThread()) {
         return arrow::Status::Invalid("Read ran outside the managed I/O pool");
       }
@@ -447,8 +450,8 @@ TEST(SegmentStreamTest, NestedTableReadsFromManagedIoPool) {
       {{"record_batch_reader_source",
         arrow::acero::RecordBatchReaderSourceNodeOptions{source}},
        {"fetch", arrow::acero::FetchNodeOptions{0, 1}}});
-  auto result = ExecuteManagedPlanToTable(
-      std::move(declaration), arrow::default_memory_pool());
+  auto result = ExecuteManagedPlanToTable(std::move(declaration),
+                                          arrow::default_memory_pool());
   ASSERT_TRUE(result.ok()) << result.status().ToString();
   EXPECT_EQ(1, (*result)->num_rows());
   EXPECT_EQ(1, source->reads);
@@ -997,14 +1000,14 @@ TEST(SegmentStreamTest, WideLikeReadAheadIsBoundedAndCancels) {
     {
       arrow::StringBuilder values(detail::GetParquetQueryMemoryPool().get());
       for (int i = 0; i < batch_rows; ++i) {
-        ASSERT_TRUE(
-            values.Append((i == 0 ? "hit" : "xxx") +
-                          std::string(value_bytes - 3, 'x'))
-                .ok());
+        ASSERT_TRUE(values
+                        .Append((i == 0 ? "hit" : "xxx") +
+                                std::string(value_bytes - 3, 'x'))
+                        .ok());
       }
       auto schema = arrow::schema({arrow::field("payload", arrow::utf8())});
-      auto batch =
-          arrow::RecordBatch::Make(schema, batch_rows, {values.Finish().ValueOrDie()});
+      auto batch = arrow::RecordBatch::Make(schema, batch_rows,
+                                            {values.Finish().ValueOrDie()});
       class Reader : public ResidentRecordBatchReader {
        public:
         Reader(std::shared_ptr<arrow::RecordBatch> batch,

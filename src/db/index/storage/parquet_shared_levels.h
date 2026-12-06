@@ -16,9 +16,9 @@ class ParquetSharedLevels {
 
   static arrow::Result<std::shared_ptr<ParquetSharedLevels>> Make(
       const parquet::SchemaDescriptor &schema, arrow::MemoryPool *pool);
-  virtual std::unique_ptr<parquet::PageReader> Observe(
+  virtual std::unique_ptr<parquet::PageReader> observe(
       int leaf, std::unique_ptr<parquet::PageReader> pages) = 0;
-  virtual arrow::Status Finish() const = 0;
+  virtual arrow::Status finish() const = 0;
 };
 
 }  // namespace zvec::detail

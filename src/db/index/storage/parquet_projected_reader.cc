@@ -91,7 +91,7 @@ class ProjectedPages final : public parquet::RowGroupReader::Contents {
                 sizeof(chunk));
     auto pages =
         OpenBoundedParquetPages(input_->file, chunk, input_->properties);
-    if (input_->levels) return input_->levels->Observe(i, std::move(pages));
+    if (input_->levels) return input_->levels->observe(i, std::move(pages));
     return pages;
   }
   const parquet::RowGroupMetaData *metadata() const override {
@@ -213,14 +213,14 @@ class ProjectedReader final : public ParquetColumnDecoder {
                   int64_t rows)
       : field_(std::move(field)), pool_(pool), remaining_(rows) {}
 
-  void AdoptAllowance(ailego::MemoryReservation memory) {
+  void adopt_allowance(ailego::MemoryReservation memory) {
     allowance_ = std::move(memory);
   }
   size_t cursor_bytes() const override {
     return allowance_.bytes();
   }
 
-  arrow::Status Init(const std::shared_ptr<File> &file,
+  arrow::Status init(const std::shared_ptr<File> &file,
                      const parquet::SchemaDescriptor &schema,
                      const std::vector<ParquetDecodeChunk> &chunks,
                      arrow::MemoryPool *page_pool, bool use_embedded_field) {
@@ -260,7 +260,7 @@ class ProjectedReader final : public ParquetColumnDecoder {
       return arrow::Status::Invalid("Non-positive Parquet batch size");
     if (!remaining_) return nullptr;
     const auto rows = std::min(max_rows, remaining_);
-    auto result = Read(rows);
+    auto result = read(rows);
     if (!result.ok())
       failure_ = result.status();
     else
@@ -276,7 +276,7 @@ class ProjectedReader final : public ParquetColumnDecoder {
   }
 
  private:
-  arrow::Result<std::shared_ptr<arrow::Array>> Read(int64_t rows) try {
+  arrow::Result<std::shared_ptr<arrow::Array>> read(int64_t rows) try {
     std::shared_ptr<arrow::ChunkedArray> arrays;
     ARROW_RETURN_NOT_OK(column_->NextBatch(rows, &arrays));
     if (!arrays || arrays->length() != rows)
@@ -287,7 +287,7 @@ class ProjectedReader final : public ParquetColumnDecoder {
       if (trailing && trailing->length())
         return arrow::Status::Invalid(
             "Trailing rows in projected Parquet column");
-      if (levels_) ARROW_RETURN_NOT_OK(levels_->Finish());
+      if (levels_) ARROW_RETURN_NOT_OK(levels_->finish());
     }
     auto array = arrays->chunk(0);
     if (arrays->num_chunks() > 1) {
@@ -356,11 +356,11 @@ arrow::Result<std::unique_ptr<ParquetColumnDecoder>> OpenProjectedParquetColumn(
     auto opened = std::make_unique<ProjectedReader>(std::move(field),
                                                     output_pool, group_rows);
     PARQUET_THROW_NOT_OK(
-        opened->Init(file, schema, chunks, page_pool, use_embedded_field));
+        opened->init(file, schema, chunks, page_pool, use_embedded_field));
     reader = std::move(opened);
   });
   allowance.retain_at_most(footprint.retained);
-  reader->AdoptAllowance(std::move(allowance));
+  reader->adopt_allowance(std::move(allowance));
   return std::unique_ptr<ParquetColumnDecoder>(std::move(reader));
 } catch (const parquet::ParquetStatusException &e) {
   return e.status();

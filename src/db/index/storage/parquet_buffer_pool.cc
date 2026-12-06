@@ -395,9 +395,9 @@ arrow::Result<std::shared_ptr<arrow::ChunkedArray>> LoadBoundedColumn(
     ARROW_ASSIGN_OR_RAISE(
         file, detail::BoundedParquetFile::Open(input, pool, /*optional=*/true));
   }
-  ARROW_ASSIGN_OR_RAISE(
-      auto reader, file->OpenRowGroup(id.row_group, {id.column}, pool,
-                                     /*optional=*/true));
+  ARROW_ASSIGN_OR_RAISE(auto reader,
+                        file->OpenRowGroup(id.row_group, {id.column}, pool,
+                                           /*optional=*/true));
   if (reader->schema()->num_fields() != 1)
     return arrow::Status::Invalid("Expected one Parquet column");
   const auto type = reader->schema()->field(0)->type();
@@ -558,12 +558,11 @@ arrow::Status detail::ParquetBufferLoader::load_checked(
   }
 
   if (mode == ParquetReadMode::kBounded) {
-    ARROW_ASSIGN_OR_RAISE(auto column,
-                          LoadBoundedColumn(buffer_id, input, mem_pool,
-                                            payload.metadata_memory));
-    ARROW_ASSIGN_OR_RAISE(payload.arrow,
-                          CoalesceCachedStringChunks(std::move(column),
-                                                     mem_pool));
+    ARROW_ASSIGN_OR_RAISE(
+        auto column,
+        LoadBoundedColumn(buffer_id, input, mem_pool, payload.metadata_memory));
+    ARROW_ASSIGN_OR_RAISE(
+        payload.arrow, CoalesceCachedStringChunks(std::move(column), mem_pool));
     retain_buffers(payload, size);
     return arrow::Status::OK();
   }
@@ -791,7 +790,8 @@ ParquetBufferPool::Cache &ParquetBufferPool::cache_for(
   return caches_[hash % kCacheShards].cache;
 }
 
-ParquetBufferPool::LoadSlot::LoadSlot(ParquetBufferPool &pool, bool wait_for_load)
+ParquetBufferPool::LoadSlot::LoadSlot(ParquetBufferPool &pool,
+                                      bool wait_for_load)
     : pool_(pool) {
   std::unique_lock<std::mutex> lock(pool_.load_mutex_);
   if (wait_for_load) {

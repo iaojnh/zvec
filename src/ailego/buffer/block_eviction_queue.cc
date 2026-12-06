@@ -193,11 +193,13 @@ struct MemoryLimitPool::ReadAdmissionContext::Waiters {
 };
 
 MemoryLimitPool::ReadAdmissionContext::ReadAdmissionContext(
-    std::shared_ptr<ReadAdmissionContext> parent, Clock::time_point deadline_limit)
+    std::shared_ptr<ReadAdmissionContext> parent,
+    Clock::time_point deadline_limit)
     : parent_(std::move(parent)),
       waiters_(parent_ ? parent_->waiters_ : std::make_shared<Waiters>()),
-      deadline_limit_(parent_ ? std::min(deadline_limit, parent_->deadline_limit_)
-                              : deadline_limit) {}
+      deadline_limit_(parent_
+                          ? std::min(deadline_limit, parent_->deadline_limit_)
+                          : deadline_limit) {}
 
 bool MemoryLimitPool::ReadAdmissionContext::cancelled() const noexcept {
   for (auto *context = this; context; context = context->parent_.get()) {
@@ -218,7 +220,8 @@ void MemoryLimitPool::ReadAdmissionContext::Cancel() noexcept {
 
 MemoryLimitPool::ReadAdmissionContext::Clock::time_point
 MemoryLimitPool::ReadAdmissionContext::deadline() const noexcept {
-  const auto deadline = Clock::duration(deadline_.load(std::memory_order_relaxed));
+  const auto deadline =
+      Clock::duration(deadline_.load(std::memory_order_relaxed));
   return std::min(deadline_limit_, Clock::time_point(deadline));
 }
 
@@ -226,9 +229,8 @@ MemoryLimitPool::ReadAdmissionContext::Clock::time_point
 MemoryLimitPool::ReadAdmissionContext::StartContention() noexcept {
   const auto deadline = Clock::now() + kWaitBudget;
   auto expected = Clock::time_point::max().time_since_epoch().count();
-  deadline_.compare_exchange_strong(expected,
-                                    deadline.time_since_epoch().count(),
-                                    std::memory_order_relaxed);
+  deadline_.compare_exchange_strong(
+      expected, deadline.time_since_epoch().count(), std::memory_order_relaxed);
   return this->deadline();
 }
 
@@ -2670,7 +2672,7 @@ bool MemoryLimitPool::wait_for_available(size_t buffer_size,
   }
   capacity_waits_.fetch_add(1, std::memory_order_relaxed);
   ReadAdmissionContext::WakeOnCancel wake(context.get(), capacity_mutex_,
-                                           capacity_cv_);
+                                          capacity_cv_);
   std::unique_lock<std::mutex> lock(capacity_mutex_);
   const auto ready_or_stopped = [&] { return stopped() || ready(); };
   const bool available =
@@ -2971,8 +2973,8 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
     };
     const auto time_left = [&] {
       const auto deadline = CurrentAdmissionDeadline();
-      return !stopped() && (deadline == Clock::time_point::max() ||
-                            Clock::now() < deadline);
+      return !stopped() &&
+             (deadline == Clock::time_point::max() || Clock::now() < deadline);
     };
     // A reclaimer's own speculative allocation does not belong to the
     // foreground attempt or decide whether that caller should retry.
@@ -3116,14 +3118,15 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
     capacity_waits_.fetch_add(1, std::memory_order_relaxed);
     {
       ReadAdmissionContext::WakeOnCancel wake(context.get(), capacity_mutex_,
-                                               capacity_cv_);
+                                              capacity_cv_);
       std::unique_lock<std::mutex> lock(capacity_mutex_);
       const auto now = Clock::now();
       const auto poll_until =
           now < first_wait_end ? first_wait_end : now + milliseconds(100);
       const bool progress =
           capacity_cv_.wait_until(lock, std::min(deadline, poll_until), [&] {
-            if (stopped() || denials.used.changed_since_attempt(
+            if (stopped() ||
+                denials.used.changed_since_attempt(
                     used_release_generation_.load(std::memory_order_acquire)) ||
                 denials.committed.changed_since_attempt(
                     committed_release_generation_.load(
