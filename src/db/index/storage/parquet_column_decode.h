@@ -43,7 +43,7 @@ std::unique_ptr<parquet::PageReader> OpenBoundedParquetPages(
     const parquet::ReaderProperties &properties);
 
 // A batch of complete logical rows from one leaf. Its D/R arrays are borrowed
-// until the decoder is destroyed or NextRows is called again. Flat required
+// until the decoder is destroyed or next_rows is called again. Flat required
 // leaves omit definitions, and all flat leaves omit repetitions.
 struct ParquetLeafBatch {
   std::shared_ptr<arrow::Array> values;
@@ -68,7 +68,7 @@ class ParquetLeafDecoder {
   // Empty containers have no leaf slot. Optional ancestor structs retain a
   // null slot for each absent parent within the nearest repeated ancestor.
   // An empty batch with no values array signals EOF.
-  virtual arrow::Result<ParquetLeafBatch> NextRows(int64_t max_rows) = 0;
+  virtual arrow::Result<ParquetLeafBatch> next_rows(int64_t max_rows) = 0;
 };
 
 // A single projected column in one row group. The caller can release its
@@ -86,7 +86,7 @@ class ParquetColumnDecoder {
   virtual size_t cursor_bytes() const = 0;
 
   // Returns min(max_rows, remaining rows) complete rows, or nullptr at EOF.
-  virtual arrow::Result<std::shared_ptr<arrow::Array>> NextRows(
+  virtual arrow::Result<std::shared_ptr<arrow::Array>> next_rows(
       int64_t max_rows) = 0;
 };
 

@@ -745,8 +745,8 @@ arrow::Status AppendStreamedSelectedRows(
   std::unique_ptr<parquet::arrow::FileReader> reader;
   RecordBatchReaderPtr batches;
   if (bounded) {
-    ARROW_ASSIGN_OR_RAISE(
-        batches, bounded->OpenRowGroup(row_group, {column}, decode_pool.get()));
+    ARROW_ASSIGN_OR_RAISE(batches, bounded->open_row_group(row_group, {column},
+                                                           decode_pool.get()));
   } else {
     parquet::ReaderProperties properties(
         detail::ParquetPagePool(decode_pool.get()));
@@ -846,9 +846,9 @@ class BoundedForwardScan final : public ResidentRecordBatchReader {
     out->reset();
     if (!failure_.ok()) return failure_;
     if (!file_) return arrow::Status::OK();
-    auto status = ReadChunk(out);
+    auto status = read_chunk(out);
     if (!status.ok()) failure_ = status;
-    if (!status.ok() || !*out) ReleaseReadState();
+    if (!status.ok() || !*out) release_read_state();
     return status;
   }
 
@@ -870,7 +870,7 @@ class BoundedForwardScan final : public ResidentRecordBatchReader {
     if (!physical_columns().empty()) {
       if (!use_cache_ || (reader_ && !resident_)) return false;
       if (!reader_) {
-        ARROW_ASSIGN_OR_RAISE(auto cached, CachedGroup(false));
+        ARROW_ASSIGN_OR_RAISE(auto cached, cached_group(false));
         if (!cached) return false;
         reader_ = std::move(cached);
         resident_ = true;
@@ -881,12 +881,12 @@ class BoundedForwardScan final : public ResidentRecordBatchReader {
   }
 
   arrow::Status Close() override {
-    ReleaseReadState();
+    release_read_state();
     return arrow::Status::OK();
   }
 
  private:
-  void ReleaseReadState() {
+  void release_read_state() {
     reader_.reset();
     file_.reset();
     id_ = {};
@@ -896,7 +896,7 @@ class BoundedForwardScan final : public ResidentRecordBatchReader {
     physical_memory_.retain_at_most(0);
   }
 
-  arrow::Status ReadChunk(std::shared_ptr<arrow::RecordBatch> *out) try {
+  arrow::Status read_chunk(std::shared_ptr<arrow::RecordBatch> *out) try {
     while (group_ < file_->num_row_groups()) {
       const int64_t rows = file_->row_group_rows(group_);
       if (offset_ == rows) {
@@ -909,7 +909,7 @@ class BoundedForwardScan final : public ResidentRecordBatchReader {
       std::shared_ptr<arrow::RecordBatch> data;
       if (!physical_columns().empty()) {
         if (!reader_) {
-          ARROW_ASSIGN_OR_RAISE(reader_, OpenGroup());
+          ARROW_ASSIGN_OR_RAISE(reader_, open_group());
         }
         ARROW_ASSIGN_OR_RAISE(data, reader_->Next());
         if (!data || data->num_rows() <= 0 ||
@@ -941,9 +941,9 @@ class BoundedForwardScan final : public ResidentRecordBatchReader {
     return arrow::Status::OutOfMemory(
         "Parquet scan metadata allocation failed");
   }
-  arrow::Result<RecordBatchReaderPtr> OpenGroup() {
+  arrow::Result<RecordBatchReaderPtr> open_group() {
     if (use_cache_) {
-      auto cached = CachedGroup(true);
+      auto cached = cached_group(true);
       if (cached.ok() && *cached) {
         resident_ = true;
         return cached;
@@ -952,10 +952,10 @@ class BoundedForwardScan final : public ResidentRecordBatchReader {
         return cached.status();
     }
     resident_ = false;
-    return file_->OpenRowGroup(group_, physical_columns(),
-                               detail::GetParquetMemoryPool().get());
+    return file_->open_row_group(group_, physical_columns(),
+                                 detail::GetParquetMemoryPool().get());
   }
-  arrow::Result<RecordBatchReaderPtr> CachedGroup(bool load_cold) try {
+  arrow::Result<RecordBatchReaderPtr> cached_group(bool load_cold) try {
     arrow::ChunkedArrayVector columns;
     arrow::FieldVector fields;
     for (size_t i = 0; i < indices_.size(); ++i) {
@@ -1007,7 +1007,7 @@ class BoundedForwardScan final : public ResidentRecordBatchReader {
 const std::shared_ptr<arrow::Schema> BufferPoolForwardStore::physic_schema()
     const {
   if (!bounded_file_) return physic_schema_;
-  auto schema = bounded_file_->Schema();
+  auto schema = bounded_file_->schema();
   if (!schema.ok()) {
     detail::ThrowParquetReadError(schema.status());
     LOG_ERROR("Could not read Parquet schema: %s",
@@ -1026,7 +1026,7 @@ BufferPoolForwardStore::project_columns(
   if (bounded_file_) {
     const auto virtual_count =
         std::count(names.begin(), names.end(), LOCAL_ROW_ID);
-    if (!virtual_count) return bounded_file_->Project(names);
+    if (!virtual_count) return bounded_file_->project(names);
     if (names.size() > static_cast<size_t>(virtual_count)) {
       ailego::MemoryReservation names_memory;
       const size_t count = names.size() - virtual_count;
@@ -1037,7 +1037,7 @@ BufferPoolForwardStore::project_columns(
         names_memory.add(name.size() + 1);
         physical.push_back(name);
       }
-      ARROW_ASSIGN_OR_RAISE(selected, bounded_file_->Project(physical));
+      ARROW_ASSIGN_OR_RAISE(selected, bounded_file_->project(physical));
     }
     ailego::ReserveVectorCapacity(out.columns, out.column_memory, names.size());
   } else {
@@ -1279,7 +1279,7 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
       auto *store = blocks[i].store;
       std::shared_ptr<arrow::Field> candidate;
       if (store->bounded_file_) {
-        auto projection = store->bounded_file_->Project({name});
+        auto projection = store->bounded_file_->project({name});
         if (!projection.ok()) return nullptr;
         ordinals[i] = projection->columns.front();
         candidate = projection->schema->field(0);
@@ -1643,7 +1643,7 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
   }
   detail::BoundedParquetFile::Projection projection;
   if (bounded_file_) {
-    auto result = bounded_file_->Project(columns);
+    auto result = bounded_file_->project(columns);
     if (!result.ok()) return nullptr;
     projection = std::move(*result);
   }

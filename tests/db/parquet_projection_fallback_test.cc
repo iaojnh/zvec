@@ -103,12 +103,12 @@ TEST_F(ParquetProjectionFallbackTest, TwoColumnsShareTheBudgetAcrossBatches) {
   auto bytes = MakeFile().ValueOrDie();
   ParquetFooterDirectory dir;
   ASSERT_TRUE(
-      dir.Open({bytes.get(), static_cast<uint64_t>(bytes->size()), BufferRead})
+      dir.open({bytes.get(), static_cast<uint64_t>(bytes->size()), BufferRead})
           .ok());
   auto measured = EstimateParquetFieldProjection(dir, dir.top_level_node(0));
   ASSERT_TRUE(measured.ok()) << measured.status().ToString();
   const auto estimate = *measured;
-  dir.Reset();
+  dir.reset();
   auto pool = GetParquetMemoryPool();
   auto &budget = ailego::MemoryLimitPool::get_instance();
   const auto before_open = budget.stats().used;
@@ -122,7 +122,7 @@ TEST_F(ParquetProjectionFallbackTest, TwoColumnsShareTheBudgetAcrossBatches) {
             .live_estimated_bytes;
     const auto baseline = budget.stats().used;
     auto before = file->compact_projection_fallbacks();
-    auto ample = file->OpenRowGroup(0, {0, 1}, pool.get());
+    auto ample = file->open_row_group(0, {0, 1}, pool.get());
     ASSERT_TRUE(ample.ok()) << ample.status().ToString();
     auto expected = Collect(**ample);
     ASSERT_TRUE(expected.ok()) << expected.status().ToString();
@@ -149,7 +149,7 @@ TEST_F(ParquetProjectionFallbackTest, TwoColumnsShareTheBudgetAcrossBatches) {
     ASSERT_TRUE(budget.try_charge_workspace_plan(held));
     auto release =
         ailego::ScopeGuard::Make([&] { budget.release_workspace_plan(held); });
-    auto tight = file->OpenRowGroup(0, {0, 1}, pool.get());
+    auto tight = file->open_row_group(0, {0, 1}, pool.get());
     ASSERT_TRUE(tight.ok()) << tight.status().ToString();
     ASSERT_EQ(file->compact_projection_fallbacks(), before + 1)
         << "headroom=" << headroom << " peak=" << estimate.peak_bytes
@@ -176,7 +176,7 @@ TEST_F(ParquetProjectionFallbackTest,
                                               std::string(256 * 1024, 'b')};
   ParquetFooterDirectory dir;
   ASSERT_TRUE(
-      dir.Open({bytes.get(), static_cast<uint64_t>(bytes->size()), BufferRead})
+      dir.open({bytes.get(), static_cast<uint64_t>(bytes->size()), BufferRead})
           .ok());
   auto estimate =
       EstimateParquetFieldProjection(dir, dir.top_level_node(0)).ValueOrDie();
@@ -186,7 +186,7 @@ TEST_F(ParquetProjectionFallbackTest,
       estimate.peak_bytes + estimate.field_bytes / 2;
   const size_t small_cap = original_cap - budget.native_allocation_limit() +
                            dir.live_bytes() + available_for_fields;
-  dir.Reset();
+  dir.reset();
   auto pool = GetParquetMemoryPool();
   auto open_file = [&] {
     return BoundedParquetFile::Open(
@@ -202,21 +202,21 @@ TEST_F(ParquetProjectionFallbackTest,
     auto file = std::move(*opened);
     remaining = budget.available();
     for (const auto &name : names) {
-      auto one = file->Project({name});
+      auto one = file->project({name});
       ASSERT_TRUE(one.ok()) << one.status().ToString();
       ASSERT_EQ(1, one->schema->num_fields());
     }
     const auto stats =
         GetParquetProjectionHeapStats(ParquetProjectionShape::Flat);
     const auto fallback = file->compact_projection_fallbacks();
-    const auto both = file->Project(names);
+    const auto both = file->project(names);
     ASSERT_TRUE(IsParquetRowLimit(both.status())) << both.status().ToString();
     EXPECT_EQ(StatusCode::INVALID_ARGUMENT, ReadStatusCode(both.status()));
     const auto after =
         GetParquetProjectionHeapStats(ParquetProjectionShape::Flat);
     EXPECT_EQ(after.over_capacity_refusals, stats.over_capacity_refusals + 1);
     EXPECT_EQ(after.live_estimated_bytes, stats.live_estimated_bytes);
-    auto stream = file->OpenRowGroup(0, {0, 1}, pool.get());
+    auto stream = file->open_row_group(0, {0, 1}, pool.get());
     EXPECT_TRUE(IsParquetRowLimit(stream.status()))
         << stream.status().ToString();
     EXPECT_EQ(file->compact_projection_fallbacks(), fallback);
@@ -226,7 +226,7 @@ TEST_F(ParquetProjectionFallbackTest,
     ASSERT_TRUE(recovering.acquire());
     const auto attempts =
         GetParquetProjectionHeapStats(ParquetProjectionShape::Flat).attempts;
-    auto queued = file->OpenRowGroup(0, {0, 1}, pool.get());
+    auto queued = file->open_row_group(0, {0, 1}, pool.get());
     EXPECT_TRUE(IsParquetRowLimit(queued.status()))
         << queued.status().ToString();
     EXPECT_EQ(StatusCode::INVALID_ARGUMENT, ReadStatusCode(queued.status()));
@@ -248,7 +248,7 @@ TEST_F(ParquetProjectionFallbackTest,
     ASSERT_EQ(budget.available(), remaining);
     const auto before =
         GetParquetProjectionHeapStats(ParquetProjectionShape::Flat);
-    auto refused = file->Project(names);
+    auto refused = file->project(names);
     EXPECT_TRUE(refused.status().IsOutOfMemory())
         << refused.status().ToString();
     EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, ReadStatusCode(refused.status()));
@@ -256,7 +256,7 @@ TEST_F(ParquetProjectionFallbackTest,
     EXPECT_EQ(before.over_capacity_refusals, after.over_capacity_refusals);
     EXPECT_EQ(before.live_estimated_bytes, after.live_estimated_bytes);
   }
-  auto recovered = file->OpenRowGroup(0, {0, 1}, pool.get());
+  auto recovered = file->open_row_group(0, {0, 1}, pool.get());
   ASSERT_TRUE(recovered.ok()) << recovered.status().ToString();
   auto actual = Collect(**recovered);
   ASSERT_TRUE(actual.ok()) << actual.status().ToString();
@@ -295,7 +295,7 @@ TEST_F(ParquetProjectionFallbackTest, RefusedDataPageKeepsItsError) {
                   .ValueOrDie();
   DenyBuffer denied;
   const auto before = file->compact_projection_fallbacks();
-  auto reader = file->OpenRowGroup(0, {0, 1}, &denied);
+  auto reader = file->open_row_group(0, {0, 1}, &denied);
   ASSERT_TRUE(reader.ok()) << reader.status().ToString();
   auto first = (*reader)->Next();
   EXPECT_TRUE(first.status().IsOutOfMemory()) << first.status().ToString();
@@ -318,7 +318,7 @@ TEST_F(ParquetProjectionFallbackTest, CorruptPageIsNotProjectionPressure) {
   auto pool = GetParquetMemoryPool();
   auto file = BoundedParquetFile::Open(source, pool.get()).ValueOrDie();
   const auto before = file->compact_projection_fallbacks();
-  auto reader = file->OpenRowGroup(0, {0, 1}, pool.get());
+  auto reader = file->open_row_group(0, {0, 1}, pool.get());
   ASSERT_TRUE(reader.ok()) << reader.status().ToString();
   auto first = (*reader)->Next();
   EXPECT_FALSE(first.ok());

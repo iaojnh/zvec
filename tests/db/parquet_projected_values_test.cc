@@ -122,11 +122,11 @@ TEST(ParquetProjectedValues,
     auto reference = parquet::ParquetFileReader::Open(bytes)->metadata();
     ASSERT_TRUE(file.ok()) << file.status();
     ASSERT_EQ((*file)->num_row_groups(), 4);
-    auto projection = (*file)->Project({"v"}).ValueOrDie();
+    auto projection = (*file)->project({"v"}).ValueOrDie();
     ASSERT_TRUE(projection.schema->field(0)->type()->Equals(
         arrow::fixed_size_list(arrow::int32(), width)));
     for (int group = 0; group < 4; ++group) {
-      auto reader = (*file)->OpenRowGroup(group, projection.columns, pool);
+      auto reader = (*file)->open_row_group(group, projection.columns, pool);
       ASSERT_TRUE(reader.ok()) << reader.status();
       const auto row_group = reference->RowGroup(group);
       const auto meta = row_group->ColumnChunk(0);
@@ -152,7 +152,7 @@ TEST(ParquetProjectedValues,
             static_cast<const arrow::Int32Array &>(*list.values());
         ASSERT_EQ(child.length(), list.length() * width);
         for (int64_t row = 0; row < list.length(); ++row) {
-          auto one = (*projected)->NextRows(1);
+          auto one = (*projected)->next_rows(1);
           ASSERT_TRUE(one.ok()) << one.status();
           ASSERT_TRUE(*one);
           ASSERT_TRUE((*one)->ValidateFull().ok());
@@ -174,14 +174,14 @@ TEST(ParquetProjectedValues,
       }
       constexpr std::array<int64_t, 4> sizes{0, 2, 3, 0};
       EXPECT_EQ(consumed, sizes[group]);
-      auto end = (*projected)->NextRows(1);
+      auto end = (*projected)->next_rows(1);
       ASSERT_TRUE(end.ok()) << end.status();
       EXPECT_FALSE(*end);
     }
     auto empty = BoundedParquetFile::Open(FixedFile(width, true), pool);
     ASSERT_TRUE(empty.ok()) << empty.status();
     EXPECT_EQ((*empty)->num_row_groups(), 0);
-    auto zero = (*empty)->Project({"v"}).ValueOrDie();
+    auto zero = (*empty)->project({"v"}).ValueOrDie();
     EXPECT_TRUE(zero.schema->Equals(*projection.schema, true));
   }
 }

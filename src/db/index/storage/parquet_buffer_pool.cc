@@ -364,7 +364,7 @@ namespace {
 bool CacheHasHeadroom(const ParquetBufferID &id,
                       const detail::BoundedParquetFile &file) {
   if (id.row_group < 0 || id.row_group >= file.num_row_groups()) return false;
-  const auto bytes = file.EstimateColumnBytes(id.row_group, id.column);
+  const auto bytes = file.estimate_column_bytes(id.row_group, id.column);
   if (bytes < 0) return false;
   auto &budget = ailego::MemoryLimitPool::get_instance();
   if (!budget.capacity()) return true;
@@ -396,8 +396,8 @@ arrow::Result<std::shared_ptr<arrow::ChunkedArray>> LoadBoundedColumn(
         file, detail::BoundedParquetFile::Open(input, pool, /*optional=*/true));
   }
   ARROW_ASSIGN_OR_RAISE(auto reader,
-                        file->OpenRowGroup(id.row_group, {id.column}, pool,
-                                           /*optional=*/true));
+                        file->open_row_group(id.row_group, {id.column}, pool,
+                                             /*optional=*/true));
   if (reader->schema()->num_fields() != 1)
     return arrow::Status::Invalid("Expected one Parquet column");
   const auto type = reader->schema()->field(0)->type();

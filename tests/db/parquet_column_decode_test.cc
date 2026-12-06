@@ -24,7 +24,7 @@ namespace {
 struct Encoded {
   std::shared_ptr<arrow::io::BufferReader> file;
   std::shared_ptr<parquet::FileMetaData> metadata;
-  ParquetDecodeChunk Chunk(int group, int leaf = 0) const {
+  ParquetDecodeChunk chunk(int group, int leaf = 0) const {
     auto c = metadata->RowGroup(group)->ColumnChunk(leaf);
     ParquetDecodeChunk chunk{
         c->has_dictionary_page() ? c->dictionary_page_offset()
@@ -115,10 +115,10 @@ arrow::Status Check(const std::shared_ptr<arrow::DataType> &type,
     ARROW_ASSIGN_OR_RAISE(
         auto decoder, ParquetColumnDecoder::Open(
                           file.file, field, *file.metadata->schema()->Column(0),
-                          file.Chunk(g), size, &output, &pages));
+                          file.chunk(g), size, &output, &pages));
     for (int64_t i = 0; i < size;) {
       const int64_t step = i % 2 == 0 ? 1 : 4;
-      ARROW_ASSIGN_OR_RAISE(auto result, decoder->NextRows(step));
+      ARROW_ASSIGN_OR_RAISE(auto result, decoder->next_rows(step));
       if (!result || result->length() != std::min(step, size - i) ||
           !result->Equals(expected->Slice(offset + i, result->length()))) {
         return arrow::Status::Invalid("Decoded values differ in ",
@@ -128,7 +128,7 @@ arrow::Status Check(const std::shared_ptr<arrow::DataType> &type,
       ARROW_RETURN_NOT_OK(result->ValidateFull());
       i += result->length();
     }
-    ARROW_ASSIGN_OR_RAISE(auto eof, decoder->NextRows(1));
+    ARROW_ASSIGN_OR_RAISE(auto eof, decoder->next_rows(1));
     if (eof) return arrow::Status::Invalid("Missing EOF");
     offset += size;
   }
@@ -190,11 +190,11 @@ TEST(ParquetColumnDecode, RejectsPhysicalValuesOutsideNarrowAnnotation) {
   auto decoder =
       ParquetColumnDecoder::Open(
           file.file, arrow::field("v", arrow::uint8(), false),
-          *file.metadata->schema()->Column(0), file.Chunk(0), 2, pool, pool)
+          *file.metadata->schema()->Column(0), file.chunk(0), 2, pool, pool)
           .ValueOrDie();
-  auto first = decoder->NextRows(1).ValueOrDie();
+  auto first = decoder->next_rows(1).ValueOrDie();
   ASSERT_EQ(static_cast<const arrow::UInt8Array &>(*first).Value(0), 255);
-  EXPECT_TRUE(decoder->NextRows(1).status().IsInvalid());
+  EXPECT_TRUE(decoder->next_rows(1).status().IsInvalid());
 }
 
 TEST(ParquetColumnDecode, FixedSizeListsMatchStoredArrowSchema) {
@@ -216,18 +216,18 @@ TEST(ParquetColumnDecode, FixedSizeListsMatchStoredArrowSchema) {
   ASSERT_EQ(table->field(0)->type()->id(), arrow::Type::FIXED_SIZE_LIST);
   auto read = ParquetColumnDecoder::Open(data.file, table->field(0),
                                          *data.metadata->schema()->Column(0),
-                                         data.Chunk(0), 2, pool, pool)
+                                         data.chunk(0), 2, pool, pool)
                   .ValueOrDie();
-  auto result = read->NextRows(2);
+  auto result = read->next_rows(2);
   ASSERT_TRUE(result.ok()) << result.status();
   ASSERT_TRUE((*result)->Equals(*table->column(0)->chunk(0)));
   auto wrong =
       ParquetColumnDecoder::Open(
           data.file,
           arrow::field("v", arrow::fixed_size_list(arrow::int32(), 3)),
-          *data.metadata->schema()->Column(0), data.Chunk(0), 2, pool, pool)
+          *data.metadata->schema()->Column(0), data.chunk(0), 2, pool, pool)
           .ValueOrDie();
-  EXPECT_TRUE(wrong->NextRows(2).status().IsInvalid());
+  EXPECT_TRUE(wrong->next_rows(2).status().IsInvalid());
 
   // A missing Parquet list has no child slots. A fixed-width Arrow null list
   // reserves two child positions, maintaining alignment of the following row.
@@ -242,9 +242,9 @@ TEST(ParquetColumnDecode, FixedSizeListsMatchStoredArrowSchema) {
   auto projected =
       ParquetColumnDecoder::Open(nullable.file, field,
                                  *nullable.metadata->schema()->Column(0),
-                                 nullable.Chunk(0), 2, pool, pool)
+                                 nullable.chunk(0), 2, pool, pool)
           .ValueOrDie()
-          ->NextRows(2);
+          ->next_rows(2);
   ASSERT_TRUE(projected.ok()) << projected.status();
   auto &lists = static_cast<const arrow::FixedSizeListArray &>(**projected);
   ASSERT_TRUE(lists.ValidateFull().ok());
@@ -258,9 +258,9 @@ TEST(ParquetColumnDecode, FixedSizeListsMatchStoredArrowSchema) {
   auto reopened =
       ParquetColumnDecoder::Open(nullable.file, field,
                                  *nullable.metadata->schema()->Column(0),
-                                 nullable.Chunk(0), 2, pool, pool)
+                                 nullable.chunk(0), 2, pool, pool)
           .ValueOrDie();
-  auto first_null = reopened->NextRows(1).ValueOrDie();
+  auto first_null = reopened->next_rows(1).ValueOrDie();
   const auto &empty =
       static_cast<const arrow::FixedSizeListArray &>(*first_null);
   ASSERT_TRUE(empty.ValidateFull().ok());
@@ -328,11 +328,11 @@ TEST(ParquetColumnDecode, PageAndOutputPoolFailuresKeepOriginalStatus) {
   DeniedPool denied(pool);
   for (bool deny_page : {false, true}) {
     auto result = ParquetColumnDecoder::Open(
-        file.file, field, *file.metadata->schema()->Column(0), file.Chunk(0),
+        file.file, field, *file.metadata->schema()->Column(0), file.chunk(0),
         file.metadata->RowGroup(0)->num_rows(), deny_page ? pool : &denied,
         deny_page ? &denied : pool);
     auto status =
-        result.ok() ? (*result)->NextRows(5).status() : result.status();
+        result.ok() ? (*result)->next_rows(5).status() : result.status();
     ASSERT_TRUE(status.IsOutOfMemory()) << status;
     EXPECT_EQ(status.detail(), denied.tag);
   }
@@ -359,20 +359,20 @@ TEST(ParquetColumnDecode, NestedLeafKeepsLevelsAndParentNullSlots) {
       Encode(arrow::field("list", input->type()), input).ValueOrDie();
   auto reader = ParquetLeafDecoder::Open(encoded.file, arrow::int32(),
                                          *encoded.metadata->schema()->Column(0),
-                                         encoded.Chunk(0), 4, pool, pool)
+                                         encoded.chunk(0), 4, pool, pool)
                     .ValueOrDie();
   std::weak_ptr<parquet::schema::Node> old =
       encoded.metadata->schema()->schema_root();
   encoded.metadata.reset();
   ASSERT_TRUE(old.expired());
-  auto first = reader->NextRows(2).ValueOrDie();
+  auto first = reader->next_rows(2).ValueOrDie();
   ASSERT_TRUE(first.values);
   EXPECT_EQ(first.num_rows, 2);
   ASSERT_EQ(first.num_levels, 2);
   EXPECT_EQ(first.values->length(), 0);
   EXPECT_EQ(first.definitions[0], 0);
   EXPECT_EQ(first.definitions[1], 1);
-  auto second = reader->NextRows(2).ValueOrDie();
+  auto second = reader->next_rows(2).ValueOrDie();
   EXPECT_EQ(second.num_rows, 2);
   ASSERT_EQ(second.num_levels, 3);
   EXPECT_EQ(std::vector<int16_t>(second.definitions, second.definitions + 3),
@@ -399,7 +399,7 @@ TEST(ParquetColumnDecode, KeepsBatchesBoundedWithoutAFileFooter) {
   auto field = arrow::field("v", arrow::binary(), false);
   auto file = Encode(field, values, rows).ValueOrDie();
   ASSERT_EQ(file.metadata->num_row_groups(), 1);
-  auto c = file.Chunk(0);
+  auto c = file.chunk(0);
   auto body = std::make_shared<arrow::io::BufferReader>(
       file.file->ReadAt(0, c.offset + c.length).ValueOrDie());
   for (bool projected : {false, true}) {
@@ -417,13 +417,13 @@ TEST(ParquetColumnDecode, KeepsBatchesBoundedWithoutAFileFooter) {
     auto decoder = std::move(*opened);
     int64_t offset = 0;
     while (offset < rows) {
-      auto batch = decoder->NextRows(7).ValueOrDie();
+      auto batch = decoder->next_rows(7).ValueOrDie();
       ASSERT_TRUE(batch);
       ASSERT_GT(batch->length(), 0);
       ASSERT_TRUE(batch->Equals(values->Slice(offset, batch->length())));
       offset += batch->length();
     }
-    EXPECT_FALSE(decoder->NextRows(1).ValueOrDie());
+    EXPECT_FALSE(decoder->next_rows(1).ValueOrDie());
     // The fixture has 2 MiB of values in one group, with ~1 KiB data pages.
     RecordProperty(
         projected ? "projected_page_peak_bytes" : "leaf_page_peak_bytes",
@@ -440,7 +440,7 @@ TEST(ParquetColumnDecode, KeepsBatchesBoundedWithoutAFileFooter) {
       ParquetColumnDecoder::Open(
           body, field, *file.metadata->schema()->Column(0), c, 0, pool, pool)
           .ValueOrDie();
-  EXPECT_FALSE(empty->NextRows(1).ValueOrDie());
+  EXPECT_FALSE(empty->next_rows(1).ValueOrDie());
 }
 
 TEST(ParquetColumnDecode, RejectsTruncationAndInconsistentMetadata) {
@@ -449,7 +449,7 @@ TEST(ParquetColumnDecode, RejectsTruncationAndInconsistentMetadata) {
   auto file = Encode(field, values).ValueOrDie();
   auto pool = arrow::default_memory_pool();
   const auto &descriptor = *file.metadata->schema()->Column(0);
-  auto chunk = file.Chunk(0);
+  auto chunk = file.chunk(0);
   const auto rows = file.metadata->RowGroup(0)->num_rows();
   auto open = [&](ParquetDecodeChunk c, int64_t n) {
     return ParquetColumnDecoder::Open(file.file, field, descriptor, c, n, pool,
@@ -462,15 +462,15 @@ TEST(ParquetColumnDecode, RejectsTruncationAndInconsistentMetadata) {
     if (i == 2) c.length /= 2;
     auto result = open(c, i == 3 ? rows - 1 : rows);
     ASSERT_TRUE(result.ok()) << result.status();
-    const auto first = (*result)->NextRows(rows);
+    const auto first = (*result)->next_rows(rows);
     ASSERT_FALSE(first.ok()) << i;
-    ASSERT_EQ((*result)->NextRows(1).status(), first.status());
+    ASSERT_EQ((*result)->next_rows(1).status(), first.status());
   }
   chunk.offset = std::numeric_limits<int64_t>::max();
   EXPECT_TRUE(open(chunk, rows).status().IsInvalid());
   auto wrong = ParquetColumnDecoder::Open(
       file.file, arrow::field("v", arrow::map(arrow::utf8(), arrow::int32())),
-      descriptor, file.Chunk(0), rows, pool, pool);
+      descriptor, file.chunk(0), rows, pool, pool);
   EXPECT_TRUE(wrong.status().IsNotImplemented());
 }
 
@@ -505,14 +505,14 @@ TEST(ParquetColumnDecode, NestedSiblingsAgreeAndOutliveProjectedSchema) {
   auto open = [&](int left_group, int right_group) {
     return OpenProjectedParquetColumn(
                encoded.file, field, *encoded.metadata->schema(),
-               {encoded.Chunk(left_group, 0), encoded.Chunk(right_group, 1)}, 2,
+               {encoded.chunk(left_group, 0), encoded.chunk(right_group, 1)}, 2,
                pool, pool)
         .ValueOrDie();
   };
   DeniedPool denied(pool);
   auto refused = OpenProjectedParquetColumn(
       encoded.file, field, *encoded.metadata->schema(),
-      {encoded.Chunk(0, 0), encoded.Chunk(0, 1)}, 2, &denied, pool);
+      {encoded.chunk(0, 0), encoded.chunk(0, 1)}, 2, &denied, pool);
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(denied.tag, refused.status().detail());
   auto first = open(0, 0);
@@ -525,15 +525,15 @@ TEST(ParquetColumnDecode, NestedSiblingsAgreeAndOutliveProjectedSchema) {
   for (int group = 0; group < 2; ++group) {
     auto &reader = group ? second : first;
     for (int row = 0; row < 2; ++row) {
-      auto actual = reader->NextRows(1).ValueOrDie();
+      auto actual = reader->next_rows(1).ValueOrDie();
       ASSERT_TRUE(actual->ValidateFull().ok());
       EXPECT_TRUE(actual->Equals(expected->Slice(group * 2 + row, 1)));
     }
-    EXPECT_FALSE(reader->NextRows(1).ValueOrDie());
+    EXPECT_FALSE(reader->next_rows(1).ValueOrDie());
   }
-  auto failed = inconsistent->NextRows(2).status();
+  auto failed = inconsistent->next_rows(2).status();
   EXPECT_TRUE(failed.IsInvalid()) << failed;
-  EXPECT_EQ(failed, inconsistent->NextRows(1).status());
+  EXPECT_EQ(failed, inconsistent->next_rows(1).status());
 }
 
 arrow::Result<std::shared_ptr<arrow::Array>> RepeatedStructLists(
@@ -615,7 +615,7 @@ TEST(ParquetColumnDecode, RepeatedStructSiblingLevelsAcrossDifferentPages) {
     auto open = [&](int left_group, int right_group) {
       return OpenProjectedParquetColumn(
           encoded->file, field, *encoded->metadata->schema(),
-          {encoded->Chunk(left_group, 0), encoded->Chunk(right_group, 1)},
+          {encoded->chunk(left_group, 0), encoded->chunk(right_group, 1)},
           kGroupRows, &output, &pages);
     };
     for (int group = 0; group < 2; ++group) {
@@ -628,7 +628,7 @@ TEST(ParquetColumnDecode, RepeatedStructSiblingLevelsAcrossDifferentPages) {
       auto reader = open(group, group);
       ASSERT_TRUE(reader.ok()) << reader.status();
       for (int row = 0; row < kGroupRows; row += 8) {
-        auto batch = (*reader)->NextRows(8);
+        auto batch = (*reader)->next_rows(8);
         ASSERT_TRUE(batch.ok()) << batch.status();
         ASSERT_TRUE(*batch);
         EXPECT_TRUE(
@@ -646,16 +646,16 @@ TEST(ParquetColumnDecode, RepeatedStructSiblingLevelsAcrossDifferentPages) {
 
     auto inconsistent = open(0, 1);
     ASSERT_TRUE(inconsistent.ok()) << inconsistent.status();
-    auto prefix = (*inconsistent)->NextRows(8);
+    auto prefix = (*inconsistent)->next_rows(8);
     ASSERT_TRUE(prefix.ok()) << prefix.status();
     ASSERT_TRUE(*prefix);
     EXPECT_TRUE((*prefix)->Equals((*expected)->Slice(0, 8)));
     prefix->reset();
     arrow::Status failure;
     for (int row = 8; row < kGroupRows && failure.ok(); row += 8)
-      failure = (*inconsistent)->NextRows(8).status();
+      failure = (*inconsistent)->next_rows(8).status();
     EXPECT_TRUE(failure.IsInvalid()) << failure;
-    EXPECT_EQ((*inconsistent)->NextRows(1).status(), failure);
+    EXPECT_EQ((*inconsistent)->next_rows(1).status(), failure);
     EXPECT_EQ(output.bytes_allocated(), 0);
     EXPECT_EQ(pages.bytes_allocated(), 0);
     EXPECT_EQ(budget.external_used(), baseline);
@@ -676,7 +676,7 @@ TEST(ParquetColumnDecode, ProjectedReaderSeparatesRetainedLimitFromPressure) {
   auto open = [&](size_t retained) {
     return OpenProjectedParquetColumn(
         encoded.file, field, *encoded.metadata->schema(),
-        {encoded.Chunk(0, 0), encoded.Chunk(0, 1)}, 4, pool, pool, retained,
+        {encoded.chunk(0, 0), encoded.chunk(0, 1)}, 4, pool, pool, retained,
         /*use_embedded_field=*/false);
   };
   {
@@ -699,7 +699,7 @@ TEST(ParquetColumnDecode, ProjectedReaderSeparatesRetainedLimitFromPressure) {
   }
   auto reader = open(0);
   ASSERT_TRUE(reader.ok()) << reader.status();
-  auto batch = (*reader)->NextRows(4);
+  auto batch = (*reader)->next_rows(4);
   ASSERT_TRUE(batch.ok()) << batch.status();
   ASSERT_TRUE(*batch);
   EXPECT_TRUE((*batch)->Equals(expected->Slice(0, 4)));
@@ -739,13 +739,13 @@ TEST(ParquetColumnDecode, ProjectedChildRetainsPublishedSchemaOwner) {
   {
     auto decoded = OpenProjectedParquetColumn(
         encoded.file, projected, *encoded.metadata->schema(),
-        {encoded.Chunk(0, 0), encoded.Chunk(0, 1)}, 3, pool, pool);
+        {encoded.chunk(0, 0), encoded.chunk(0, 1)}, 3, pool, pool);
     ASSERT_TRUE(decoded.ok()) << decoded.status();
     reader_live = budget.external_used();
     ASSERT_GT(reader_live, baseline);
     projected.reset();
     owned.reset();
-    auto batch = (*decoded)->NextRows(3);
+    auto batch = (*decoded)->next_rows(3);
     ASSERT_TRUE(batch.ok()) << batch.status();
     ASSERT_TRUE(*batch);
     const auto &parent = static_cast<const arrow::StructArray &>(**batch);
@@ -782,7 +782,7 @@ TEST(ParquetColumnDecode, IdleLeafAllowanceFollowsCursorAndIgnoresFieldNames) {
       auto file = Encode(field, expected).ValueOrDie();
       const auto rows = file.metadata->RowGroup(0)->num_rows();
       auto cursor = ParquetLeafDecoder::Open(
-          file.file, type, *file.metadata->schema()->Column(0), file.Chunk(0),
+          file.file, type, *file.metadata->schema()->Column(0), file.chunk(0),
           rows, &output, &pages);
       ASSERT_TRUE(cursor.ok()) << cursor.status();
       const auto charged = budget.external_used() - external;
@@ -803,7 +803,7 @@ TEST(ParquetColumnDecode, IdleLeafAllowanceFollowsCursorAndIgnoresFieldNames) {
                   .ValueOrDie();
   const auto open = [&] {
     return ParquetLeafDecoder::Open(
-        file.file, type, *file.metadata->schema()->Column(0), file.Chunk(0),
+        file.file, type, *file.metadata->schema()->Column(0), file.chunk(0),
         file.metadata->RowGroup(0)->num_rows(), &output, &pages);
   };
   constexpr size_t kLessThanGzipPeak = 128UL << 10;
@@ -835,7 +835,7 @@ TEST(ParquetColumnDecode, IdleLeafAllowanceFollowsCursorAndIgnoresFieldNames) {
   EXPECT_GT(gzip_charge, plain_charge);
   EXPECT_LT(gzip_charge, kLessThanGzipPeak);
   {
-    auto decoded = (*cursor)->NextRows(3);
+    auto decoded = (*cursor)->next_rows(3);
     ASSERT_TRUE(decoded.ok()) << decoded.status();
     EXPECT_TRUE(decoded->values->Equals(expected->Slice(0, 3)));
   }

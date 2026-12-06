@@ -233,7 +233,7 @@ arrow::Result<ParquetFieldProjection> ResolveField(
     return inferred.status().WithMessage("Parquet field ", ordinal, ": ",
                                          inferred.status().message());
   if (embedded) {
-    auto restored = embedded->Apply(ordinal, inferred->field);
+    auto restored = embedded->apply(ordinal, inferred->field);
     if (!restored.ok())
       return restored.status().WithMessage("Parquet field ",
                                            inferred->field->name(), ": ",
@@ -256,12 +256,12 @@ arrow::Result<BoundedParquetFile::Ptr> BoundedParquetFile::Open(
     return arrow::Status::Invalid("Negative Parquet file size");
   auto reset = [&] {
     result->embedded_schema_.reset();
-    result->directory_.Reset();
+    result->directory_.reset();
   };
   ARROW_RETURN_NOT_OK(WithParquetAdmission(
       [&]() -> arrow::Status {
         FileInput input{*result->file_, {}};
-        auto opened = result->directory_.Open(input.view(result->size_));
+        auto opened = result->directory_.open(input.view(result->size_));
         ARROW_RETURN_NOT_OK(input.error);
         ARROW_RETURN_NOT_OK(DirectoryStatus(opened));
         ARROW_ASSIGN_OR_RAISE(
@@ -300,7 +300,7 @@ uint64_t BoundedParquetFile::compact_projection_fallbacks() {
 int64_t BoundedParquetFile::row_group_offset(int group) const {
   return directory_.group(group).first_row;
 }
-int64_t BoundedParquetFile::EstimateColumnBytes(int group, int column) const {
+int64_t BoundedParquetFile::estimate_column_bytes(int group, int column) const {
   int node = directory_.top_level_node(column);
   if (group < 0 || group >= num_row_groups() || node < 0) return -1;
   const auto &top = directory_.node(node);
@@ -314,7 +314,7 @@ int64_t BoundedParquetFile::EstimateColumnBytes(int group, int column) const {
   return bytes;
 }
 
-arrow::Result<BoundedParquetFile::Projection> BoundedParquetFile::Project(
+arrow::Result<BoundedParquetFile::Projection> BoundedParquetFile::project(
     const std::vector<std::string> &names) const try {
   Projection projected;
   ARROW_RETURN_NOT_OK(WithParquetAdmission(
@@ -342,7 +342,7 @@ arrow::Result<BoundedParquetFile::Projection> BoundedParquetFile::Project(
           projected.columns.push_back(ordinal);
         }
         ARROW_ASSIGN_OR_RAISE(projected.schema,
-                              ResolveSchema(projected.columns, false));
+                              resolve_schema(projected.columns, false));
         return arrow::Status::OK();
       },
       [&] { projected = {}; }));
@@ -352,9 +352,10 @@ arrow::Result<BoundedParquetFile::Projection> BoundedParquetFile::Project(
 }
 
 arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>>
-BoundedParquetFile::ReadSchemaMetadata(bool full_schema) const {
-  if (full_schema && embedded_schema_ && embedded_schema_->HasMatchingSchema())
-    return embedded_schema_->SchemaMetadata();
+BoundedParquetFile::read_schema_metadata(bool full_schema) const {
+  if (full_schema && embedded_schema_ &&
+      embedded_schema_->has_matching_schema())
+    return embedded_schema_->schema_metadata();
 
   if (!full_schema) {
     std::lock_guard lock(projected_metadata_mutex_);
@@ -379,9 +380,10 @@ BoundedParquetFile::ReadSchemaMetadata(bool full_schema) const {
   return metadata;
 }
 
-arrow::Result<std::shared_ptr<arrow::Schema>> BoundedParquetFile::ResolveSchema(
-    const std::vector<int> &columns, bool full_schema,
-    size_t *retained_field_bytes) const {
+arrow::Result<std::shared_ptr<arrow::Schema>>
+BoundedParquetFile::resolve_schema(const std::vector<int> &columns,
+                                   bool full_schema,
+                                   size_t *retained_field_bytes) const {
   FileInput input{*file_, {}};
   size_t retained = directory_.live_bytes();
   ailego::MemoryReservation field_memory;
@@ -396,13 +398,13 @@ arrow::Result<std::shared_ptr<arrow::Schema>> BoundedParquetFile::ResolveSchema(
     retained += projected->field_bytes;
     fields.push_back(std::move(projected->field));
   }
-  ARROW_ASSIGN_OR_RAISE(auto metadata, ReadSchemaMetadata(full_schema));
+  ARROW_ASSIGN_OR_RAISE(auto metadata, read_schema_metadata(full_schema));
   if (retained_field_bytes)
     *retained_field_bytes = retained - directory_.live_bytes();
   return MakeParquetSchema(std::move(fields), std::move(field_memory),
                            std::move(metadata));
 }
-arrow::Result<std::shared_ptr<arrow::Schema>> BoundedParquetFile::Schema()
+arrow::Result<std::shared_ptr<arrow::Schema>> BoundedParquetFile::schema()
     const {
   std::shared_ptr<arrow::Schema> schema;
   ARROW_RETURN_NOT_OK(WithParquetAdmission(
@@ -413,7 +415,7 @@ arrow::Result<std::shared_ptr<arrow::Schema>> BoundedParquetFile::Schema()
                                       directory_.node(0).num_children);
         columns.resize(directory_.node(0).num_children);
         std::iota(columns.begin(), columns.end(), 0);
-        ARROW_ASSIGN_OR_RAISE(schema, ResolveSchema(columns, true));
+        ARROW_ASSIGN_OR_RAISE(schema, resolve_schema(columns, true));
         return arrow::Status::OK();
       },
       [&] { schema.reset(); }));
@@ -429,11 +431,11 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
         pool_(pool),
         optional_(optional),
         rows_(file_->row_group_rows(group)) {}
-  arrow::Status Init(const std::vector<int> &columns) {
+  arrow::Status init(const std::vector<int> &columns) {
     columns_.assign(columns.begin(), columns.end());
     int64_t row_bytes = 0;
     for (int column : columns) {
-      const auto bytes = file_->EstimateColumnBytes(group_, column);
+      const auto bytes = file_->estimate_column_bytes(group_, column);
       if (bytes < 0)
         return arrow::Status::Invalid("Invalid Parquet column ", column);
       if (rows_ > 0)
@@ -444,11 +446,11 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
     batch_rows_ = std::max<int64_t>(
         1,
         std::min<int64_t>(8192, kBatchBytes / std::max<int64_t>(1, row_bytes)));
-    if (columns.size() < 2) return FinalProjectionStatus(PreparePlans());
+    if (columns.size() < 2) return FinalProjectionStatus(prepare_plans());
     arrow::Status prepared;
     {
       ailego::MemoryLimitPool::ScopedNoAdmissionWait probe;
-      prepared = PreparePlans();
+      prepared = prepare_plans();
     }
     if (prepared.ok()) return prepared;
     if (!IsParquetProjectionPressure(prepared))
@@ -458,11 +460,11 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
     decltype(plans_){}.swap(plans_);
     compact_ = true;
     ARROW_ASSIGN_OR_RAISE(
-        schema_, file_->ResolveSchema(columns, false, &retained_field_bytes_));
+        schema_, file_->resolve_schema(columns, false, &retained_field_bytes_));
     compact_fallbacks.fetch_add(1, std::memory_order_relaxed);
     return arrow::Status::OK();
   }
-  arrow::Status PreparePlans() {
+  arrow::Status prepare_plans() {
     FileInput input{*file_->file_, {}};
     ailego::MemoryReservation field_memory;
     arrow::FieldVector fields;
@@ -479,7 +481,7 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
       fields.push_back(plan.field);
       plans_.push_back(std::move(plan));
     }
-    ARROW_ASSIGN_OR_RAISE(auto metadata, file_->ReadSchemaMetadata(
+    ARROW_ASSIGN_OR_RAISE(auto metadata, file_->read_schema_metadata(
                                              /*full_schema=*/false));
     schema_ = MakeParquetSchema(std::move(fields), std::move(field_memory),
                                 std::move(metadata));
@@ -489,7 +491,7 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
     return schema_;
   }
   arrow::Status Close() override {
-    ReleaseGroup();
+    release_group();
     return arrow::Status::OK();
   }
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch> *out) override
@@ -506,42 +508,42 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
     };
     auto status = WithParquetAdmission(
         [&] {
-          auto read = Read(out);
+          auto read = read_batch(out);
           if (!optional_ && batch_rows_ > 1 &&
               !IsParquetProjectionPressure(read) &&
               CanSplitParquetBatch(read)) {
             discard();
             batch_rows_ = 1;
-            read = Read(out);
+            read = read_batch(out);
           }
           return FinalProjectionStatus(ParquetRowReadStatus(read));
         },
         discard, optional_);
     if (!status.ok()) {
       out->reset();
-      ReleaseGroup();
+      release_group();
       failure_ = status;
       return status;
     }
     delivered_ += (*out)->num_rows();
-    if (delivered_ == rows_) ReleaseGroup();
+    if (delivered_ == rows_) release_group();
     return arrow::Status::OK();
   } catch (const std::bad_alloc &) {
     out->reset();
-    ReleaseGroup();
+    release_group();
     failure_ = arrow::Status::OutOfMemory("Allocating Parquet batch");
     return failure_;
   }
 
  private:
-  void ReleaseGroup() {
+  void release_group() {
     decltype(decoders_){}.swap(decoders_);
     decltype(plans_){}.swap(plans_);
     decltype(columns_){}.swap(columns_);
     file_.reset();
   }
 
-  arrow::Result<std::unique_ptr<ParquetColumnDecoder>> OpenColumn(
+  arrow::Result<std::unique_ptr<ParquetColumnDecoder>> open_column(
       const ParquetFieldProjection &plan, size_t required_retained) {
     ailego::MemoryReservation chunk_memory;
     std::vector<ParquetDecodeChunk> chunks;
@@ -584,16 +586,16 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
           rows_, pool_, ParquetPagePool(pool_), required_retained);
       if (simple.ok() || !simple.status().IsNotImplemented()) return simple;
     }
-    // ResolveField keeps field_bytes only when Apply returned the original
+    // ResolveField keeps field_bytes only when apply returned the original
     // inferred field. A compact descriptor no longer carries that proof.
     const bool needs_embedded = plan.field_bytes == 0 &&
                                 file_->embedded_schema_ &&
-                                file_->embedded_schema_->HasMatchingSchema();
+                                file_->embedded_schema_->has_matching_schema();
     return OpenProjectedParquetColumn(
         file_->file_, plan.field, *plan.descriptor, chunks, rows_, pool_,
         ParquetPagePool(pool_), required_retained, needs_embedded);
   }
-  arrow::Status Read(std::shared_ptr<arrow::RecordBatch> *out) {
+  arrow::Status read_batch(std::shared_ptr<arrow::RecordBatch> *out) {
     if (decoders_.empty()) {
       FileInput input{*file_->file_, {}};
       size_t required_retained =
@@ -601,14 +603,14 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
       for (size_t i = 0; i < columns_.size(); ++i) {
         auto create =
             [&]() -> arrow::Result<std::unique_ptr<ParquetColumnDecoder>> {
-          if (!compact_) return OpenColumn(plans_[i], required_retained);
+          if (!compact_) return open_column(plans_[i], required_retained);
           const auto node = file_->directory_.top_level_node(columns_[i]);
           ARROW_ASSIGN_OR_RAISE(
               auto plan, ProjectParquetDescriptor(input.view(file_->size_),
                                                   file_->directory_, node,
                                                   required_retained));
           plan.field = schema_->field(static_cast<int>(i));
-          return OpenColumn(plan, required_retained);
+          return open_column(plan, required_retained);
         };
         auto opened = create();
         if (!opened.ok())
@@ -618,7 +620,7 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
         auto cursor = std::move(*opened);
         for (int64_t skip = delivered_; skip;) {
           ARROW_ASSIGN_OR_RAISE(auto batch,
-                                cursor->NextRows(std::min(skip, batch_rows_)));
+                                cursor->next_rows(std::min(skip, batch_rows_)));
           if (!batch || !batch->length() || batch->length() > skip)
             return arrow::Status::Invalid(
                 "Unexpected end of Parquet row group");
@@ -637,7 +639,7 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
     arrow::ArrayVector arrays;
     ailego::ReserveVectorCapacity(arrays, array_memory, columns_.size());
     for (size_t i = 0; i < decoders_.size(); ++i) {
-      auto read = decoders_[i]->NextRows(count);
+      auto read = decoders_[i]->next_rows(count);
       if (!read.ok())
         return read.status().WithMessage(
             "Parquet field ", schema_->field(static_cast<int>(i))->name(), ": ",
@@ -694,8 +696,8 @@ arrow::Status CheckQueuedProjection(const Directory &directory,
 }  // namespace
 
 arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-BoundedParquetFile::OpenRowGroup(int group, const std::vector<int> &columns,
-                                 arrow::MemoryPool *pool, bool optional) const
+BoundedParquetFile::open_row_group(int group, const std::vector<int> &columns,
+                                   arrow::MemoryPool *pool, bool optional) const
     try {
   if (!pool || group < 0 || group >= num_row_groups())
     return arrow::Status::Invalid("Invalid Parquet group or pool");
@@ -705,7 +707,7 @@ BoundedParquetFile::OpenRowGroup(int group, const std::vector<int> &columns,
         reader = std::allocate_shared<BoundedRowGroupReader>(
             ailego::BudgetedAllocator<BoundedRowGroupReader>{},
             shared_from_this(), group, pool, optional);
-        return reader->Init(columns);
+        return reader->init(columns);
       },
       [&] { reader.reset(); }, optional,
       [&] {

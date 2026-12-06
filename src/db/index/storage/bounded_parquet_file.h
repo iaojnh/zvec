@@ -46,21 +46,21 @@ class BoundedParquetFile
     return directory_.group(group).num_rows;
   }
   int64_t row_group_offset(int group) const;
-  int64_t EstimateColumnBytes(int group, int column) const;
-  arrow::Result<Projection> Project(
+  int64_t estimate_column_bytes(int group, int column) const;
+  arrow::Result<Projection> project(
       const std::vector<std::string> &names) const;
-  arrow::Result<std::shared_ptr<arrow::Schema>> Schema() const;
-  arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> OpenRowGroup(
+  arrow::Result<std::shared_ptr<arrow::Schema>> schema() const;
+  arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> open_row_group(
       int group, const std::vector<int> &columns, arrow::MemoryPool *pool,
       bool optional = false) const;
 
  private:
   friend class BoundedRowGroupReader;
-  arrow::Result<std::shared_ptr<arrow::Schema>> ResolveSchema(
+  arrow::Result<std::shared_ptr<arrow::Schema>> resolve_schema(
       const std::vector<int> &columns, bool full_schema,
       size_t *retained_field_bytes = nullptr) const;
   arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>>
-  ReadSchemaMetadata(bool full_schema) const;
+  read_schema_metadata(bool full_schema) const;
   explicit BoundedParquetFile(std::shared_ptr<arrow::io::RandomAccessFile> file)
       : file_(std::move(file)) {}
   std::shared_ptr<arrow::io::RandomAccessFile> file_;

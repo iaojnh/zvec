@@ -93,12 +93,12 @@ class CacheReadInput : public arrow::io::RandomAccessFile {
   }
   arrow::Result<int64_t> ReadAt(int64_t position, int64_t bytes,
                                 void *out) override {
-    ARROW_RETURN_NOT_OK(AllowRead());
+    ARROW_RETURN_NOT_OK(allow_read());
     return file_->ReadAt(position, bytes, out);
   }
   arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position,
                                                        int64_t bytes) override {
-    ARROW_RETURN_NOT_OK(AllowRead());
+    ARROW_RETURN_NOT_OK(allow_read());
     return file_->ReadAt(position, bytes);
   }
 
@@ -107,7 +107,7 @@ class CacheReadInput : public arrow::io::RandomAccessFile {
   std::atomic<int> failures{0};
 
  private:
-  arrow::Status AllowRead() {
+  arrow::Status allow_read() {
     read_calls.fetch_add(1, std::memory_order_relaxed);
     if (!fail_reads.load(std::memory_order_relaxed)) return arrow::Status::OK();
     failures.fetch_add(1, std::memory_order_relaxed);
@@ -155,19 +155,19 @@ TEST(ParquetReadModeTest, NarrowProjectionSkipsUnrelatedEqualLengthNames) {
   auto file = BoundedParquetFile::Open(source, pool.get()).ValueOrDie();
   for (int i : {columns - 1, 27, 103}) {
     source->read_calls = 0;
-    auto projection = file->Project({name(i)}).ValueOrDie();
+    auto projection = file->project({name(i)}).ValueOrDie();
     EXPECT_LT(source->read_calls.load(), columns / 8);
     ASSERT_EQ(projection.columns, (std::vector<int>{i}));
     ASSERT_EQ(projection.schema->field(0)->name(), name(i));
     auto reader =
-        file->OpenRowGroup(0, projection.columns, pool.get()).ValueOrDie();
+        file->open_row_group(0, projection.columns, pool.get()).ValueOrDie();
     auto batch = reader->Next().ValueOrDie();
     ASSERT_NE(batch, nullptr);
     EXPECT_EQ(
         static_cast<const arrow::Int32Array &>(*batch->column(0)).Value(0), i);
   }
   source->read_calls = 0;
-  EXPECT_TRUE(file->Project({"absent______"}).status().IsInvalid());
+  EXPECT_TRUE(file->project({"absent______"}).status().IsInvalid());
   EXPECT_LT(source->read_calls.load(), columns / 8);
 }
 

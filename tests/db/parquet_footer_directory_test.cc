@@ -56,7 +56,7 @@ TEST(ParquetFooterDirectoryTest, ReconcilesEstimateAtExactBackingLimit) {
   auto baseline = budget.stats().used;
   FooterInput input{**encoded};
   ParquetFooterDirectory directory;
-  ASSERT_TRUE(directory.Open(input.input()).ok());
+  ASSERT_TRUE(directory.open(input.input()).ok());
   EXPECT_EQ(16, directory.num_groups());
   EXPECT_EQ(16, directory.num_columns());
   EXPECT_EQ(64, directory.num_rows());
@@ -64,14 +64,14 @@ TEST(ParquetFooterDirectoryTest, ReconcilesEstimateAtExactBackingLimit) {
   const size_t peak = directory.peak_bytes();
   EXPECT_GT(peak, directory.live_bytes());
   EXPECT_EQ(baseline + directory.live_bytes(), budget.stats().used);
-  directory.Reset();
+  directory.reset();
   EXPECT_EQ(baseline, budget.stats().used);
 
   for (auto estimate : {size_t{0}, SIZE_MAX}) {
-    EXPECT_TRUE(directory.Open(input.input(), peak, estimate).ok());
+    EXPECT_TRUE(directory.open(input.input(), peak, estimate).ok());
     EXPECT_EQ(peak, directory.peak_bytes());
     EXPECT_EQ(ParquetFooterDirectory::Code::too_large,
-              directory.Open(input.input(), peak - 1, estimate).code);
+              directory.open(input.input(), peak - 1, estimate).code);
     EXPECT_EQ(0U, directory.live_bytes());
     EXPECT_EQ(baseline, budget.stats().used);
   }
@@ -85,19 +85,19 @@ TEST(ParquetFooterDirectoryTest, FailedReadsRefundPartiallyBuiltDirectory) {
   const auto baseline = budget.stats().used;
   FooterInput input{**encoded};
   ParquetFooterDirectory directory;
-  ASSERT_TRUE(directory.Open(input.input()).ok());
+  ASSERT_TRUE(directory.open(input.input()).ok());
   const auto reads = input.reads;
   for (auto failure : {size_t{1}, size_t{2}, reads / 2, reads}) {
     input.reads = 0;
     input.fail_at = failure;
     EXPECT_EQ(ParquetFooterDirectory::Code::io,
-              directory.Open(input.input()).code);
+              directory.open(input.input()).code);
     EXPECT_EQ(0U, directory.live_bytes());
     EXPECT_EQ(baseline, budget.stats().used);
     input.fail_at = 0;
-    ASSERT_TRUE(directory.Open(input.input()).ok());
+    ASSERT_TRUE(directory.open(input.input()).ok());
   }
-  directory.Reset();
+  directory.reset();
   EXPECT_EQ(baseline, budget.stats().used);
 }
 
@@ -113,7 +113,7 @@ TEST(ParquetFooterDirectoryTest, FinalBatchOutlivesFileAndDecoder) {
   ASSERT_TRUE(opened.ok()) << opened.status();
   auto file = std::move(*opened);
   std::weak_ptr<BoundedParquetFile> weak = file;
-  auto stream = file->OpenRowGroup(0, {0}, pool.get());
+  auto stream = file->open_row_group(0, {0}, pool.get());
   ASSERT_TRUE(stream.ok()) << stream.status();
   file.reset();
   ASSERT_FALSE(weak.expired());

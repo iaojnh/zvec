@@ -42,13 +42,13 @@ class ParquetEmbeddedSchema {
       const std::shared_ptr<arrow::Buffer> &encoded, int expected_fields,
       arrow::MemoryPool *pool);
 
-  bool HasMatchingSchema() const {
+  bool has_matching_schema() const {
     return static_cast<bool>(message_);
   }
-  arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> SchemaMetadata()
-      const;
+  arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>>
+  schema_metadata() const;
 
-  arrow::Result<std::shared_ptr<arrow::Field>> Apply(
+  arrow::Result<std::shared_ptr<arrow::Field>> apply(
       int field_index, const std::shared_ptr<arrow::Field> &inferred) const;
 
  private:

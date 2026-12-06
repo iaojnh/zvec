@@ -89,7 +89,7 @@ TEST(ParquetEmbeddedSchema, AppliesCompatibleFieldsLikeArrow) {
     ASSERT_TRUE(parsed.ok()) << parsed.status().ToString();
     for (int i = 0; i < inferred->num_fields(); ++i) {
       SCOPED_TRACE(inferred->field(i)->name());
-      auto field = (*parsed)->Apply(i, inferred->field(i));
+      auto field = (*parsed)->apply(i, inferred->field(i));
       ASSERT_TRUE(field.ok()) << field.status().ToString();
       EXPECT_TRUE((*field)->Equals(*reference->field(i), true))
           << (*field)->ToString(true) << " vs "
@@ -143,7 +143,7 @@ TEST(ParquetEmbeddedSchema, RestoresFieldsFromParquetWriterMetadata) {
       arrow::default_memory_pool());
   ASSERT_TRUE(overlay.ok()) << overlay.status().ToString();
   for (int i = 0; i < inferred->num_fields(); ++i) {
-    auto restored = (*overlay)->Apply(i, inferred->field(i));
+    auto restored = (*overlay)->apply(i, inferred->field(i));
     ASSERT_TRUE(restored.ok()) << restored.status().ToString();
     EXPECT_TRUE((*restored)->Equals(*restored_schema->field(i), true));
   }
@@ -162,12 +162,12 @@ TEST(ParquetEmbeddedSchema, BoundsInvalidIpcAndDiscardsMismatchedArity) {
   auto field = arrow::field("physical", arrow::utf8());
   auto mismatch = parsed(Encode(schema), 2);
   ASSERT_TRUE(mismatch.ok()) << mismatch.status().ToString();
-  auto unchanged = (*mismatch)->Apply(0, field);
+  auto unchanged = (*mismatch)->apply(0, field);
   ASSERT_TRUE(unchanged.ok());
   EXPECT_EQ(*unchanged, field);
   auto trailing = parsed(Encode(schema) + "!!!", 1);
   ASSERT_TRUE(trailing.ok()) << trailing.status().ToString();
-  auto restored = (*trailing)->Apply(0, field);
+  auto restored = (*trailing)->apply(0, field);
   ASSERT_TRUE(restored.ok()) << restored.status().ToString();
   EXPECT_TRUE((*restored)->type()->Equals(arrow::large_utf8()));
 
@@ -180,7 +180,7 @@ TEST(ParquetEmbeddedSchema, BoundsInvalidIpcAndDiscardsMismatchedArity) {
       arrow::key_value_metadata({"value"}, {std::string(1 << 20, 'x')}));
   auto wide = parsed(Encode(arrow::schema({large_field})), 1);
   ASSERT_TRUE(wide.ok()) << wide.status().ToString();
-  auto wide_result = (*wide)->Apply(0, field);
+  auto wide_result = (*wide)->apply(0, field);
   ASSERT_TRUE(wide_result.ok()) << wide_result.status().ToString();
   EXPECT_EQ((*wide_result)->metadata()->value(0).size(), 1u << 20);
 }
@@ -200,10 +200,10 @@ TEST(ParquetEmbeddedSchema, RefusedProjectionCanRetryAfterQuotaReturns) {
     ASSERT_TRUE(budget.try_charge_workspace_plan(held));
     auto release =
         ailego::ScopeGuard::Make([&] { budget.release_workspace_plan(held); });
-    EXPECT_TRUE((*overlay)->Apply(0, field).status().IsOutOfMemory());
+    EXPECT_TRUE((*overlay)->apply(0, field).status().IsOutOfMemory());
   }
   {
-    auto restored = (*overlay)->Apply(0, field);
+    auto restored = (*overlay)->apply(0, field);
     ASSERT_TRUE(restored.ok()) << restored.status().ToString();
     EXPECT_TRUE((*restored)->type()->Equals(arrow::large_utf8()));
     EXPECT_GT(budget.external_used(), external_before);

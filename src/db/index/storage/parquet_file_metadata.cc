@@ -41,10 +41,10 @@ struct FooterMetadata {
     auto &state = *static_cast<FooterMetadata *>(context);
     if (key.offset == state.omitted_key) return true;
     if (!state.output) {
-      state.error = state.size.Add(key.length, value.length);
+      state.error = state.size.add(key.length, value.length);
       return state.error.ok();
     }
-    state.error = state.written.Add(key.length, value.length);
+    state.error = state.written.add(key.length, value.length);
     if (!state.error.ok()) return false;
     if (state.written.count() > state.size.count() ||
         state.written.bytes() > state.size.bytes()) {
@@ -71,7 +71,7 @@ struct FooterMetadata {
     auto &state = *static_cast<FooterMetadata *>(context);
     state.output = &metadata;
     if (!state.size.count()) return arrow::Status::OK();
-    ARROW_RETURN_NOT_OK(state.Run());
+    ARROW_RETURN_NOT_OK(state.run());
     if (state.written.count() != state.size.count() ||
         state.written.bytes() != state.size.bytes())
       return arrow::Status::Invalid(
@@ -79,8 +79,8 @@ struct FooterMetadata {
     return arrow::Status::OK();
   }
 
-  arrow::Status Run() {
-    const auto status = directory.VisitKeyValues(input, this, Visit);
+  arrow::Status run() {
+    const auto status = directory.visit_key_values(input, this, Visit);
     if (!error.ok()) return error;
     switch (status.code) {
       case Directory::Code::ok:
@@ -103,7 +103,7 @@ struct FooterMetadata {
 
 }  // namespace
 
-arrow::Status ParquetMetadataSize::Add(uint64_t key_bytes,
+arrow::Status ParquetMetadataSize::add(uint64_t key_bytes,
                                        uint64_t value_bytes) {
   // Include string object overhead, terminators and allocator size rounding.
   constexpr size_t kEntryOverhead = 128;
@@ -123,7 +123,7 @@ arrow::Status ParquetMetadataSize::Add(uint64_t key_bytes,
 }
 
 arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>>
-ParquetMetadataSize::Build(void *context, Fill fill) const try {
+ParquetMetadataSize::build(void *context, Fill fill) const try {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   if (pool.capacity() && bytes_ > pool.native_allocation_limit())
     return MetadataTooLarge();
@@ -153,12 +153,12 @@ ReadParquetFileMetadata(const Directory &directory, Directory::Input input,
   FooterMetadata read{directory, input, omitted_key,
                       {},        {},    arrow::Status::OK()};
   if (directory.num_key_values()) {
-    ARROW_RETURN_NOT_OK(read.Run());
+    ARROW_RETURN_NOT_OK(read.run());
     if (read.size.count() != directory.num_key_values() - (omitted_key ? 1 : 0))
       return arrow::Status::Invalid(
           "Parquet file metadata changed while reading");
   }
-  return read.size.Build(&read, FooterMetadata::Fill);
+  return read.size.build(&read, FooterMetadata::Fill);
 } catch (const std::bad_alloc &) {
   return arrow::Status::OutOfMemory("Reading Parquet key-value metadata");
 }

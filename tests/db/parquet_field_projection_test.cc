@@ -70,7 +70,7 @@ TEST_F(ParquetFieldProjectionTest,
   auto file = WriteSchema(*schema);
   ASSERT_TRUE(file.ok()) << file.status().ToString();
   ParquetFooterDirectory directory;
-  ASSERT_TRUE(directory.Open(file->input()).ok());
+  ASSERT_TRUE(directory.open(file->input()).ok());
   auto scalar =
       EstimateParquetFieldProjection(directory, directory.top_level_node(0));
   ASSERT_TRUE(scalar.ok()) << scalar.status().ToString();
@@ -97,7 +97,7 @@ TEST_F(ParquetFieldProjectionTest,
   auto file = WriteSchema(*schema);
   ASSERT_TRUE(file.ok()) << file.status().ToString();
   ParquetFooterDirectory directory;
-  ASSERT_TRUE(directory.Open(file->input()).ok());
+  ASSERT_TRUE(directory.open(file->input()).ok());
   auto &budget = MemoryLimitPool::get_instance();
   const int scalar = directory.top_level_node(0);
   const int nested = directory.top_level_node(1);
@@ -154,7 +154,7 @@ TEST_F(ParquetFieldProjectionTest,
   auto file = WriteSchema(*arrow::schema({field}));
   ASSERT_TRUE(file.ok()) << file.status().ToString();
   ParquetFooterDirectory directory;
-  ASSERT_TRUE(directory.Open(file->input()).ok());
+  ASSERT_TRUE(directory.open(file->input()).ok());
   const int node = directory.top_level_node(0);
   const auto model = EstimateParquetFieldProjection(directory, node);
   ASSERT_TRUE(model.ok()) << model.status().ToString();

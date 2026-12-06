@@ -54,7 +54,7 @@ class ChunkStream final : public arrow::io::InputStream {
         pool_(pool),
         unknown_dictionary_version_(unknown_dictionary_version) {}
 
-  void AllowLegacyTail(bool active) {
+  void allow_legacy_tail(bool active) {
     read_legacy_tail_ = active;
   }
 
@@ -71,11 +71,11 @@ class ChunkStream final : public arrow::io::InputStream {
   }
 
   arrow::Result<std::string_view> Peek(int64_t nbytes) override {
-    ARROW_ASSIGN_OR_RAISE(const auto size, Count(nbytes));
+    ARROW_ASSIGN_OR_RAISE(const auto size, count(nbytes));
     if (size == 0) return std::string_view{};
-    if (size > Buffered()) {
+    if (size > buffered()) {
       ARROW_ASSIGN_OR_RAISE(auto next, arrow::AllocateBuffer(size, pool_));
-      ARROW_RETURN_NOT_OK(Copy(size, next->mutable_data()));
+      ARROW_RETURN_NOT_OK(copy(size, next->mutable_data()));
       window_ = std::move(next);
       start_ = position_;
     }
@@ -85,47 +85,47 @@ class ChunkStream final : public arrow::io::InputStream {
   }
 
   arrow::Result<int64_t> Read(int64_t nbytes, void *out) override {
-    ARROW_ASSIGN_OR_RAISE(const auto size, Count(nbytes));
-    ARROW_RETURN_NOT_OK(CheckConsume(size));
-    ARROW_RETURN_NOT_OK(Copy(size, static_cast<uint8_t *>(out)));
+    ARROW_ASSIGN_OR_RAISE(const auto size, count(nbytes));
+    ARROW_RETURN_NOT_OK(check_consume(size));
+    ARROW_RETURN_NOT_OK(copy(size, static_cast<uint8_t *>(out)));
     position_ += size;
     return size;
   }
   arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t nbytes) override {
-    ARROW_ASSIGN_OR_RAISE(const auto size, Count(nbytes));
-    ARROW_RETURN_NOT_OK(CheckConsume(size));
-    if (size > 0 && size <= Buffered()) {
+    ARROW_ASSIGN_OR_RAISE(const auto size, count(nbytes));
+    ARROW_RETURN_NOT_OK(check_consume(size));
+    if (size > 0 && size <= buffered()) {
       auto slice = arrow::SliceBuffer(window_, position_ - start_, size);
       position_ += size;
       return slice;
     }
     ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::AllocateBuffer(size, pool_));
-    ARROW_RETURN_NOT_OK(Copy(size, buffer->mutable_data()));
+    ARROW_RETURN_NOT_OK(copy(size, buffer->mutable_data()));
     position_ += size;
     return std::shared_ptr<arrow::Buffer>(std::move(buffer));
   }
 
  private:
-  arrow::Result<int64_t> Count(int64_t nbytes) const {
+  arrow::Result<int64_t> count(int64_t nbytes) const {
     if (!file_ || nbytes < 0)
       return arrow::Status::Invalid("Invalid Parquet column stream read");
     const auto end = length_ + (read_legacy_tail_ ? legacy_tail_ : 0);
     return std::clamp(end - position_, int64_t{0}, nbytes);
   }
-  arrow::Status CheckConsume(int64_t size) const {
+  arrow::Status check_consume(int64_t size) const {
     if (unknown_dictionary_version_ && size > 0 && size > length_ - position_) {
       return arrow::Status::NotImplemented(
           "Parquet writer version is too long to determine dictionary padding");
     }
     return arrow::Status::OK();
   }
-  int64_t Buffered() const {
+  int64_t buffered() const {
     return window_
                ? std::max<int64_t>(0, window_->size() - (position_ - start_))
                : 0;
   }
-  arrow::Status Copy(int64_t size, uint8_t *out) const {
-    const auto cached = std::min(size, Buffered());
+  arrow::Status copy(int64_t size, uint8_t *out) const {
+    const auto cached = std::min(size, buffered());
     if (cached)
       std::memcpy(out, window_->data() + (position_ - start_), cached);
     if (size > cached) {
@@ -164,7 +164,7 @@ class CheckedPages final : public parquet::PageReader {
   std::shared_ptr<parquet::Page> NextPage() override {
     // PARQUET-816 can leave part of the last page beyond the recorded range.
     // Once all levels are read, the EOF check uses only the recorded range.
-    stream_->AllowLegacyTail(remaining_ > 0);
+    stream_->allow_legacy_tail(remaining_ > 0);
     for (;;) {
       auto page = pages_->NextPage();
       if (unknown_compression_version_ && page &&
@@ -223,11 +223,11 @@ class LeafDecoder final : public ParquetLeafDecoder {
     return memory_.bytes();
   }
 
-  void AdoptAllowance(ailego::MemoryReservation memory) {
+  void adopt_allowance(ailego::MemoryReservation memory) {
     memory_ = std::move(memory);
   }
 
-  arrow::Result<ParquetLeafBatch> NextRows(int64_t max_rows) override {
+  arrow::Result<ParquetLeafBatch> next_rows(int64_t max_rows) override {
     if (!failure_.ok()) return failure_;
     if (max_rows <= 0)
       return arrow::Status::Invalid("Non-positive Parquet batch size");
@@ -235,7 +235,7 @@ class LeafDecoder final : public ParquetLeafDecoder {
       reader_.reset();
       return ParquetLeafBatch{};
     }
-    auto result = Read(std::min(max_rows, rows_left_));
+    auto result = read(std::min(max_rows, rows_left_));
     if (!result.ok()) {
       failure_ = result.status();
       reader_.reset();
@@ -244,7 +244,7 @@ class LeafDecoder final : public ParquetLeafDecoder {
   }
 
  private:
-  arrow::Result<std::shared_ptr<arrow::Array>> ReadStorage() {
+  arrow::Result<std::shared_ptr<arrow::Array>> read_storage() {
     if (auto *binary = dynamic_cast<parquet::internal::BinaryRecordReader *>(
             reader_.get())) {
       auto chunks = binary->GetBuilderChunks();
@@ -266,7 +266,7 @@ class LeafDecoder final : public ParquetLeafDecoder {
         {reader_->ReleaseIsValid(), std::move(values)}, reader_->null_count()));
   }
 
-  arrow::Result<ParquetLeafBatch> Read(int64_t rows) try {
+  arrow::Result<ParquetLeafBatch> read(int64_t rows) try {
     reader_->Reset();
     if (reader_->ReadRecords(rows) != rows) {
       return arrow::Status::Invalid(
@@ -282,7 +282,7 @@ class LeafDecoder final : public ParquetLeafDecoder {
           reader_->ReadRecords(1) != 0))) {
       return arrow::Status::Invalid("Parquet row and level counts disagree");
     }
-    ARROW_ASSIGN_OR_RAISE(auto storage, ReadStorage());
+    ARROW_ASSIGN_OR_RAISE(auto storage, read_storage());
     ARROW_ASSIGN_OR_RAISE(auto values, ConvertParquetLeafValues(
                                            std::move(storage), type_, pool_));
     if (!has_reps && values->length() != rows)
@@ -322,12 +322,12 @@ class Decoder final : public ParquetColumnDecoder {
     return leaf_ ? leaf_->cursor_bytes() : 0;
   }
 
-  arrow::Result<std::shared_ptr<arrow::Array>> NextRows(
+  arrow::Result<std::shared_ptr<arrow::Array>> next_rows(
       int64_t max_rows) override {
     if (!failure_.ok()) return failure_;
     if (max_rows <= 0)
       return arrow::Status::Invalid("Non-positive Parquet batch size");
-    auto result = Read(max_rows);
+    auto result = read(max_rows);
     if (!result.ok()) {
       failure_ = result.status();
       leaf_.reset();
@@ -336,19 +336,19 @@ class Decoder final : public ParquetColumnDecoder {
   }
 
  private:
-  arrow::Result<std::shared_ptr<arrow::Array>> Read(int64_t rows) try {
-    ARROW_ASSIGN_OR_RAISE(auto batch, leaf_->NextRows(rows));
+  arrow::Result<std::shared_ptr<arrow::Array>> read(int64_t rows) try {
+    ARROW_ASSIGN_OR_RAISE(auto batch, leaf_->next_rows(rows));
     if (batch.values && field_->type()->id() == arrow::Type::FIXED_SIZE_LIST) {
       ARROW_ASSIGN_OR_RAISE(auto lists,
-                            (MakeList<arrow::ListArray, int32_t>(
+                            (make_list<arrow::ListArray, int32_t>(
                                 batch, arrow::list(field_->type()->field(0)))));
       return FixedParquetList(static_cast<const arrow::ListArray &>(*lists),
                               field_->type(), pool_);
     }
     if (batch.values && field_->type()->id() == arrow::Type::LIST)
-      return MakeList<arrow::ListArray, int32_t>(batch, field_->type());
+      return make_list<arrow::ListArray, int32_t>(batch, field_->type());
     if (batch.values && field_->type()->id() == arrow::Type::LARGE_LIST)
-      return MakeList<arrow::LargeListArray, int64_t>(batch, field_->type());
+      return make_list<arrow::LargeListArray, int64_t>(batch, field_->type());
     return std::move(batch.values);
   } catch (const parquet::ParquetStatusException &e) {
     return e.status();
@@ -358,7 +358,7 @@ class Decoder final : public ParquetColumnDecoder {
     return arrow::Status::OutOfMemory("Building Parquet array");
   }
   template <class ListArray, class Offset>
-  arrow::Result<std::shared_ptr<arrow::Array>> MakeList(
+  arrow::Result<std::shared_ptr<arrow::Array>> make_list(
       const ParquetLeafBatch &batch,
       const std::shared_ptr<arrow::DataType> &list_type) {
     const auto rows = batch.num_rows;
@@ -509,7 +509,7 @@ arrow::Result<std::unique_ptr<ParquetLeafDecoder>> ParquetLeafDecoder::Open(
         std::move(reader), output_pool, group_rows, chunk.num_values);
   });
   allowance.retain_at_most(retained);
-  cursor->AdoptAllowance(std::move(allowance));
+  cursor->adopt_allowance(std::move(allowance));
   return std::unique_ptr<ParquetLeafDecoder>(std::move(cursor));
 } catch (const parquet::ParquetStatusException &e) {
   return e.status();

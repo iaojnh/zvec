@@ -111,8 +111,8 @@ class FlatBuffer {
   bool ok() const {
     return ok_;
   }
-  uint64_t Read(size_t offset, size_t bytes) {
-    if (offset % bytes || !Fits(offset, bytes)) {
+  uint64_t read(size_t offset, size_t bytes) {
+    if (offset % bytes || !fits(offset, bytes)) {
       ok_ = false;
       return 0;
     }
@@ -121,58 +121,58 @@ class FlatBuffer {
       value |= uint64_t{data_[offset + i]} << (i * 8);
     return value;
   }
-  Table GetTable(size_t offset) {
+  Table get_table(size_t offset) {
     if (!offset) return {};
-    const auto delta = static_cast<int32_t>(Read(offset, 4));
+    const auto delta = static_cast<int32_t>(read(offset, 4));
     const auto vtable = static_cast<int64_t>(offset) - delta;
     if (!delta || vtable < 0 || static_cast<uint64_t>(vtable) > size_) {
       ok_ = false;
       return {};
     }
     const size_t at = static_cast<size_t>(vtable);
-    const size_t vtable_bytes = Read(at, 2);
-    const size_t object_bytes = Read(at + 2, 2);
+    const size_t vtable_bytes = read(at, 2);
+    const size_t object_bytes = read(at + 2, 2);
     if (vtable_bytes < 4 || vtable_bytes % 2 || object_bytes < 4 ||
-        !Fits(at, vtable_bytes) || !Fits(offset, object_bytes)) {
+        !fits(at, vtable_bytes) || !fits(offset, object_bytes)) {
       ok_ = false;
       return {};
     }
     return {offset, at, vtable_bytes, object_bytes};
   }
-  uint64_t Scalar(Table table, size_t field, size_t bytes,
+  uint64_t scalar(Table table, size_t field, size_t bytes,
                   uint64_t fallback = 0) {
-    const auto offset = Member(table, field, bytes);
-    return offset ? Read(offset, bytes) : fallback;
+    const auto offset = member(table, field, bytes);
+    return offset ? read(offset, bytes) : fallback;
   }
-  size_t Offset(Table table, size_t field) {
-    return Pointer(Member(table, field, 4));
+  size_t read_offset(Table table, size_t field) {
+    return pointer(member(table, field, 4));
   }
-  Table Child(Table table, size_t field) {
-    return GetTable(Offset(table, field));
+  Table child(Table table, size_t field) {
+    return get_table(read_offset(table, field));
   }
-  Vector GetVector(size_t offset, size_t element_bytes) {
+  Vector get_vector(size_t offset, size_t element_bytes) {
     if (!offset) return {};
-    const size_t length = Read(offset, 4);
+    const size_t length = read(offset, 4);
     if (offset + 4 > size_ || length > (size_ - offset - 4) / element_bytes) {
       ok_ = false;
       return {};
     }
     return {offset + 4, length};
   }
-  Vector Children(Table table, size_t field) {
-    return GetVector(Offset(table, field), 4);
+  Vector children(Table table, size_t field) {
+    return get_vector(read_offset(table, field), 4);
   }
-  Table Element(Vector vector, size_t index) {
+  Table element(Vector vector, size_t index) {
     if (index >= vector.size) {
       ok_ = false;
       return {};
     }
-    return GetTable(Pointer(vector.start + index * 4));
+    return get_table(pointer(vector.start + index * 4));
   }
-  std::string_view String(Table table, size_t field) {
-    const auto offset = Offset(table, field);
+  std::string_view string(Table table, size_t field) {
+    const auto offset = read_offset(table, field);
     if (!offset) return {};
-    const size_t length = Read(offset, 4);
+    const size_t length = read(offset, 4);
     if (offset + 4 >= size_ || length >= size_ - offset - 4 ||
         data_[offset + 4 + length] != 0) {
       ok_ = false;
@@ -182,22 +182,22 @@ class FlatBuffer {
   }
 
  private:
-  bool Fits(size_t offset, size_t length) const {
+  bool fits(size_t offset, size_t length) const {
     return offset <= size_ && length <= size_ - offset;
   }
-  size_t Pointer(size_t offset) {
+  size_t pointer(size_t offset) {
     if (!offset) return 0;
-    const size_t distance = Read(offset, 4);
-    if (!distance || !Fits(offset, distance) || offset + distance == size_) {
+    const size_t distance = read(offset, 4);
+    if (!distance || !fits(offset, distance) || offset + distance == size_) {
       ok_ = false;
       return 0;
     }
     return offset + distance;
   }
-  size_t Member(Table table, size_t field, size_t bytes) {
+  size_t member(Table table, size_t field, size_t bytes) {
     const size_t entry = 4 + field * 2;
     if (entry + 2 > table.vtable_size) return 0;
-    const size_t offset = Read(table.vtable + entry, 2);
+    const size_t offset = read(table.vtable + entry, 2);
     if (!offset) return 0;
     if (offset < 4 || offset > table.size || bytes > table.size - offset) {
       ok_ = false;
@@ -219,9 +219,9 @@ struct FieldView {
 };
 
 FieldView ReadField(FlatBuffer &wire, Table field) {
-  return {static_cast<WireType>(wire.Scalar(field, 2, 1)), wire.Child(field, 3),
-          wire.Child(field, 4), wire.Children(field, 5),
-          wire.Children(field, 6)};
+  return {static_cast<WireType>(wire.scalar(field, 2, 1)), wire.child(field, 3),
+          wire.child(field, 4), wire.children(field, 5),
+          wire.children(field, 6)};
 }
 
 struct ExtensionView {
@@ -243,11 +243,12 @@ arrow::Result<ExtensionView> ReadMetadata(FlatBuffer &wire, Vector metadata,
   bool named = false;
   bool has_payload = false;
   for (size_t i = 0; i < metadata.size; ++i) {
-    const auto entry = wire.Element(metadata, i);
-    if (!entry.start || !wire.Offset(entry, 0) || !wire.Offset(entry, 1))
+    const auto entry = wire.element(metadata, i);
+    if (!entry.start || !wire.read_offset(entry, 0) ||
+        !wire.read_offset(entry, 1))
       return InvalidSchema();
-    const auto key = wire.String(entry, 0);
-    const auto value = wire.String(entry, 1);
+    const auto key = wire.string(entry, 0);
+    const auto value = wire.string(entry, 1);
     if (key == kExtensionName && !named) {
       ext.name = value;
       named = true;
@@ -293,33 +294,33 @@ arrow::Status CheckType(FlatBuffer &wire, const FieldView &f) {
   const auto data = f.type_data;
   switch (f.type) {
     case WireType::kInt:
-      if (!IntegerWidth(wire.Scalar(data, 0, 4))) return InvalidSchema();
-      wire.Scalar(data, 1, 1);
+      if (!IntegerWidth(wire.scalar(data, 0, 4))) return InvalidSchema();
+      wire.scalar(data, 1, 1);
       break;
     case WireType::kFloat:
     case WireType::kInterval:
-      if (wire.Scalar(data, 0, 2) > 2) return InvalidSchema();
+      if (wire.scalar(data, 0, 2) > 2) return InvalidSchema();
       break;
     case WireType::kDate:
-      if (wire.Scalar(data, 0, 2, 1) > 1) return InvalidSchema();
+      if (wire.scalar(data, 0, 2, 1) > 1) return InvalidSchema();
       break;
     case WireType::kTime: {
-      const auto unit = wire.Scalar(data, 0, 2, 1);
-      const auto width = wire.Scalar(data, 1, 4, 32);
+      const auto unit = wire.scalar(data, 0, 2, 1);
+      const auto width = wire.scalar(data, 1, 4, 32);
       if (unit > 3 || (unit <= 1 ? width != 32 : width != 64))
         return InvalidSchema();
       break;
     }
     case WireType::kTimestamp:
-      wire.String(data, 1);
+      wire.string(data, 1);
       [[fallthrough]];
     case WireType::kDuration:
-      if (wire.Scalar(data, 0, 2, 1) > 3) return InvalidSchema();
+      if (wire.scalar(data, 0, 2, 1) > 3) return InvalidSchema();
       break;
     case WireType::kDecimal: {
-      const auto precision = wire.Scalar(data, 0, 4);
-      wire.Scalar(data, 1, 4);
-      const auto width = wire.Scalar(data, 2, 4, 128);
+      const auto precision = wire.scalar(data, 0, 4);
+      wire.scalar(data, 1, 4);
+      const auto width = wire.scalar(data, 2, 4, 128);
       const uint64_t max_precision = width == 32    ? 9
                                      : width == 64  ? 18
                                      : width == 128 ? 38
@@ -330,33 +331,33 @@ arrow::Status CheckType(FlatBuffer &wire, const FieldView &f) {
     }
     case WireType::kFixedBinary:
     case WireType::kFixedList:
-      if (wire.Scalar(data, 0, 4) >
+      if (wire.scalar(data, 0, 4) >
           static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
         return InvalidSchema();
       break;
     case WireType::kMap: {
-      wire.Scalar(data, 0, 1);
-      const auto map = ReadField(wire, wire.Element(f.children, 0));
+      wire.scalar(data, 0, 1);
+      const auto map = ReadField(wire, wire.element(f.children, 0));
       if (map.type != WireType::kStruct || map.children.size != 2 ||
-          wire.Scalar(wire.Element(map.children, 0), 1, 1))
+          wire.scalar(wire.element(map.children, 0), 1, 1))
         return InvalidSchema();
       break;
     }
     case WireType::kUnion: {
-      const auto ids_at = wire.Offset(data, 1);
-      const auto ids = wire.GetVector(ids_at, 4);
-      if (wire.Scalar(data, 0, 2) > 1 || f.children.size > 128 ||
+      const auto ids_at = wire.read_offset(data, 1);
+      const auto ids = wire.get_vector(ids_at, 4);
+      if (wire.scalar(data, 0, 2) > 1 || f.children.size > 128 ||
           (ids_at && ids.size != f.children.size))
         return InvalidSchema();
       for (size_t i = 0; i < ids.size; ++i)
-        if (wire.Read(ids.start + i * 4, 4) > 127) return InvalidSchema();
+        if (wire.read(ids.start + i * 4, 4) > 127) return InvalidSchema();
       break;
     }
     case WireType::kRunEndEncoded: {
-      const auto ends = ReadField(wire, wire.Element(f.children, 0));
-      const auto width = wire.Scalar(ends.type_data, 0, 4);
+      const auto ends = ReadField(wire, wire.element(f.children, 0));
+      const auto width = wire.scalar(ends.type_data, 0, 4);
       if (ends.type != WireType::kInt || ends.dictionary.start ||
-          !wire.Scalar(ends.type_data, 1, 1) ||
+          !wire.scalar(ends.type_data, 1, 1) ||
           (width != 16 && width != 32 && width != 64))
         return InvalidSchema();
       break;
@@ -388,8 +389,8 @@ arrow::Status CheckField(FlatBuffer &wire, Table table, int depth,
         "Embedded Arrow schema exceeds field or depth limit");
   --work;
   const auto f = ReadField(wire, table);
-  wire.String(table, 0);
-  wire.Scalar(table, 1, 1);
+  wire.string(table, 0);
+  wire.scalar(table, 1, 1);
   if (!table.start || !f.type_data.start || !CheckShape(f))
     return InvalidSchema();
   if (f.children.size > work)
@@ -397,18 +398,18 @@ arrow::Status CheckField(FlatBuffer &wire, Table table, int depth,
         "Embedded Arrow schema exceeds field limit");
   ARROW_RETURN_NOT_OK(CheckType(wire, f));
   if (f.dictionary.start) {
-    const auto index = wire.Child(f.dictionary, 1);
-    if (!index.start || !IntegerWidth(wire.Scalar(index, 0, 4)))
+    const auto index = wire.child(f.dictionary, 1);
+    if (!index.start || !IntegerWidth(wire.scalar(index, 0, 4)))
       return InvalidSchema();
-    wire.Scalar(index, 1, 1);
-    wire.Scalar(f.dictionary, 0, 8);
-    wire.Scalar(f.dictionary, 2, 1);
-    wire.Scalar(f.dictionary, 3, 2);
+    wire.scalar(index, 1, 1);
+    wire.scalar(f.dictionary, 0, 8);
+    wire.scalar(f.dictionary, 2, 1);
+    wire.scalar(f.dictionary, 3, 2);
   }
   ARROW_ASSIGN_OR_RAISE(auto ext, ReadMetadata(wire, f.metadata, work));
   if (ext.name == "arrow.uuid") {
     if (f.type != WireType::kFixedBinary ||
-        wire.Scalar(f.type_data, 0, 4) != 16 || !ext.payload.empty() ||
+        wire.scalar(f.type_data, 0, 4) != 16 || !ext.payload.empty() ||
         f.dictionary.start)
       return InvalidSchema();
   } else if (ext.name == "arrow.json") {
@@ -416,7 +417,7 @@ arrow::Status CheckField(FlatBuffer &wire, Table table, int depth,
   }
   for (size_t i = 0; i < f.children.size; ++i)
     ARROW_RETURN_NOT_OK(
-        CheckField(wire, wire.Element(f.children, i), depth + 1, work));
+        CheckField(wire, wire.element(f.children, i), depth + 1, work));
   return wire.ok() ? arrow::Status::OK() : InvalidSchema();
 }
 
@@ -455,7 +456,7 @@ arrow::Status CheckProjectionSupport(FlatBuffer &wire, Table table,
   }
   for (size_t i = 0; i < f.children.size; ++i)
     ARROW_RETURN_NOT_OK(
-        CheckProjectionSupport(wire, wire.Element(f.children, i), work));
+        CheckProjectionSupport(wire, wire.element(f.children, i), work));
   return wire.ok() ? arrow::Status::OK() : InvalidSchema();
 }
 
@@ -471,9 +472,9 @@ arrow::Result<SchemaView> Verify(const arrow::Buffer &decoded) {
   const auto bytes = static_cast<size_t>(decoded.size());
   FlatBuffer frame(decoded.data(), bytes);
   const bool continuation =
-      frame.Read(0, 4) == std::numeric_limits<uint32_t>::max();
+      frame.read(0, 4) == std::numeric_limits<uint32_t>::max();
   const size_t prefix = continuation ? 8 : 4;
-  const size_t metadata_size = frame.Read(prefix - 4, 4);
+  const size_t metadata_size = frame.read(prefix - 4, 4);
   if (!frame.ok() || prefix > bytes || !metadata_size ||
       metadata_size > bytes - prefix ||
       metadata_size > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
@@ -482,33 +483,33 @@ arrow::Result<SchemaView> Verify(const arrow::Buffer &decoded) {
     return arrow::Status::NotImplemented(
         "Embedded Arrow metadata exceeds verifier address space");
   FlatBuffer wire(decoded.data() + prefix, metadata_size);
-  const size_t root_offset = wire.Read(0, 4);
-  const auto root = wire.GetTable(root_offset);
-  const auto body_size = wire.Scalar(root, 3, 8);
-  const auto version = wire.Scalar(root, 0, 2);
-  if (!root.start || root_offset < 4 || wire.Scalar(root, 1, 1) != 1 ||
+  const size_t root_offset = wire.read(0, 4);
+  const auto root = wire.get_table(root_offset);
+  const auto body_size = wire.scalar(root, 3, 8);
+  const auto version = wire.scalar(root, 0, 2);
+  if (!root.start || root_offset < 4 || wire.scalar(root, 1, 1) != 1 ||
       version < 3 || version > 4 || body_size > bytes - prefix - metadata_size)
     return InvalidSchema();
-  const auto schema = wire.Child(root, 2);
-  const auto offset = wire.Offset(schema, 1);
-  const auto fields = wire.GetVector(offset, 4);
+  const auto schema = wire.child(root, 2);
+  const auto offset = wire.read_offset(schema, 1);
+  const auto fields = wire.get_vector(offset, 4);
   if (!offset || !wire.ok()) return InvalidSchema();
   size_t work = metadata_size * kWireExpansion;
   for (const auto &metadata :
-       {wire.Children(root, 4), wire.Children(schema, 2)}) {
+       {wire.children(root, 4), wire.children(schema, 2)}) {
     ARROW_ASSIGN_OR_RAISE(auto unused, ReadMetadata(wire, metadata, work));
     (void)unused;
   }
-  wire.Scalar(schema, 0, 2);
-  wire.GetVector(wire.Offset(schema, 3), 8);
+  wire.scalar(schema, 0, 2);
+  wire.get_vector(wire.read_offset(schema, 3), 8);
   if (fields.size > work)
     return arrow::Status::NotImplemented(
         "Embedded Arrow schema exceeds field limit");
   for (size_t i = 0; i < fields.size; ++i)
-    ARROW_RETURN_NOT_OK(CheckField(wire, wire.Element(fields, i), 0, work));
+    ARROW_RETURN_NOT_OK(CheckField(wire, wire.element(fields, i), 0, work));
   if (!wire.ok()) return InvalidSchema();
   return SchemaView{prefix, metadata_size, offset, fields.size,
-                    wire.Offset(schema, 2)};
+                    wire.read_offset(schema, 2)};
 }
 
 std::shared_ptr<arrow::DataType> ByteType(WireType type) {
@@ -560,9 +561,9 @@ arrow::Result<size_t> OverlayEstimate(FlatBuffer &wire, const FieldView &field,
         "Embedded Arrow projection exceeds wire expansion limit");
   remaining_wire_bytes -= timezone_bytes;
   for (size_t i = 0; i < field.metadata.size; ++i) {
-    const auto entry = wire.Element(field.metadata, i);
-    const auto key_bytes = wire.String(entry, 0).size();
-    const auto value_bytes = wire.String(entry, 1).size();
+    const auto entry = wire.element(field.metadata, i);
+    const auto key_bytes = wire.string(entry, 0).size();
+    const auto value_bytes = wire.string(entry, 1).size();
     const auto copy_bytes = key_bytes + value_bytes;
     // Shared FlatBuffer offsets must not expand into arbitrarily many copies.
     if (copy_bytes > remaining_wire_bytes)
@@ -598,8 +599,8 @@ std::shared_ptr<const arrow::KeyValueMetadata> CombineMetadata(
   const bool known =
       extension.name == "arrow.uuid" || extension.name == "arrow.json";
   for (size_t i = 0; i < entries.size; ++i) {
-    const auto entry = wire.Element(entries, i);
-    const auto key = wire.String(entry, 0);
+    const auto entry = wire.element(entries, i);
+    const auto key = wire.string(entry, 0);
     if (known && key == kExtensionName && !skipped_name) {
       skipped_name = true;
       continue;
@@ -608,7 +609,7 @@ std::shared_ptr<const arrow::KeyValueMetadata> CombineMetadata(
       skipped_payload = true;
       continue;
     }
-    origin->Append(std::string(key), std::string(wire.String(entry, 1)));
+    origin->Append(std::string(key), std::string(wire.string(entry, 1)));
   }
   if (!origin->size()) return existing;
   return existing ? origin->Merge(*existing) : std::move(origin);
@@ -628,7 +629,7 @@ arrow::Result<std::shared_ptr<arrow::Field>> ApplyField(
       nested && inferred->type()->num_fields() > 0 &&
       f.children.size == static_cast<size_t>(inferred->type()->num_fields());
   const auto timezone = f.type == WireType::kTimestamp
-                            ? wire.String(f.type_data, 1)
+                            ? wire.string(f.type_data, 1)
                             : std::string_view{};
   size_t work = f.metadata.size;
   ARROW_ASSIGN_OR_RAISE(auto ext, ReadMetadata(wire, f.metadata, work));
@@ -643,7 +644,7 @@ arrow::Result<std::shared_ptr<arrow::Field>> ApplyField(
           "UTC";
   const bool decimal = f.type == WireType::kDecimal &&
                        type_id == Type::DECIMAL128 &&
-                       wire.Scalar(f.type_data, 2, 4, 128) == 256;
+                       wire.scalar(f.type_data, 2, 4, 128) == 256;
   if (!restore_children && !bytes_type && !duration && !timestamp && !decimal &&
       f.metadata.size == 0)
     return inferred;
@@ -661,7 +662,7 @@ arrow::Result<std::shared_ptr<arrow::Field>> ApplyField(
       arrow::FieldVector children;
       children.reserve(f.children.size);
       for (size_t i = 0; i < f.children.size; ++i) {
-        auto child = ApplyField(wire, wire.Element(f.children, i),
+        auto child = ApplyField(wire, wire.element(f.children, i),
                                 type->field(static_cast<int>(i)), remaining);
         if (!child.ok()) {
           status = child.status();
@@ -675,7 +676,7 @@ arrow::Result<std::shared_ptr<arrow::Field>> ApplyField(
         type = arrow::large_list(children[0]);
       } else if (f.type == WireType::kFixedList) {
         type = arrow::fixed_size_list(
-            children[0], static_cast<int32_t>(wire.Scalar(f.type_data, 0, 4)));
+            children[0], static_cast<int32_t>(wire.scalar(f.type_data, 0, 4)));
       } else {
         type = arrow::list(children[0]);
       }
@@ -683,15 +684,15 @@ arrow::Result<std::shared_ptr<arrow::Field>> ApplyField(
     if (bytes_type) type = ByteType(f.type);
     if (duration)
       type = arrow::duration(static_cast<arrow::TimeUnit::type>(
-          wire.Scalar(f.type_data, 0, 2, 1)));
+          wire.scalar(f.type_data, 0, 2, 1)));
     if (timestamp)
       type = arrow::timestamp(
           static_cast<const arrow::TimestampType &>(*type).unit(),
           std::string(timezone));
     if (decimal)
       type = arrow::decimal256(
-          static_cast<int32_t>(wire.Scalar(f.type_data, 0, 4)),
-          static_cast<int32_t>(wire.Scalar(f.type_data, 1, 4)));
+          static_cast<int32_t>(wire.scalar(f.type_data, 0, 4)),
+          static_cast<int32_t>(wire.scalar(f.type_data, 1, 4)));
     if (ext.name == "arrow.json" &&
         (type->id() == Type::EXTENSION ||
          arrow::extension::JsonExtensionType::IsSupportedStorageType(
@@ -837,21 +838,21 @@ ParquetEmbeddedSchema::Open(const std::shared_ptr<arrow::Buffer> &encoded,
 }
 
 arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>>
-ParquetEmbeddedSchema::SchemaMetadata() const {
+ParquetEmbeddedSchema::schema_metadata() const {
   if (!message_ || !metadata_offset_) return nullptr;
   FlatBuffer wire(message_->data() + message_offset_, message_size_);
-  const auto entries = wire.GetVector(metadata_offset_, 4);
+  const auto entries = wire.get_vector(metadata_offset_, 4);
   size_t remaining = message_size_ * kWireExpansion;
   ParquetMetadataSize size;
   for (size_t i = 0; i < entries.size; ++i) {
-    const auto entry = wire.Element(entries, i);
-    const auto key = wire.String(entry, 0);
-    const auto value = wire.String(entry, 1);
+    const auto entry = wire.element(entries, i);
+    const auto key = wire.string(entry, 0);
+    const auto value = wire.string(entry, 1);
     if (key.size() > remaining || value.size() > remaining - key.size())
       return arrow::Status::NotImplemented(
           "Embedded Arrow schema metadata exceeds wire expansion limit");
     remaining -= key.size() + value.size();
-    ARROW_RETURN_NOT_OK(size.Add(key.size(), value.size()));
+    ARROW_RETURN_NOT_OK(size.add(key.size(), value.size()));
   }
   if (!wire.ok()) return InvalidSchema();
 
@@ -859,25 +860,25 @@ ParquetEmbeddedSchema::SchemaMetadata() const {
     FlatBuffer &wire;
     Vector entries;
   } copy{wire, entries};
-  return size.Build(
+  return size.build(
       &copy, [](void *context, arrow::KeyValueMetadata &metadata) {
         auto &copy = *static_cast<Copy *>(context);
         for (size_t i = 0; i < copy.entries.size; ++i) {
-          const auto entry = copy.wire.Element(copy.entries, i);
-          metadata.Append(std::string(copy.wire.String(entry, 0)),
-                          std::string(copy.wire.String(entry, 1)));
+          const auto entry = copy.wire.element(copy.entries, i);
+          metadata.Append(std::string(copy.wire.string(entry, 0)),
+                          std::string(copy.wire.string(entry, 1)));
         }
         return copy.wire.ok() ? arrow::Status::OK() : InvalidSchema();
       });
 }
 
-arrow::Result<std::shared_ptr<arrow::Field>> ParquetEmbeddedSchema::Apply(
+arrow::Result<std::shared_ptr<arrow::Field>> ParquetEmbeddedSchema::apply(
     int field_index, const std::shared_ptr<arrow::Field> &inferred) const try {
   if (!inferred || field_index < 0 || field_index >= expected_fields_)
     return arrow::Status::Invalid("Invalid embedded Arrow projection");
   if (!message_) return inferred;
   FlatBuffer wire(message_->data() + message_offset_, message_size_);
-  const auto table = wire.Element(wire.GetVector(fields_offset_, 4),
+  const auto table = wire.element(wire.get_vector(fields_offset_, 4),
                                   static_cast<size_t>(field_index));
   size_t remaining = message_size_ * kWireExpansion;
   size_t support_work = remaining;

@@ -95,7 +95,7 @@ class ProjectionLease {
     counters_->live_bytes.fetch_sub(estimate_, std::memory_order_relaxed);
   }
 
-  void Adopt(ProjectionCounters &counters, size_t estimate, size_t charge,
+  void adopt(ProjectionCounters &counters, size_t estimate, size_t charge,
              ProcessRssBudget::MaterializationStamp stamp) {
     counters_ = &counters;
     estimate_ = estimate;
@@ -121,7 +121,7 @@ class ProjectionAdmission {
     counters_.builders.fetch_sub(1, std::memory_order_relaxed);
   }
 
-  arrow::Status Reserve(size_t estimate, size_t retained) {
+  arrow::Status reserve(size_t estimate, size_t retained) {
     counters_.attempts.fetch_add(1, std::memory_order_relaxed);
     const bool exceeds_limit =
         charged_ && estimate > pool_.native_allocation_limit(retained);
@@ -139,9 +139,9 @@ class ProjectionAdmission {
     return arrow::Status::OK();
   }
 
-  void Retain(ProjectionLease &lease, size_t estimate) {
+  void retain(ProjectionLease &lease, size_t estimate) {
     const auto charge = charged_ ? estimate : 0;
-    lease.Adopt(counters_, estimate, charge, pending_.commit(charge));
+    lease.adopt(counters_, estimate, charge, pending_.commit(charge));
     remaining_ -= estimate;
   }
 
@@ -435,7 +435,7 @@ arrow::Result<ParquetFieldProjection> Project(Input file,
   ProjectionAdmission admission(Counters(shape));
   const auto peak = include_field ? estimate.peak_bytes
                                   : estimate.peak_bytes - estimate.field_bytes;
-  ARROW_RETURN_NOT_OK(admission.Reserve(peak, retained));
+  ARROW_RETURN_NOT_OK(admission.reserve(peak, retained));
 
   const auto &top = directory.node(node_index);
   int next = node_index;
@@ -458,9 +458,9 @@ arrow::Result<ParquetFieldProjection> Project(Input file,
     logical->metadata = source->metadata();
     auto projected = std::make_shared<ProjectedArrowField>(logical, *source);
     field = {projected, &projected->field};
-    admission.Retain(logical->reservation, estimate.field_bytes);
+    admission.retain(logical->reservation, estimate.field_bytes);
   }
-  admission.Retain(physical->reservation, estimate.descriptor_bytes);
+  admission.retain(physical->reservation, estimate.descriptor_bytes);
   std::shared_ptr<parquet::SchemaDescriptor> descriptor(physical,
                                                         &physical->descriptor);
   return ParquetFieldProjection{top.first_leaf, std::move(descriptor),

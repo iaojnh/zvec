@@ -785,12 +785,12 @@ inline arrow::Result<std::shared_ptr<arrow::Table>> ReadProjectedParquetBlock(
   if (mode == detail::ParquetReadMode::kBounded) {
     ARROW_ASSIGN_OR_RAISE(auto input,
                           detail::BoundedParquetFile::Open(file, pool));
-    ARROW_ASSIGN_OR_RAISE(auto projection, input->Project(columns));
+    ARROW_ASSIGN_OR_RAISE(auto projection, input->project(columns));
     std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
     for (int group = 0; group < input->num_row_groups(); ++group) {
       if (input->row_group_rows(group) == 0) continue;
       ARROW_ASSIGN_OR_RAISE(
-          auto reader, input->OpenRowGroup(group, projection.columns, pool));
+          auto reader, input->open_row_group(group, projection.columns, pool));
       for (;;) {
         ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
         if (!batch) break;

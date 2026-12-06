@@ -74,7 +74,7 @@ class ParquetFooterDirectory {
   ParquetFooterDirectory(const ParquetFooterDirectory &) = delete;
   ParquetFooterDirectory &operator=(const ParquetFooterDirectory &) = delete;
   ~ParquetFooterDirectory();
-  Status Open(Input file, size_t capacity = SIZE_MAX,
+  Status open(Input file, size_t capacity = SIZE_MAX,
               std::optional<size_t> estimate = std::nullopt);
   uint32_t num_key_values() const {
     return key_value_count_;
@@ -86,7 +86,8 @@ class ParquetFooterDirectory {
   // The visitor receives payload ranges in file order, including duplicate
   // keys. Missing optional values have offset zero. The input is the same
   // immutable file.
-  Status VisitKeyValues(Input file, void *context, KeyValueVisitor visit) const;
+  Status visit_key_values(Input file, void *context,
+                          KeyValueVisitor visit) const;
   Range created_by() const {
     return created_by_;
   }
@@ -99,7 +100,7 @@ class ParquetFooterDirectory {
   Range arrow_schema_value() const {
     return arrow_schema_value_;
   }
-  void Reset() noexcept;
+  void reset() noexcept;
   static uint32_t NameFingerprint(std::string_view name) noexcept;
   int32_t top_level_node(int32_t ordinal) const;
   int32_t num_nodes() const {
@@ -129,9 +130,9 @@ class ParquetFooterDirectory {
   const Group &group(int32_t g) const {
     return static_cast<const Group *>(groups_.p)[g];
   }
-  // Enumerators use validated indices. Use FindChunk for request-supplied
+  // Enumerators use validated indices. Use find_chunk for request-supplied
   // indices.
-  const Chunk *FindChunk(int32_t g, int32_t c) const {
+  const Chunk *find_chunk(int32_t g, int32_t c) const {
     if (g < 0 || g >= group_count_ || c < 0 || c >= leaf_count_) return nullptr;
     return &chunk(g, c);
   }
@@ -145,10 +146,10 @@ class ParquetFooterDirectory {
     size_t size = 0;
     ailego::MemoryLimitPool::WorkspaceBuffer *workspace = nullptr;
   };
-  [[nodiscard]] Status Acquire(Pages &, size_t count, size_t width);
-  [[nodiscard]] Status OpenImpl(Input, std::optional<size_t>);
-  void Release(Pages &) noexcept;
-  void ReleasePlan(size_t bytes) noexcept;
+  [[nodiscard]] Status acquire(Pages &, size_t count, size_t width);
+  [[nodiscard]] Status open_impl(Input, std::optional<size_t>);
+  void release(Pages &) noexcept;
+  void release_plan(size_t bytes) noexcept;
   size_t planned_ = 0;
   Range arrow_schema_key_, arrow_schema_value_, key_values_, created_by_;
   uint64_t footer_start_ = 0;

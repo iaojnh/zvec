@@ -34,11 +34,11 @@ class PageWindowFile final : public arrow::io::RandomAccessFile {
   explicit PageWindowFile(std::shared_ptr<arrow::io::BufferReader> source)
       : source_(std::move(source)) {}
 
-  void SetPageWindows(std::vector<arrow::io::ReadRange> windows) {
+  void set_page_windows(std::vector<arrow::io::ReadRange> windows) {
     windows_ = std::move(windows);
   }
 
-  void RejectTrailer(int64_t file_size) {
+  void reject_trailer(int64_t file_size) {
     trailer_ = file_size - 8;
   }
   size_t page_reads() const {
@@ -61,31 +61,31 @@ class PageWindowFile final : public arrow::io::RandomAccessFile {
   }
 
   arrow::Result<int64_t> Read(int64_t count, void *out) override {
-    ARROW_RETURN_NOT_OK(CheckSequential());
+    ARROW_RETURN_NOT_OK(check_sequential());
     return source_->Read(count, out);
   }
   arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t count) override {
-    ARROW_RETURN_NOT_OK(CheckSequential());
+    ARROW_RETURN_NOT_OK(check_sequential());
     return source_->Read(count);
   }
   arrow::Result<int64_t> ReadAt(int64_t pos, int64_t count,
                                 void *out) override {
-    ARROW_RETURN_NOT_OK(CheckWindow(pos, count));
+    ARROW_RETURN_NOT_OK(check_window(pos, count));
     return source_->ReadAt(pos, count, out);
   }
   arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t pos,
                                                        int64_t count) override {
-    ARROW_RETURN_NOT_OK(CheckWindow(pos, count));
+    ARROW_RETURN_NOT_OK(check_window(pos, count));
     return source_->ReadAt(pos, count);
   }
 
  private:
-  arrow::Status CheckSequential() const {
+  arrow::Status check_sequential() const {
     if (trailer_ < 0) return arrow::Status::OK();
     return arrow::Status::IOError(
         "Sequential read while decoding projected pages");
   }
-  arrow::Status CheckWindow(int64_t pos, int64_t count) {
+  arrow::Status check_window(int64_t pos, int64_t count) {
     if (count == 0) return arrow::Status::OK();
     if (trailer_ >= 0 && (pos >= trailer_ || count > trailer_ - pos))
       return arrow::Status::IOError("Already opened Parquet trailer requested");
@@ -114,14 +114,14 @@ struct Fixture {
   std::shared_ptr<parquet::FileMetaData> metadata;
   int64_t shortened_bytes = 0;
 
-  std::shared_ptr<arrow::io::BufferReader> Open() const {
+  std::shared_ptr<arrow::io::BufferReader> open() const {
     return std::make_shared<arrow::io::BufferReader>(
         arrow::Buffer::FromString(data));
   }
 
-  std::vector<arrow::io::ReadRange> PageWindows(const std::vector<int> &leaves,
-                                                int64_t padding,
-                                                int group_id = 0) const {
+  std::vector<arrow::io::ReadRange> page_windows(const std::vector<int> &leaves,
+                                                 int64_t padding,
+                                                 int group_id = 0) const {
     const auto end_of_pages =
         static_cast<int64_t>(data.size()) - 8 - metadata->size();
     const auto group = metadata->RowGroup(group_id);
@@ -239,13 +239,14 @@ void MarkCompressedV2PageUncompressed(Fixture &file) {
 arrow::Result<std::shared_ptr<arrow::Table>> ReadBounded(
     const Fixture &fixture, int column,
     std::vector<arrow::io::ReadRange> windows = {}, int group = 0) {
-  auto input = std::make_shared<PageWindowFile>(fixture.Open());
+  auto input = std::make_shared<PageWindowFile>(fixture.open());
   auto *pool = GetParquetMemoryPool().get();
   ARROW_ASSIGN_OR_RAISE(auto file, BoundedParquetFile::Open(input, pool));
   const bool verify_windows = !windows.empty();
-  if (verify_windows) input->RejectTrailer(fixture.data.size());
-  ARROW_ASSIGN_OR_RAISE(auto reader, file->OpenRowGroup(group, {column}, pool));
-  input->SetPageWindows(std::move(windows));
+  if (verify_windows) input->reject_trailer(fixture.data.size());
+  ARROW_ASSIGN_OR_RAISE(auto reader,
+                        file->open_row_group(group, {column}, pool));
+  input->set_page_windows(std::move(windows));
   ARROW_ASSIGN_OR_RAISE(auto table, reader->ToTable());
   if (verify_windows && input->page_reads() == 0)
     return arrow::Status::Invalid("Expected projected page reads");
@@ -257,7 +258,7 @@ void ExpectArrowValues(const Fixture &fixture, int column,
                        std::vector<arrow::io::ReadRange> windows = {},
                        int group = 0) {
   auto reference =
-      parquet::arrow::OpenFile(fixture.Open(), arrow::default_memory_pool());
+      parquet::arrow::OpenFile(fixture.open(), arrow::default_memory_pool());
   ASSERT_TRUE(reference.ok()) << reference.status();
   std::shared_ptr<arrow::Table> expected;
   auto status = (*reference)->ReadRowGroup(group, leaves, &expected);
@@ -279,7 +280,7 @@ TEST(ParquetWriterCompatibility, LegacyChunkTailStopsBeforeNextColumn) {
     ASSERT_NO_FATAL_FAILURE(ShortenRecordedChunk(*written));
     constexpr int64_t kParquetMrTail = 100;
     ExpectArrowValues(*written, 0, {0, 1},
-                      written->PageWindows({0, 1}, kParquetMrTail));
+                      written->page_windows({0, 1}, kParquetMrTail));
     ExpectArrowValues(*written, 1, {2});
   }
 }
@@ -293,7 +294,7 @@ TEST(ParquetWriterCompatibility, LegacyV2WithLongBuildNameUsesCompression) {
   ASSERT_TRUE(written.ok()) << written.status();
   ASSERT_NO_FATAL_FAILURE(MarkCompressedV2PageUncompressed(*written));
   ExpectArrowValues(*written, 0, {0, 1},
-                    written->PageWindows({0, 1}, /*padding=*/0));
+                    written->page_windows({0, 1}, /*padding=*/0));
   ExpectArrowValues(*written, 1, {2});
 }
 
@@ -330,7 +331,7 @@ TEST(ParquetWriterCompatibility, WideNestedProjectionReadsOnlyPageWindows) {
   ASSERT_EQ(2, written->metadata->num_row_groups());
   constexpr int kSecondGroup = 1;
   const auto windows =
-      written->PageWindows({0, 1}, /*padding=*/0, kSecondGroup);
+      written->page_windows({0, 1}, /*padding=*/0, kSecondGroup);
   for (const auto &window : windows) ASSERT_GT(window.length, 256 << 10);
   ExpectArrowValues(*written, 0, {0, 1}, windows, kSecondGroup);
 }

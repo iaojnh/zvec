@@ -160,14 +160,14 @@ TEST_F(ParquetProjectedScalarTest, RestoresEmbeddedTypesAndValuesInRealGroups) {
   auto bounded = BoundedParquetFile::Open(
       std::make_shared<arrow::io::BufferReader>(*buffer), pool);
   ASSERT_TRUE(bounded.ok()) << bounded.status();
-  auto schema = (*bounded)->Schema();
+  auto schema = (*bounded)->schema();
   ASSERT_TRUE(schema.ok()) << schema.status();
   EXPECT_TRUE((*schema)->Equals(*legacy_schema, true));
   const auto origin = (*schema)->metadata()->Get("source");
   ASSERT_TRUE(origin.ok()) << origin.status();
   EXPECT_EQ(*origin, "embedded");
 
-  auto projection = (*bounded)->Project({"logical"});
+  auto projection = (*bounded)->project({"logical"});
   ASSERT_TRUE(projection.ok()) << projection.status();
   const auto footer = projection->schema->metadata()->Get("source");
   ASSERT_TRUE(footer.ok()) << footer.status();
@@ -178,7 +178,7 @@ TEST_F(ParquetProjectedScalarTest, RestoresEmbeddedTypesAndValuesInRealGroups) {
     auto oracle = (*legacy)->GetRecordBatchReader(
         std::vector<int>{group}, std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7, 8});
     ASSERT_TRUE(oracle.ok()) << oracle.status();
-    auto reader = (*bounded)->OpenRowGroup(group, projection->columns, pool);
+    auto reader = (*bounded)->open_row_group(group, projection->columns, pool);
     ASSERT_TRUE(reader.ok()) << reader.status();
     ASSERT_TRUE((*reader)->schema()->Equals(*(*oracle)->schema(), true));
     auto actual = (*reader)->Next();

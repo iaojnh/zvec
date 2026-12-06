@@ -253,7 +253,7 @@ class ProjectedReader final : public ParquetColumnDecoder {
     return arrow::Status::OK();
   }
 
-  arrow::Result<std::shared_ptr<arrow::Array>> NextRows(
+  arrow::Result<std::shared_ptr<arrow::Array>> next_rows(
       int64_t max_rows) override {
     if (!failure_.ok()) return failure_;
     if (max_rows <= 0)

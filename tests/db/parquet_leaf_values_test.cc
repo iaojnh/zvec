@@ -26,7 +26,7 @@ struct LogicalFile {
   std::shared_ptr<arrow::io::BufferReader> file;
   std::shared_ptr<parquet::FileMetaData> metadata;
 
-  arrow::Result<std::unique_ptr<ParquetColumnDecoder>> Open(
+  arrow::Result<std::unique_ptr<ParquetColumnDecoder>> open(
       int column, const std::shared_ptr<arrow::Field> &field,
       arrow::MemoryPool *pool) const {
     const auto chunk = metadata->RowGroup(0)->ColumnChunk(column);
@@ -141,22 +141,22 @@ TEST(ParquetLeafValues, DecimalAndCanonicalLogicalTypesMatchArrowReader) {
     arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
     for (int i = 0; i < table->num_columns(); ++i) {
       SCOPED_TRACE(table->field(i)->ToString());
-      auto decoder = data.Open(i, table->field(i), &pool).ValueOrDie();
+      auto decoder = data.open(i, table->field(i), &pool).ValueOrDie();
       auto &expected = *table->column(i)->chunk(0);
       for (int64_t row = 0; row < 4;) {
-        auto got = decoder->NextRows(row == 0 ? 1 : 3);
+        auto got = decoder->next_rows(row == 0 ? 1 : 3);
         ASSERT_TRUE(got.ok()) << got.status();
         ASSERT_TRUE(*got);
         ASSERT_TRUE((*got)->ValidateFull().ok());
         EXPECT_TRUE((*got)->Equals(*expected.Slice(row, (*got)->length())));
         row += (*got)->length();
       }
-      EXPECT_FALSE(decoder->NextRows(1).ValueOrDie());
+      EXPECT_FALSE(decoder->next_rows(1).ValueOrDie());
     }
     EXPECT_EQ(pool.bytes_allocated(), 0);
   }
   auto *pool = arrow::default_memory_pool();
-  EXPECT_TRUE(data.Open(2, arrow::field("d", arrow::decimal128(21, 2)), pool)
+  EXPECT_TRUE(data.open(2, arrow::field("d", arrow::decimal128(21, 2)), pool)
                   .status()
                   .IsInvalid());
 }
@@ -168,10 +168,10 @@ void CompareProjection(const LogicalFile &file,
   ASSERT_TRUE(legacy->ReadTable(&expected).ok());
   auto bounded = BoundedParquetFile::Open(file.file, pool);
   ASSERT_TRUE(bounded.ok()) << bounded.status();
-  auto projection = (*bounded)->Project(columns);
+  auto projection = (*bounded)->project(columns);
   ASSERT_TRUE(projection.ok()) << projection.status();
   ASSERT_EQ(projection->columns.size(), columns.size());
-  auto reader = (*bounded)->OpenRowGroup(0, projection->columns, pool);
+  auto reader = (*bounded)->open_row_group(0, projection->columns, pool);
   ASSERT_TRUE(reader.ok()) << reader.status();
   int64_t pos = 0;
   for (;;) {
@@ -237,22 +237,22 @@ TEST(ParquetLeafValues, RejectsOutOfPrecisionDecimalAndCustomExtension) {
   auto file = EncodeLogical(true);
   auto *pool = arrow::default_memory_pool();
   auto decimal = arrow::field("d", arrow::decimal128(6, 2));
-  auto reader = file.Open(0, decimal, pool).ValueOrDie();
-  ASSERT_TRUE(reader->NextRows(3).ok());
-  EXPECT_TRUE(reader->NextRows(1).status().IsInvalid());
+  auto reader = file.open(0, decimal, pool).ValueOrDie();
+  ASSERT_TRUE(reader->next_rows(3).ok());
+  EXPECT_TRUE(reader->next_rows(1).status().IsInvalid());
   for (const std::string &invalid : {std::string(), std::string(17, '\xff')}) {
     auto bad = EncodeLogical(false, invalid);
-    auto source = bad.Open(2, arrow::field("d", arrow::decimal128(21, 3)), pool)
+    auto source = bad.open(2, arrow::field("d", arrow::decimal128(21, 3)), pool)
                       .ValueOrDie();
-    EXPECT_TRUE(source->NextRows(1).status().IsInvalid());
+    EXPECT_TRUE(source->next_rows(1).status().IsInvalid());
   }
-  EXPECT_TRUE(file.Open(6, arrow::field("bson", arrow::utf8()), pool)
+  EXPECT_TRUE(file.open(6, arrow::field("bson", arrow::utf8()), pool)
                   .status()
                   .IsInvalid());
-  EXPECT_TRUE(file.Open(5, arrow::field("json", arrow::binary()), pool)
+  EXPECT_TRUE(file.open(5, arrow::field("json", arrow::binary()), pool)
                   .status()
                   .IsInvalid());
-  EXPECT_TRUE(file.Open(2, arrow::field("decimal", arrow::binary()), pool)
+  EXPECT_TRUE(file.open(2, arrow::field("decimal", arrow::binary()), pool)
                   .status()
                   .IsInvalid());
   class VendorType final : public arrow::extension::UuidType {
@@ -262,7 +262,7 @@ TEST(ParquetLeafValues, RejectsOutOfPrecisionDecimalAndCustomExtension) {
     }
   };
   auto extension = std::make_shared<VendorType>();
-  auto result = file.Open(6, arrow::field("custom", extension), pool);
+  auto result = file.open(6, arrow::field("custom", extension), pool);
   EXPECT_TRUE(result.status().IsNotImplemented());
 }
 }  // namespace

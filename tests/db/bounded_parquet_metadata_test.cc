@@ -104,8 +104,8 @@ class BoundedParquetMetadataTest : public testing::Test {
     ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(64UL << 20));
   }
 
-  void CheckSchemas(const Metadata &input_metadata, const Metadata &full,
-                    const Metadata &projected, bool restored_field) {
+  void check_schemas(const Metadata &input_metadata, const Metadata &full,
+                     const Metadata &projected, bool restored_field) {
     auto buffer = WriteParquet(input_metadata);
     ASSERT_TRUE(buffer.ok()) << buffer.status();
     auto legacy = parquet::arrow::OpenFile(
@@ -131,19 +131,19 @@ class BoundedParquetMetadataTest : public testing::Test {
     auto bounded = BoundedParquetFile::Open(
         std::make_shared<arrow::io::BufferReader>(*buffer), pool);
     ASSERT_TRUE(bounded.ok()) << bounded.status();
-    auto bounded_full = (*bounded)->Schema();
+    auto bounded_full = (*bounded)->schema();
     ASSERT_TRUE(bounded_full.ok()) << bounded_full.status();
     ASSERT_NO_FATAL_FAILURE(CheckMetadata((*bounded_full)->metadata(), full));
     ASSERT_TRUE(legacy_full->Equals(**bounded_full, true));
     EXPECT_EQ((*bounded_full)->field(0)->HasMetadata(), restored_field);
 
-    auto projection = (*bounded)->Project({"value"});
+    auto projection = (*bounded)->project({"value"});
     ASSERT_TRUE(projection.ok()) << projection.status();
     ASSERT_NO_FATAL_FAILURE(
         CheckMetadata(projection->schema->metadata(), projected));
     ASSERT_TRUE((*legacy_stream)->schema()->Equals(*projection->schema, true));
     auto bounded_stream =
-        (*bounded)->OpenRowGroup(0, projection->columns, pool);
+        (*bounded)->open_row_group(0, projection->columns, pool);
     ASSERT_TRUE(bounded_stream.ok()) << bounded_stream.status();
     ASSERT_NO_FATAL_FAILURE(
         CheckMetadata((*bounded_stream)->schema()->metadata(), projected));
@@ -159,13 +159,13 @@ class BoundedParquetMetadataTest : public testing::Test {
 
 TEST_F(BoundedParquetMetadataTest,
        PreservesFooterMetadataWithoutEmbeddedSchema) {
-  ASSERT_NO_FATAL_FAILURE(CheckSchemas(nullptr, nullptr, nullptr, false));
+  ASSERT_NO_FATAL_FAILURE(check_schemas(nullptr, nullptr, nullptr, false));
   auto empty = arrow::key_value_metadata({}, {});
-  ASSERT_NO_FATAL_FAILURE(CheckSchemas(empty, empty, empty, false));
+  ASSERT_NO_FATAL_FAILURE(check_schemas(empty, empty, empty, false));
   auto footer = arrow::key_value_metadata(
       {"owner", "owner", "binary"},
       {"external", "duplicate", std::string("a\0b", 3)});
-  ASSERT_NO_FATAL_FAILURE(CheckSchemas(footer, footer, footer, false));
+  ASSERT_NO_FATAL_FAILURE(check_schemas(footer, footer, footer, false));
 }
 
 TEST_F(BoundedParquetMetadataTest,
@@ -180,7 +180,7 @@ TEST_F(BoundedParquetMetadataTest,
   auto projected = arrow::key_value_metadata(
       {"owner", "owner", kEmbeddedSchema},
       {"external", "duplicate", "not another schema"});
-  ASSERT_NO_FATAL_FAILURE(CheckSchemas(footer, full, projected, true));
+  ASSERT_NO_FATAL_FAILURE(check_schemas(footer, full, projected, true));
 }
 
 TEST_F(BoundedParquetMetadataTest, MismatchUsesRawFooterForFullSchema) {
@@ -189,7 +189,7 @@ TEST_F(BoundedParquetMetadataTest, MismatchUsesRawFooterForFullSchema) {
   auto footer = arrow::key_value_metadata({"owner", kEmbeddedSchema},
                                           {"external", *encoded});
   auto projected = arrow::key_value_metadata({"owner"}, {"external"});
-  ASSERT_NO_FATAL_FAILURE(CheckSchemas(footer, footer, projected, false));
+  ASSERT_NO_FATAL_FAILURE(check_schemas(footer, footer, projected, false));
 }
 
 TEST_F(BoundedParquetMetadataTest, RejectsCorruptAndEmptyEmbeddedSchema) {
@@ -246,20 +246,20 @@ TEST_F(BoundedParquetMetadataTest, UnsupportedEmbeddedFieldsAreIsolated) {
     auto bounded = BoundedParquetFile::Open(
         std::make_shared<arrow::io::BufferReader>(*buffer), pool);
     ASSERT_TRUE(bounded.ok()) << bounded.status();
-    auto projection = (*bounded)->Project({"value"});
+    auto projection = (*bounded)->project({"value"});
     ASSERT_TRUE(projection.ok()) << projection.status();
     EXPECT_TRUE(projection->schema->Equals(*table->schema(), true));
-    auto reader = (*bounded)->OpenRowGroup(0, projection->columns, pool);
+    auto reader = (*bounded)->open_row_group(0, projection->columns, pool);
     ASSERT_TRUE(reader.ok()) << reader.status();
     auto batch = (*reader)->Next();
     ASSERT_TRUE(batch.ok()) << batch.status();
     ASSERT_NE(*batch, nullptr);
     EXPECT_TRUE((*batch)->column(0)->Equals(*table->column(0)->chunk(0)));
 
-    auto unsupported = (*bounded)->Project({"other"});
+    auto unsupported = (*bounded)->project({"other"});
     EXPECT_TRUE(unsupported.status().IsNotImplemented())
         << unsupported.status();
-    auto full = (*bounded)->Schema();
+    auto full = (*bounded)->schema();
     EXPECT_TRUE(full.status().IsNotImplemented()) << full.status();
   }
 }
@@ -282,13 +282,14 @@ TEST_F(BoundedParquetMetadataTest,
         std::make_shared<arrow::io::BufferReader>(*buffer), pool);
     ASSERT_TRUE(bounded.ok()) << bounded.status();
     ASSERT_EQ(kGroups, (*bounded)->num_row_groups());
-    auto projection = (*bounded)->Project({"value"});
+    auto projection = (*bounded)->project({"value"});
     ASSERT_TRUE(projection.ok()) << projection.status();
     metadata = projection->schema->metadata();
 
     std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
     for (int group = 0; group < kGroups; ++group) {
-      auto reader = (*bounded)->OpenRowGroup(group, projection->columns, pool);
+      auto reader =
+          (*bounded)->open_row_group(group, projection->columns, pool);
       ASSERT_TRUE(reader.ok()) << reader.status();
       auto batch = (*reader)->Next();
       ASSERT_TRUE(batch.ok()) << batch.status();
@@ -308,7 +309,7 @@ TEST_F(BoundedParquetMetadataTest,
     metadata.reset();
     EXPECT_TRUE(old_owner.expired());
 
-    auto reopened_projection = (*bounded)->Project({"value"});
+    auto reopened_projection = (*bounded)->project({"value"});
     ASSERT_TRUE(reopened_projection.ok()) << reopened_projection.status();
     metadata = reopened_projection->schema->metadata();
   }

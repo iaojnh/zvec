@@ -15,9 +15,9 @@ namespace zvec::detail {
 // of each key and value before constructing them. The result owns the charge.
 class ParquetMetadataSize {
  public:
-  arrow::Status Add(uint64_t key_bytes, uint64_t value_bytes);
+  arrow::Status add(uint64_t key_bytes, uint64_t value_bytes);
   using Fill = arrow::Status (*)(void *, arrow::KeyValueMetadata &);
-  arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> Build(
+  arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> build(
       void *context, Fill fill) const;
   size_t count() const {
     return count_;
