@@ -208,7 +208,7 @@ bool MemoryLimitPool::ReadAdmissionContext::cancelled() const noexcept {
   return false;
 }
 
-void MemoryLimitPool::ReadAdmissionContext::Cancel() noexcept {
+void MemoryLimitPool::ReadAdmissionContext::cancel() noexcept {
   if (cancelled_.exchange(true, std::memory_order_acq_rel)) return;
   std::lock_guard registrations(waiters_->mutex);
   for (auto *waiter = waiters_->head; waiter; waiter = waiter->next_) {
@@ -226,7 +226,7 @@ MemoryLimitPool::ReadAdmissionContext::deadline() const noexcept {
 }
 
 MemoryLimitPool::ReadAdmissionContext::Clock::time_point
-MemoryLimitPool::ReadAdmissionContext::StartContention() noexcept {
+MemoryLimitPool::ReadAdmissionContext::start_contention() noexcept {
   const auto deadline = Clock::now() + kWaitBudget;
   auto expected = Clock::time_point::max().time_since_epoch().count();
   deadline_.compare_exchange_strong(
@@ -2659,7 +2659,7 @@ bool MemoryLimitPool::wait_for_available(size_t buffer_size,
   if (no_admission_wait) return ready();
   if (context && timeout > std::chrono::milliseconds::zero()) {
     if (ready()) return true;
-    context->StartContention();
+    context->start_contention();
   }
   auto wait_end = CurrentAdmissionDeadline();
   const bool scoped = wait_end != AdmissionClock::time_point::max();
@@ -3013,7 +3013,7 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
     high_watermark_hits_.fetch_add(1, std::memory_order_relaxed);
     return decline();
   }
-  if (wait && context && !impossible()) context->StartContention();
+  if (wait && context && !impossible()) context->start_contention();
   const auto denied_at = Clock::now();
   const auto deadline =
       std::min(CurrentAdmissionDeadline(), denied_at + std::chrono::seconds(5));

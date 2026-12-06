@@ -25,7 +25,7 @@ bool ParquetReadAdmission::Turn::acquire() {
   const auto stopped = [&] { return context && context->cancelled(); };
   if (stopped()) return false;
   if (!deadline_) {
-    deadline_ = context ? context->StartContention()
+    deadline_ = context ? context->start_contention()
                         : Clock::now() + ReadAdmission::kWaitBudget;
   }
   *deadline_ = std::min(*deadline_, Pool::CurrentAdmissionDeadline());

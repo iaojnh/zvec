@@ -176,13 +176,13 @@ TEST(AdmissionWaitTest, ReadOperationsGetFreshDeadlinesUnderOneSource) {
   auto source = std::make_shared<Context>(request);
   auto first = std::make_shared<Context>(source);
   EXPECT_EQ(limit, first->deadline());
-  const auto started = first->StartContention();
+  const auto started = first->start_contention();
   EXPECT_LT(started, limit);
-  EXPECT_EQ(started, first->StartContention());
+  EXPECT_EQ(started, first->start_contention());
 
   auto next = std::make_shared<Context>(source);
   EXPECT_EQ(limit, next->deadline());
-  first->Cancel();
+  first->cancel();
   EXPECT_FALSE(next->cancelled());
   {
     MemoryLimitPool::ScopedReadAdmission scoped(next);
@@ -193,7 +193,7 @@ TEST(AdmissionWaitTest, ReadOperationsGetFreshDeadlinesUnderOneSource) {
     EXPECT_EQ(earlier, MemoryLimitPool::CurrentAdmissionDeadline());
   }
   EXPECT_FALSE(MemoryLimitPool::CurrentReadAdmission());
-  request->Cancel();
+  request->cancel();
   EXPECT_TRUE(next->cancelled());
 }
 
@@ -224,7 +224,7 @@ TEST(AdmissionWaitTest, CancelsNativeCapacityWaitBeforeBudgetIsRefunded) {
     std::this_thread::yield();
   EXPECT_GT(pool.stats().capacity_waits, before);
   EXPECT_EQ(std::future_status::timeout, waiting.wait_for(0ms));
-  source->Cancel();
+  source->cancel();
   EXPECT_EQ(std::future_status::ready, waiting.wait_for(1s));
   EXPECT_FALSE(waiting.get());
   EXPECT_EQ(occupied + held, std::max(pool.used(), pool.committed()));
@@ -250,7 +250,7 @@ TEST(AdmissionWaitTest, NativeWaitUsesTheRemainingLogicalReadDeadline) {
       &pool, ReleaseWorkspacePlan{held});
   auto read = std::make_shared<Context>();
   MemoryLimitPool::ScopedReadAdmission scope(read);
-  const auto deadline = read->StartContention();
+  const auto deadline = read->start_contention();
   EXPECT_FALSE(pool.wait_for_available(kMiB, 2s));
   EXPECT_GE(Clock::now(), deadline);
   EXPECT_EQ(deadline, MemoryLimitPool::CurrentAdmissionDeadline());

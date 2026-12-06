@@ -150,7 +150,7 @@ inline void CheckParentCancellation() {
   auto opened = plan->execute_to_reader();
   ASSERT_TRUE(opened) << opened.error().message();
   ASSERT_TRUE(detail::ParquetReadAdmissionTestAccess::WaitForQueueSize(1));
-  request->Cancel();
+  request->cancel();
   auto result = (*opened)->Next();
   EXPECT_TRUE(result.status().IsCancelled()) << result.status().ToString();
   EXPECT_TRUE(detail::ParquetReadAdmissionTestAccess::WaitForQueueSize(0));
@@ -170,13 +170,13 @@ inline void CheckBatchReadDeadlines() {
       return arrow::Status::Invalid("Request deadline lost on I/O worker");
     if (!calls++) {
       first = read;
-      first->StartContention();
+      first->start_contention();
       *batch =
           arrow::RecordBatch::Make(arrow::schema({}), 1, arrow::ArrayVector{});
     } else {
       std::this_thread::sleep_until(first->deadline());
       if (read == first || read->deadline() != limit ||
-          read->StartContention() <= Read::Clock::now())
+          read->start_contention() <= Read::Clock::now())
         return arrow::Status::Invalid("Separate batch inherited expired wait");
       batch->reset();
     }

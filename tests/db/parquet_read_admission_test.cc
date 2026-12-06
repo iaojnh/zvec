@@ -23,13 +23,13 @@ using Clock = std::chrono::steady_clock;
 
 class Event {
  public:
-  void Signal() {
+  void signal() {
     std::lock_guard lock(mutex_);
     signalled_ = true;
     changed_.notify_all();
   }
 
-  bool Wait() {
+  bool wait() {
     std::unique_lock lock(mutex_);
     return changed_.wait_for(lock, 3s, [&] { return signalled_; });
   }
@@ -93,8 +93,8 @@ TEST(ParquetReadAdmissionTest, QueuedRecoveryIsFifoAndCannotBeOvertaken) {
     if (!turn.acquire()) return false;
     record(id);
     if (id == 1) {
-      first_acquired.Signal();
-      return release_first.Wait();
+      first_acquired.signal();
+      return release_first.wait();
     }
     return true;
   };
@@ -104,7 +104,7 @@ TEST(ParquetReadAdmissionTest, QueuedRecoveryIsFifoAndCannotBeOvertaken) {
   auto second = std::async(std::launch::async, waiter, 2);
   EXPECT_TRUE(ParquetReadAdmissionTestAccess::WaitForQueueSize(2));
   owner.reset();
-  EXPECT_TRUE(first_acquired.Wait());
+  EXPECT_TRUE(first_acquired.wait());
   EXPECT_EQ(std::future_status::timeout, second.wait_for(0ms));
 
   auto late = std::async(std::launch::async, [&] {
@@ -115,7 +115,7 @@ TEST(ParquetReadAdmissionTest, QueuedRecoveryIsFifoAndCannotBeOvertaken) {
   });
   EXPECT_TRUE(ParquetReadAdmissionTestAccess::WaitForQueueSize(2));
   EXPECT_EQ(std::future_status::timeout, late.wait_for(0ms));
-  release_first.Signal();
+  release_first.signal();
 
   EXPECT_TRUE(first.get());
   EXPECT_TRUE(second.get());
@@ -170,7 +170,7 @@ TEST(ParquetReadAdmissionTest, CancelledHeadLeavesSiblingWaitingForHandoff) {
   auto sibling = std::async(std::launch::async, acquire, sibling_read);
   ASSERT_TRUE(ParquetReadAdmissionTestAccess::WaitForQueueSize(2));
 
-  source->Cancel();
+  source->cancel();
   EXPECT_EQ(std::future_status::ready, first.wait_for(1s));
   EXPECT_FALSE(first.get());
   EXPECT_TRUE(first_read->cancelled());
@@ -193,7 +193,7 @@ TEST(ParquetReadAdmissionTest, CancelledAttemptDiscardsUnpublishedResources) {
   auto status = WithParquetAdmission(
       [&] {
         ++attempts;
-        context->Cancel();
+        context->cancel();
         return arrow::Status::OK();
       },
       [&] { ++discards; });

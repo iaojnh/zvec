@@ -138,7 +138,7 @@ class BoundedSource : public arrow::acero::ExecNode {
       auto done = std::exchange(source_task_, {});
       // A failed delivery can end the loop while the next read is in flight.
       // Await both local work and nested plans before reporting completion.
-      read_context_->Cancel();
+      read_context_->cancel();
       if (reader_stopped_)
         reader_stopped_->store(true, std::memory_order_release);
       finish_work().AddCallback(
@@ -222,7 +222,7 @@ class BoundedSource : public arrow::acero::ExecNode {
       wake = resume_;
       resume_ = arrow::Future<>::MakeFinished();
     }
-    read_context_->Cancel();
+    read_context_->cancel();
     if (!wake.is_finished()) wake.MarkFinished();
     return arrow::Status::OK();
   }
@@ -301,7 +301,7 @@ class BoundedSource : public arrow::acero::ExecNode {
   arrow::Future<> finish_work() {
     auto deliveries = drain_deliveries();
     if (!prefetched_.is_valid()) return deliveries;
-    read_context_->Cancel();
+    read_context_->cancel();
     auto read = std::move(prefetched_);
     prefetched_ = {};
     // Cancellation must await even an unused read, without surfacing a read
@@ -398,7 +398,7 @@ class BoundedSource : public arrow::acero::ExecNode {
             } catch (const std::exception &error) {
               status = arrow::Status::ExecutionError(error.what());
             }
-            if (!status.ok()) read_context_->Cancel();
+            if (!status.ok()) read_context_->cancel();
             owned.values.clear();
             metadata.reset();
             done.MarkFinished(status);

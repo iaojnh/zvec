@@ -276,12 +276,12 @@ class ZVEC_AILEGO_API MemoryLimitPool {
         Clock::time_point deadline_limit = Clock::time_point::max());
 
     bool cancelled() const noexcept;
-    void Cancel() noexcept;
+    void cancel() noexcept;
     Clock::time_point deadline_limit() const noexcept {
       return deadline_limit_;
     }
     Clock::time_point deadline() const noexcept;
-    Clock::time_point StartContention() noexcept;
+    Clock::time_point start_contention() noexcept;
 
     // Register and unregister outside the wait mutex. Cancellation takes
     // the same mutex before notifying, so a wake cannot race with sleeping.
