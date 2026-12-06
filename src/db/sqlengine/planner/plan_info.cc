@@ -14,20 +14,34 @@
 
 #include "plan_info.h"
 #include <arrow/api.h>
-#include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
-#include "db/common/error_code.h"
+#include "db/common/managed_arrow.h"
+#include "db/index/storage/parquet_memory_pool.h"
 
 namespace zvec::sqlengine {
 
 Result<std::unique_ptr<arrow::RecordBatchReader>>
-PlanInfo::execute_to_reader() {
-  auto res = arrow::acero::DeclarationToReader(plan_);
-  if (!res.ok()) {
-    return tl::make_unexpected(Status::InternalError(
-        "execute plan_info failed: ", res.status().ToString()));
+PlanInfo::execute_to_reader() try {
+  auto make_reader =
+      [&]() -> arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> {
+    if (!managed_) return arrow::acero::DeclarationToReader(plan_);
+    arrow::acero::QueryOptions options;
+    options.memory_pool = detail::GetParquetQueryMemoryPool().get();
+    if (reads_segment_plans_) {
+      // The merge source reads child plans synchronously. Run the merge on the
+      // consumer thread so child work does not block on the same pool.
+      options.use_threads = false;
+    }
+    return arrow::acero::DeclarationToReader(plan_, options);
+  };
+  auto reader = make_reader();
+  if (!reader.ok()) {
+    return tl::make_unexpected(detail::ArrowQueryError(reader.status()));
   }
-  return res.MoveValueUnsafe();
+  return std::move(*reader);
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Query reader allocation refused"));
 }
 
 }  // namespace zvec::sqlengine

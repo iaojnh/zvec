@@ -173,7 +173,7 @@ RecordBatchReaderPtr MmapForwardStore::scan_parquet(
   }
 
   auto rb_reader = std::make_shared<ParquetRecordBatchReader>(
-      parquet_reader, columns, physic_schema_, file_path_, false);
+      parquet_reader, columns, physic_schema_);
   return rb_reader;
 }
 

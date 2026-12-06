@@ -44,6 +44,7 @@
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
+#include "db/common/managed_arrow.h"
 #include "db/common/profiler.h"
 #include "db/common/typedef.h"
 #include "db/common/utils.h"
@@ -1528,7 +1529,7 @@ Result<WriteResults> CollectionImpl::upsert(std::vector<Doc> &docs) {
 }
 
 Status CollectionImpl::internal_fetch_by_doc(const Doc &doc,
-                                             Doc::Ptr *doc_out) {
+                                             Doc::Ptr *doc_out) try {
   // Called from handle_update(), i.e. under write_impl()'s write_mtx_.
   auto segments = get_all_segments_unsafe();
   uint64_t doc_id;
@@ -1553,6 +1554,11 @@ Status CollectionImpl::internal_fetch_by_doc(const Doc &doc,
   }
   *doc_out = old_doc;
   return Status::OK();
+} catch (const detail::ParquetOpenError &error) {
+  return error.status();
+} catch (const std::bad_alloc &error) {
+  return detail::ReadAllocationError(
+      error, "Insufficient memory to read the document before update");
 }
 
 Status CollectionImpl::handle_upsert(Doc &doc) {
@@ -1782,7 +1788,7 @@ Result<WriteResults> CollectionImpl::delete_(
   return results;
 }
 
-Status CollectionImpl::delete_by_filter(const std::string &filter) {
+Status CollectionImpl::delete_by_filter(const std::string &filter) try {
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
 
   std::shared_lock lock(schema_handle_mtx_);
@@ -1824,6 +1830,11 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   }
 
   return Status::OK();
+} catch (const detail::ParquetOpenError &error) {
+  return error.status();
+} catch (const std::bad_alloc &error) {
+  return detail::ReadAllocationError(error,
+                                     "Delete by filter exceeds memory budget");
 }
 
 Result<DocPtrList> CollectionImpl::query(const SearchQuery &query) const {
@@ -2020,7 +2031,8 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
 }
 
 Result<std::vector<std::optional<std::string>>>
-CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
+CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const
+    try {
   std::shared_lock lock(schema_handle_mtx_);
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
@@ -2060,6 +2072,11 @@ CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
     resolved.emplace_back(doc->pk());
   }
   return resolved;
+} catch (const detail::ParquetOpenError &error) {
+  return tl::make_unexpected(error.status());
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(detail::ReadAllocationError(
+      error, "Insufficient memory to resolve document IDs"));
 }
 
 Result<DocPtrList> CollectionImpl::query(const MultiQuery &query) const {
@@ -2092,8 +2109,8 @@ CollectionImpl::query_result_snapshot_impl(const Query &query) const {
                                        std::move(schema_snapshot)};
 }
 
-Result<DocPtrList> CollectionImpl::query_unsafe(
-    const SearchQuery &query) const {
+Result<DocPtrList> CollectionImpl::query_unsafe(const SearchQuery &query) const
+    try {
   // When field_name_ is set, use get_field to retrieve the schema uniformly.
   // validate checks that the field type matches the query type
   // (FTS query requires an FTS field, vector query requires a vector field).
@@ -2176,9 +2193,15 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
   auto ss = sanitize_sparse_vector(sanitized_query.target_, field_schema);
   CHECK_RETURN_STATUS_EXPECTED(ss);
   return sql_engine_->execute(schema_, std::move(sanitized_query), segments);
+} catch (const detail::ParquetOpenError &error) {
+  return tl::make_unexpected(error.status());
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(detail::ReadAllocationError(
+      error, "Insufficient memory to read query results"));
 }
 
-Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
+Result<DocPtrList> CollectionImpl::query_unsafe(
+    const MultiQuery &query) const try {
   if (query.queries.size() < 2) {
     return tl::make_unexpected(Status::InvalidArgument(
         "Invalid query: MultiQuery requires at least 2 sub-queries, got ",
@@ -2228,8 +2251,15 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
   auto segments = get_all_segments();
 
   auto execute_query = [&](SearchQuery &pending) -> Result<DocPtrList> {
-    auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>());
-    return engine->execute(schema_, std::move(pending), segments);
+    try {
+      auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>());
+      return engine->execute(schema_, std::move(pending), segments);
+    } catch (const detail::ParquetOpenError &error) {
+      return tl::make_unexpected(error.status());
+    } catch (const std::bad_alloc &error) {
+      return tl::make_unexpected(
+          detail::ReadAllocationError(error, "Query exceeds memory budget"));
+    }
   };
 
   std::vector<Result<DocPtrList>> results(pending_queries.size());
@@ -2266,10 +2296,15 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
   // Dispatch rerank — schema info injected via field_schemas
   return reranker::rerank(query.rerank, query_results, field_schemas,
                           query.topk);
+} catch (const detail::ParquetOpenError &error) {
+  return tl::make_unexpected(error.status());
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(
+      detail::ReadAllocationError(error, "Query exceeds memory budget"));
 }
 
 Result<GroupResults> CollectionImpl::group_by_query(
-    const GroupByVectorQuery &query) const {
+    const GroupByVectorQuery &query) const try {
   std::shared_lock lock(schema_handle_mtx_);
 
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
@@ -2305,12 +2340,17 @@ Result<GroupResults> CollectionImpl::group_by_query(
   auto ss = sanitize_sparse_vector(sanitized_query.target_, field_schema);
   CHECK_RETURN_STATUS_EXPECTED(ss);
   return sql_engine_->execute_group_by(schema_, sanitized_query, segments);
+} catch (const detail::ParquetOpenError &error) {
+  return tl::make_unexpected(error.status());
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(
+      detail::ReadAllocationError(error, "Query exceeds memory budget"));
 }
 
 Result<DocPtrMap> CollectionImpl::fetch(
     const std::vector<std::string> &pks,
     const std::optional<std::vector<std::string>> &output_fields,
-    bool include_vector) const {
+    bool include_vector) const try {
   std::shared_lock lock(schema_handle_mtx_);
 
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
@@ -2391,6 +2431,11 @@ Result<DocPtrMap> CollectionImpl::fetch(
   }
 
   return results;
+} catch (const detail::ParquetOpenError &error) {
+  return tl::make_unexpected(error.status());
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(
+      detail::ReadAllocationError(error, "Fetch exceeds shared memory budget"));
 }
 
 Result<std::string> CollectionImpl::debug_get_hnsw_storage_mode(

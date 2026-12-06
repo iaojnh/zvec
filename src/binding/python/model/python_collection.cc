@@ -54,6 +54,9 @@ inline void throw_if_error(const Status &status) {
       throw py::key_error(status.message());
     case StatusCode::INVALID_ARGUMENT:
       throw py::value_error(status.message());
+    case StatusCode::RESOURCE_EXHAUSTED:
+      PyErr_SetString(PyExc_MemoryError, status.message().c_str());
+      throw py::error_already_set();
     case StatusCode::INTERNAL_ERROR:
     case StatusCode::ALREADY_EXISTS:
     case StatusCode::NOT_SUPPORTED:

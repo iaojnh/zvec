@@ -46,6 +46,7 @@
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
+#include "db/common/managed_arrow.h"
 #include "db/common/typedef.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
@@ -60,6 +61,7 @@
 #include "db/index/storage/bufferpool_forward_store.h"
 #include "db/index/storage/memory_forward_store.h"
 #include "db/index/storage/mmap_forward_store.h"
+#include "db/index/storage/parquet_memory_pool.h"
 #include "db/index/storage/store_helper.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "zvec/core/framework/index_provider.h"
@@ -67,6 +69,12 @@
 #include "sql_expr_parser.h"
 
 namespace zvec {
+
+arrow::MemoryPool *Segment::query_memory_pool() const {
+  return uses_buffer_storage() ? detail::GetParquetQueryMemoryPool().get()
+                               : arrow::default_memory_pool();
+}
+
 
 void global_init() {
   static std::once_flag once;
@@ -313,6 +321,10 @@ class SegmentImpl : public Segment,
   Status drop_column(const std::string &column_name) override;
 
  public:
+  bool uses_buffer_storage() const override {
+    return !options_.enable_mmap_;
+  }
+
   Status Open(const SegmentOptions &options);
   Status create(const SegmentOptions &options, uint64_t min_doc_id);
 
@@ -413,9 +425,9 @@ class SegmentImpl : public Segment,
   Status flush_fts_indexers();
   Status dump_fts_indexers();
 
-  Status insert_array_to_invert_indexer(
+  Status insert_stores_to_invert_indexer(
       const FieldSchema::Ptr &schema,
-      const std::shared_ptr<arrow::ChunkedArray> &data,
+      const std::vector<BaseForwardStore::Ptr> &stores,
       InvertedColumnIndexer::Ptr *column_indexer);
 
   // Require seg_mtx_; the public fetch() overloads take it before entering, so
@@ -2312,8 +2324,7 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
   while (true) {
     auto batch = reader->Next();
     if (!batch.ok()) {
-      return Status::InternalError("reader next failed: ",
-                                   batch.status().message());
+      return detail::ArrowQueryError(batch.status());
     }
 
     auto batch_value = batch.ValueOrDie();
@@ -3085,8 +3096,12 @@ TablePtr SegmentImpl::fetch_normal(
       block_table = memory_store_->fetch(fetch_columns, fetch_block_rows);
     }
 
-    if (!block_table || block_table->num_rows() == 0) {
-      continue;
+    if (!block_table ||
+        block_table->num_rows() !=
+            static_cast<int64_t>(fetch_block_rows.size())) {
+      LOG_ERROR("Failed to fetch forward block %d for %zu rows", block_index,
+                fetch_block_rows.size());
+      return nullptr;
     }
 
     // A complete block already has the requested row order. Reuse its owned
@@ -3153,8 +3168,9 @@ TablePtr SegmentImpl::fetch_normal(
 
       auto chunked_array = block_table->column(i)->chunks();
       auto flat_array_res =
-          arrow::Concatenate(chunked_array, arrow::default_memory_pool());
+          arrow::Concatenate(chunked_array, query_memory_pool());
       if (!flat_array_res.ok()) {
+        if (flat_array_res.status().IsOutOfMemory()) throw std::bad_alloc();
         LOG_ERROR("Concatenate failed: %s",
                   flat_array_res.status().message().c_str());
         return nullptr;
@@ -3203,9 +3219,10 @@ TablePtr SegmentImpl::fetch_normal(
       }
     }
 
-    auto status = ConvertScalarVectorToArrayByType(ordered_scalars,
-                                                   &result_arrays[col_index]);
+    auto status = ConvertScalarVectorToArrayByType(
+        ordered_scalars, &result_arrays[col_index], query_memory_pool());
     if (!status.ok()) {
+      if (status.IsOutOfMemory()) throw std::bad_alloc();
       LOG_ERROR("Failed to convert scalars to array for column '%s': %s",
                 col.c_str(), status.message().c_str());
       return nullptr;
@@ -3221,15 +3238,17 @@ TablePtr SegmentImpl::fetch_normal(
       values.push_back(segment_row_id);
     }
 
-    arrow::UInt64Builder builder;
+    arrow::UInt64Builder builder(query_memory_pool());
     auto s = builder.AppendValues(values);
     if (!s.ok()) {
+      if (s.IsOutOfMemory()) throw std::bad_alloc();
       LOG_ERROR("Failed to append values to builder: %s", s.message().c_str());
       return nullptr;
     }
     std::shared_ptr<arrow::Array> array;
     s = builder.Finish(&array);
     if (!s.ok()) {
+      if (s.IsOutOfMemory()) throw std::bad_alloc();
       LOG_ERROR("Failed to finish builder: %s", s.message().c_str());
       return nullptr;
     }
@@ -3521,7 +3540,8 @@ RecordBatchReaderPtr SegmentImpl::scan(
         interested_cols.push_back(col);
       }
     }
-    if (interested_cols.empty() && emit_segment_row_id) {
+    if (interested_cols.empty() && emit_segment_row_id &&
+        block.contain_column(GLOBAL_DOC_ID)) {
       interested_cols.push_back(GLOBAL_DOC_ID);
     }
 
@@ -3707,59 +3727,85 @@ Status ProcessChunkData(InvertedColumnIndexer::Ptr *column_indexer,
   return Status::OK();
 }
 
-Status SegmentImpl::insert_array_to_invert_indexer(
+Status SegmentImpl::insert_stores_to_invert_indexer(
     const FieldSchema::Ptr &column_schema,
-    const std::shared_ptr<arrow::ChunkedArray> &new_column,
+    const std::vector<BaseForwardStore::Ptr> &stores,
     InvertedColumnIndexer::Ptr *column_indexer) {
-  // Iterate through the new column data and insert into the indexer
   int64_t doc_count = 0;
-  for (int chunk_index = 0; chunk_index < new_column->num_chunks();
-       ++chunk_index) {
-    auto chunk = new_column->chunk(chunk_index);
-
-    // Handle different data types based on the column schema
-    switch (column_schema->data_type()) {
-      case DataType::INT32: {
-        auto status = ProcessChunkData<arrow::Int32Array, int32_t>(
-            column_indexer, chunk, doc_count);
-        CHECK_RETURN_STATUS(status);
-        break;
+  const std::vector<std::string> columns{column_schema->name()};
+  for (const auto &store : stores) {
+    auto *bp_store = dynamic_cast<BufferPoolForwardStore *>(store.get());
+    AILEGO_DEFER([bp_store]() {
+      if (bp_store) {
+        bp_store->release_reader();
       }
-      case DataType::INT64: {
-        auto status = ProcessChunkData<arrow::Int64Array, int64_t>(
-            column_indexer, chunk, doc_count);
-        CHECK_RETURN_STATUS(status);
-        break;
+    });
+    RecordBatchReaderPtr reader;
+    try {
+      reader = store->scan(columns);
+    } catch (const detail::ParquetOpenError &error) {
+      return error.status();
+    } catch (const std::bad_alloc &error) {
+      return detail::ReadAllocationError(
+          error, "Insufficient memory to scan new column for indexing");
+    }
+    if (!reader) {
+      return Status::InternalError("Failed to scan new column for indexing");
+    }
+    while (true) {
+      std::shared_ptr<arrow::RecordBatch> batch;
+      auto status = reader->ReadNext(&batch);
+      if (!status.ok()) {
+        return Status(detail::ReadStatusCode(status), status.ToString());
       }
-      case DataType::UINT32: {
-        auto status = ProcessChunkData<arrow::UInt32Array, uint32_t>(
-            column_indexer, chunk, doc_count);
-        CHECK_RETURN_STATUS(status);
-        break;
+      if (!batch) break;
+      if (batch->num_columns() != 1) {
+        return Status::InternalError("Unexpected column count in DDL scan");
       }
-      case DataType::UINT64: {
-        auto status = ProcessChunkData<arrow::UInt64Array, uint64_t>(
-            column_indexer, chunk, doc_count);
-        CHECK_RETURN_STATUS(status);
-        break;
+      auto chunk = batch->column(0);
+      switch (column_schema->data_type()) {
+        case DataType::INT32: {
+          auto s = ProcessChunkData<arrow::Int32Array, int32_t>(
+              column_indexer, chunk, doc_count);
+          CHECK_RETURN_STATUS(s);
+          break;
+        }
+        case DataType::INT64: {
+          auto s = ProcessChunkData<arrow::Int64Array, int64_t>(
+              column_indexer, chunk, doc_count);
+          CHECK_RETURN_STATUS(s);
+          break;
+        }
+        case DataType::UINT32: {
+          auto s = ProcessChunkData<arrow::UInt32Array, uint32_t>(
+              column_indexer, chunk, doc_count);
+          CHECK_RETURN_STATUS(s);
+          break;
+        }
+        case DataType::UINT64: {
+          auto s = ProcessChunkData<arrow::UInt64Array, uint64_t>(
+              column_indexer, chunk, doc_count);
+          CHECK_RETURN_STATUS(s);
+          break;
+        }
+        case DataType::FLOAT: {
+          auto s = ProcessChunkData<arrow::FloatArray, float>(column_indexer,
+                                                              chunk, doc_count);
+          CHECK_RETURN_STATUS(s);
+          break;
+        }
+        case DataType::DOUBLE: {
+          auto s = ProcessChunkData<arrow::DoubleArray, double>(
+              column_indexer, chunk, doc_count);
+          CHECK_RETURN_STATUS(s);
+          break;
+        }
+        default:
+          LOG_WARN(
+              "Unsupported data type for indexing: %s",
+              DataTypeCodeBook::AsString(column_schema->data_type()).c_str());
+          break;
       }
-      case DataType::FLOAT: {
-        auto status = ProcessChunkData<arrow::FloatArray, float>(
-            column_indexer, chunk, doc_count);
-        CHECK_RETURN_STATUS(status);
-        break;
-      }
-      case DataType::DOUBLE: {
-        auto status = ProcessChunkData<arrow::DoubleArray, double>(
-            column_indexer, chunk, doc_count);
-        CHECK_RETURN_STATUS(status);
-        break;
-      }
-      default:
-        LOG_WARN(
-            "Unsupported data type for indexing: %s",
-            DataTypeCodeBook::AsString(column_schema->data_type()).c_str());
-        break;
     }
   }
 
@@ -3888,12 +3934,10 @@ Status SegmentImpl::prepare_column_commit() try {
         block.type() != BlockType::SCALAR_INDEX) {
       continue;
     }
-    const bool kept =
-        std::any_of(next_blocks.begin(), next_blocks.end(),
-                    [&](const auto &next) {
-                      return next.type() == block.type() &&
-                             next.id() == block.id();
-                    });
+    const bool kept = std::any_of(
+        next_blocks.begin(), next_blocks.end(), [&](const auto &next) {
+          return next.type() == block.type() && next.id() == block.id();
+        });
     if (kept) continue;
     const auto marker = FileHelper::MakeColumnStageMarkerPath(
         column_artifact_path(block.type(), block.id()));
@@ -4034,26 +4078,18 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
                  return block.contain_column(filter_column);
                });
 
-  std::shared_ptr<arrow::ChunkedArray> new_column;
   auto expected_type = arrow_field->type();
+  int64_t total_doc_count = 0;
+  for (const auto &block : filter_column_blocks) {
+    total_doc_count += block.doc_count_;
+  }
+  std::optional<arrow::compute::Expression> expr;
+  std::vector<std::string> projected_columns;
   if (expression.empty()) {
     if (!column_schema->nullable()) {
       return Status::InvalidArgument(
           "Add column is not supported for non-nullable column");
     }
-    int64_t total_doc_count = 0;
-    for (const auto &block : filter_column_blocks) {
-      total_doc_count += block.doc_count_;
-    }
-    arrow::Result<std::shared_ptr<arrow::Array>> result =
-        arrow::MakeArrayOfNull(expected_type, total_doc_count);
-    if (!result.ok()) {
-      return Status::InternalError("MakeArrayOfNull failed");
-    }
-    auto array = result.ValueOrDie();
-    new_column = std::make_shared<arrow::ChunkedArray>(
-        std::vector<std::shared_ptr<arrow::Array>>{array});
-
   } else {
     // Parse Simple sql expression
     auto p_result = ParseToExpression(expression, physic_schema);
@@ -4061,32 +4097,26 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
       return Status::InvalidArgument("parse expression failed:",
                                      p_result.status().message());
     }
-    auto expr = p_result.ValueOrDie();
+    expr = p_result.ValueOrDie();
 
-    auto result = ReadBlocksAsTable(scalar_blocks, path_, segment_meta_->id(),
-                                    !options_.enable_mmap_);
-    if (!result.ok()) {
-      return Status::InternalError(result.status().message());
+    for (const auto &ref : arrow::compute::FieldsInExpression(*expr)) {
+      const auto *name = ref.name();
+      if (!name) {
+        return Status::InvalidArgument(
+            "Column expressions must use named fields");
+      }
+      projected_columns.push_back(*name);
     }
-    auto table = std::move(result).ValueOrDie();
-    auto eval_result = EvaluateExpressionOnTable(table, column_schema->name(),
-                                                 expr, expected_type);
-    if (!eval_result.ok()) {
-      return Status::InternalError("evaluate expression failed:",
-                                   eval_result.status().message());
-    }
-    auto result_table = eval_result.ValueOrDie();
-    if (result_table->num_columns() != 1) {
-      return Status::InvalidArgument(
-          "Expression result must have exactly one column");
-    }
-    new_column = result_table->column(0);
+    std::sort(projected_columns.begin(), projected_columns.end());
+    projected_columns.erase(
+        std::unique(projected_columns.begin(), projected_columns.end()),
+        projected_columns.end());
   }
 
   std::vector<BlockMeta> new_blocks;
-  status = WriteColumnInBlocks(
-      column_schema->name(), new_column, filter_column_blocks, path_,
-      segment_meta_->id(),
+  status = StreamColumnInBlocks(
+      column_schema->name(), expected_type, expr, projected_columns,
+      scalar_blocks, filter_column_blocks, path_, segment_meta_->id(),
       [this]() -> arrow::Result<BlockID> {
         auto allocated = allocate_column_block(BlockType::SCALAR);
         if (!allocated) {
@@ -4094,9 +4124,9 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
         }
         return *allocated;
       },
-      !options_.enable_mmap_, &new_blocks);
+      !options_.enable_mmap_, query_memory_pool(), &new_blocks);
   if (!status.ok()) {
-    return Status::InternalError(status.message());
+    return Status(detail::ReadStatusCode(status), status.ToString());
   }
 
   std::vector<BaseForwardStore::Ptr> new_stores;
@@ -4105,15 +4135,18 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     auto forward_path = FileHelper::MakeForwardBlockPath(
         path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
 
-    BaseForwardStore::Ptr forward_store;
     if (options_.enable_mmap_) {
-      forward_store = std::make_shared<MmapForwardStore>(forward_path);
+      auto forward_store = std::make_shared<MmapForwardStore>(forward_path);
+      auto s = forward_store->open();
+      CHECK_RETURN_STATUS(s);
+      new_stores.push_back(std::move(forward_store));
     } else {
-      forward_store = std::make_shared<BufferPoolForwardStore>(forward_path);
+      auto forward_store =
+          std::make_shared<BufferPoolForwardStore>(forward_path);
+      auto s = forward_store->open_deferred();
+      CHECK_RETURN_STATUS(s);
+      new_stores.push_back(std::move(forward_store));
     }
-    auto s = forward_store->open();
-    CHECK_RETURN_STATUS(s);
-    new_stores.push_back(std::move(forward_store));
   }
 
 
@@ -4153,7 +4186,7 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
       BlockMeta block;
       block.set_id(new_block_id);
       block.set_type(BlockType::SCALAR_INDEX);
-      block.set_doc_count(new_column->length());
+      block.set_doc_count(total_doc_count);
       block.set_min_doc_id(doc_ids_->front());
       block.set_max_doc_id(doc_ids_->back());
       block.set_columns({column_schema->name()});
@@ -4162,8 +4195,8 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     }
 
     auto column_indexer = (*invert_indexers_)[column_schema->name()];
-    auto s = insert_array_to_invert_indexer(column_schema, new_column,
-                                            &column_indexer);
+    auto s = insert_stores_to_invert_indexer(column_schema, new_stores,
+                                             &column_indexer);
     CHECK_RETURN_STATUS(s);
     s = invert_indexers_->seal({column_schema->name()});
     CHECK_RETURN_STATUS(s);
@@ -4224,38 +4257,20 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   }
 
   std::vector<BlockMeta> filter_column_blocks;
+  int64_t total_doc_count = 0;
   for (const auto &block : scalar_blocks) {
     if (block.contain_column(column_name)) {
       filter_column_blocks.push_back(block);
+      total_doc_count += block.doc_count_;
     }
   }
 
-  auto result = ReadBlocksAsTable(filter_column_blocks, path_,
-                                  segment_meta_->id(), !options_.enable_mmap_);
-  if (!result.ok()) {
-    return Status::InternalError(result.status().message());
-  }
-  auto table = std::move(result).ValueOrDie();
-
   arrow::compute::Expression expr =
       arrow::compute::field_ref(old_field_schema->name());
-  auto eval_result = EvaluateExpressionOnTable(table, new_column_name, expr,
-                                               new_arrow_field->type());
-  if (!eval_result.ok()) {
-    return Status::InternalError("evaluate expression failed:",
-                                 eval_result.status().message());
-  }
-  auto result_table = eval_result.ValueOrDie();
-  if (result_table->num_columns() != 1) {
-    return Status::InvalidArgument(
-        "Expression result must have exactly one column");
-  }
-  auto new_column = result_table->column(0);
-
   std::vector<BlockMeta> new_blocks;
-  auto status = WriteColumnInBlocks(
-      new_column_name, new_column, filter_column_blocks, path_,
-      segment_meta_->id(),
+  auto status = StreamColumnInBlocks(
+      new_column_name, new_arrow_field->type(), expr, {column_name},
+      filter_column_blocks, filter_column_blocks, path_, segment_meta_->id(),
       [this]() -> arrow::Result<BlockID> {
         auto allocated = allocate_column_block(BlockType::SCALAR);
         if (!allocated) {
@@ -4263,9 +4278,9 @@ Status SegmentImpl::alter_column(const std::string &column_name,
         }
         return *allocated;
       },
-      !options_.enable_mmap_, &new_blocks);
+      !options_.enable_mmap_, query_memory_pool(), &new_blocks);
   if (!status.ok()) {
-    return Status::InternalError(status.message());
+    return Status(detail::ReadStatusCode(status), status.ToString());
   }
 
   std::vector<BaseForwardStore::Ptr> new_stores;
@@ -4274,15 +4289,18 @@ Status SegmentImpl::alter_column(const std::string &column_name,
     auto forward_path = FileHelper::MakeForwardBlockPath(
         path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
 
-    BaseForwardStore::Ptr forward_store;
     if (options_.enable_mmap_) {
-      forward_store = std::make_shared<MmapForwardStore>(forward_path);
+      auto forward_store = std::make_shared<MmapForwardStore>(forward_path);
+      auto s = forward_store->open();
+      CHECK_RETURN_STATUS(s);
+      new_stores.push_back(std::move(forward_store));
     } else {
-      forward_store = std::make_shared<BufferPoolForwardStore>(forward_path);
+      auto forward_store =
+          std::make_shared<BufferPoolForwardStore>(forward_path);
+      auto s = forward_store->open_deferred();
+      CHECK_RETURN_STATUS(s);
+      new_stores.push_back(std::move(forward_store));
     }
-    auto s = forward_store->open();
-    CHECK_RETURN_STATUS(s);
-    new_stores.push_back(std::move(forward_store));
   }
 
 
@@ -4325,7 +4343,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
       BlockMeta block;
       block.set_id(new_block_id);
       block.set_type(BlockType::SCALAR_INDEX);
-      block.set_doc_count(new_column->length());
+      block.set_doc_count(total_doc_count);
       block.set_min_doc_id(doc_ids_->front());
       block.set_max_doc_id(doc_ids_->back());
       block.set_columns({new_column_schema->name()});
@@ -4335,8 +4353,8 @@ Status SegmentImpl::alter_column(const std::string &column_name,
 
     // insert data into new invert indexer
     auto column_indexer = (*invert_indexers_)[new_column_schema->name()];
-    auto s = insert_array_to_invert_indexer(new_column_schema, new_column,
-                                            &column_indexer);
+    auto s = insert_stores_to_invert_indexer(new_column_schema, new_stores,
+                                             &column_indexer);
     CHECK_RETURN_STATUS(s);
     s = invert_indexers_->seal({new_column_schema->name()});
     CHECK_RETURN_STATUS(s);
@@ -4868,7 +4886,7 @@ const std::vector<BlockMeta> &SegmentImpl::get_persist_block_metas(
   return std::visit(visitor, persist_block_metas_[type_index]);
 }
 
-Status SegmentImpl::load_persist_scalar_blocks() {
+Status SegmentImpl::load_persist_scalar_blocks() try {
   doc_ids_->reserve(segment_meta_->doc_count());
   for (const auto &block : segment_meta_->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
@@ -4889,12 +4907,14 @@ Status SegmentImpl::load_persist_scalar_blocks() {
         continue;
       }
       auto rb_reader = forward_store->scan({GLOBAL_DOC_ID});
+      if (!rb_reader)
+        return Status::InternalError("Failed to scan document IDs");
       while (true) {
         std::shared_ptr<arrow::RecordBatch> batch;
         auto status = rb_reader->ReadNext(&batch);
         if (!status.ok()) {
           LOG_ERROR("Read batch failed: %s", status.message().c_str());
-          return Status::InternalError(status.message());
+          return detail::ArrowQueryError(status);
         }
 
         if (batch == nullptr) {
@@ -4915,6 +4935,9 @@ Status SegmentImpl::load_persist_scalar_blocks() {
   }
 
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient memory to recover persisted document IDs");
 }
 
 Status SegmentImpl::load_scalar_index_blocks(bool create) {
@@ -5420,8 +5443,8 @@ Status SegmentImpl::finish_memory_components(
     persist_stores_.reserve(persist_stores_.size() + 1);
   }
 
-  // Keep the live batches until both the serving reader and the manifest
-  // are ready. The manifest also selects this flush's deletion snapshot.
+  // Keep the live batches until the forward file is finalized and the manifest
+  // is published. BufferPoolForwardStore defers reader opening to read paths.
   auto status = memory_store_->finalize();
   CHECK_RETURN_STATUS(status);
   BaseForwardStore::Ptr persist_store;
@@ -5430,10 +5453,13 @@ Status SegmentImpl::finish_memory_components(
                                                        !options_.enable_mmap_);
     if (options_.enable_mmap_) {
       persist_store = std::make_shared<MmapForwardStore>(path);
+      status = persist_store->open();
     } else {
-      persist_store = std::make_shared<BufferPoolForwardStore>(path);
+      auto bp_store = std::make_shared<BufferPoolForwardStore>(path);
+      status = bp_store->open_deferred(memory_store_->physic_schema(),
+                                       block.doc_count_);
+      persist_store = std::move(bp_store);
     }
-    status = persist_store->open();
     CHECK_RETURN_STATUS(status);
   }
   status = publish(next_meta);
@@ -5753,8 +5779,7 @@ Status SegmentImpl::create_fts_index(const std::string &column,
       auto batch = reader->Next();
       if (!batch.ok()) {
         FileHelper::RemoveDirectory(new_fts_path);
-        return Status::InternalError("create_fts_index: scan failed: ",
-                                     batch.status().message());
+        return detail::ArrowQueryError(batch.status());
       }
       auto batch_value = batch.ValueOrDie();
       if (!batch_value) {

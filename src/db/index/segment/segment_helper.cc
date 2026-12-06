@@ -28,6 +28,7 @@
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
+#include "db/common/managed_arrow.h"
 #include "db/common/rocksdb_context.h"
 #include "db/common/typedef.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
@@ -249,8 +250,7 @@ Status SegmentHelper::ReduceScalar(
     while (true) {
       auto batch = reader->Next();
       if (!batch.ok()) {
-        return Status::InternalError("reader next failed: ",
-                                     batch.status().message());
+        return detail::ArrowQueryError(batch.status());
       }
 
       auto batch_value = batch.ValueOrDie();
@@ -266,8 +266,7 @@ Status SegmentHelper::ReduceScalar(
           FilterRecordBatch(batch_value, filter, row_id_offset, &filtered_batch,
                             delete_row_id_bitmap, min_doc_id, max_doc_id);
       if (!as.ok()) {
-        return Status::InternalError("filter record batch failed: ",
-                                     as.message());
+        return detail::ArrowQueryError(as);
       }
 
       row_id_offset += batch_value->num_rows();
@@ -279,7 +278,7 @@ Status SegmentHelper::ReduceScalar(
       // forward
       as = forward_writer->insert_batch(filtered_batch);
       if (!as.ok()) {
-        return Status::InternalError("writer insert failed: ", as.message());
+        return detail::ArrowQueryError(as);
       }
 
       // invert index
@@ -300,7 +299,7 @@ Status SegmentHelper::ReduceScalar(
   // flush forward
   auto as = forward_writer->finalize();
   if (!as.ok()) {
-    return Status::InternalError("writer finalize failed: ", as.message());
+    return detail::ArrowQueryError(as);
   }
 
   BlockMeta forward_meta;

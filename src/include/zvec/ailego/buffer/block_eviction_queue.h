@@ -252,6 +252,47 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
 
 class ZVEC_AILEGO_API MemoryLimitPool {
  public:
+  static std::chrono::steady_clock::time_point
+  CurrentAdmissionDeadline() noexcept;
+
+  // Synchronous allocation attempts in this thread still use normal native
+  // and RSS admission. On refusal they may reclaim, but never wait for
+  // capacity or a background residency proof. Install separately on each
+  // executor thread that performs an opted-in attempt.
+  class ZVEC_AILEGO_API ScopedNoAdmissionWait {
+   public:
+    ScopedNoAdmissionWait() noexcept;
+    ~ScopedNoAdmissionWait();
+    ScopedNoAdmissionWait(const ScopedNoAdmissionWait &) = delete;
+    ScopedNoAdmissionWait &operator=(const ScopedNoAdmissionWait &) = delete;
+
+    // A native/RSS admission failed in this scope or an inner scope.
+    bool denied() const noexcept {
+      return denied_;
+    }
+
+   private:
+    friend class MemoryLimitPool;
+    ScopedNoAdmissionWait *previous_;
+    bool denied_{false};
+  };
+
+  // Bound the wait for every allocation in this thread to one absolute time.
+  // Nested scopes retain the earlier deadline. Even an expired deadline
+  // allows the first real admission check.
+  class ZVEC_AILEGO_API ScopedAdmissionDeadline {
+   public:
+    explicit ScopedAdmissionDeadline(
+        std::chrono::steady_clock::time_point deadline) noexcept;
+    ~ScopedAdmissionDeadline();
+    ScopedAdmissionDeadline(const ScopedAdmissionDeadline &) = delete;
+    ScopedAdmissionDeadline &operator=(const ScopedAdmissionDeadline &) =
+        delete;
+
+   private:
+    std::chrono::steady_clock::time_point previous_;
+  };
+
   static MemoryLimitPool &get_instance() {
     // Retain process-wide state while any loaded image may reference it.
     static std::atomic<MemoryLimitPool *> instance{nullptr};
@@ -467,6 +508,9 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   struct WorkspaceBuffer : CacheBuffer {};
   WorkspaceBuffer *try_acquire_workspace_buffer(size_t bytes,
                                                 bool required = true);
+  // Release the native pages after the live prefix without moving the buffer.
+  // The new size must be page-aligned and nonzero.
+  bool shrink_workspace_buffer(WorkspaceBuffer *buffer, size_t bytes);
   // Failed unmapping retains the descriptor, registration and backing debit.
   bool release_workspace_buffer(WorkspaceBuffer *buffer);
   // Reassigning an already charged mapping must preserve mandatory-workspace

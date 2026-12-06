@@ -14,6 +14,7 @@
 
 #include <iostream>
 #include <memory>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/db/config.h>
 #include <zvec/db/status.h>
 #include "db/common/constants.h"
@@ -33,6 +34,7 @@ static void ExitLogHandler() {
 GlobalConfig::ConfigData::ConfigData()
     : memory_limit_bytes(CgroupUtil::get_memory_limit() *
                          DEFAULT_MEMORY_LIMIT_RATIO),
+      process_rss_limit_bytes(0),
       log_config(std::make_shared<ConsoleLogConfig>()),
       query_thread_count(CgroupUtil::get_cpu_limit()),
       query_thread_binding(false),
@@ -50,6 +52,12 @@ Status GlobalConfig::validate(const ConfigData &config) const {
 
   if (config.memory_limit_bytes > CgroupUtil::get_memory_limit()) {
     return Status::InvalidArgument("memory_limit_bytes must be less than ",
+                                   CgroupUtil::get_memory_limit());
+  }
+
+  if (config.process_rss_limit_bytes != 0 &&
+      config.process_rss_limit_bytes > CgroupUtil::get_memory_limit()) {
+    return Status::InvalidArgument("process_rss_limit_bytes must be less than ",
                                    CgroupUtil::get_memory_limit());
   }
 
@@ -138,6 +146,11 @@ Status GlobalConfig::initialize(const ConfigData &config) {
   }
 
   GlobalResource::Instance().initialize();
+  if (config_.process_rss_limit_bytes != 0 &&
+      !ailego::MemoryLimitPool::get_instance().configure_process_rss_limit(
+          config_.process_rss_limit_bytes)) {
+    return Status::InternalError("Failed to configure process_rss_limit_bytes");
+  }
   return Status::OK();
 }
 

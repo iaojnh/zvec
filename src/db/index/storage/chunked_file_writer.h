@@ -27,9 +27,17 @@ class ChunkedFileWriter {
  public:
   using Ptr = std::unique_ptr<ChunkedFileWriter>;
 
+  static arrow::Result<std::unique_ptr<ChunkedFileWriter>> OpenResult(
+      const std::string &file_path,
+      const std::shared_ptr<arrow::Schema> &schema, FileFormat format,
+      arrow::MemoryPool *memory_pool = nullptr,
+      int64_t max_row_group_length = 0);
+
   static std::unique_ptr<ChunkedFileWriter> Open(
       const std::string &file_path,
-      const std::shared_ptr<arrow::Schema> &schema, FileFormat format);
+      const std::shared_ptr<arrow::Schema> &schema, FileFormat format,
+      arrow::MemoryPool *memory_pool = nullptr,
+      int64_t max_row_group_length = 0);
 
   virtual arrow::Status write(const arrow::RecordBatch &batch) = 0;
 
