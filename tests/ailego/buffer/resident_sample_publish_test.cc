@@ -20,6 +20,11 @@ struct QueueResidentSampleTestPeer {
   static ProcessRssBudget::ResidentSample background() {
     return MemoryLimitPool::read_background_resident_sample();
   }
+  static ProcessRssBudget &isolated_budget() {
+    auto &pool = MemoryLimitPool::get_instance();
+    pool.stop_background_evictor();
+    return pool.process_rss_;
+  }
   static std::mutex &directory_mutex() {
     return MemoryLimitPool::get_instance().queue_memory_mutex_;
   }
@@ -30,6 +35,176 @@ size_t rss = 0;
 size_t ReadRss() {
   return rss;
 }
+class FootprintControllerTest : public ::testing::Test {
+ protected:
+  static size_t raw() {
+    return sample.rss;
+  }
+  static ProcessRssBudget::ProcessSample read() {
+    return sample;
+  }
+  void SetUp() override {
+    sample = {3072 * kMiB, 3072 * kMiB};
+    ASSERT_TRUE(budget.configure(4096 * kMiB, raw, nullptr, 0, nullptr, read));
+  }
+  void observe() {
+    budget.refresh_after_reclaim(0);
+  }
+  inline static ProcessRssBudget::ProcessSample sample;
+  ProcessRssBudget budget;
+};
+
+TEST_F(FootprintControllerTest, ReservationsAcrossTwoBatches) {
+  ProcessRssBudget::FilledRange first, second;
+  ASSERT_TRUE(budget.try_acquire(640 * kMiB));
+  ASSERT_TRUE(budget.begin_fill(first, 640 * kMiB));
+  observe();
+  EXPECT_EQ(384 * kMiB, budget.available());
+  budget.finish_fill(first, 640 * kMiB);
+  EXPECT_FALSE(budget.try_acquire(512 * kMiB));
+  ASSERT_TRUE(budget.try_acquire(128 * kMiB));
+  ASSERT_TRUE(budget.begin_fill(second, 128 * kMiB));
+  sample.rss += 640 * kMiB;
+  observe();
+  EXPECT_EQ(256 * kMiB, budget.available());
+  budget.finish_fill(second, 128 * kMiB);
+  budget.retire_fill(second);
+  budget.release(128 * kMiB);
+  EXPECT_EQ(384 * kMiB, budget.available());
+}
+
+TEST_F(FootprintControllerTest, LazyAllocationSurvivesSamples) {
+  ASSERT_TRUE(budget.try_acquire(900 * kMiB));
+  for (int i = 0; i < 3; ++i) observe();
+  EXPECT_FALSE(budget.try_acquire(125 * kMiB));
+  budget.release(900 * kMiB);
+  EXPECT_EQ(1024 * kMiB, budget.available());
+}
+
+TEST_F(FootprintControllerTest, FootprintGrowthStopsOptionalWork) {
+  sample.footprint = 3800 * kMiB;
+  observe();
+  EXPECT_FALSE(budget.pressure());
+  sample.footprint += 256 * kMiB;
+  observe();
+  EXPECT_TRUE(budget.pressure());
+  EXPECT_TRUE(budget.try_acquire(320));
+}
+
+TEST_F(FootprintControllerTest, SameTotalsAllowSmallGrowthAfterOwnershipSwap) {
+  ProcessRssBudget::FilledRange range;
+  ASSERT_TRUE(budget.try_acquire(256 * kMiB));
+  ASSERT_TRUE(budget.begin_fill(range, 256 * kMiB));
+  budget.finish_fill(range, 256 * kMiB);
+  observe();
+  observe();
+  ASSERT_TRUE(budget.try_acquire(320));
+  EXPECT_EQ(1024 * kMiB - 320, budget.available());
+}
+
+TEST_F(FootprintControllerTest, FailedSampleRetainsNewCommitments) {
+  ASSERT_TRUE(budget.try_acquire(128 * kMiB));
+  sample.rss = 0;
+  observe();
+  EXPECT_EQ(0u, budget.available());
+  sample.rss = 3072 * kMiB;
+  observe();
+  EXPECT_EQ(896 * kMiB, budget.available());
+}
+
+TEST_F(FootprintControllerTest, ReleasedBeforeSampleDoesNotAccumulate) {
+  ProcessRssBudget::FilledRange range;
+  const size_t room = budget.available();
+  for (unsigned i = 0; i < 4; ++i) {
+    ASSERT_TRUE(budget.try_acquire(64 * kMiB));
+    ASSERT_TRUE(budget.begin_fill(range, 64 * kMiB));
+    budget.finish_fill(range, 64 * kMiB);
+    budget.retire_fill(range);
+    budget.release(64 * kMiB);
+    EXPECT_EQ(room, budget.available());
+  }
+}
+
+
+TEST_F(FootprintControllerTest, SamplingAloneDoesNotBackOffEviction) {
+  sample.footprint = 4080 * kMiB;
+  for (int i = 0; i < 4; ++i) observe();
+  EXPECT_FALSE(budget.defer_optional_reclaim());
+  budget.after_eviction(budget.before_eviction());
+  EXPECT_FALSE(budget.defer_optional_reclaim());
+  budget.after_eviction(budget.before_eviction());
+  EXPECT_TRUE(budget.defer_optional_reclaim());
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  EXPECT_FALSE(budget.defer_optional_reclaim());
+  auto before = budget.before_eviction();
+  sample.footprint -= kMiB;
+  budget.after_eviction(before);
+  EXPECT_EQ(17 * kMiB, budget.available());
+}
+
+TEST_F(FootprintControllerTest, RejectingConfigurationPreservesCompletions) {
+  ProcessRssBudget::FilledRange range;
+  ASSERT_TRUE(budget.try_acquire(100 * kMiB));
+  budget.finish_fill(range, 100 * kMiB);
+  const auto room = budget.available();
+  sample.footprint += 200 * kMiB;
+  ASSERT_FALSE(budget.configure(
+      8192 * kMiB, raw, +[](ProcessRssBudget::NativeSample *) { return false; },
+      0, nullptr, read));
+  EXPECT_EQ(room, budget.available());
+  EXPECT_EQ(4096 * kMiB, budget.limit());
+  ASSERT_TRUE(budget.configure(0, nullptr));
+  budget.retire_fill(range);
+  budget.release(100 * kMiB);
+  ASSERT_TRUE(budget.configure(4096 * kMiB, raw, nullptr, 0, nullptr, read));
+  EXPECT_EQ(824 * kMiB, budget.available());
+}
+
+TEST_F(FootprintControllerTest, EvictionResamplesEvenIfTheBeforeSampleFailed) {
+  sample.rss = 0;
+  const auto before = budget.before_eviction();
+  ASSERT_EQ(0u, budget.available());
+  sample.rss = 3072 * kMiB;
+  budget.after_eviction(before);
+  EXPECT_EQ(1024 * kMiB, budget.available());
+}
+
+TEST_F(FootprintControllerTest, FreshRefillReusesItsCurrentEpochDebit) {
+  ProcessRssBudget::FilledRange range;
+  ASSERT_TRUE(budget.try_acquire(1024 * kMiB));
+  budget.finish_fill(range, 1024 * kMiB);
+  ASSERT_EQ(0u, budget.available());
+  ASSERT_TRUE(budget.begin_fill(range, 320));
+  budget.finish_fill(range, 320);
+  EXPECT_EQ(1024 * kMiB, range.bytes);
+  EXPECT_EQ(0u, budget.available());
+  budget.retire_fill(range);
+  budget.release(1024 * kMiB);
+  EXPECT_EQ(1024 * kMiB, budget.available());
+}
+
+TEST_F(FootprintControllerTest, ShortRefillReservesOnlyDisplacedSampledPrefix) {
+  ProcessRssBudget::FilledRange range;
+  ASSERT_TRUE(budget.try_acquire(512 * kMiB));
+  budget.finish_fill(range, 512 * kMiB);
+  sample.rss = 4080 * kMiB;
+  observe();
+  EXPECT_FALSE(budget.begin_fill(range, 17 * kMiB));
+  EXPECT_EQ(512 * kMiB, range.bytes);
+  ASSERT_TRUE(budget.begin_fill(range, 16 * kMiB));
+  EXPECT_EQ(0u, budget.available());
+  observe();
+  EXPECT_EQ(0u, budget.available());
+  budget.finish_fill(range, 4 * kMiB);
+  EXPECT_EQ(512 * kMiB, range.bytes);
+  EXPECT_EQ(0u, budget.available());
+  budget.retire_fill(range, 128 * kMiB);
+  budget.release(384 * kMiB);
+  budget.retire_fill(range);
+  budget.release(128 * kMiB);
+  EXPECT_EQ(16 * kMiB, budget.available());
+}
+
 class ResidentSamplePublishTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -119,6 +294,50 @@ class QueueResidentSampleTest : public testing::Test {
   }
 };
 
+#if defined(__APPLE__) && TARGET_OS_OSX
+TEST_F(QueueResidentSampleTest, OwnedMappingsSettleOnSampleAndRetireOnUnmap) {
+  auto &pool = MemoryLimitPool::get_instance();
+  auto &budget = QueueResidentSampleTestPeer::isolated_budget();
+  auto read = +[]() -> ProcessRssBudget::ProcessSample {
+    return {256 * kMiB, 256 * kMiB};
+  };
+  ASSERT_TRUE(budget.configure(512 * kMiB, nullptr, nullptr, 0, nullptr, read));
+  const auto initial = budget.available();
+  const size_t page = pool.page_buffer_size();
+
+  auto *workspace = pool.try_acquire_workspace_buffer(4 * page);
+  ASSERT_NE(nullptr, workspace);
+  budget.refresh_after_reclaim(0);
+  EXPECT_EQ(initial - sizeof(*workspace), budget.available());
+  ASSERT_TRUE(pool.shrink_workspace_buffer(workspace, page));
+  EXPECT_EQ(initial - sizeof(*workspace), budget.available());
+  ASSERT_TRUE(pool.release_workspace_buffer(workspace));
+  EXPECT_EQ(initial, budget.available());
+
+  auto *queue = EvictionQueueTraits::malloc(2 * kMiB);
+  ASSERT_NE(nullptr, queue);
+  budget.refresh_after_reclaim(0);
+  EXPECT_EQ(initial, budget.available());
+  EvictionQueueTraits::free(queue);
+  EXPECT_EQ(initial, budget.available());
+
+  auto *retained = pool.acquire_retained_block(4 * kMiB);
+  ASSERT_NE(nullptr, retained);
+  budget.refresh_after_reclaim(0);
+  EXPECT_EQ(initial, budget.available());
+  pool.release_retained_block(retained);
+  EXPECT_EQ(initial, budget.available());
+
+  char *data = nullptr;
+  ASSERT_TRUE(pool.try_acquire_buffer(page, data));
+  ASSERT_NE(nullptr, data);
+  budget.refresh_after_reclaim(0);
+  EXPECT_EQ(initial, budget.available());  // Both slab header and data page.
+  pool.release_buffer(data, page);
+  EXPECT_EQ(initial, budget.available());
+}
+#endif
+
 TEST_F(QueueResidentSampleTest, LargeMappingWitnessDisappearsAfterUnmap) {
   constexpr size_t bytes = 2 * kMiB;
   auto *value = EvictionQueueTraits::malloc(bytes);
@@ -141,12 +360,21 @@ TEST_F(QueueResidentSampleTest, UntouchedMappingDoesNotSupplyFullWitness) {
   constexpr size_t bytes = 32 * kMiB;
   const auto before_foreground = QueueResidentSampleTestPeer::foreground();
   const auto before_background = QueueResidentSampleTestPeer::background();
+#if defined(__APPLE__) && TARGET_OS_OSX
+  // Dedicated raw queue allocations are populated on handoff. A chunk
+  // mapping awaiting its first read still has genuinely untouched backing.
+  auto &pool = MemoryLimitPool::get_instance();
+  auto *value = pool.try_acquire_cache_buffer(bytes);
+  ASSERT_NE(nullptr, value);
+  auto release = ScopeGuard::Make([&] { pool.release_cache_buffer(value); });
+#else
   auto *value = EvictionQueueTraits::malloc(bytes);
   ASSERT_NE(nullptr, value);
   auto release = ScopeGuard::Make([&] { EvictionQueueTraits::free(value); });
+#endif
   const auto foreground = QueueResidentSampleTestPeer::foreground();
   const auto background = QueueResidentSampleTestPeer::background();
-  // Only the in-mapping header is touched; the payload remains demand-zero.
+  // The untouched payload cannot contribute a full witness.
   EXPECT_LT(foreground.owned_resident,
             before_foreground.owned_resident + bytes / 2);
   EXPECT_LT(background.owned_resident,

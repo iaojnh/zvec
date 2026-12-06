@@ -139,16 +139,16 @@ TEST_F(PoolAdmissionTest, NativeResidencyWitnessTracksDiscardReuseAndBusySample)
   };
   auto page = acquire();
   auto neighbor = acquire();
-  auto untouched = acquire();
+  auto third_page = acquire();
   ASSERT_NE(nullptr, page);
   ASSERT_NE(nullptr, neighbor);
-  ASSERT_NE(nullptr, untouched);
+  ASSERT_NE(nullptr, third_page);
   std::memset(page.get(), 7, page_);
   std::memset(neighbor.get(), 11, page_);
   const auto full = MemoryLimitPoolTestPeer::slab_resident_sample();
-  // Queue backing is already resident. Only the slab header and both touched
-  // data pages increase the witness.
-  ASSERT_EQ(baseline.owned_resident + 3 * page_, full.owned_resident);
+  // The three returned slots and slab header are materialized. The rest of
+  // the slab is still demand-zero and cannot contribute to the witness.
+  ASSERT_EQ(baseline.owned_resident + 4 * page_, full.owned_resident);
   const auto busy = MemoryLimitPoolTestPeer::sample_with_slab_lock(pool_);
   EXPECT_GT(busy.rss, 0u);
   EXPECT_EQ(0u, busy.owned_resident);

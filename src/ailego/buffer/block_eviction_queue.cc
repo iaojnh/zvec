@@ -60,6 +60,15 @@ namespace zvec {
 namespace ailego {
 
 namespace {
+#if defined(__APPLE__) && TARGET_OS_OSX
+// Raw mapping consumers have no completion callback. Touch only fresh
+// private pages before handing them out; gaps in slabs stay lazy and charged.
+void touch_fresh_pages(void *data, size_t bytes) {
+  auto *fresh = static_cast<volatile unsigned char *>(data);
+  const size_t page = MemoryHelper::PageSize();
+  for (size_t i = 0; i < bytes; i += page) fresh[i] = 0;
+}
+#endif
 
 using AdmissionClock = std::chrono::steady_clock;
 thread_local MemoryLimitPool::ScopedNoAdmissionWait *no_admission_wait =
@@ -308,6 +317,10 @@ struct alignas(std::max_align_t) MemoryLimitPool::QueueAllocationHeader {
 };
 
 struct MemoryLimitPool::QueueResidentMapping {
+#if defined(__APPLE__) && TARGET_OS_OSX
+  size_t touched{};
+  ProcessRssBudget::FilledRange fill;
+#endif
   QueueResidentMapping *previous{nullptr};
   QueueResidentMapping *next{nullptr};
   void *data{nullptr};
@@ -407,7 +420,14 @@ bool MemoryLimitPool::unmap_queue_mapping(QueueResidentMapping *mapping) {
   auto *next = mapping->next;
   // The directory node is inside this mapping. Save its links before unmap,
   // and retain both registration and charge if the OS refuses the unmap.
+#if defined(__APPLE__) && TARGET_OS_OSX
+  auto fill = mapping->fill;
+#endif
   if (!unmap_queue_memory(mapping->data, mapping->bytes)) return false;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  process_rss_.retire_fill(fill);
+#endif
+
   if (previous)
     previous->next = next;
   else
@@ -500,6 +520,18 @@ void *MemoryLimitPool::allocate_queue_memory(size_t bytes, bool lifetime) {
     if (header) {
       slab->free_head = header->next_free;
     } else {
+#if defined(__APPLE__) && TARGET_OS_OSX
+      // Hand out populated slots, but keep the remainder of the slab lazy.
+      auto &mapping = slab->mapping;
+      const size_t end = (slab->next_unused + total + page - 1) / page * page;
+      if (end > mapping.touched) {
+        const size_t start = std::max(page, mapping.touched);
+        touch_fresh_pages(reinterpret_cast<char *>(slab) + start, end - start);
+        if (charged)
+          process_rss_.finish_fill(mapping.fill, end - mapping.touched);
+        mapping.touched = end;
+      }
+#endif
       header = new (reinterpret_cast<char *>(slab) + slab->next_unused)
           QueueAllocationHeader{};
       slab->next_unused += total;
@@ -529,9 +561,16 @@ void *MemoryLimitPool::allocate_queue_memory(size_t bytes, bool lifetime) {
     rollback(region_bytes);
     return nullptr;
   }
+#if defined(__APPLE__) && TARGET_OS_OSX
+  touch_fresh_pages(raw, region_bytes);
+#endif
   auto *mapping = new (raw) QueueMappingHeader{};
   if (charged)
     mapping->stamp = process_rss_.finish_reservation(region_bytes, true);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  mapping->mapping.touched = region_bytes;
+  if (charged) process_rss_.finish_fill(mapping->mapping.fill, region_bytes);
+#endif
   register_queue_mapping(&mapping->mapping, raw, region_bytes);
   auto *header = &mapping->allocation;
   header->bytes = region_bytes;
@@ -620,12 +659,23 @@ struct MemoryLimitPool::ReclaimableSlab {
     const size_t bytes = reservation_size;
     const size_t page = page_size;
     const auto projection = header_projection;
+#if defined(__APPLE__) && TARGET_OS_OSX
+    auto fill = header_fill;
+#endif
     this->~ReclaimableSlab();
-    if (unmap_queue_memory(base, bytes)) return true;
+    if (unmap_queue_memory(base, bytes)) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+      pool->process_rss_.retire_fill(fill);
+#endif
+      return true;
+    }
 
     // The pages were discarded before teardown. Restore an empty slab so
     // the old pool can keep using its charged header and address range.
     auto *restored = new (this) ReclaimableSlab(pool, base, bytes, page);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    restored->header_fill = fill;
+#endif
     restored->next = following;
     restored->header_projection = projection;
     LOG_ERROR("MemoryLimitPool: failed to unmap an empty slab");
@@ -645,6 +695,9 @@ struct MemoryLimitPool::ReclaimableSlab {
   size_t committed_pages{0};
   uint16_t reclaimed_pages[kMaxSlabDataPages]{};
   ProcessRssBudget::ReusablePages<kMaxSlabDataPages> projections;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  ProcessRssBudget::FilledRange header_fill;
+#endif
   ProcessRssBudget::MaterializationStamp header_projection{};
 };
 
@@ -654,15 +707,24 @@ struct MemoryLimitPool::RetainedBlock {
   // the logical owner without growing the existing 64-byte prefix.
   size_t size_and_metadata;
   ProcessRssBudget::MaterializationStamp projection;
-  ProcessRssBudget::MaterializationStamp creation;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  uint64_t filled_epoch{};
+#else
+  ProcessRssBudget::MaterializationStamp creation{projection};
+#endif
   RetainedBlock *mapped_prev{nullptr};
   RetainedBlock *mapped_next{nullptr};
 
   RetainedBlock(size_t bytes, bool metadata,
                 ProcessRssBudget::MaterializationStamp stamp)
-      : size_and_metadata(bytes | size_t{metadata}),
-        projection(stamp),
-        creation(stamp) {}
+      : size_and_metadata(bytes | size_t{metadata}), projection(stamp) {}
+  ProcessRssBudget::MaterializationStamp creation_stamp() const {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    return projection;  // Reuse never changes a mapping's birth stamp.
+#else
+    return creation;
+#endif
+  }
   size_t bytes() const {
     return size_and_metadata & ~size_t{1};
   }
@@ -1173,12 +1235,19 @@ void MemoryLimitPool::register_retained_mapping(RetainedBlock *block) {
 bool MemoryLimitPool::unmap_retained_mapping(RetainedBlock *block) {
   auto *previous = block->mapped_prev;
   auto *next = block->mapped_next;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  ProcessRssBudget::FilledRange fill{block->bytes(), block->bytes(), 0,
+                                     block->filled_epoch};
+#endif
 #if defined(_WIN32)
   const bool unmapped = ::VirtualFree(block, 0, MEM_RELEASE) != 0;
 #else
   const bool unmapped = ::munmap(block, block->bytes()) == 0;
 #endif
   if (!unmapped) return false;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  process_rss_.retire_fill(fill);
+#endif
   if (previous)
     previous->mapped_next = next;
   else
@@ -1242,7 +1311,15 @@ void *MemoryLimitPool::acquire_retained_block(size_t bytes, bool metadata) {
     return nullptr;
   }
   const auto projection = process_rss_.finish_reservation(charge, true);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  touch_fresh_pages(raw, charge);
+#endif
   auto *block = new (raw) RetainedBlock(charge, metadata, projection);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  ProcessRssBudget::FilledRange fill;
+  process_rss_.finish_fill(fill, charge);
+  block->filled_epoch = fill.epoch;
+#endif
   retained_block_bytes_.fetch_add(charge, std::memory_order_relaxed);
   register_retained_mapping(block);
   return reinterpret_cast<char *>(block) + kRetainedBlockHeaderBytes;
@@ -1273,7 +1350,7 @@ void MemoryLimitPool::release_retained_block(void *data) {
     std::lock_guard<std::mutex> lock(retained_mutex_);
     const size_t bytes = block->bytes();
     const auto projection = ProcessRssBudget::MappingProjection::ForReuse(
-        bytes, block->projection, block->creation);
+        bytes, block->projection, block->creation_stamp());
     auto *counter =
         block->metadata() ? &metadata_used_size_ : &external_used_size_;
     // Retained mappings share the idle reserve with free data pages. Returning
@@ -1313,7 +1390,7 @@ size_t MemoryLimitPool::trim_retained_blocks(size_t bytes_needed) {
     auto *next = block->next;
     const size_t bytes = block->bytes();
     const auto projection = ProcessRssBudget::MappingProjection::ForReuse(
-        bytes, block->projection, block->creation);
+        bytes, block->projection, block->creation_stamp());
     const bool unmapped = unmap_retained_mapping(block);
     if (!unmapped) {
       // A failed OS release must not create reusable budget.
@@ -1973,6 +2050,9 @@ MemoryLimitPool::PageAllocation MemoryLimitPool::acquire_slab_buffer(
       }
       return nullptr;
     }
+#if defined(__APPLE__) && TARGET_OS_OSX
+    *static_cast<volatile char *>(page) = 0;
+#endif
     ++slab->committed_pages;
     process_rss_.commit_reusable_page(slab->page_size, slab->projections,
                                       page_index - 1);
@@ -2024,6 +2104,9 @@ MemoryLimitPool::PageAllocation MemoryLimitPool::acquire_slab_buffer(
   ReclaimableSlab *slab = new (mapping.base) ReclaimableSlab(
       this, mapping.reservation_base, mapping.reservation_size, page_size);
   slab->header_projection = process_rss_.finish_reservation(page_size, true);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  process_rss_.finish_fill(slab->header_fill, page_size);
+#endif
   slab->next = slabs_;
   slabs_ = slab;
   allocation_slab_ = slab;
@@ -2164,9 +2247,24 @@ bool MemoryLimitPool::configure_process_rss_limit(size_t bytes,
     return {MemoryHelper::SelfRSS(), 0};
   };
 #endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+  auto process_reader = +[]() -> ProcessRssBudget::ProcessSample {
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (::task_info(::mach_task_self(), TASK_VM_INFO,
+                    reinterpret_cast<task_info_t>(&info),
+                    &count) != KERN_SUCCESS ||
+        count < TASK_VM_INFO_REV1_COUNT)
+      return {};
+    return {size_t(info.resident_size), size_t(info.phys_footprint)};
+  };
+  resident_reader = nullptr;
+#else
+  ProcessRssBudget::ProcessReader process_reader = nullptr;
+#endif
   const bool configured = process_rss_.configure(
       bytes, &MemoryHelper::SelfRSS, NativeApplicationMemoryReader(),
-      permanent_backing, resident_reader);
+      permanent_backing, resident_reader, process_reader);
   bg_cv_.notify_one();
   return configured;
 }
@@ -2288,9 +2386,16 @@ int MemoryLimitPool::init(size_t pool_size) {
       retained_block_bytes_.load(std::memory_order_relaxed) != 0) {
     return -1;
   }
+  auto retire_queue_charge = [this](size_t charge) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    for (auto *m = queue_mappings_; m; m = m->next)
+      process_rss_.retire_fill(m->fill);
+#endif
+    release_metadata(charge);
+  };
   const size_t old_charge = queue_charged_size_.exchange(0);
   if (old_charge != 0) {
-    release_metadata(old_charge);
+    retire_queue_charge(old_charge);
   }
   pool_size_.store(0, std::memory_order_relaxed);
   process_rss_.configure(0, nullptr);
@@ -2302,6 +2407,10 @@ int MemoryLimitPool::init(size_t pool_size) {
     used_size_.fetch_add(queue_bytes, std::memory_order_relaxed);
     committed_size_.fetch_add(queue_bytes, std::memory_order_relaxed);
     process_rss_.account(queue_bytes);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    for (auto *m = queue_mappings_; m; m = m->next)
+      process_rss_.finish_fill(m->fill, m->touched);
+#endif
   }
   initialized_.store(true, std::memory_order_release);
   queue_lock.unlock();
@@ -2312,14 +2421,14 @@ int MemoryLimitPool::init(size_t pool_size) {
       start_background_evictor();
     } catch (const std::exception &e) {
       std::lock_guard<std::mutex> lock(queue_memory_mutex_);
-      release_metadata(queue_charged_size_.exchange(0));
+      retire_queue_charge(queue_charged_size_.exchange(0));
       pool_size_.store(0, std::memory_order_relaxed);
       initialized_.store(false, std::memory_order_release);
       LOG_ERROR("Failed to start the shared-cache evictor: %s", e.what());
       return -1;
     } catch (...) {
       std::lock_guard<std::mutex> lock(queue_memory_mutex_);
-      release_metadata(queue_charged_size_.exchange(0));
+      retire_queue_charge(queue_charged_size_.exchange(0));
       pool_size_.store(0, std::memory_order_relaxed);
       initialized_.store(false, std::memory_order_release);
       LOG_ERROR(
@@ -2381,6 +2490,9 @@ void MemoryLimitPool::background_evict_loop() {
   auto last_owned_sample = std::chrono::steady_clock::time_point{};
   uint64_t confirmed_generation = 0;
   const auto refresh_owned_sample = [&] {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    if (process_rss_.uses_footprint()) return;
+#endif
     const auto generation = process_rss_.resident_generation();
     // A mandatory waiter can exhaust the conservative overlap projection
     // while measured RSS remains below its limit but inside hysteresis.
@@ -2411,7 +2523,9 @@ void MemoryLimitPool::background_evict_loop() {
     // watermarks. Keep the background queue progressing at that boundary,
     // but do not reclaim when only non-evictable fixed reservations remain.
     return used_size_.load(std::memory_order_relaxed) > fixed_used() &&
-           (is_page_full() || process_rss_.pressure());
+           (page_capacity_full() ||
+            (process_rss_.pressure() &&
+             !defer_optional_cache_reclaim(page_buffer_size())));
   };
   while (bg_running_.load()) {
     {
@@ -2430,15 +2544,22 @@ void MemoryLimitPool::background_evict_loop() {
     const size_t requested =
         cache_reclaim_requested_.exchange(0, std::memory_order_relaxed);
     process_rss_.refresh();
-#if (defined(__linux__) && !defined(__ANDROID__)) || \
-    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32) || \
+    (defined(__APPLE__) && TARGET_OS_OSX)
     refresh_owned_sample();
 #endif
-    if (requested && (used() > low_watermark() || process_rss_.pressure())) {
+    if (requested && !defer_optional_cache_reclaim(requested) &&
+        (used() > low_watermark() || process_rss_.pressure())) {
       reclaim_to_low = true;
+#if defined(__APPLE__) && TARGET_OS_OSX
+      const auto before = process_rss_.before_eviction();
+#endif
       const size_t n =
           BlockEvictionQueue::get_instance().reclaim_for_allocation(requested);
       bg_evicted_buffers_.fetch_add(n, std::memory_order_relaxed);
+#if defined(__APPLE__) && TARGET_OS_OSX
+      if (n) process_rss_.after_eviction(before);
+#endif
     }
     if (process_rss_.limit()) capacity_cv_.notify_all();
     const auto now = std::chrono::steady_clock::now();
@@ -2448,9 +2569,13 @@ void MemoryLimitPool::background_evict_loop() {
       // RocksDB has a separate cache budget. Retire its unpinned entries too,
       // including when vector pages cannot make further reclamation progress.
       reclaim_process_cache([&] {
+#if defined(__APPLE__) && TARGET_OS_OSX
+        process_rss_.refresh_after_reclaim(std::nullopt);
+#else
         process_rss_.refresh(true);
-#if (defined(__linux__) && !defined(__ANDROID__)) || \
-    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+#endif
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32) || \
+    (defined(__APPLE__) && TARGET_OS_OSX)
         refresh_owned_sample();
 #endif
       });
@@ -2490,6 +2615,9 @@ void MemoryLimitPool::background_evict_loop() {
           std::max(page_buffer_size(), used - std::min(used, low));
       const size_t pages =
           std::min<size_t>(64, (bytes - 1) / page_buffer_size() + 1);
+#if defined(__APPLE__) && TARGET_OS_OSX
+      const auto before = process_rss_.before_eviction();
+#endif
       size_t n =
           evictable_cache_used() != 0
               ? BlockEvictionQueue::get_instance().reclaim_for_allocation(
@@ -2507,12 +2635,17 @@ void MemoryLimitPool::background_evict_loop() {
       bg_evicted_buffers_.fetch_add(n, std::memory_order_relaxed);
       if (process_rss_.pressure()) {
         trim_idle_buffers();
+#if !defined(__APPLE__) || !TARGET_OS_OSX
         process_rss_.refresh(true);
-#if (defined(__linux__) && !defined(__ANDROID__)) || \
-    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+#endif
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32) || \
+    (defined(__APPLE__) && TARGET_OS_OSX)
         refresh_owned_sample();
 #endif
       }
+#if defined(__APPLE__) && TARGET_OS_OSX
+      process_rss_.after_eviction(before);
+#endif
     }
     if (used_size_.load() <= low && !page_admission_pressure())
       reclaim_to_low = false;
@@ -3069,10 +3202,8 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
   };
   const auto refresh_after_reclaim = [&] {
     if (!request.rss_bytes && !reuse) return;
-    if (required)
-      process_rss_.refresh_after_reclaim(request.rss_bytes);
-    else
-      process_rss_.refresh(true);
+    process_rss_.refresh_after_reclaim(
+        required ? std::optional<size_t>(request.rss_bytes) : std::nullopt);
   };
 
   // Close the race between the first denial and publishing priority.
@@ -3357,7 +3488,9 @@ void MemoryLimitPool::release_unmapped_cache(
 }
 
 void MemoryLimitPool::request_cache_reclaim(size_t bytes) {
-  if (!bytes || evictable_cache_used() == 0) return;
+  if (!bytes || evictable_cache_used() == 0 ||
+      defer_optional_cache_reclaim(bytes))
+    return;
   size_t previous = cache_reclaim_requested_.load(std::memory_order_relaxed);
   while (previous < bytes && !cache_reclaim_requested_.compare_exchange_weak(
                                  previous, bytes, std::memory_order_relaxed)) {
@@ -3384,7 +3517,7 @@ void MemoryLimitPool::register_cache_mapping(CacheBuffer *buffer) {
 }
 
 bool MemoryLimitPool::unmap_cache_mapping(CacheBuffer *buffer) {
-  std::lock_guard<std::mutex> lock(cache_mapping_mutex_);
+  std::unique_lock<std::mutex> lock(cache_mapping_mutex_);
   if (!File::TryMemoryUnmap(buffer->data, buffer->bytes)) return false;
   if (buffer->mapped_prev)
     buffer->mapped_prev->mapped_next = buffer->mapped_next;
@@ -3393,6 +3526,10 @@ bool MemoryLimitPool::unmap_cache_mapping(CacheBuffer *buffer) {
   if (buffer->mapped_next)
     buffer->mapped_next->mapped_prev = buffer->mapped_prev;
   buffer->mapped_prev = buffer->mapped_next = nullptr;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  lock.unlock();
+  process_rss_.retire_fill(buffer->fill);
+#endif
   return true;
 }
 
@@ -3417,6 +3554,11 @@ MemoryLimitPool::WorkspaceBuffer *MemoryLimitPool::try_acquire_workspace_buffer(
   }
   buffer->bytes = bytes;
   buffer->stamp = pending.commit_mapping();
+#if defined(__APPLE__) && TARGET_OS_OSX
+  touch_fresh_pages(buffer->data, bytes);
+  process_rss_.finish_fill(buffer->fill, bytes);
+#endif
+
   metadata.commit();
   // A mapping can witness residency only after its pending debit commits.
   // The existing sampler counts private resident pages, not virtual capacity.
@@ -3442,6 +3584,9 @@ bool MemoryLimitPool::shrink_workspace_buffer(WorkspaceBuffer *buffer,
 #endif
     buffer->bytes = bytes;
   }
+#if defined(__APPLE__) && TARGET_OS_OSX
+  process_rss_.retire_fill(buffer->fill, bytes);
+#endif
   release_unmapped_external(released, buffer->stamp);
   return true;
 }

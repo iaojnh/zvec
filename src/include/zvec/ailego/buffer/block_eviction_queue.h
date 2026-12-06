@@ -582,6 +582,9 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   // Variable-sized, page-aligned cache backing. Returning a buffer releases
   // logical occupancy; idle backing remains committed until physically freed.
   struct CacheBuffer {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    ProcessRssBudget::FilledRange fill;
+#endif
     uint8_t *data{nullptr};
     size_t bytes{0};
     CacheBuffer *next{nullptr};
@@ -596,6 +599,14 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   void release_cache_buffer(CacheBuffer *buffer);
   // Mandatory workspaces share the mapping-residency directory, but never
   // optional-cache admission, idle reuse or evictable-cache accounting.
+#if defined(__APPLE__) && TARGET_OS_OSX
+  bool begin_cache_read(CacheBuffer *buffer, size_t bytes) {
+    return process_rss_.begin_fill(buffer->fill, bytes);
+  }
+  void finish_cache_read(CacheBuffer *buffer, size_t written) {
+    process_rss_.finish_fill(buffer->fill, written);
+  }
+#endif
   struct WorkspaceBuffer : CacheBuffer {};
   WorkspaceBuffer *try_acquire_workspace_buffer(size_t bytes,
                                                 bool required = true);
@@ -610,6 +621,16 @@ class ZVEC_AILEGO_API MemoryLimitPool {
     return !process_rss_.pressure() &&
            mandatory_waiters_.load(std::memory_order_relaxed) == 0;
   }
+  bool defer_optional_cache_reclaim(size_t bytes) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    const size_t high = high_watermark(), live = used();
+    return live <= high && bytes <= high - live &&
+           process_rss_.defer_optional_reclaim();
+#else
+    (void)bytes;
+    return false;
+#endif
+  }
   void request_cache_reclaim(size_t bytes);
 
   void release_metadata(const size_t buffer_size);
@@ -622,7 +643,9 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   //! limit. This can become true below the process-wide hard cap because page
   //! storage preserves headroom for external cache consumers.
   bool is_page_full() const {
-    if (process_rss_.pressure()) return true;
+    return process_rss_.pressure() || page_capacity_full();
+  }
+  bool page_capacity_full() const {
     const size_t capacity = pool_size_.load(std::memory_order_relaxed);
     const size_t used = used_size_.load(std::memory_order_relaxed);
     if (capacity == 0) {

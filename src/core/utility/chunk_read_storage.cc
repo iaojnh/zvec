@@ -816,12 +816,13 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
   }
   bool read_data(size_t offset, size_t requested, uint8_t *output,
-                 size_t required) {
+                 size_t required, size_t *written = nullptr) {
     if (offset >= file_size || required > file_size - offset) return false;
     const size_t got =
         data_file.read(static_cast<ssize_t>(offset), output, requested);
     io_calls.fetch_add(1, std::memory_order_relaxed);
     io_bytes.fetch_add(got, std::memory_order_relaxed);
+    if (written) *written = got;
     return got >= required;
   }
   bool can_cache_scan_file() const {
@@ -886,8 +887,21 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
         Pool::get_instance().request_cache_reclaim(capacity);
       return nullptr;
     }
-    const bool valid = read_data(physical, requested, buffer->data,
-                                 item->offset + item->bytes - physical);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    if (!Pool::get_instance().begin_cache_read(buffer, requested)) {
+      Pool::get_instance().release_cache_buffer(buffer);
+      cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
+      item->refs.store(kUnloaded, std::memory_order_release);
+      return nullptr;
+    }
+#endif
+    size_t written = 0;
+    const bool valid =
+        read_data(physical, requested, buffer->data,
+                  item->offset + item->bytes - physical, &written);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    Pool::get_instance().finish_cache_read(buffer, written);
+#endif
     item->buffer = buffer;
     item->capacity.store(capacity, std::memory_order_relaxed);
     item->data.store(buffer->data + item->offset - physical,
