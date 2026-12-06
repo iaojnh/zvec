@@ -178,6 +178,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
     uint64_t key_seq_hash_hi{0};
     // Decode with the quantizer (preferred) or the legacy reformer.
     bool need_revert{false};
+    // Source-owned read/decode budget policy (true when backed by Buffer Pool).
+    bool budget_read{false};
     bool wide_ordinals{false};
     // True when at least one retained source key exceeds UINT32_MAX, requiring
     // 64-bit entries if this source uses a per-row key table in OrdinalMap.
@@ -209,7 +211,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override;
   int validate_stable_data(bool check_layout = true) override;
   bool budget_workspace() const override {
-    return budget_memory_;
+    return budget_memory_ || any_source_budgeted_;
   }
   bool budget_borrowed_tables() const override {
     return budget_memory_;
@@ -249,6 +251,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   bool initialized_{false};
   bool prefer_ordinal_reads_{false};
   bool budget_memory_{true};
+  bool any_source_budgeted_{false};
   std::mutex ordinal_mutex_;
   // Weak reference lets concurrent live readers share one OrdinalMap while
   // releasing the key table as soon as the last reader is destroyed.

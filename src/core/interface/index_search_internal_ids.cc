@@ -89,7 +89,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
   if (acquired.status() != 0 || !context) return acquired.status();
 
   int ret = _prepare_for_search(vector_data, search_param, context);
-  std::string transformed_query;
+  ailego::BudgetedStringWorkspace transformed_query;
   const void *query = nullptr;
   core::IndexQueryMeta query_meta;
   if (ret == 0) {
@@ -188,11 +188,10 @@ int Index::_search_refine_internal_ids(
   context->set_topk(coarse_topk);
   context->set_fetch_vector(false);
 
-  // Only capacity is retained across calls, never pointers into an index.
-  // This path invokes no user filter/group callbacks and is non-reentrant
-  // within a thread, as is the existing candidate/context scratch.
-  thread_local std::string coarse_query_storage;
-  thread_local std::string reference_query_storage;
+  // Keep query buffers call-local so budgeted LUT reservations never linger in
+  // thread-local storage after a search returns.
+  ailego::BudgetedStringWorkspace coarse_query_storage;
+  ailego::BudgetedStringWorkspace reference_query_storage;
   thread_local std::vector<uint64_t> keys;
   const void *query = nullptr;
   core::IndexQueryMeta query_meta;
@@ -203,9 +202,10 @@ int Index::_search_refine_internal_ids(
         _execute_dense_search(query, query_meta, search_param, context, &keys);
   }
   if (ret == 0) {
-    auto &reference_context = reference->acquire_context();
-    if (!reference_context) {
-      ret = core::IndexError_Runtime;
+    QueryContext reference_acquired(*reference);
+    auto &reference_context = reference_acquired.get();
+    if (reference_acquired.status() != 0 || !reference_context) {
+      ret = reference_acquired.status();
     } else {
       // Pooled Flat contexts may have served a different query/index. The
       // radius is applied to coarse candidates, not the reference metric.
@@ -263,6 +263,7 @@ int Index::_search_refine_internal_ids(
         }
       }
       reference_context->reset();
+      reference_acquired.keep_on_success(ret);
     }
   }
   context->reset();

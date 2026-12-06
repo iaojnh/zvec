@@ -20,34 +20,43 @@
 #include <random>
 #include <unordered_map>
 #include <vector>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
+#include "core/utility/budgeted_input_policy.h"
 #include "core/utility/ordinal_access_holder.h"
 #include "core/utility/stable_vector_holder.h"
 
 namespace zvec::turbo {
 
-// Shared selection and traversal for copied bytes and borrowed pointers.
-// Leave output unchanged on read failure, including sticky iterator errors.
-template <typename Buffer, typename Store>
-inline int CollectPqTrainingSamplesImpl(
-    const core::IndexHolder::Pointer &holder, size_t limit, size_t vec_bytes,
-    size_t items_per_sample, Buffer *output, Store store) {
-  if (!holder || !output || !limit || !vec_bytes)
-    return core::IndexError_InvalidArgument;
-  if (vec_bytes > holder->element_size())
+template <class WriteSample>
+inline int CollectPqTrainingSamplesTo(const core::IndexHolder::Pointer &holder,
+                                      size_t limit, size_t vec_bytes,
+                                      WriteSample write_sample,
+                                      bool budget_samples = false) {
+  if (!holder || !limit || !vec_bytes || vec_bytes > holder->element_size())
     return core::IndexError_InvalidArgument;
   const size_t input_count = holder->count();
+  if (input_count == static_cast<size_t>(-1))
+    return core::IndexError_InvalidArgument;
   const size_t num = std::min(input_count, limit);
   if (!num || num > std::numeric_limits<size_t>::max() / vec_bytes)
     return core::IndexError_InvalidArgument;
+  const bool budgeted =
+      budget_samples || core::ShouldBudgetWorkspace(holder.get());
   // Perform the same seeded partial Fisher-Yates shuffle on row ordinals,
   // then stream only selected rows into their original training slots. The
   // sparse permutation and data buffer are bounded by the training limit.
-  std::vector<std::pair<size_t, size_t>> selected;
+  using Selection = std::pair<size_t, size_t>;
+  ailego::ConditionalBudgetedVector<Selection> selected{
+      ailego::ConditionalBudgetedAllocator<Selection>(budgeted)};
   if (input_count > num) {
     selected.reserve(num);
-    std::unordered_map<size_t, size_t> permutation;
+    using PermEntry = std::pair<const size_t, size_t>;
+    std::unordered_map<size_t, size_t, std::hash<size_t>, std::equal_to<size_t>,
+                       ailego::ConditionalBudgetedAllocator<PermEntry>>
+        permutation(0, std::hash<size_t>(), std::equal_to<size_t>(),
+                    ailego::ConditionalBudgetedAllocator<PermEntry>(budgeted));
     permutation.reserve(num);
     auto at = [&](size_t position) {
       auto entry = permutation.find(position);
@@ -63,9 +72,9 @@ inline int CollectPqTrainingSamplesImpl(
     }
     std::sort(selected.begin(), selected.end());
   }
-  Buffer all_data(num * items_per_sample);
   core::IndexHolder::Iterator::Pointer iter;
-  if (const int ret = core::CreateHolderIterator(holder.get(), &iter);
+  if (const int ret = core::CreateHolderIterator(holder.get(), &iter,
+                                                 core::IndexError_ReadData);
       ret != 0) {
     return ret;
   }
@@ -79,42 +88,88 @@ inline int CollectPqTrainingSamplesImpl(
     if (iter->status() != 0) return iter->status();
     if (!data) return core::IndexError_ReadData;
     size_t slot = selected.empty() ? row : selected[copied].second;
-    store(all_data, slot, data);
+    const int status = write_sample(slot, data);
+    if (status != 0) return status;
     ++copied;
   }
   if (iter->status() != 0) return iter->status();
   if (row != input_count || copied != num) return core::IndexError_Mismatch;
-  iter.reset();
-
-  *output = std::move(all_data);
   return 0;
+}
+
+
+// Shared selection and traversal for copied bytes and borrowed pointers.
+// Leave output unchanged on read failure, including sticky iterator errors.
+template <typename Buffer, typename Store>
+inline int CollectPqTrainingSamplesImpl(
+    const core::IndexHolder::Pointer &holder, size_t limit, size_t vec_bytes,
+    size_t items_per_sample, Buffer *output, Store store,
+    bool budget_samples = false) try {
+  if (!holder || !output || !limit || !vec_bytes)
+    return core::IndexError_InvalidArgument;
+  if (vec_bytes > holder->element_size())
+    return core::IndexError_InvalidArgument;
+  const size_t input_count = holder->count();
+  if (input_count == static_cast<size_t>(-1))
+    return core::IndexError_InvalidArgument;
+  const size_t num = std::min(input_count, limit);
+  if (!num || num > std::numeric_limits<size_t>::max() / vec_bytes)
+    return core::IndexError_InvalidArgument;
+  if (!items_per_sample ||
+      num > std::numeric_limits<size_t>::max() / items_per_sample)
+    return core::IndexError_InvalidArgument;
+  Buffer all_data(output->get_allocator());
+  all_data.resize(num * items_per_sample);
+  int ret = CollectPqTrainingSamplesTo(
+      holder, limit, vec_bytes,
+      [&](size_t slot, const void *row) {
+        store(all_data, slot, row);
+        return 0;
+      },
+      budget_samples);
+  if (ret == 0) *output = std::move(all_data);
+  return ret;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 // Preserve legacy sampling order with O(limit * vector_size) copied data.
 // Iterators may reuse their buffers. Leave output unchanged on read failure.
+template <typename Alloc>
+inline int ReadPqTrainingSamples(const core::IndexHolder::Pointer &holder,
+                                 size_t limit, size_t vec_bytes,
+                                 std::vector<uint8_t, Alloc> *output,
+                                 bool budget_samples = false) {
+  return CollectPqTrainingSamplesImpl(
+      holder, limit, vec_bytes, vec_bytes, output,
+      [vec_bytes](std::vector<uint8_t, Alloc> &data, size_t slot,
+                  const void *row) {
+        std::memcpy(data.data() + slot * vec_bytes, row, vec_bytes);
+      },
+      budget_samples);
+}
+
 inline int CollectPqTrainingSamplesStatus(
     const core::IndexHolder::Pointer &holder, size_t limit, size_t vec_bytes,
     std::vector<uint8_t> *output) {
-  return CollectPqTrainingSamplesImpl(
-      holder, limit, vec_bytes, vec_bytes, output,
-      [vec_bytes](std::vector<uint8_t> &data, size_t slot, const void *row) {
-        std::memcpy(data.data() + slot * vec_bytes, row, vec_bytes);
-      });
+  return ReadPqTrainingSamples(holder, limit, vec_bytes, output);
 }
 
 inline bool CollectPqTrainingSamples(const core::IndexHolder::Pointer &holder,
                                      size_t limit, size_t vec_bytes,
                                      std::vector<uint8_t> *output) {
-  return CollectPqTrainingSamplesStatus(holder, limit, vec_bytes, output) == 0;
+  return ReadPqTrainingSamples(holder, limit, vec_bytes, output) == 0;
 }
 
 // Borrow only from sources that explicitly guarantee immutable, stable data.
 // NotImplemented permits the copying fallback; other errors must propagate.
 // On failure both outputs remain unchanged.
+template <typename Alloc>
 inline int BorrowPqTrainingSamples(const core::IndexHolder::Pointer &holder,
                                    size_t limit, size_t vec_bytes,
-                                   std::vector<const void *> *output,
-                                   std::shared_ptr<const void> *lifetime) {
+                                   std::vector<const void *, Alloc> *output,
+                                   std::shared_ptr<const void> *lifetime,
+                                   bool budget_samples = false) {
   if (!holder || !output || !lifetime || !limit || !vec_bytes)
     return core::IndexError_InvalidArgument;
   auto *stable = dynamic_cast<core::StableVectorHolder *>(holder.get());
@@ -125,9 +180,10 @@ inline int BorrowPqTrainingSamples(const core::IndexHolder::Pointer &holder,
   if (!owner) return core::IndexError_Runtime;
   ret = CollectPqTrainingSamplesImpl(
       holder, limit, vec_bytes, 1, output,
-      [](std::vector<const void *> &data, size_t slot, const void *row) {
+      [](std::vector<const void *, Alloc> &data, size_t slot, const void *row) {
         data[slot] = row;
-      });
+      },
+      budget_samples);
   if (ret == 0) *lifetime = std::move(owner);
   return ret;
 }

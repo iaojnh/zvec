@@ -19,12 +19,15 @@
 #include <chrono>
 #include <cstring>
 #include <future>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_framework.h>
 #include "tests/test_util.h"
+#include "../../../ailego/buffer/pool_payload_budget.h"
 #include "diskann_holder.h"
 #include "diskann_params.h"
+#include "diskann_util.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -467,4 +470,174 @@ TEST_F(DiskAnnBuilderTest, MemoryLimitCapsPqChunkCountTurbo) {
   DiskAnnPqMeta pq_meta{};
   std::memcpy(&pq_meta, data.data(), sizeof(pq_meta));
   EXPECT_EQ(2U, pq_meta.chunk_num);
+}
+
+TEST_F(DiskAnnBuilderTest, RestoreQuantizerFromMetaBufferPreservesNoMemory) {
+  constexpr uint32_t kDim = 256;
+  constexpr uint32_t kChunks = 32;
+  IndexMeta meta(IndexMeta::DataType::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+
+  auto source = IndexFactory::CreateQuantizer("PqInt8Quantizer");
+  ASSERT_NE(source, nullptr);
+  Params params;
+  params.set("num_chunk", kChunks);
+  ASSERT_EQ(0, source->init(meta, params));
+  std::string serialized;
+  ASSERT_EQ(0, source->serialize(&serialized));
+
+  // 256-dim PQ8 codebook needs 256 * 256 * 4 = 256 KiB. Under a 64 KiB pool,
+  // budgeted restoration must propagate IndexError_NoMemory (not NoExist),
+  // whereas unbudgeted restoration succeeds on the normal heap.
+  auto &pool = zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t prev_cap = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 10));
+  const auto restore =
+      zvec::ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(prev_cap)); });
+  zvec::turbo::Quantizer::Pointer restored;
+  EXPECT_EQ(IndexError_NoMemory,
+            DiskAnnUtil::create_quantizer_from_meta_buffer(
+                serialized, meta, kChunks, /*legacy=*/false,
+                /*budget_memory=*/true, &restored));
+  EXPECT_EQ(nullptr, restored);
+
+  ASSERT_EQ(0, DiskAnnUtil::create_quantizer_from_meta_buffer(
+                   serialized, meta, kChunks, /*legacy=*/false,
+                   /*budget_memory=*/false, &restored));
+  ASSERT_NE(nullptr, restored);
+  EXPECT_FALSE(restored->budget_memory());
+}
+
+TEST_F(DiskAnnBuilderTest,
+       PartialSubmitFailureWaitsSubmittedWorkersAcrossAllStagesAndRebuilds) {
+  constexpr size_t kDim = 16;
+  constexpr size_t kDocCnt = 32;
+  IndexMeta meta(IndexMeta::DataType::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+
+  auto holder =
+      make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(kDim);
+  for (size_t i = 0; i < kDocCnt; ++i) {
+    NumericalVector<float> vec(kDim);
+    for (size_t d = 0; d < kDim; ++d) {
+      vec[d] = static_cast<float>(i + 1) * 0.25f + static_cast<float>(d) * 0.1f;
+    }
+    ASSERT_TRUE(holder->emplace(i, vec));
+  }
+
+  class PartialSubmitThreads : public IndexThreads {
+   public:
+    class Group : public TaskGroup {
+     public:
+      Group(bool should_fail, std::atomic<bool> *first_completed)
+          : should_fail_(should_fail), first_completed_(first_completed) {}
+
+      ~Group() override {
+        wait_finish();
+      }
+
+      void submit(zvec::ailego::ClosureHandler &&task) override {
+        const size_t idx = submit_count_++;
+        if (should_fail_ && idx == 1) {
+          throw std::bad_alloc();
+        }
+        if (should_fail_ && idx == 0) {
+          auto release_fut = release_first_.get_future();
+          auto *completed = first_completed_;
+          workers_.emplace_back([task = std::move(task),
+                                 fut = std::move(release_fut), completed]() {
+            fut.wait();
+            task->run();
+            completed->store(true, std::memory_order_release);
+          });
+          return;
+        }
+        workers_.emplace_back([task = std::move(task)]() { task->run(); });
+      }
+
+      void wait_finish() override {
+        if (should_fail_ && !released_) {
+          released_ = true;
+          release_first_.set_value();
+        }
+        for (auto &w : workers_) {
+          if (w.joinable()) w.join();
+        }
+        workers_.clear();
+      }
+
+      bool is_finished() const override {
+        return workers_.empty();
+      }
+
+     private:
+      bool should_fail_{false};
+      bool released_{false};
+      size_t submit_count_{0};
+      std::atomic<bool> *first_completed_{nullptr};
+      std::promise<void> release_first_;
+      std::vector<std::thread> workers_;
+    };
+
+    PartialSubmitThreads(size_t count, size_t fail_group_index,
+                         std::atomic<bool> *first_completed)
+        : count_(count),
+          fail_group_index_(fail_group_index),
+          first_completed_(first_completed) {}
+
+    size_t count() const override {
+      return count_;
+    }
+
+    void stop() override {}
+
+    void submit(zvec::ailego::ClosureHandler &&task) override {
+      task->run();
+    }
+
+    int indexof_this() const override {
+      return 0;
+    }
+
+    TaskGroup::Pointer make_group() override {
+      const size_t idx = groups_created_++;
+      return std::make_shared<Group>(idx == fail_group_index_,
+                                     first_completed_);
+    }
+
+   private:
+    size_t count_{2};
+    size_t fail_group_index_{0};
+    std::atomic<size_t> groups_created_{0};
+    std::atomic<bool> *first_completed_{nullptr};
+  };
+
+  Params params;
+  params.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 16);
+  params.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 24);
+  params.set(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, 4);
+  params.set(PARAM_DISKANN_BUILDER_THREAD_COUNT, 2);
+
+  // Groups 0, 1, 2 correspond to build_internal, prune_internal, and
+  // generate_quantized_data respectively.
+  for (size_t stage = 0; stage < 3; ++stage) {
+    SCOPED_TRACE(stage);
+    auto builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
+    ASSERT_NE(builder, nullptr);
+    ASSERT_EQ(0, builder->init(meta, params, make_turbo_quantizer(meta)));
+    ASSERT_EQ(0, builder->train(holder));
+
+    std::atomic<bool> first_completed{false};
+    auto threads =
+        std::make_shared<PartialSubmitThreads>(2, stage, &first_completed);
+    EXPECT_EQ(IndexError_NoMemory, builder->build(threads, holder));
+    EXPECT_TRUE(first_completed.load(std::memory_order_acquire));
+  }
+
+  // Subsequent normal build completes cleanly.
+  auto rebuilt = IndexFactory::CreateBuilder("DiskAnnBuilder");
+  ASSERT_NE(rebuilt, nullptr);
+  ASSERT_EQ(0, rebuilt->init(meta, params, make_turbo_quantizer(meta)));
+  ASSERT_EQ(0, rebuilt->train(holder));
+  ASSERT_EQ(0, rebuilt->build(holder));
 }
