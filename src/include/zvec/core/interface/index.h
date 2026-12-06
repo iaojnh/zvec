@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <variant>
 #include <vector>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
@@ -189,6 +190,20 @@ class ZVEC_CORE_API Index {
  public:
   typedef std::shared_ptr<Index> Pointer;
   virtual ~Index();
+
+  class DocumentBufferReturn {
+   public:
+    explicit operator bool() const { return serial_ != 0; }
+    void recycle(core::IndexDocumentList &documents) const;
+
+   private:
+    friend class Index;
+    std::weak_ptr<IndexContextRegistry> registry_;
+    std::thread::id thread_;
+    uint64_t serial_{0};
+  };
+  DocumentBufferReturn document_buffer_return(
+      const core::IndexDocumentList &documents) const;
 
   // static Index::Pointer Create(const BaseIndexParam &param); // IndexFactory
   virtual int open(const std::string &file_path,

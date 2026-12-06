@@ -94,8 +94,13 @@ class ProcessRssBudget {
     // permanent native image/stack allowances, reserved virtual pages and
     // pending OS allocations. The provider owns this classification.
     size_t owned_resident{0};
+    bool complete{false};
   };
   using ResidentReader = ResidentSample (*)();
+  // An optional current observation for a raw sample that would deny growth.
+  // Keep its directory lock until this observation has been published.
+  using OverlapReader = ResidentSample (*)(size_t, size_t, uint64_t,
+                                           std::unique_lock<std::mutex> &);
   struct ResidentSampleToken {
     uint64_t configuration{0};
     uint64_t observation{0};
@@ -157,6 +162,11 @@ class ProcessRssBudget {
     Sample rss{};
     Sample native{};
   };
+  struct RetiredOverlap {
+    uint64_t observation{0};
+    size_t bytes{0};
+  };
+
   struct MappingProjection {
     struct Sample {
       uint64_t epoch{0};
@@ -184,6 +194,7 @@ class ProcessRssBudget {
 
     Sample rss{};
     Sample native{};
+    RetiredOverlap retired{};
   };
 
   // One stamp per projected page, compressed into the slab's existing
@@ -256,6 +267,47 @@ class ProcessRssBudget {
     update_available(BudgetUpdate::kObservation);
   }
 
+  struct ProcessSample {
+    size_t rss = 0;
+    size_t footprint = 0;
+  };
+  using ProcessReader = ProcessSample (*)();
+  struct FilledRange {
+    size_t bytes = 0;
+    uint64_t epoch = 0;
+  };
+
+  bool begin_fill(FilledRange &range, size_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!process_reader_) return true;
+    // A refill of sampled backing may create fresh resident pages.
+    if (range.epoch && range.epoch != fill_epoch_ &&
+        std::min(bytes, range.bytes) > available()) return false;
+    retire_fill_locked(range);
+    fill_inflight_ += bytes;
+    range = {bytes, 0};
+    update_available();
+    return true;
+  }
+
+  void finish_fill(FilledRange &range, size_t written) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!process_reader_) return;
+    assert(!range.epoch && written <= range.bytes);
+    fill_inflight_ -= range.bytes;
+    range = {written, fill_epoch_};
+    filled_live_ += written;
+    completed_unobserved_ += written;
+    update_available();
+  }
+
+  void retire_fill(FilledRange &range) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!process_reader_) return;
+    retire_fill_locked(range);
+    update_available();
+  }
+
   static size_t headroom(size_t limit) {
     if (!limit) return 0;
     return std::min(std::max(size_t{1}, limit / 8),
@@ -265,7 +317,9 @@ class ProcessRssBudget {
   bool configure(size_t limit, Reader reader,
                  NativeReader native_reader = nullptr,
                  size_t permanent_backing = 0,
-                 ResidentReader resident_reader = nullptr) {
+                 ResidentReader resident_reader = nullptr,
+                 OverlapReader overlap_reader = nullptr,
+                 ProcessReader process_reader = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (permanent_backing &&
         (!limit || this->limit() ||
@@ -278,6 +332,14 @@ class ProcessRssBudget {
             : ResidentSample{limit && reader ? reader() : 0, 0};
     const size_t rss = resident.rss;
     if (limit && !rss) return false;
+    if (limit && process_reader) {
+      process_sample_ = process_reader();
+      if (!process_sample_.rss) return false;
+      last_attempt_ = std::chrono::steady_clock::now();
+      ++fill_epoch_;
+      completed_unobserved_ = 0;
+      sample_failed_ = false;
+    }
     NativeSample native;
     if (limit && native_reader && !native_reader(&native)) return false;
     // Permanent image/stack allowances are outside the ownership provider's
@@ -294,9 +356,11 @@ class ProcessRssBudget {
     if (limit && native_reader) {
       publish_native(native);
     }
+    process_reader_ = process_reader;
     native_reader_ = native_reader;
     reader_ = reader;
     resident_reader_ = resident_reader;
+    overlap_reader_ = overlap_reader;
     invalidate_resident_samples();
     resident_retired_bytes_ = 0;
     recovery_sample_pending_ = false;
@@ -456,7 +520,7 @@ class ProcessRssBudget {
   // when an address is unmapped and reused during the scan.
   ResidentSampleToken begin_resident_sample() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!limit() || !reader_ || native_reader_ ||
+    if (process_reader_ || !limit() || !reader_ || native_reader_ ||
         resident_retired_bytes_ == std::numeric_limits<size_t>::max())
       return {};
     // An abandoned scan cannot defer observations indefinitely. Refresh
@@ -476,8 +540,99 @@ class ProcessRssBudget {
             active_resident_scan_};
   }
 
-  bool publish_resident_sample(ResidentSampleToken token,
-                               ResidentSample sample) {
+
+  // Scheduling hint only. A proof can improve a projected RSS denial, but
+  // cannot release native capacity, bypass policy, or shrink actual RSS.
+  uint64_t complete_resident_scan() const {
+    return complete_resident_scan_.load(std::memory_order_relaxed);
+  }
+
+  bool await_resident_proof(size_t bytes, uint64_t initial_scan) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!bytes || !overlap_reader_ ||
+        external_pressure_ != PressureLevel::kNormal ||
+        complete_resident_scan() != initial_scan ||
+        !has_resident_uncertainty() || available() >= bytes ||
+        admission_paused())
+      return false;
+    const size_t best_usage = add_saturated(
+        std::max(add_saturated(rss(), rss_materialized_), backing_),
+        add_saturated(pending_allocations_, pending_materializations_));
+    return !ReaderMargin::FromUsage(limit(), best_usage).denies(bytes);
+  }
+
+  std::optional<size_t> resident_confirmation_request(
+      std::optional<size_t> worker_request = std::nullopt) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!has_resident_uncertainty() || admission_paused()) return std::nullopt;
+    const size_t best_usage = add_saturated(
+        std::max(rss(), backing_),
+        add_saturated(pending_allocations_, pending_materializations_));
+    const auto best = ReaderMargin::FromUsage(limit(), best_usage);
+    std::lock_guard<std::mutex> publication_lock(watch_mutex_);
+    const auto eligible = [&](size_t bytes) {
+      return rss_margin_.denies(bytes) && !native_margin_.denies(bytes) &&
+             !best.denies(bytes);
+    };
+    if (worker_request)
+      return eligible(*worker_request) ? worker_request : std::nullopt;
+    std::optional<size_t> required;
+    for (auto *watch = watches_; watch; watch = watch->next_) {
+      const size_t bytes = watch->required_room_;
+      if (watch->denial_.rss_blocked && eligible(bytes) &&
+          (!required || bytes < *required))
+        required = bytes;
+    }
+    return required;
+  }
+
+  // Optional fills must clear the pressure exit watermark before they can
+  // use new capacity. Ask for enough proof to cover both, without granting it.
+  std::optional<size_t> cache_confirmation_request(size_t bytes) {
+    if (!defer_optional_reclaim(bytes)) return std::nullopt;
+    return add_saturated(bytes, 2 * headroom(limit()));
+  }
+
+  bool defer_optional_reclaim(size_t bytes) const {
+    if (pause_optional_eviction_.load(std::memory_order_relaxed) && pressure()) return true;
+    return bytes && bytes <= optional_cache_room_.load(std::memory_order_relaxed);
+  }
+
+  // Only the maintenance worker invokes the range reader. The registry
+  // guard returned by the reader binds its final validation to publication.
+  std::optional<bool> refresh_owned_ranges(ResidentSampleToken token,
+                                           size_t required_room = 0) {
+    OverlapReader read;
+    size_t before, target;
+    uint64_t observation;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      read = overlap_reader_;
+      if (!read) return std::nullopt;
+      if (!token.scan || token.scan != active_resident_scan_ ||
+          token.configuration != resident_configuration_ ||
+          token.observation != rss_epoch_ || !reader_ || native_reader_ ||
+          overlap_sequence_ == std::numeric_limits<uint64_t>::max())
+        return false;
+      observation = ++overlap_sequence_;
+      before = reader_();
+      if (!before) return false;
+      const size_t exposure = add_saturated(
+          backing_,
+          add_saturated(pending_allocations_, pending_materializations_));
+      const size_t need =
+          add_saturated(exposure, std::max(headroom(limit()), required_room));
+      const size_t room = limit() - std::min(limit(), before);
+      target = before >= limit() ? 0 : need - std::min(need, room);
+    }
+    std::unique_lock<std::mutex> registry;
+    ResidentSample sample{before, 0};
+    if (target) sample = read(before, target, observation, registry);
+    if (target && !registry.owns_lock()) return std::nullopt;
+    return publish_resident_sample(token, sample, observation);
+  }
+  bool publish_resident_sample(ResidentSampleToken token, ResidentSample sample,
+                               uint64_t observation = 0) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!token.configuration ||
         token.configuration != resident_configuration_ || !limit() ||
@@ -512,6 +667,9 @@ class ProcessRssBudget {
     if (rss < sample.rss) credit -= std::min(credit, sample.rss - rss);
     recovery_sample_pending_ = false;
     publish(rss, credit);
+    if (sample.complete)
+      complete_resident_scan_.store(token.scan, std::memory_order_relaxed);
+    published_overlap_ = observation;
     return true;
   }
 
@@ -663,6 +821,28 @@ class ProcessRssBudget {
   }
 
  private:
+  void retire_fill_locked(FilledRange &range) {
+    if (range.epoch) {
+      filled_live_ -= range.bytes;
+      if (range.epoch == fill_epoch_) completed_unobserved_ -= range.bytes;
+    } else {
+      fill_inflight_ -= range.bytes;
+    }
+    range = {};
+  }
+
+  ProcessReader process_reader_ = nullptr;
+  ProcessSample process_sample_;
+  uint64_t fill_epoch_ = 1;
+  size_t filled_live_ = 0;
+  size_t completed_unobserved_ = 0;
+  size_t fill_inflight_ = 0;
+  bool sample_failed_ = false;
+  std::chrono::steady_clock::time_point last_attempt_{};
+  std::atomic<bool> pause_optional_eviction_{false};
+  unsigned high_samples_ = 0;
+  size_t previous_high_ = 0;
+
   enum class BudgetUpdate { kAccounting, kObservation, kRelease };
 
   struct ReaderMargin {
@@ -723,7 +903,12 @@ class ProcessRssBudget {
     retire_new_backing(bytes, projection.native.epoch, native.unsampled,
                        native_new_backing_);
     remember_resident_retirement(bytes);
-    estimate_.release(bytes - rss.unsampled, backing_);
+    // Only a matching foreground publication names the contributing mappings.
+    size_t loss = bytes - rss.unsampled;
+    if (projection.retired.observation &&
+        projection.retired.observation == published_overlap_)
+      loss = std::min(loss, projection.retired.bytes);
+    estimate_.release(loss, backing_);
     if (bytes != rss.unsampled) ++resident_generation_;
     native_estimate_.release(bytes - native.unsampled, backing_);
     const auto sampled =
@@ -787,7 +972,7 @@ class ProcessRssBudget {
   }
 
   bool admission_paused() const {
-    return external_pressure_ == PressureLevel::kCritical ||
+    return (process_reader_ && sample_failed_) || external_pressure_ == PressureLevel::kCritical ||
            recovery_sample_pending_ ||
            rss_sample_failures_ == kMaxSampleFailures ||
            native_sample_failures_ == kMaxSampleFailures;
@@ -945,6 +1130,39 @@ class ProcessRssBudget {
 
   void refresh_locked(bool force,
                       std::optional<size_t> required_room = std::nullopt) {
+    if (process_reader_ && !limit()) return;
+    if (process_reader_ && limit()) {
+      const auto now = std::chrono::steady_clock::now();
+      const auto period = (force || (pressure() && completed_unobserved_))
+                              ? std::chrono::milliseconds(2)
+                              : std::chrono::milliseconds(20);
+      if (now - last_attempt_ < period) return;
+      last_attempt_ = now;
+      const auto sample = process_reader_();
+      sample_failed_ = !sample.rss;
+      if (sample_failed_) {
+        pause_optional_eviction_.store(true, std::memory_order_relaxed);
+        record_sample_result(false, rss_sample_failures_);
+        update_available();
+        return;
+      }
+      process_sample_ = sample;
+      ++fill_epoch_;
+      completed_unobserved_ = 0;
+      rss_sample_failures_ = 0;
+      recovery_sample_pending_ = false;
+      const auto measured = std::max(sample.rss, sample.footprint);
+      const bool high = measured >= limit() - headroom(limit()) / 2;
+      high_samples_ = high ? std::min(3u, high_samples_ + 1) : 0;
+      // After a bounded high-water pass, hold reclamation until there is
+      // measured progress. Optional growth remains paused.
+      pause_optional_eviction_.store(external_pressure_ == PressureLevel::kNormal &&
+            (!high || high_samples_ < 2 || (high_samples_ >= 3 && measured >= previous_high_)));
+      previous_high_ = measured;
+      publish(sample.rss);
+      return;
+    }
+
     if (!limit()) return;
     const auto now = std::chrono::steady_clock::now();
     if (!force && now - sampled_at_ < std::chrono::milliseconds(20)) {
@@ -954,9 +1172,9 @@ class ProcessRssBudget {
     const bool preserve_scan =
         required_room && external_pressure_ == PressureLevel::kCritical;
     if (scan_in_progress && (!force || preserve_scan)) return;
-    const auto resident = resident_reader_
-                              ? resident_reader_()
-                              : ResidentSample{reader_ ? reader_() : 0, 0};
+    auto resident = resident_reader_
+                        ? resident_reader_()
+                        : ResidentSample{reader_ ? reader_() : 0, 0};
     const size_t rss = resident.rss;
     if (rss && scan_in_progress && required_room) {
       // Keep the scan if the raw sample neither admits this request nor
@@ -1043,6 +1261,7 @@ class ProcessRssBudget {
   }
 
   void publish(size_t rss, size_t owned_resident = 0) {
+    published_overlap_ = 0;
     observe_raw_rss_locked(rss);
     // The provider already excludes permanent native owners. Deducting their
     // unrelated quota again would erase valid registered-mapping residency.
@@ -1096,6 +1315,14 @@ class ProcessRssBudget {
 
   size_t projected_usage(const Estimate &estimate, size_t materialized,
                          size_t new_backing) const {
+    if (process_reader_ && &estimate == &estimate_) {
+      assert(filled_live_ <= backing_);
+      const size_t unobserved = add_saturated(backing_ - filled_live_, completed_unobserved_);
+      const size_t copies = materialized - std::min(materialized, new_backing);
+      return add_saturated(std::max(process_sample_.rss, process_sample_.footprint),
+          add_saturated(unobserved, add_saturated(copies,
+              add_saturated(pending_materializations_, pending_allocations_))));
+    }
     // Only current-epoch OS births prove the lifetime and materialization
     // debits refer to the same bytes. Reuse/copy work belongs to independent
     // exposure and cannot hide behind a different owner's lazy allowance.
@@ -1187,12 +1414,25 @@ class ProcessRssBudget {
     // before an uncertain lifetime projection drives cache reclamation.
     const size_t confirmed_usage =
         add_saturated(measured, pending_allocations_);
-    const bool uncertain = cap && resident_reader_ && !native_reader_ &&
+    const bool uncertain = !process_reader_ && cap && resident_reader_ && !native_reader_ &&
                            !admission_paused() && confirmed_usage < usage &&
                            confirmed_usage < cap;
     resident_uncertainty_.store(uncertain, std::memory_order_relaxed);
     resident_confirmation_.store(
         pressure && external_pressure_ == PressureLevel::kNormal && uncertain,
+        std::memory_order_relaxed);
+    // This is only a reason to postpone an optional eviction. Hard admission
+    // still uses the verified projection; no resident credit is published here.
+    const size_t best_usage = add_saturated(
+        std::max(add_saturated(rss(), rss_materialized_), backing_),
+        add_saturated(pending_allocations_, pending_materializations_));
+    const size_t reserve = 2 * margin;
+    const size_t optimistic_room = cap - std::min(cap, best_usage);
+    optional_cache_room_.store(
+        pressure && external_pressure_ == PressureLevel::kNormal && uncertain &&
+                optimistic_room > reserve
+            ? optimistic_room - reserve
+            : 0,
         std::memory_order_relaxed);
     if (recovered || reusable)
       record_recovery_locked(/*reuse_only=*/!recovered);
@@ -1214,6 +1454,9 @@ class ProcessRssBudget {
   std::mutex mutex_;
   Reader reader_{nullptr};
   ResidentReader resident_reader_{nullptr};
+  uint64_t overlap_sequence_{0};
+  uint64_t published_overlap_{0};
+  OverlapReader overlap_reader_{nullptr};
   size_t backing_{0};
   // This exclusion lasts for the owners' entire process lifetime, including
   // while the RSS gate is disabled. It must never be deducted a second time.
@@ -1250,10 +1493,12 @@ class ProcessRssBudget {
   size_t native_new_backing_{0};
   uint64_t rss_epoch_{0};
   uint64_t native_epoch_{0};
+  std::atomic<size_t> optional_cache_room_{0};
   std::atomic<bool> resident_confirmation_{false};
   std::atomic<bool> resident_uncertainty_{false};
   std::atomic<uint64_t> resident_generation_{0};
   uint64_t resident_configuration_{0};
+  std::atomic<uint64_t> complete_resident_scan_{0};
   uint64_t resident_scan_sequence_{0};
   uint64_t active_resident_scan_{0};
   std::chrono::steady_clock::time_point resident_scan_started_{};

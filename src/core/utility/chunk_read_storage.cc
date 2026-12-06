@@ -1,3 +1,6 @@
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 // Copyright 2025-present the zvec project
 // Licensed under the Apache License, Version 2.0.
 #include "chunk_read_storage.h"
@@ -791,9 +794,13 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       return buffer;
     }
     if (!claimed) return nullptr;
+    if (pool.defer_optional_cache_reclaim(capacity)) {
+      cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
+      return nullptr;
+    }
     reclaim_layout(layout, capacity);
     auto *buffer = pool.try_acquire_cache_buffer(capacity);
-    for (size_t attempt = 0; !buffer && attempt < 4; ++attempt) {
+    for (size_t attempt = 0; !buffer && !pool.defer_optional_cache_reclaim(capacity) && attempt < 4; ++attempt) {
       pool.request_cache_reclaim(capacity);
       ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
           capacity);
@@ -886,8 +893,19 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
         Pool::get_instance().request_cache_reclaim(capacity);
       return nullptr;
     }
+#if defined(__APPLE__) && TARGET_OS_OSX
+    if (!Pool::get_instance().begin_cache_read(buffer, requested)) {
+      Pool::get_instance().release_cache_buffer(buffer);
+      cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
+      item->refs.store(kUnloaded, std::memory_order_release);
+      return nullptr;
+    }
+#endif
     const bool valid = read_data(physical, requested, buffer->data,
                                  item->offset + item->bytes - physical);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    Pool::get_instance().finish_cache_read(buffer, valid ? item->offset + item->bytes - physical : 0);
+#endif
     item->buffer = buffer;
     item->capacity.store(capacity, std::memory_order_relaxed);
     item->data.store(buffer->data + item->offset - physical,
