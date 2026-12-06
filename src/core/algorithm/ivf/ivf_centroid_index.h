@@ -214,7 +214,7 @@ class IVFCentroidIndex {
       const IndexCluster::CentroidList &centroid_list);
 
   //! Quantize the centroid vectors in holder
-  IndexHolder::Pointer quantize_holder(const IndexHolder::Pointer &holder);
+  int quantize_holder(IndexHolder::Pointer *holder);
 
 
  private:

@@ -13,17 +13,86 @@
 // limitations under the License.
 #include "stratified_cluster_trainer.h"
 #include <cmath>
+#include <ailego/pattern/defer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_helper.h>
+#include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
+#include "utility/reservoir_sample_holder.h"
+#include "budgeted_cluster_workspace.h"
 #include "cluster_params.h"
 #include "holder_cluster.h"
 
 namespace zvec {
 namespace core {
+
+namespace {
+
+class BudgetedCompactIndexFeatures : public IndexFeatures {
+ public:
+  explicit BudgetedCompactIndexFeatures(const IndexMeta &meta)
+      : features_(),
+        feature_size_(meta.element_size()),
+        feature_dimension_(meta.dimension()),
+        data_type_(meta.data_type()) {}
+
+  void emplace(const void *feat) {
+    features_.append(reinterpret_cast<const char *>(feat), feature_size_);
+  }
+
+  void replace(size_t i, const void *feat) {
+    std::memcpy(const_cast<char *>(features_.data()) + feature_size_ * i, feat,
+                feature_size_);
+  }
+
+  void reserve(size_t n) {
+    features_.reserve(feature_size_ * n);
+  }
+
+  void clear() {
+    features_.clear();
+  }
+
+  size_t count() const override {
+    return feature_size_ == 0 ? 0 : features_.size() / feature_size_;
+  }
+
+  size_t dimension() const override {
+    return feature_dimension_;
+  }
+
+  const void *element(size_t i) const override {
+    return features_.data() + feature_size_ * i;
+  }
+
+  IndexMeta::DataType data_type() const override {
+    return data_type_;
+  }
+
+  bool is_compacted() const override {
+    return true;
+  }
+
+  const void *data() const override {
+    return features_.data();
+  }
+
+  size_t element_size() const override {
+    return feature_size_;
+  }
+
+ private:
+  ailego::BudgetedString features_;
+  size_t feature_size_;
+  size_t feature_dimension_;
+  IndexMeta::DataType data_type_;
+};
+
+}  // namespace
 
 const std::string StratifiedClusterTrainer::SEP_TOKEN = "*";
 const std::string StratifiedClusterTrainer::DEFAULT_CLUSTER_CLASS =
@@ -116,6 +185,10 @@ int StratifiedClusterTrainer::init(const IndexMeta &index_meta,
     return IndexError_Unsupported;
   }
 
+  budget_workspace_ = params.get_as_bool(CLUSTER_BUDGET_WORKSPACE);
+  training_storage_path_ = params.get_as_string(CLUSTER_TRAINING_STORAGE_PATH);
+  cluster_params.set(CLUSTER_BUDGET_WORKSPACE, budget_workspace_);
+  cluster_params.set(CLUSTER_TRAINING_STORAGE_PATH, training_storage_path_);
   cluster_ = IndexFactory::CreateCluster(class_name_);
   if (!cluster_) {
     LOG_ERROR("Failed to create cluster[%s]", class_name_.c_str());
@@ -136,12 +209,14 @@ int StratifiedClusterTrainer::init(const IndexMeta &index_meta,
 
 int StratifiedClusterTrainer::cleanup() {
   cluster_ = nullptr;
-  centroids_.clear();
+  budget_workspace_ = false;
+  training_storage_path_.clear();
+  IndexCluster::CentroidList().swap(centroids_);
   return 0;
 }
 
 int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
-                                    IndexHolder::Pointer holder) {
+                                    IndexHolder::Pointer holder) try {
   ailego::ElapsedTime timer;
   if (!holder) {
     return IndexError_InvalidArgument;
@@ -156,8 +231,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
     }
   }
 
-  const size_t holder_count = holder->count();
-  const bool has_known_count = holder_count != static_cast<size_t>(-1);
+  size_t holder_count = holder->count();
+  bool has_known_count = holder_count != static_cast<size_t>(-1);
   if (!std::isfinite(sample_ratio_) || sample_ratio_ < 0.0f ||
       (!has_known_count && sample_ratio_ > 0.0f)) {
     return IndexError_InvalidArgument;
@@ -176,13 +251,30 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
     train_sample_count = std::max(train_sample_count, ratio_sample_count);
   }
 
-  centroids_.clear();
+  IndexCluster::CentroidList().swap(centroids_);
+  auto streaming_cluster = dynamic_cast<HolderCluster *>(cluster_.get());
+  if (streaming_cluster && train_sample_count > 0 &&
+      (!has_known_count || train_sample_count < holder_count) &&
+      !training_storage_path_.empty()) {
+    // Keep the legacy reservoir order, but do not materialize a second heap
+    // corpus before the streaming cluster creates its pageable matrix.
+    IndexHolder::Pointer sample;
+    const int ret = CreateReservoirSampleHolder(
+        holder, train_sample_count, training_storage_path_, &sample);
+    if (ret != 0) return ret;
+    holder = std::move(sample);
+    holder_count = holder->count();
+    has_known_count = true;
+    // An unsupported cluster may still use its legacy feature interface, but
+    // must consume this completed sample, not resample or reread the source.
+    train_sample_count = 0;
+  }
+
   int result = IndexError_NotImplemented;
   // Reservoir sampling preserves every row in input order when its capacity
   // covers the known corpus. Such a request is full training, too.
   if (has_known_count &&
       (train_sample_count == 0 || train_sample_count >= holder_count)) {
-    auto streaming_cluster = dynamic_cast<HolderCluster *>(cluster_.get());
     if (streaming_cluster) {
       // A previous fallback train may still have features mounted. They are
       // not needed by a new one-shot train and must not overlap its matrix.
@@ -201,61 +293,81 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
   // Only an unsupported capability may fall back. Real read/validation errors
   // must propagate, rather than retrying an already consumed holder.
   if (result == IndexError_NotImplemented) {
-    IndexFeatures::Pointer features;
-    IndexHolder::Iterator::Pointer iter;
-    if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
-        iter_ret != 0) {
-      return iter_ret;
-    }
-    if (train_sample_count > 0) {
-      LOG_INFO(
-          "Train sampling, SampleCount=%u, SampleRatio=%f, HolderCount=%lu, "
-          "TrainCount=%lu",
-          sample_count_, sample_ratio_, holder->count(), train_sample_count);
-
-      auto sampler =
-          std::make_shared<SampleIndexFeatures<CompactIndexFeatures>>(
-              meta_, train_sample_count);
-      size_t pre_reserve = train_sample_count < holder->count()
-                               ? train_sample_count
-                               : holder->count();
-      sampler->reserve(pre_reserve);
-      for (; iter->is_valid(); iter->next()) {
-        const void *data = iter->data();
-        if (int status = iter->status(); status != 0) return status;
-        if (!data) return IndexError_ReadData;
-        sampler->emplace(data);
+    const bool fallback_budgeted = budget_workspace_ ||
+                                   !training_storage_path_.empty() ||
+                                   ShouldBudgetWorkspace(holder.get());
+    // Both fallback paths consume fallible holders. A lazy read can fail
+    // after is_valid(), and advancing past the final row can report an error.
+    auto collect = [&](auto &features) -> int {
+      IndexHolder::Iterator::Pointer iter;
+      if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+          iter_ret != 0) {
+        return iter_ret;
       }
-      features = sampler;
-    } else {
+      for (; iter->is_valid(); iter->next()) {
+        if (int error = iter->status()) return error;
+        const void *row = iter->data();
+        if (int error = iter->status()) return error;
+        if (!row) return IndexError_ReadData;
+        features.emplace(row);
+      }
+      return iter->status();
+    };
+    auto materialize = [&](auto tag) -> IndexFeatures::Pointer {
+      using CompactFeatures = decltype(tag);
+      if (train_sample_count > 0) {
+        LOG_INFO(
+            "Train sampling, SampleCount=%u, SampleRatio=%f, HolderCount=%lu, "
+            "TrainCount=%lu",
+            sample_count_, sample_ratio_, holder->count(), train_sample_count);
+
+        auto sampler =
+            std::make_shared<SampleIndexFeatures<CompactFeatures>>(
+                meta_, train_sample_count);
+        size_t pre_reserve = train_sample_count < holder->count()
+                                 ? train_sample_count
+                                 : holder->count();
+        sampler->reserve(pre_reserve);
+        result = collect(*sampler);
+        return sampler;
+      }
       LOG_INFO(
           "Do no sampling, SampleCount=%u, SampleRatio=%f, "
           "HolderCount=%lu, TrainCount=%lu",
           sample_count_, sample_ratio_, holder->count(), holder->count());
 
-      auto no_sampler = std::make_shared<CompactIndexFeatures>(meta_);
+      auto no_sampler = std::make_shared<CompactFeatures>(meta_);
       // A multipass holder normally knows its size. Avoid repeatedly
       // reallocating the full training corpus as features are appended.
       if (holder->count() != static_cast<size_t>(-1)) {
         no_sampler->reserve(holder->count());
       }
-      for (; iter->is_valid(); iter->next()) {
-        const void *data = iter->data();
-        if (int status = iter->status(); status != 0) return status;
-        if (!data) return IndexError_ReadData;
-        no_sampler->emplace(data);
-      }
+      result = collect(*no_sampler);
+      return no_sampler;
+    };
+    IndexFeatures::Pointer features =
+        fallback_budgeted ? materialize(BudgetedCompactIndexFeatures(meta_))
+                          : materialize(CompactIndexFeatures(meta_));
 
-      features = no_sampler;
-    }
-
-    if (int status = iter->status(); status != 0) return status;
-    iter.reset();
+    if (result != 0) return result;
 
     // A requested sample may exceed the corpus, and an iterator's size may be
     // unknown until it has been consumed. Report the actual training input.
     stats_.set_trained_count(features->count());
     holder.reset();
+    auto *budgeted_cluster =
+        dynamic_cast<BudgetedClusterWorkspace *>(cluster_.get());
+    const bool toggled_cluster_budget =
+        budgeted_cluster != nullptr && fallback_budgeted != budget_workspace_;
+    if (toggled_cluster_budget) {
+      budgeted_cluster->set_budget_workspace(fallback_budgeted);
+    }
+    AILEGO_DEFER([budgeted_cluster, toggled_cluster_budget,
+                  previous_budget = budget_workspace_]() {
+      if (toggled_cluster_budget) {
+        budgeted_cluster->set_budget_workspace(previous_budget);
+      }
+    });
     result = cluster_->mount(features);
     if (result != 0) {
       LOG_ERROR("Failed to mount features of cluster[%s], error: %d, %s",
@@ -305,6 +417,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
   stats_.set_trained_costtime(timer.milli_seconds());
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int StratifiedClusterTrainer::load(IndexStorage::Pointer cntr) {
@@ -312,75 +426,39 @@ int StratifiedClusterTrainer::load(IndexStorage::Pointer cntr) {
     LOG_ERROR("IndexStorage is nullptr.");
     return IndexError_InvalidArgument;
   }
-  std::shared_ptr<MemoryIndexBundle> bundle =
-      std::make_shared<MemoryIndexBundle>();
-  if (!bundle) {
-    LOG_ERROR("New MemoryInndexBundle failed.");
-    return IndexError_NoMemory;
-  }
 
-  auto results = cntr->get_all();
-  for (auto &it : results) {
-    IndexStorage::Segment::Pointer &seg = it.second;
-    if (!seg) {
-      LOG_ERROR("Get Segment %s failed.", it.first.c_str());
-      return IndexError_InvalidArgument;
-    }
-    size_t data_size = seg->data_size();
-    IndexStorage::MemoryBlock data;
-    size_t actual_size = seg->read(0, data, data_size);
-    if (actual_size != data_size) {
-      LOG_ERROR("Read data failed expect %zu, actual %zu.", data_size,
-                actual_size);
-      return IndexError_ReadData;
-    }
-    bundle->set(it.first, data.data(), data_size);
-  }
-
-  int result = IndexHelper::DeserializeFromStorage(cntr.get(), &meta_);
+  IndexMeta loaded_meta;
+  int result = IndexHelper::DeserializeFromStorage(cntr.get(), &loaded_meta);
   if (result != 0) {
     LOG_ERROR("Failed to deserialize meta from container");
     return result;
   }
 
-  result = IndexCluster::Deserialize(meta_, std::move(bundle), &centroids_);
+  result = IndexCluster::Load(loaded_meta, std::move(cntr), &centroids_);
   if (result != 0) {
     LOG_ERROR("Failed to deserialize index: %d", result);
     return result;
   }
+  meta_ = std::move(loaded_meta);
   return 0;
 }
 
 int StratifiedClusterTrainer::dump(const IndexDumper::Pointer &dumper) {
-  IndexBundle::Pointer bundle;
-  int result = IndexCluster::Serialize(meta_, centroids_, &bundle);
-  if (result != 0) {
-    LOG_ERROR("IndexCluster Serialize failed with ret %d.", result);
-    return result;
+  if (!dumper) {
+    return IndexError_InvalidArgument;
   }
-
-  result = IndexHelper::SerializeToDumper(meta_, dumper.get());
+  for (const auto &it : centroids_) {
+    if (!it.is_matched(meta_)) {
+      return IndexError_Mismatch;
+    }
+  }
+  int result = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (result != 0) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return result;
   }
 
-  for (const auto &it : bundle->all()) {
-    size_t data_size = it.second.size();
-    result = dumper->append(it.first, data_size, 0, 0);
-    if (result != 0) {
-      LOG_ERROR("Dumper append meta %s %zu failed.", it.first.c_str(),
-                data_size);
-      return IndexError_PackIndex;
-    }
-    size_t actual_size = dumper->write(it.second.buffer(), data_size);
-    if (actual_size != data_size) {
-      LOG_ERROR("Dumper segment %s expect %zu, actual %zu.", it.first.c_str(),
-                data_size, actual_size);
-      return IndexError_PackIndex;
-    }
-  }
-  return 0;
+  return IndexCluster::Dump(meta_, centroids_, dumper);
 }
 
 const IndexMeta &StratifiedClusterTrainer::meta() const {

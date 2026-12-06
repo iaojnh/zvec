@@ -388,6 +388,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   uint32_t thread_count_{0};
   uint32_t sample_count_{0};
   float sample_ratio_{0.0};
+  bool budget_workspace_{false};
+  std::string training_storage_path_;
   uint32_t block_vector_count_{kDefaultBlockCount};
   bool cluster_auto_tuning_{false};
   bool store_original_features_{false};
