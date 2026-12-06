@@ -100,13 +100,16 @@ class SegmentImpl : public Segment,
   SegmentImpl(const std::string &path, const CollectionSchema &schema,
               const SegmentMeta &segment_meta, const IDMap::Ptr &id_map,
               const DeleteStore::Ptr &delete_store,
-              const VersionManager::Ptr &version_manager)
+              const VersionManager::Ptr &version_manager,
+              std::shared_ptr<std::vector<uint64_t>> doc_ids = {})
       : path_(path),
         collection_schema_(std::make_shared<CollectionSchema>(schema)),
         segment_meta_(std::make_shared<SegmentMeta>(segment_meta)),
         version_manager_(version_manager),
         id_map_(id_map),
-        delete_store_(delete_store) {
+        delete_store_(delete_store),
+        doc_ids_(doc_ids ? std::move(doc_ids)
+                         : std::make_shared<std::vector<uint64_t>>()) {
     seg_path_ = FileHelper::MakeSegmentPath(path_, segment_meta.id());
   }
 
@@ -482,10 +485,19 @@ class SegmentImpl : public Segment,
   DeleteStore::Ptr delete_store_;
 
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
-  std::vector<uint64_t> doc_ids_;
+  // Sealed DDL generations share the immutable local-to-global mapping.
+  // Only writers and initial load append IDs, before the mapping is shared.
+  std::shared_ptr<std::vector<uint64_t>> doc_ids_;
 
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
+
+  bool check_identity_doc_ids() const {
+    for (size_t i = 0; i < doc_ids_->size(); ++i) {
+      if ((*doc_ids_)[i] != i) return false;
+    }
+    return true;
+  }
 
   PersistedBlocks<int> persist_block_offsets_;
   PersistedBlocks<BlockMeta> persist_block_metas_;
@@ -643,13 +655,7 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
 
   // All persisted doc IDs must be loaded before checking identity.
   if (options_.read_only_) {
-    has_identity_doc_ids_ = true;
-    for (size_t i = 0; i < doc_ids_.size(); ++i) {
-      if (doc_ids_[i] != i) {
-        has_identity_doc_ids_ = false;
-        break;
-      }
-    }
+    has_identity_doc_ids_ = check_identity_doc_ids();
   }
 
   return Status::OK();
@@ -698,17 +704,9 @@ Status SegmentImpl::close() {
     invert_indexers_.reset();
   }
   close_fts_indexers();
-  for (const auto &[name, indexers] : vector_indexers_) {
-    for (auto indexer : indexers) {
-      indexer->close();
-    }
-  }
+  // Persisted handles may also belong to another schema generation or an
+  // active vector reader. The last handle owner closes the index.
   vector_indexers_.clear();
-  for (const auto &[name, indexers] : quant_vector_indexers_) {
-    for (auto indexer : indexers) {
-      indexer->close();
-    }
-  }
   quant_vector_indexers_.clear();
   for (auto [name, indexer] : memory_vector_indexers_) {
     indexer->close();
@@ -752,9 +750,9 @@ uint64_t SegmentImpl::doc_count_snapshot() const {
 }
 
 uint64_t SegmentImpl::doc_count(const IndexFilter::Ptr filter) {
-  uint64_t doc_count = doc_ids_.size();
+  uint64_t doc_count = doc_ids_->size();
   if (filter) {
-    for (const auto &doc_id : doc_ids_) {
+    for (const auto &doc_id : *doc_ids_) {
       if (filter->is_filtered(doc_id)) {
         doc_count--;
       }
@@ -779,7 +777,7 @@ Status SegmentImpl::insert_scalar(InvertedColumnIndexer::Ptr &indexer,
                                   const Doc &doc,
                                   const FieldSchema::Ptr &field) {
   auto value = doc.get<ValueType>(field->name());
-  auto segment_doc_id = doc_ids_.size();
+  auto segment_doc_id = doc_ids_->size();
   if (value.has_value()) {
     if constexpr (std::is_same_v<ValueType, std::vector<bool>>) {
       return indexer->insert(segment_doc_id, value.value());
@@ -1047,7 +1045,7 @@ Status SegmentImpl::internal_insert(Doc &doc) {
   mem_block.max_doc_id_ = g_doc_id;
   mem_block.doc_count_ = mem_block.doc_count_ + 1;
 
-  doc_ids_.push_back(g_doc_id);
+  doc_ids_->push_back(g_doc_id);
 
   return Status::OK();
 }
@@ -1267,15 +1265,15 @@ Doc::Ptr SegmentImpl::fetch(
   }
 
   int segment_doc_id = 0;
-  auto it = std::lower_bound(doc_ids_.begin(), doc_ids_.end(), g_doc_id);
-  if (it != doc_ids_.end() && *it == g_doc_id) {
-    segment_doc_id = static_cast<int>(std::distance(doc_ids_.begin(), it));
+  auto it = std::lower_bound(doc_ids_->begin(), doc_ids_->end(), g_doc_id);
+  if (it != doc_ids_->end() && *it == g_doc_id) {
+    segment_doc_id = static_cast<int>(std::distance(doc_ids_->begin(), it));
   } else {
     LOG_ERROR(
         "g_doc_id[%zu] not found in doc_ids_[%zu], min_doc_id[%zu] "
         "max_doc_id[%zu], meta[%s]",
-        (size_t)g_doc_id, doc_ids_.size(), (size_t)doc_ids_.front(),
-        (size_t)doc_ids_.back(), segment_meta_->to_string_formatted().c_str());
+        (size_t)g_doc_id, doc_ids_->size(), (size_t)doc_ids_->front(),
+        (size_t)doc_ids_->back(), segment_meta_->to_string_formatted().c_str());
     return nullptr;
   }
 
@@ -1585,9 +1583,10 @@ DocPtrList SegmentImpl::fetch_batch(
   rows.reserve(doc_ids.size());
   positions.reserve(doc_ids.size());
   for (size_t pos = 0; pos < doc_ids.size(); ++pos) {
-    auto it = std::lower_bound(doc_ids_.begin(), doc_ids_.end(), doc_ids[pos]);
-    if (it == doc_ids_.end() || *it != doc_ids[pos]) continue;
-    rows.push_back(static_cast<int>(it - doc_ids_.begin()));
+    auto it =
+        std::lower_bound(doc_ids_->begin(), doc_ids_->end(), doc_ids[pos]);
+    if (it == doc_ids_->end() || *it != doc_ids[pos]) continue;
+    rows.push_back(static_cast<int>(it - doc_ids_->begin()));
     positions.push_back(pos);
   }
   if (rows.empty()) return result;
@@ -1863,9 +1862,9 @@ Status SegmentImpl::create_vector_index(
     block.set_id(block_id);
     block.set_type(BlockType::VECTOR_INDEX);
     block.set_columns({column});
-    block.set_min_doc_id(doc_ids_.front());
-    block.set_max_doc_id(doc_ids_.back());
-    block.set_doc_count(doc_ids_.size());
+    block.set_min_doc_id(doc_ids_->front());
+    block.set_max_doc_id(doc_ids_->back());
+    block.set_doc_count(doc_ids_->size());
     new_segment_meta->add_persisted_block(block);
 
     *segment_meta = new_segment_meta;
@@ -3270,7 +3269,7 @@ arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
       // Locked fetch: writing segments, Parquet, and sealed IPC segments
       // whose read state could not be prepared.
       const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
-      const auto rows = doc_ids_.size();
+      const auto rows = doc_ids_->size();
       if (closed_ || blocks.size() != persist_stores_.size() ||
           (rows && blocks.empty() && !memory_store_)) {
         return arrow::Status::Invalid(
@@ -3679,19 +3678,34 @@ Status SegmentImpl::insert_array_to_invert_indexer(
 
 
 Result<Segment::Ptr> SegmentImpl::stage_column_change() const try {
-  if (segment_meta_->has_writing_forward_block()) {
-    return tl::make_unexpected(
-        Status::FailedPrecondition("Column changes require a sealed segment"));
+  std::shared_lock lock(seg_mtx_);
+  if (closed_ || segment_meta_->has_writing_forward_block()) {
+    return tl::make_unexpected(Status::FailedPrecondition(
+        "Column changes require an open sealed segment"));
   }
-  auto staged =
-      std::make_shared<SegmentImpl>(path_, *collection_schema_, *segment_meta_,
-                                    id_map_, delete_store_, version_manager_);
-  auto options = options_;
-  options.read_only_ = true;
-  const auto opened = staged->Open(options);
-  CHECK_RETURN_STATUS_EXPECTED(opened);
-  staged->block_id_allocator_.store(
-      std::max(staged->block_id_allocator_.load(), block_id_allocator_.load()));
+  auto staged = std::make_shared<SegmentImpl>(
+      path_, *collection_schema_, *segment_meta_, id_map_, delete_store_,
+      version_manager_, doc_ids_);
+  staged->options_ = options_;
+  staged->options_.read_only_ = true;
+  staged->sealed_ = true;
+  staged->filter_ = std::make_shared<SegmentIndexFilter>(delete_store_, staged);
+  staged->persist_stores_ = persist_stores_;
+  staged->invert_indexers_ = invert_indexers_;
+  staged->fts_indexer_ = fts_indexer_;
+  staged->has_fts_ = has_fts_;
+  staged->vector_indexers_ = vector_indexers_;
+  staged->quant_vector_indexers_ = quant_vector_indexers_;
+  staged->has_identity_doc_ids_ =
+      options_.read_only_ ? has_identity_doc_ids_ : check_identity_doc_ids();
+  staged->persist_block_offsets_ = persist_block_offsets_;
+  staged->persist_block_metas_ = persist_block_metas_;
+  staged->persisted_read_state_ = persisted_read_state_;
+  auto next_block = block_id_allocator_.load();
+  for (const auto &block : segment_meta_->persisted_blocks()) {
+    next_block = std::max<BlockID>(next_block, block.id() + 1);
+  }
+  staged->block_id_allocator_.store(next_block);
   staged->column_change_ = std::make_unique<ColumnChange>();
   staged->column_change_->original = segment_meta_;
   return staged;
@@ -3952,8 +3966,8 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
       block.set_id(new_block_id);
       block.set_type(BlockType::SCALAR_INDEX);
       block.set_doc_count(new_column->length());
-      block.set_min_doc_id(doc_ids_.front());
-      block.set_max_doc_id(doc_ids_.back());
+      block.set_min_doc_id(doc_ids_->front());
+      block.set_max_doc_id(doc_ids_->back());
       block.set_columns({column_schema->name()});
 
       segment_meta_->add_persisted_block(block);
@@ -4116,8 +4130,8 @@ Status SegmentImpl::alter_column(const std::string &column_name,
       block.set_id(new_block_id);
       block.set_type(BlockType::SCALAR_INDEX);
       block.set_doc_count(new_column->length());
-      block.set_min_doc_id(doc_ids_.front());
-      block.set_max_doc_id(doc_ids_.back());
+      block.set_min_doc_id(doc_ids_->front());
+      block.set_max_doc_id(doc_ids_->back());
       block.set_columns({new_column_schema->name()});
 
       segment_meta_->add_persisted_block(block);
@@ -4421,7 +4435,7 @@ SegmentImpl::build_persisted_read_state() const {
 
   const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
   if (blocks.size() != persist_stores_.size() ||
-      (sealed && blocks.empty() && !doc_ids_.empty())) {
+      (sealed && blocks.empty() && !doc_ids_->empty())) {
     return tl::make_unexpected(
         Status::InternalError("Incomplete IPC forward stores"));
   }
@@ -4459,7 +4473,7 @@ SegmentImpl::build_persisted_read_state() const {
 
   auto next = std::make_shared<PersistedReadState>();
   next->owning_views = sealed;
-  next->num_rows = static_cast<int64_t>(doc_ids_.size());
+  next->num_rows = static_cast<int64_t>(doc_ids_->size());
   ForwardColumn::ChunkLayouts forward_layouts;
   std::map<std::vector<uint64_t>, size_t> layouts;
   size_t fetchable = 0;
@@ -4657,7 +4671,7 @@ const std::vector<BlockMeta> &SegmentImpl::get_persist_block_metas(
 }
 
 Status SegmentImpl::load_persist_scalar_blocks() {
-  doc_ids_.reserve(segment_meta_->doc_count());
+  doc_ids_->reserve(segment_meta_->doc_count());
   for (const auto &block : segment_meta_->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
       auto forward_path = FileHelper::MakeForwardBlockPath(
@@ -4696,8 +4710,8 @@ Status SegmentImpl::load_persist_scalar_blocks() {
           return Status::InternalError("Array type mismatch");
         }
         auto *values = uint64_array->raw_values();
-        doc_ids_.insert(doc_ids_.end(), values,
-                        values + uint64_array->length());
+        doc_ids_->insert(doc_ids_->end(), values,
+                         values + uint64_array->length());
       }
     }
   }
@@ -5255,26 +5269,26 @@ BlockID SegmentImpl::allocate_block_id() {
 
 Status SegmentImpl::get_global_doc_ids(std::vector<int64_t> &doc_ids) const {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-  const size_t n = doc_ids_.size();
+  const size_t n = doc_ids_->size();
   for (auto &doc_id : doc_ids) {
     if (doc_id == -1) continue;
     if (doc_id < 0 || static_cast<size_t>(doc_id) >= n) {
       return Status::InvalidArgument("segment_doc_id out of range: ", doc_id);
     }
-    doc_id = static_cast<int64_t>(doc_ids_[doc_id]);
+    doc_id = static_cast<int64_t>((*doc_ids_)[doc_id]);
   }
   return Status::OK();
 }
 
 
 Result<uint64_t> SegmentImpl::get_global_doc_id(uint32_t segment_doc_id) const {
-  // Read-only lookup into doc_ids_.
+  // Read-only lookup into doc_ids_->
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-  if (segment_doc_id >= doc_ids_.size()) {
+  if (segment_doc_id >= doc_ids_->size()) {
     return tl::make_unexpected(
         Status::InvalidArgument("segment_doc_id out of range"));
   }
-  return doc_ids_[segment_doc_id];
+  return (*doc_ids_)[segment_doc_id];
 }
 
 
@@ -5407,7 +5421,7 @@ Status SegmentImpl::insert_fts_indexer(Doc &doc) {
   for (const auto &field : collection_schema_->fts_fields()) {
     auto value = doc.get<std::string>(field->name());
     if (value.has_value()) {
-      auto segment_doc_id = doc_ids_.size();
+      auto segment_doc_id = doc_ids_->size();
       auto s =
           fts_indexer_->insert(field->name(), segment_doc_id, value.value());
       if (!s.ok()) {
