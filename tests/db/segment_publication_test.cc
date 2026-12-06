@@ -23,8 +23,12 @@ class SegmentPublicationTest : public testing::TestWithParam<bool> {
     auto opened = Collection::CreateAndOpen(path_, schema, {false, GetParam()});
     ASSERT_TRUE(opened.has_value()) << opened.error().message();
     collection_ = std::move(*opened);
+    ASSERT_NO_FATAL_FAILURE(Insert("key"));
+  }
+
+  void Insert(const char *key) {
     std::vector<Doc> docs(1);
-    docs.front().set_pk("key");
+    docs.front().set_pk(key);
     ASSERT_TRUE(docs.front().set<int32_t>("value", 7));
     auto inserted = collection_->insert(docs);
     ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
@@ -84,6 +88,26 @@ TEST_P(SegmentPublicationTest, FailedFlushCanReadAndRetry) {
   ASSERT_TRUE(collection_->flush().ok());
   ASSERT_NO_FATAL_FAILURE(Reopen());
   ASSERT_NO_FATAL_FAILURE(ExpectValue("value"));
+}
+
+TEST_P(SegmentPublicationTest, RetryPublishesTheDeletionSnapshotWithTheBlock) {
+  ASSERT_TRUE(collection_->flush().ok());
+  auto deleted = collection_->delete_({"key"});
+  ASSERT_TRUE(deleted.has_value());
+  ASSERT_TRUE(deleted->front().ok());
+  ASSERT_NO_FATAL_FAILURE(Insert("kept"));
+  ASSERT_NO_FATAL_FAILURE(BlockNextManifest());
+  EXPECT_FALSE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(Unblock());
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(Reopen());
+  SearchQuery query;
+  query.filter_ = "value = 7";
+  query.topk_ = 10;
+  auto rows = collection_->query(query);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_EQ(1u, rows->size());
+  EXPECT_EQ("kept", rows->front()->pk_ref());
 }
 
 TEST_P(SegmentPublicationTest, FailedColumnChangePreservesSealedBlocks) {
