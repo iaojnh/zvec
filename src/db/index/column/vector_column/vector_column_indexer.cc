@@ -33,6 +33,17 @@ VectorColumnIndexer::Ptr VectorColumnIndexer::CreateForCollection(
   return indexer;
 }
 
+VectorColumnIndexer::~VectorColumnIndexer() noexcept {
+  if (!close_on_release_) return;
+  try {
+    if (index->close() != 0)
+      LOG_ERROR("Failed to close vector index [%s]", index_file_path_.c_str());
+  } catch (...) {
+    // Engine cleanup or a logging callback can throw. The index smart pointer
+    // still releases the engine and storage as its members unwind.
+  }
+}
+
 Status VectorColumnIndexer::open(
     const vector_column_params::ReadOptions &read_options) {
   if (index != nullptr) {
@@ -80,6 +91,7 @@ Status VectorColumnIndexer::create_proxima_index(
   if (ret != 0)
     return ProximaEngineHelper::index_status(ret, "Failed to open index");
   index = std::move(candidate);
+  close_on_release_ = true;
   return Status::OK();
 } catch (const std::bad_alloc &) {
   return ProximaEngineHelper::index_status(core::IndexError_NoMemory,
@@ -100,6 +112,7 @@ Status VectorColumnIndexer::close() {
   if (index == nullptr) {
     return Status::InvalidArgument("Index not opened");
   }
+  close_on_release_ = false;
 
   const int ret = index->close();
   if (ret != 0)

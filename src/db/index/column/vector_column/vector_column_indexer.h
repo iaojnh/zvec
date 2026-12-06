@@ -50,7 +50,7 @@ class VectorColumnIndexer {
     is_sparse_ = field_schema.is_sparse_vector();
   }
 
-  virtual ~VectorColumnIndexer() = default;
+  virtual ~VectorColumnIndexer() noexcept;
 
   static Ptr CreateForCollection(const std::string &index_file_path,
                                  const FieldSchema &field_schema);
@@ -142,6 +142,9 @@ class VectorColumnIndexer {
   Status create_proxima_index(
       const vector_column_params::ReadOptions &read_options);
   bool collection_positional_keys_{false};
+  // A failed explicit close may already have flushed or cleaned up part of a
+  // writable index. Only the explicit caller may choose to retry it.
+  bool close_on_release_{false};
 
  protected:
   friend ProximaEngineHelper;

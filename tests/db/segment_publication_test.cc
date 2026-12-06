@@ -23,10 +23,10 @@ class SegmentPublicationTest : public testing::TestWithParam<bool> {
     auto opened = Collection::CreateAndOpen(path_, schema, options_);
     ASSERT_TRUE(opened.has_value()) << opened.error().message();
     collection_ = std::move(*opened);
-    ASSERT_NO_FATAL_FAILURE(Insert("key"));
+    ASSERT_NO_FATAL_FAILURE(insert("key"));
   }
 
-  void Insert(const char *key) {
+  void insert(const char *key) {
     std::vector<Doc> docs(1);
     docs.front().set_pk(key);
     ASSERT_TRUE(docs.front().set<int32_t>("value", 7));
@@ -40,7 +40,7 @@ class SegmentPublicationTest : public testing::TestWithParam<bool> {
     std::filesystem::remove_all(path_);
   }
 
-  void BlockNextManifest() {
+  void block_next_manifest() {
     constexpr char prefix[] = "manifest.";
     uint64_t version = 0;
     for (const auto &entry : std::filesystem::directory_iterator(path_)) {
@@ -56,18 +56,18 @@ class SegmentPublicationTest : public testing::TestWithParam<bool> {
     ASSERT_TRUE(std::filesystem::create_directory(blocked_));
   }
 
-  void Unblock() {
+  void unblock() {
     ASSERT_TRUE(std::filesystem::remove(blocked_));
   }
 
-  void Reopen() {
+  void reopen() {
     collection_.reset();
     auto opened = Collection::Open(path_, options_);
     ASSERT_TRUE(opened.has_value()) << opened.error().message();
     collection_ = std::move(*opened);
   }
 
-  void ExpectValue(const std::string &field) {
+  void expect_value(const std::string &field) {
     auto result =
         collection_->fetch({"key"}, std::vector<std::string>{field}, false);
     ASSERT_TRUE(result.has_value()) << result.error().message();
@@ -82,13 +82,13 @@ class SegmentPublicationTest : public testing::TestWithParam<bool> {
 };
 
 TEST_P(SegmentPublicationTest, FailedFlushCanReadAndRetry) {
-  ASSERT_NO_FATAL_FAILURE(BlockNextManifest());
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
   EXPECT_FALSE(collection_->flush().ok());
-  ASSERT_NO_FATAL_FAILURE(Unblock());
-  ASSERT_NO_FATAL_FAILURE(ExpectValue("value"));
+  ASSERT_NO_FATAL_FAILURE(unblock());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
   ASSERT_TRUE(collection_->flush().ok());
-  ASSERT_NO_FATAL_FAILURE(Reopen());
-  ASSERT_NO_FATAL_FAILURE(ExpectValue("value"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
 }
 
 TEST_P(SegmentPublicationTest, RetryPublishesTheDeletionSnapshotWithTheBlock) {
@@ -96,12 +96,12 @@ TEST_P(SegmentPublicationTest, RetryPublishesTheDeletionSnapshotWithTheBlock) {
   auto deleted = collection_->delete_({"key"});
   ASSERT_TRUE(deleted.has_value());
   ASSERT_TRUE(deleted->front().ok());
-  ASSERT_NO_FATAL_FAILURE(Insert("kept"));
-  ASSERT_NO_FATAL_FAILURE(BlockNextManifest());
+  ASSERT_NO_FATAL_FAILURE(insert("kept"));
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
   EXPECT_FALSE(collection_->flush().ok());
-  ASSERT_NO_FATAL_FAILURE(Unblock());
+  ASSERT_NO_FATAL_FAILURE(unblock());
   ASSERT_TRUE(collection_->flush().ok());
-  ASSERT_NO_FATAL_FAILURE(Reopen());
+  ASSERT_NO_FATAL_FAILURE(reopen());
   SearchQuery query;
   query.filter_ = "value = 7";
   query.topk_ = 10;
@@ -116,15 +116,15 @@ TEST_P(SegmentPublicationTest, FailedColumnChangePreservesSealedBlocks) {
   auto column =
       std::make_shared<FieldSchema>("original", DataType::INT32, false);
   ASSERT_TRUE(collection_->add_column(column, "value").ok());
-  ASSERT_NO_FATAL_FAILURE(BlockNextManifest());
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
   EXPECT_FALSE(collection_->alter_column("original", "renamed").ok());
-  ASSERT_NO_FATAL_FAILURE(Unblock());
-  ASSERT_NO_FATAL_FAILURE(ExpectValue("original"));
-  ASSERT_NO_FATAL_FAILURE(Reopen());
-  ASSERT_NO_FATAL_FAILURE(ExpectValue("original"));
+  ASSERT_NO_FATAL_FAILURE(unblock());
+  ASSERT_NO_FATAL_FAILURE(expect_value("original"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("original"));
   ASSERT_TRUE(collection_->alter_column("original", "renamed").ok());
-  ASSERT_NO_FATAL_FAILURE(Reopen());
-  ASSERT_NO_FATAL_FAILURE(ExpectValue("renamed"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("renamed"));
 }
 
 INSTANTIATE_TEST_SUITE_P(StorageModes, SegmentPublicationTest, testing::Bool());
