@@ -14,16 +14,21 @@
 #include "ivf_builder.h"
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "algorithm/cluster/cluster_params.h"
+#include "algorithm/cluster/stratified_cluster_trainer.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -1178,6 +1183,94 @@ TEST_F(IVFBuilderTest, TestTrainWithTrainer1Level) {
 
   auto centroid_index = builder.centroid_index();
   EXPECT_EQ(centroid_index->centroids_count(), 4);
+}
+
+TEST_F(IVFBuilderTest, ConsumesTrainerCentroidsWithoutBundleRoundTrip) {
+  struct Trainer : StratifiedClusterTrainer {
+    int init(const IndexMeta &meta, const Params &params) override {
+      return StratifiedClusterTrainer::init(meta, params);
+    }
+    const IndexCluster::CentroidList &centroids() const override {
+      return rows;
+    }
+    IndexBundle::Pointer indexes() const override {
+      ADD_FAILURE() << "IVF should read trainer centroids directly";
+      return nullptr;
+    }
+    IndexCluster::CentroidList rows;
+  };
+  auto trainer = std::make_shared<Trainer>();
+  Params params;
+  params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "4");
+  ASSERT_EQ(0, trainer->init(index_meta_, params));
+  std::vector<float> row(dimension_);
+  for (size_t i = 0; i < 4; ++i) {
+    std::fill(row.begin(), row.end(), static_cast<float>(i));
+    trainer->rows.emplace_back(row.data(), index_meta_.element_size());
+  }
+
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(trainer));
+  EXPECT_EQ(4u, builder.centroid_index()->centroids_count());
+  trainer.reset();
+
+  prepare_index_holder(0, 16);
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+}
+
+TEST_F(IVFBuilderTest, TrainingScratchIsExplicitWithAnActivePool) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64U << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  auto root =
+      std::filesystem::absolute(IVFUtility::GenerateRandomPath("ivf-training"));
+  ASSERT_TRUE(std::filesystem::create_directories(root));
+  auto remove_root = ScopeGuard::Make([&] {
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+  });
+  params_.set(PARAM_IVF_BUILDER_TRAIN_SAMPLE_COUNT, 32U);
+  for (const auto *centers : {"4", "4*2"}) {
+    params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, centers);
+    for (bool buffered : {false, true}) {
+      SCOPED_TRACE(centers);
+      SCOPED_TRACE(buffered);
+      if (buffered)
+        params_.set(CLUSTER_TRAINING_STORAGE_PATH,
+                    FileHelper::PathToUtf8(root / "workspace"));
+      IVFBuilder builder;
+      ASSERT_EQ(0, builder.init(index_meta_, params_));
+      prepare_index_holder(0, 64);
+      ASSERT_EQ(0, builder.train(threads_, holder_));
+      ASSERT_EQ(0, builder.build(threads_, holder_));
+      EXPECT_EQ(std::filesystem::directory_iterator(root),
+                std::filesystem::directory_iterator());
+    }
+    params_.erase(CLUSTER_TRAINING_STORAGE_PATH);
+  }
+}
+
+TEST_F(IVFBuilderTest, RelativeWorkspaceTrainsWideVectorsBesideTheIndex) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64U << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  dimension_ = 1024;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  prepare_index_holder(0, 32);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "20");
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "OptKmeansCluster");
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH,
+              IVFUtility::GenerateRandomPath("ivf-relative-workspace"));
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  ASSERT_EQ(0, builder.train(threads, holder_));
+  EXPECT_EQ(20u, builder.centroid_index()->centroids_count());
 }
 
 TEST_F(IVFBuilderTest, TestBuildWith2Level) {

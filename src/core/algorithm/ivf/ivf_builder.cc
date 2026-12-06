@@ -17,6 +17,7 @@
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/cluster/stratified_cluster_trainer.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
 #include "ivf_dumper.h"
@@ -136,6 +137,11 @@ int IVFBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
   quantized_meta_.set_reformer(std::string(), 0, ailego::Params());
   quantized_meta_.set_converter(std::string(), 0, ailego::Params());
   params_ = params;
+  budget_workspace_ = params.get_as_bool(CLUSTER_BUDGET_WORKSPACE);
+  training_storage_path_ = params.get_as_string(CLUSTER_TRAINING_STORAGE_PATH);
+  // The build workspace is a local runtime setting, not index metadata.
+  params_.erase(CLUSTER_BUDGET_WORKSPACE);
+  params_.erase(CLUSTER_TRAINING_STORAGE_PATH);
 
   if (!IndexFactory::HasMetric(meta_.metric_name())) {
     LOG_ERROR("Metric %s not exist", meta_.metric_name().c_str());
@@ -260,6 +266,8 @@ int IVFBuilder::cleanup() {
   cluster_class_.clear();
   converter_class_.clear();
   cluster_params_.clear();
+  budget_workspace_ = false;
+  training_storage_path_.clear();
 
   labels_.clear();
   centroid_index_.reset();
@@ -290,7 +298,7 @@ int IVFBuilder::cleanup() {
 }
 
 int IVFBuilder::train(IndexThreads::Pointer threads,
-                      IndexHolder::Pointer holder) {
+                      IndexHolder::Pointer holder) try {
   LOG_INFO("Begin IVFBuilder::train with holder");
   if (state_ != INITED) {
     LOG_ERROR("IVFBuilder train failed, wrong state=%d", state_);
@@ -347,9 +355,11 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
 
   state_ = TRAINED;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
+int IVFBuilder::train(const IndexTrainer::Pointer &trainer) try {
   LOG_DEBUG("Begin IVFBuilder::train by trainer");
   ailego::ElapsedTime timer;
 
@@ -363,12 +373,22 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
     return IndexError_InvalidArgument;
   }
 
-  IndexCluster::CentroidList centroid_list;
-  IndexBundle::Pointer boundle = trainer->indexes();
-  int ret = IndexCluster::Deserialize(trainer->meta(), boundle, &centroid_list);
-  ivf_check_with_msg(ret, "Failed to deserialize index");
-
   const IndexMeta &meta = trainer->meta();
+  IndexCluster::CentroidList decoded;
+  const auto *centroid_trainer =
+      dynamic_cast<const StratifiedClusterTrainer *>(trainer.get());
+  if (!centroid_trainer) {
+    const int ret =
+        IndexCluster::Deserialize(meta, trainer->indexes(), &decoded);
+    ivf_check_with_msg(ret, "Failed to deserialize index");
+  }
+  const auto &centroids =
+      centroid_trainer ? centroid_trainer->centroids() : decoded;
+  if (centroids.empty()) return IndexError_InvalidArgument;
+  for (const auto &centroid : centroids) {
+    if (!centroid.is_matched(meta)) return IndexError_Mismatch;
+  }
+
   if (meta.data_type() != converted_meta_.data_type() ||
       meta.metric_name().compare(converted_meta_.metric_name()) != 0 ||
       meta.element_size() != converted_meta_.element_size()) {
@@ -387,40 +407,39 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
   if (turbo_quantizer_) {
     converted_meta_.set_quantizer(std::string(), 0, ailego::Params());
   }
-  centroid_index_ = std::make_shared<IVFCentroidIndex>();
-  if (!centroid_index_) {
-    return IndexError_NoMemory;
-  }
-  ret = centroid_index_->init(converted_meta_, params_);
+  auto centroid_index = std::make_shared<IVFCentroidIndex>();
+  int ret = centroid_index->init(converted_meta_, params_);
   ivf_check_error_code(ret);
 
-  ret = centroid_index_->build(centroid_list);
+  ret = centroid_index->build(centroids);
   ivf_check_with_msg(ret, "Failed to build centroid index");
 
+  std::shared_ptr<IVFCentroidIndex> searcher_centroid_index;
   if (params_.has(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS)) {
     //! Quantize the centroids for searcher
-    searcher_centroid_index_ = std::make_shared<IVFCentroidIndex>();
-    if (!searcher_centroid_index_) {
-      return IndexError_NoMemory;
-    }
+    searcher_centroid_index = std::make_shared<IVFCentroidIndex>();
     ailego::Params params;
     params_.get(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_PARAMS, &params);
-    searcher_centroid_index_->set_quantizer(
+    searcher_centroid_index->set_quantizer(
         params_.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS),
         params);
-    ret = searcher_centroid_index_->init(converted_meta_, params_);
+    ret = searcher_centroid_index->init(converted_meta_, params_);
     ivf_check_error_code(ret);
 
-    ret = searcher_centroid_index_->build(centroid_list);
+    ret = searcher_centroid_index->build(centroids);
     ivf_check_with_msg(ret, "Failed to build centroid index");
   }
 
+  centroid_index_ = std::move(centroid_index);
+  searcher_centroid_index_ = std::move(searcher_centroid_index);
   stats_.set_trained_costtime(timer.milli_seconds());
 
   LOG_DEBUG("End IVFBuilder::train by trainer");
 
   state_ = TRAINED;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFBuilder::build(IndexThreads::Pointer threads,
@@ -776,6 +795,8 @@ int IVFBuilder::parse_general_params(const ailego::Params &params) {
 }
 
 int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
+  params.set(CLUSTER_BUDGET_WORKSPACE, budget_workspace_);
+  params.set(CLUSTER_TRAINING_STORAGE_PATH, training_storage_path_);
   params.set(STRATIFIED_TRAINER_SAMPLE_COUNT, sample_count_);
   params.set(STRATIFIED_TRAINER_SAMPLE_RATIO, sample_ratio_);
   params.set(STRATIFIED_TRAINER_THREAD_COUNT, thread_count_);

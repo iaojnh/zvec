@@ -31,6 +31,11 @@ class StratifiedClusterTrainer : public IndexTrainer {
   //! Destructor
   ~StratifiedClusterTrainer() override = default;
 
+  // Synchronous consumers may borrow the trained centroids from this trainer.
+  virtual const IndexCluster::CentroidList &centroids() const {
+    return centroids_;
+  }
+
  protected:
   //! Initialize Trainer
   int init(const IndexMeta &meta, const ailego::Params &params) override;
@@ -66,11 +71,13 @@ class StratifiedClusterTrainer : public IndexTrainer {
   float sample_ratio_{0.0};
   uint32_t thread_count_{0u};
   bool cluster_auto_tuning_{false};
+  bool budget_workspace_{false};
   IndexCluster::Pointer cluster_{};
   IndexCluster::CentroidList centroids_{};
 
   uint32_t suggest_centriod_cnt_{0u};
   std::string class_name_;
+  std::string training_storage_path_;
   std::vector<std::string> cluster_class_;
   std::vector<uint64_t> centroid_num_vec_;
   std::vector<ailego::Params> cluster_params_;

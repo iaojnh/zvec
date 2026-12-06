@@ -232,6 +232,8 @@ int IVFIndex::open(const std::string &file_path,
   ret = restore_build_pipeline(param_);
   if (ret != 0) return ret;
   std::shared_ptr<BufferedInput> input;
+  const bool target_uses_buffer_pool =
+      storage_options.type == StorageOptions::StorageType::kBufferPool;
   bool budget_doc_cache = false;
   if (!storage_options.create_new) {
     ret = storage->open(next_path, false);
@@ -244,7 +246,7 @@ int IVFIndex::open(const std::string &file_path,
     if (ret != 0) return ret;
     is_trained_ = true;
   } else {
-    if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
+    if (target_uses_buffer_pool &&
         ailego::MemoryLimitPool::get_instance().capacity() != 0) {
       if (!TargetPathExistsForOverwrite(next_path)) {
         input = std::make_shared<BufferedInput>(input_vector_meta_,
@@ -273,6 +275,7 @@ int IVFIndex::open(const std::string &file_path,
   }
   storage_ = std::move(storage);
   buffered_input_ = std::move(input);
+  target_uses_buffer_pool_ = target_uses_buffer_pool;
   release_build_input();
   doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
   file_path_ = std::move(next_path);
@@ -336,7 +339,7 @@ int IVFIndex::train() try {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (buffered_input_) buffered_input_->reset_status();
   if (build_stage_ == BuildStage::kCollecting) {
-    if (!builder_) {
+    if (!builder_ || buffered_input_ || target_uses_buffer_pool_) {
       const int ret = reset_builder();
       if (ret != 0) return ret;
     }
@@ -379,9 +382,13 @@ int IVFIndex::reset_builder() {
   if (!next_builder) {
     return core::IndexError_NoExist;
   }
+  ailego::Params params = proxima_index_params_;
+  params.set(core::CLUSTER_BUDGET_WORKSPACE, target_uses_buffer_pool_);
+  if (buffered_input_)
+    params.set(core::CLUSTER_TRAINING_STORAGE_PATH, file_path_ + ".train");
   int ret =
       next_builder->init(converter_ ? converter_->meta() : proxima_index_meta_,
-                         proxima_index_params_, ivf_quantizer_);
+                         params, ivf_quantizer_);
   if (ret != 0) {
     return ret;
   }

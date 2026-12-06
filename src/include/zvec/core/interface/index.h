@@ -531,6 +531,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
   IVFIndexParam param_{};
   std::mutex mutex_{};
   DocCache doc_cache_{DocCache::allocator_type{false}};
+  bool target_uses_buffer_pool_{false};
   std::string file_path_;
 };
 

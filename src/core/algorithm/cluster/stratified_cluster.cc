@@ -11,10 +11,12 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <atomic>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include "budgeted_cluster_workspace.h"
 #include "cluster_params.h"
 
 namespace zvec {
@@ -22,7 +24,8 @@ namespace core {
 
 /*! Stratified Cluster
  */
-class StratifiedCluster : public IndexCluster {
+class StratifiedCluster : public IndexCluster,
+                          public BudgetedClusterWorkspace {
  public:
   //! Constructor
   StratifiedCluster() = default;
@@ -40,6 +43,7 @@ class StratifiedCluster : public IndexCluster {
   //! Cleanup Cluster
   int cleanup() override {
     features_.reset();
+    budget_workspace_ = false;
     return 0;
   }
 
@@ -53,6 +57,14 @@ class StratifiedCluster : public IndexCluster {
   int update(const ailego::Params &params) override {
     this->update_params(params);
     return 0;
+  }
+
+  void set_budget_workspace(bool enabled) noexcept override {
+    budget_workspace_ = enabled;
+  }
+
+  bool budget_workspace() const noexcept override {
+    return budget_workspace_;
   }
 
   //! Suggest dividing to K clusters
@@ -111,6 +123,14 @@ class StratifiedCluster : public IndexCluster {
   int init_second_cluster(IndexCluster::Pointer *second,
                           IndexFeatures::Pointer features);
 
+  ailego::Params sub_cluster_params(const ailego::Params &base) const {
+    ailego::Params params = base;
+    if (budget_workspace_ || !params.has(CLUSTER_BUDGET_WORKSPACE)) {
+      params.set(CLUSTER_BUDGET_WORKSPACE, budget_workspace_);
+    }
+    return params;
+  }
+
  private:
   //! Members
   IndexMeta meta_{};
@@ -120,6 +140,7 @@ class StratifiedCluster : public IndexCluster {
   uint32_t first_cluster_count_{0u};
   uint32_t second_cluster_count_{0u};
   bool auto_tuning_{false};
+  bool budget_workspace_{false};
   std::string first_cluster_class_{"OptKmeansCluster"};
   std::string second_cluster_class_{"OptKmeansCluster"};
   ailego::Params first_cluster_params_{};
@@ -209,6 +230,7 @@ int StratifiedCluster::cluster(IndexThreads::Pointer threads,
   }
 
   auto task_group = threads->make_group();
+  std::atomic<int> second_error{0};
   // The second clustering
   for (size_t i = 0; i < cents.size(); ++i) {
     if (cents[i].similars().empty()) {
@@ -219,7 +241,11 @@ int StratifiedCluster::cluster(IndexThreads::Pointer threads,
         threads_cluster[i % (threads_cluster.size())];
 
     task_group->submit(ailego::Closure::New(
-        [this, &curr_threads, &total_cluster_count, &cents](size_t index) {
+        [this, &curr_threads, &total_cluster_count, &cents,
+         &second_error](size_t index) {
+          if (second_error.load(std::memory_order_relaxed) != 0) {
+            return;
+          }
           auto &it = cents[index];
           IndexCluster::Pointer second_cluster;
           std::shared_ptr<FlexibleIndexFeatures> features =
@@ -229,6 +255,8 @@ int StratifiedCluster::cluster(IndexThreads::Pointer threads,
           int ret = this->init_second_cluster(&second_cluster, features);
           if (ret != 0) {
             LOG_ERROR("Failed to initialize the second cluster.");
+            int expected = 0;
+            second_error.compare_exchange_strong(expected, ret);
             return;
           }
 
@@ -251,12 +279,14 @@ int StratifiedCluster::cluster(IndexThreads::Pointer threads,
           if (ret != 0) {
             LOG_ERROR("Failed to cluster in second cluster: %s.",
                       second_cluster_class_.c_str());
+            int expected = 0;
+            second_error.compare_exchange_strong(expected, ret);
           }
         },
         i));
   }
   task_group->wait_finish();
-  return 0;
+  return second_error.load();
 }
 
 int StratifiedCluster::classify(IndexThreads::Pointer threads,
@@ -381,6 +411,7 @@ void StratifiedCluster::update_params(const ailego::Params &params) {
   params.get(STRATIFIED_CLUSTER_SECOND_PARAMS, &second_cluster_params_);
   params.get(STRATIFIED_CLUSTER_AUTO_TUNING, &auto_tuning_);
   params.get(STRATIFIED_CLUSTER_SECOND_POOL_COUNT, &second_threads_count_);
+  params.get(CLUSTER_BUDGET_WORKSPACE, &budget_workspace_);
 }
 
 bool StratifiedCluster::check_centroids(
@@ -413,14 +444,16 @@ int StratifiedCluster::init_sub_clusters(IndexCluster::Pointer *first,
     return IndexError_NoExist;
   }
 
-  int result = first_cluster->init(meta_, first_cluster_params_);
+  int result =
+      first_cluster->init(meta_, sub_cluster_params(first_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize first cluster: %s.",
               first_cluster_class_.c_str());
     return result;
   }
 
-  result = second_cluster->init(meta_, second_cluster_params_);
+  result =
+      second_cluster->init(meta_, sub_cluster_params(second_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize second cluster: %s.",
               second_cluster_class_.c_str());
@@ -449,7 +482,8 @@ int StratifiedCluster::init_first_cluster(IndexCluster::Pointer *first) {
     return IndexError_NoExist;
   }
 
-  int result = first_cluster->init(meta_, first_cluster_params_);
+  int result =
+      first_cluster->init(meta_, sub_cluster_params(first_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize first cluster: %s.",
               first_cluster_class_.c_str());
@@ -478,7 +512,8 @@ int StratifiedCluster::init_second_cluster(IndexCluster::Pointer *second,
     return IndexError_NoExist;
   }
 
-  int result = second_cluster->init(meta_, second_cluster_params_);
+  int result =
+      second_cluster->init(meta_, sub_cluster_params(second_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize second cluster: %s.",
               second_cluster_class_.c_str());

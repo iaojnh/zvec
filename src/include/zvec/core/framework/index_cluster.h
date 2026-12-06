@@ -17,9 +17,11 @@
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/core/framework/index_bundle.h>
+#include <zvec/core/framework/index_dumper.h>
 #include <zvec/core/framework/index_features.h>
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/core/framework/index_module.h>
+#include <zvec/core/framework/index_storage.h>
 #include <zvec/core/framework/index_threads.h>
 
 namespace zvec {
@@ -229,9 +231,17 @@ struct IndexCluster : public IndexModule {
   static int Deserialize(const IndexMeta &meta, IndexBundle::Pointer bundle,
                          CentroidList *cents);
 
+  //! Load only the centroid segments with bounded reads.
+  static int Load(const IndexMeta &meta, IndexStorage::Pointer storage,
+                  CentroidList *cents);
+
   //! Serialize centroids into bundle
   static int Serialize(const IndexMeta &meta, const CentroidList &cents,
                        IndexBundle::Pointer *out);
+
+  //! Stream the same centroid segments without materializing a whole bundle.
+  static int Dump(const IndexMeta &meta, const CentroidList &cents,
+                  const IndexDumper::Pointer &dumper);
 
   //! Initialize Cluster
   virtual int init(const IndexMeta &meta, const ailego::Params &params) = 0;

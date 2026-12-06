@@ -19,6 +19,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/algorithm/kmeans.h>
 #include <zvec/ailego/container/params.h>
@@ -34,11 +35,14 @@ using namespace zvec::ailego;
 
 namespace {
 
-TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
+void CheckRotatedIntegerCentroid(IndexMeta::DataType type, bool buffered) {
   constexpr size_t dim = 64;
   constexpr size_t count = 32;
-  constexpr size_t record_size = dim + 4 * sizeof(float) + sizeof(int32_t);
-  IndexMeta meta(IndexMeta::DT_INT8, record_size);
+  const auto units = type == IndexMeta::DT_INT8
+                         ? dim + 4 * sizeof(float) + sizeof(int32_t)
+                         : dim + 8 * sizeof(float);
+  IndexMeta meta(type, units);
+  const auto record_size = meta.element_size();
   Params metric_params;
   metric_params.set(QUANTIZED_INTEGER_METRIC_ORIGIN_METRIC_NAME,
                     "SquaredEuclidean");
@@ -51,7 +55,7 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
     // A fixed quarter-turn keeps the original input reproducible.
     std::swap(row[0], row[32]);
     row[0] = -row[0];
-    std::array<int8_t, record_size> record;
+    std::vector<int8_t> record(record_size);
     RecordQuantizer::quantize_record(row.data(), dim, meta.data_type(), true,
                                      record.data());
     features->emplace(record.data());
@@ -62,7 +66,10 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
 
   auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
   ASSERT_NE(nullptr, cluster);
-  ASSERT_EQ(0, cluster->init(meta, {}));
+  Params params;
+  if (buffered)
+    params.set(CLUSTER_TRAINING_STORAGE_PATH, "./rotated-integer-training");
+  ASSERT_EQ(0, cluster->init(meta, params));
   ASSERT_EQ(0, cluster->mount(features));
   cluster->suggest(1);
   IndexCluster::CentroidList centroids;
@@ -76,7 +83,7 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
   ASSERT_EQ(0, metric->init(meta, metric_params));
   std::array<float, dim> mean;
   for (size_t j = 0; j < dim; ++j) mean[j] = sum[j] / count;
-  std::array<int8_t, record_size> expected;
+  std::vector<int8_t> expected(record_size);
   RecordQuantizer::quantize_record(mean.data(), dim, meta.data_type(), true,
                                    expected.data());
   float expected_score, score;
@@ -86,6 +93,20 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
   distance(centroids.front().feature(), features->element(0), meta.dimension(),
            &score);
   EXPECT_NEAR(expected_score, score, 1e-2f);
+}
+
+TEST(OptKmeansCluster, RotatedIntegerCentroidsUseDecodedCoordinates) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  for (const bool buffered : {false, true}) {
+    ASSERT_EQ(0, pool.init(buffered ? (64U << 20) : 0));
+    for (const auto type : {IndexMeta::DT_INT8, IndexMeta::DT_INT4}) {
+      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(buffered);
+      CheckRotatedIntegerCentroid(type, buffered);
+    }
+  }
 }
 
 // Generate vectors on demand in one reused, deliberately unaligned buffer.
