@@ -211,10 +211,14 @@ class CollectionImpl : public Collection {
   Status switch_to_new_segment_for_writing(
       const CollectionSchema::Ptr &schema = nullptr);
 
+  Result<SegmentManager::Ptr> stage_column_segments() const;
+  Status commit_column_segments(const CollectionSchema::Ptr &schema,
+                                SegmentManager::Ptr staged);
+
   Status commit_schema_change_with_new_writing_segment(
       const CollectionSchema::Ptr &new_schema,
-      const Segment::Ptr &old_writing_segment, const Version &old_version,
-      Version *new_version, uint64_t writing_min_doc_id);
+      const Segment::Ptr &old_writing_segment, Version *new_version,
+      uint64_t writing_min_doc_id);
 
   Result<WriteResults> write_impl(std::vector<Doc> &docs, WriteMode mode);
 
@@ -494,7 +498,9 @@ Status CollectionImpl::close_unsafe() {
 
   // flush
   if (!options_.read_only_) {
-    auto s = flush_unsafe();
+    auto s = writing_segment_
+                 ? Segment::FlushForClose(writing_segment_)
+                 : Status::InternalError("Closing collection has no writer");
     if (!s.ok()) {
       result = s;
     }
@@ -734,8 +740,7 @@ Status CollectionImpl::create_index(const std::string &column_name,
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version,
-      writing_min_doc_id);
+      new_schema, old_writing_segment, &new_version, writing_min_doc_id);
   CHECK_RETURN_STATUS(s);
 
   // 4. remove old segments or block
@@ -906,8 +911,7 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version,
-      writing_min_doc_id);
+      new_schema, old_writing_segment, &new_version, writing_min_doc_id);
   CHECK_RETURN_STATUS(s);
 
   // 4. remove old segments or block
@@ -1386,31 +1390,11 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
     CHECK_RETURN_STATUS(s);
   }
 
-  auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
-
-  // add column on segment manager
-  s = segment_manager_->add_column(field_copy, expression,
-                                   options.concurrency_);
+  auto staged = stage_column_segments();
+  if (!staged) return staged.error();
+  s = (*staged)->add_column(field_copy, expression, options.concurrency_);
   CHECK_RETURN_STATUS(s);
-
-  auto min_doc_id = writing_segment_->meta()->min_doc_id();
-
-  // update new version
-  new_version.set_schema(*new_schema);
-
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
-    s = new_version.update_persisted_segment_meta(meta);
-    CHECK_RETURN_STATUS(s);
-  }
-
-  s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
-  CHECK_RETURN_STATUS(s);
-
-  return Status::OK();
+  return commit_column_segments(new_schema, std::move(*staged));
 }
 
 Status CollectionImpl::drop_column(const std::string &column_name) {
@@ -1440,30 +1424,11 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
     CHECK_RETURN_STATUS(s);
   }
 
-  auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
-
-  // drop column on segment manager
-  s = segment_manager_->drop_column(column_name);
+  auto staged = stage_column_segments();
+  if (!staged) return staged.error();
+  s = (*staged)->drop_column(column_name);
   CHECK_RETURN_STATUS(s);
-
-  auto min_doc_id = writing_segment_->meta()->min_doc_id();
-
-  // update new version
-  new_version.set_schema(*new_schema);
-
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
-    s = new_version.update_persisted_segment_meta(meta);
-    CHECK_RETURN_STATUS(s);
-  }
-
-  s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
-  CHECK_RETURN_STATUS(s);
-
-  return Status::OK();
+  return commit_column_segments(new_schema, std::move(*staged));
 }
 
 Status CollectionImpl::alter_column(const std::string &column_name,
@@ -1504,31 +1469,11 @@ Status CollectionImpl::alter_column(const std::string &column_name,
     CHECK_RETURN_STATUS(s);
   }
 
-  auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
-
-  // alter column on segment manager
-  s = segment_manager_->alter_column(column_name, field_copy,
-                                     options.concurrency_);
+  auto staged = stage_column_segments();
+  if (!staged) return staged.error();
+  s = (*staged)->alter_column(column_name, field_copy, options.concurrency_);
   CHECK_RETURN_STATUS(s);
-
-  auto min_doc_id = writing_segment_->meta()->min_doc_id();
-
-  // update new version
-  new_version.set_schema(*new_schema);
-
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
-    s = new_version.update_persisted_segment_meta(meta);
-    CHECK_RETURN_STATUS(s);
-  }
-
-  s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
-  CHECK_RETURN_STATUS(s);
-
-  return Status::OK();
+  return commit_column_segments(new_schema, std::move(*staged));
 }
 
 Result<WriteResults> CollectionImpl::insert(std::vector<Doc> &docs) {
@@ -1645,10 +1590,47 @@ bool CollectionImpl::need_switch_to_new_segment() const {
   return writing_segment_->doc_count() >= schema_->max_doc_count_per_segment();
 }
 
+Result<SegmentManager::Ptr> CollectionImpl::stage_column_segments() const try {
+  auto staged = std::make_shared<SegmentManager>();
+  for (const auto &segment : get_all_persist_segments()) {
+    auto replacement = Segment::StageColumnChange(segment);
+    if (!replacement) return tl::make_unexpected(replacement.error());
+    const auto added = staged->add_segment(std::move(*replacement));
+    CHECK_RETURN_STATUS_EXPECTED(added);
+  }
+  return staged;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED,
+             "Insufficient memory to stage column changes"));
+}
+
+Status CollectionImpl::commit_column_segments(
+    const CollectionSchema::Ptr &schema, SegmentManager::Ptr staged) try {
+  auto next_version = version_manager_->get_current_version();
+  next_version.set_schema(*schema);
+  auto replacements = staged->get_segments();
+  for (const auto &segment : replacements) {
+    const auto updated =
+        next_version.update_persisted_segment_meta(segment->meta());
+    CHECK_RETURN_STATUS(updated);
+  }
+  const auto old_writer = writing_segment_;
+  auto committed = commit_schema_change_with_new_writing_segment(
+      schema, old_writer, &next_version, old_writer->meta()->min_doc_id());
+  CHECK_RETURN_STATUS(committed);
+  segment_manager_ = std::move(staged);
+  for (const auto &segment : replacements) Segment::CommitColumnChange(segment);
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient memory to publish column changes");
+}
+
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     const CollectionSchema::Ptr &new_schema,
-    const Segment::Ptr &old_writing_segment, const Version &old_version,
-    Version *new_version, uint64_t writing_min_doc_id) {
+    const Segment::Ptr &old_writing_segment, Version *new_version,
+    uint64_t writing_min_doc_id) {
   if (new_version == nullptr) {
     return Status::InvalidArgument("new_version is null");
   }
@@ -1664,25 +1646,21 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   new_version->reset_writing_segment_meta(new_writing_segment.value()->meta());
   new_version->set_next_segment_id(segment_id_allocator_.load());
 
-  auto s = version_manager_->apply(*new_version);
+  auto s = version_manager_->publish(std::move(*new_version));
   if (!s.ok()) {
     new_writing_segment.value()->destroy();
-    return s;
-  }
-
-  s = version_manager_->flush();
-  if (!s.ok()) {
-    new_writing_segment.value()->destroy();
-    auto rollback_status = version_manager_->apply(old_version);
-    CHECK_RETURN_STATUS(rollback_status);
     return s;
   }
 
   schema_ = new_schema;
   writing_segment_ = new_writing_segment.value();
-  s = old_writing_segment->destroy();
-  if (!s.ok()) {
-    LOG_WARN("Failed to retire old writing segment: %s", s.message().c_str());
+  try {
+    s = old_writing_segment->destroy();
+    if (!s.ok()) {
+      LOG_WARN("Failed to retire old writing segment: %s", s.message().c_str());
+    }
+  } catch (const std::bad_alloc &) {
+    // An already-published schema change must survive cleanup failure.
   }
 
   return Status::OK();

@@ -66,6 +66,9 @@ class Segment {
   virtual arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) = 0;
 
+  static Result<Ptr> StageColumnChange(const Ptr &source);
+  static void CommitColumnChange(const Ptr &staged) noexcept;
+
   static Result<Ptr> CreateAndOpen(const std::string &path,
                                    const CollectionSchema &schema,
                                    SegmentID segment_id, uint64_t min_doc_id,
@@ -237,6 +240,7 @@ class Segment {
 
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;
+  static Status FlushForClose(const Ptr &segment);
 
   virtual Status dump() = 0;
 

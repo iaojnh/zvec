@@ -116,6 +116,11 @@ class SegmentImpl : public Segment,
       LOG_ERROR("Failed to close segment[%d] during destruction: %s", id(),
                 s.message().c_str());
     }
+    if (column_change_) {
+      for (const auto &[type, block] : column_change_->created) {
+        remove_column_artifact(type, block);
+      }
+    }
     if (need_destroyed_) {
       s = cleanup();
       if (!s.ok()) {
@@ -127,6 +132,9 @@ class SegmentImpl : public Segment,
       }
     }
   }
+
+  Result<Segment::Ptr> stage_column_change() const;
+  void commit_column_change() noexcept;
 
   SegmentID id() const override;
 
@@ -253,6 +261,7 @@ class SegmentImpl : public Segment,
   void remove_writing_forward_block() override;
 
   Status flush() override;
+  Status flush_for_close();
 
   Status destroy() override;
 
@@ -292,7 +301,7 @@ class SegmentImpl : public Segment,
  private:
   Status close();
   // Caller holds seg_mtx_ exclusively (insert, dump, close, or public flush).
-  Status flush_unsafe();
+  Status flush_unsafe(bool reopen_for_serving = true);
   Status cleanup();
   bool ready_for_dump_block();
 
@@ -301,10 +310,18 @@ class SegmentImpl : public Segment,
   Status load_scalar_index_blocks(bool create = false);
   Status load_vector_index_blocks();
   Status init_memory_components();
-  Status finish_memory_components();
+  Status finish_memory_components(bool reopen_for_serving,
+                                  uint32_t delete_snapshot_path_suffix);
 
+  template <typename T>
+  using PersistedBlocks =
+      std::array<std::variant<std::vector<T>,
+                              std::unordered_map<std::string, std::vector<T>>>,
+                 static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>;
   void fresh_persist_block_offset();
-  void calculate_block_offsets();
+  static void build_persist_block_offsets(const SegmentMeta &segment_meta,
+                                          PersistedBlocks<int> &offsets,
+                                          PersistedBlocks<BlockMeta> &metas);
   int find_persist_block_id(BlockType type, int segment_doc_id,
                             const std::string &col_name = "",
                             int *out_offset_idx = nullptr) const;
@@ -342,7 +359,8 @@ class SegmentImpl : public Segment,
   Status recover();
   Status open_wal_file();
   Status append_wal(const Doc &doc);
-  Status update_version(uint32_t delete_snapshot_path_suffix);
+  Status update_version(const SegmentMeta::Ptr &meta,
+                        uint32_t delete_snapshot_path_suffix);
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
 
@@ -364,6 +382,10 @@ class SegmentImpl : public Segment,
   void invalidate_fetch_projection();
 
   Status reopen_invert_indexer(bool read_only = false);
+  BlockID allocate_column_block(BlockType type);
+  std::string column_artifact_path(BlockType type, BlockID block) const;
+  void remove_column_artifact(BlockType type, BlockID block) const noexcept;
+
 
   // FTS helpers
   Status open_fts_indexers(bool create);
@@ -465,18 +487,18 @@ class SegmentImpl : public Segment,
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
 
-  std::array<std::variant<std::vector<int>,
-                          std::unordered_map<std::string, std::vector<int>>>,
-             static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>
-      persist_block_offsets_;
-  std::array<
-      std::variant<std::vector<BlockMeta>,
-                   std::unordered_map<std::string, std::vector<BlockMeta>>>,
-      static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>
-      persist_block_metas_;
+  PersistedBlocks<int> persist_block_offsets_;
+  PersistedBlocks<BlockMeta> persist_block_metas_;
 
   std::atomic<uint64_t> doc_id_allocator_{0};
   std::atomic<BlockID> block_id_allocator_{0};
+
+  struct ColumnChange {
+    SegmentMeta::Ptr original;
+    std::vector<std::pair<BlockType, BlockID>> created;
+  };
+  std::unique_ptr<ColumnChange> column_change_;
+
 
   // WAL
   WalFilePtr wal_file_{nullptr};
@@ -671,7 +693,7 @@ Status SegmentImpl::close() {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   closed_ = true;
   persisted_read_state_.reset();
-  flush_unsafe();
+  flush_unsafe(false);
   if (invert_indexers_) {
     invert_indexers_.reset();
   }
@@ -993,11 +1015,6 @@ Status SegmentImpl::internal_insert(Doc &doc) {
   uint64_t g_doc_id = doc_id_allocator_.fetch_add(1);
   doc.set_doc_id(g_doc_id);
 
-  if (ready_for_dump_block()) {
-    auto s = flush_unsafe();
-    CHECK_RETURN_STATUS(s);
-  }
-
   // init writing memory components
   if (!memory_store_) {
     auto s = init_memory_components();
@@ -1065,6 +1082,11 @@ Status SegmentImpl::insert(Doc &doc) {
 
   doc.set_operator(Operator::INSERT);
 
+  if (ready_for_dump_block()) {
+    auto flushed = flush_unsafe();
+    CHECK_RETURN_STATUS(flushed);
+  }
+
   // append WAL
   auto s = append_wal(doc);
   CHECK_RETURN_STATUS(s);
@@ -1083,6 +1105,11 @@ Status SegmentImpl::update(Doc &doc) {
   doc.set_doc_id(g_doc_id);
   doc.set_operator(Operator::UPDATE);
 
+  if (ready_for_dump_block()) {
+    auto flushed = flush_unsafe();
+    CHECK_RETURN_STATUS(flushed);
+  }
+
   // append WAL
   auto s = append_wal(doc);
   CHECK_RETURN_STATUS(s);
@@ -1094,6 +1121,11 @@ Status SegmentImpl::upsert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
 
   doc.set_operator(Operator::UPSERT);
+
+  if (ready_for_dump_block()) {
+    auto flushed = flush_unsafe();
+    CHECK_RETURN_STATUS(flushed);
+  }
 
   // append WAL
   auto s = append_wal(doc);
@@ -2406,7 +2438,12 @@ Status SegmentImpl::flush() {
   return flush_unsafe();
 }
 
-Status SegmentImpl::flush_unsafe() {
+Status SegmentImpl::flush_for_close() {
+  std::lock_guard lock(seg_mtx_);
+  return flush_unsafe(false);
+}
+
+Status SegmentImpl::flush_unsafe(bool reopen_for_serving) try {
   CHECK_SEGMENT_READONLY_RETURN_STATUS;
 
   if (wal_file_ == nullptr || !wal_file_->has_record()) {
@@ -2460,8 +2497,6 @@ Status SegmentImpl::flush_unsafe() {
     CHECK_RETURN_STATUS(s);
   }
 
-  auto block = segment_meta_->writing_forward_block().value();
-
   uint32_t delete_snapshot_path_suffix = UINT32_MAX;
   uint32_t delete_snapshot_path_suffix_current = UINT32_MAX;
   if (delete_store_) {
@@ -2472,26 +2507,17 @@ Status SegmentImpl::flush_unsafe() {
           version_manager_->delete_snapshot_path_suffix() + 1;
       std::string delete_store_path = FileHelper::MakeFilePath(
           path_, FileID::DELETE_FILE, delete_snapshot_path_suffix);
-      s = delete_store_->flush(delete_store_path);
+      s = delete_store_->snapshot(delete_store_path);
       CHECK_RETURN_STATUS(s);
     }
   }
 
-  if (memory_store_) {
-    // update segment meta with memory components
-    s = finish_memory_components();
-    CHECK_RETURN_STATUS(s);
-
-    // set a new mem block
-    auto block_id = allocate_block_id();
-    segment_meta_->set_writing_forward_block({block_id, BlockType::SCALAR,
-                                              block.max_doc_id_ + 1, 0, 0,
-                                              block.columns_});
-  }
-
-  // update version and flush
-  s = update_version(delete_snapshot_path_suffix);
+  s = memory_store_
+          ? finish_memory_components(reopen_for_serving,
+                                     delete_snapshot_path_suffix)
+          : update_version(segment_meta_, delete_snapshot_path_suffix);
   CHECK_RETURN_STATUS(s);
+  if (delete_snapshot_path_suffix != UINT32_MAX) delete_store_->mark_flushed();
 
   // clear WAL file
   if (wal_file_) {
@@ -2512,6 +2538,9 @@ Status SegmentImpl::flush_unsafe() {
   }
 
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient memory to publish flushed segment");
 }
 
 Status SegmentImpl::destroy() {
@@ -3555,8 +3584,8 @@ arrow::Status SegmentImpl::CombinedRecordBatchReader::ReadNext(
 }
 
 bool SegmentImpl::ready_for_dump_block() {
-  if (memory_store_) return memory_store_->is_full();
-  return false;
+  return memory_store_ &&
+         (memory_store_->finalized() || memory_store_->is_full());
 }
 
 template <typename ArrayType, typename ValueType>
@@ -3649,15 +3678,102 @@ Status SegmentImpl::insert_array_to_invert_indexer(
 }
 
 
+Result<Segment::Ptr> SegmentImpl::stage_column_change() const try {
+  if (segment_meta_->has_writing_forward_block()) {
+    return tl::make_unexpected(
+        Status::FailedPrecondition("Column changes require a sealed segment"));
+  }
+  auto staged =
+      std::make_shared<SegmentImpl>(path_, *collection_schema_, *segment_meta_,
+                                    id_map_, delete_store_, version_manager_);
+  auto options = options_;
+  options.read_only_ = true;
+  const auto opened = staged->Open(options);
+  CHECK_RETURN_STATUS_EXPECTED(opened);
+  staged->block_id_allocator_.store(
+      std::max(staged->block_id_allocator_.load(), block_id_allocator_.load()));
+  staged->column_change_ = std::make_unique<ColumnChange>();
+  staged->column_change_->original = segment_meta_;
+  return staged;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient memory to stage a segment"));
+}
+
+BlockID SegmentImpl::allocate_column_block(BlockType type) {
+  auto block = allocate_block_id();
+  if (column_change_) {
+    while (ailego::FileHelper::IsExist(
+        column_artifact_path(type, block).c_str())) {
+      block = allocate_block_id();
+    }
+    column_change_->created.emplace_back(type, block);
+  }
+  return block;
+}
+
+std::string SegmentImpl::column_artifact_path(BlockType type,
+                                              BlockID block) const {
+  if (type == BlockType::SCALAR) {
+    return FileHelper::MakeForwardBlockPath(path_, id(), block,
+                                            !options_.enable_mmap_);
+  }
+  return FileHelper::MakeInvertIndexPath(path_, id(), block);
+}
+
+void SegmentImpl::remove_column_artifact(BlockType type,
+                                         BlockID block) const noexcept try {
+  if (type == BlockType::SCALAR) {
+    (void)FileHelper::RemoveFile(column_artifact_path(type, block));
+  } else if (type == BlockType::SCALAR_INDEX) {
+    (void)FileHelper::RemoveDirectory(column_artifact_path(type, block));
+  }
+} catch (const std::bad_alloc &) {
+  LOG_WARN("Could not remove column block %u in segment %u", block, id());
+}
+
+void SegmentImpl::commit_column_change() noexcept {
+  auto change = std::move(column_change_);
+  if (!change) return;
+  const auto &committed = segment_meta_->persisted_blocks();
+  const auto remove_unused = [&](BlockType type, BlockID id) {
+    if (std::none_of(committed.begin(), committed.end(),
+                     [&](const auto &block) {
+                       return block.type() == type && block.id() == id;
+                     })) {
+      remove_column_artifact(type, id);
+    }
+  };
+  for (const auto &block : change->original->persisted_blocks()) {
+    if (block.type() == BlockType::SCALAR ||
+        block.type() == BlockType::SCALAR_INDEX) {
+      remove_unused(block.type(), block.id());
+    }
+  }
+  for (const auto &[type, block] : change->created) remove_unused(type, block);
+}
+
 Status SegmentImpl::reopen_invert_indexer(bool read_only) {
   // build invert index path
   uint32_t block_id = 0;
   auto &persist_blocks = segment_meta_->persisted_blocks();
+  BlockMeta *index_block = nullptr;
   for (auto &block : persist_blocks) {
     if (block.type() == BlockType::SCALAR_INDEX) {
       block_id = block.id();
+      index_block = &block;
       break;
     }
+  }
+  if (column_change_) {
+    if (!index_block || !invert_indexers_) {
+      return Status::InternalError("Missing source inverted index");
+    }
+    block_id = allocate_column_block(BlockType::SCALAR_INDEX);
+    auto snapshot = invert_indexers_->create_snapshot(
+        column_artifact_path(BlockType::SCALAR_INDEX, block_id));
+    CHECK_RETURN_STATUS(snapshot);
+    index_block->set_id(block_id);
   }
   std::string invert_index_path =
       FileHelper::MakeInvertIndexPath(path_, id(), block_id);
@@ -3776,11 +3892,30 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
   std::vector<BlockMeta> new_blocks;
   status = WriteColumnInBlocks(
       column_schema->name(), new_column, filter_column_blocks, path_,
-      segment_meta_->id(), [this]() { return allocate_block_id(); },
+      segment_meta_->id(),
+      [this]() { return allocate_column_block(BlockType::SCALAR); },
       !options_.enable_mmap_, &new_blocks);
   if (!status.ok()) {
     return Status::InternalError(status.message());
   }
+
+  std::vector<BaseForwardStore::Ptr> new_stores;
+  new_stores.reserve(new_blocks.size());
+  for (auto &block : new_blocks) {
+    auto forward_path = FileHelper::MakeForwardBlockPath(
+        path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
+
+    BaseForwardStore::Ptr forward_store;
+    if (options_.enable_mmap_) {
+      forward_store = std::make_shared<MmapForwardStore>(forward_path);
+    } else {
+      forward_store = std::make_shared<BufferPoolForwardStore>(forward_path);
+    }
+    auto s = forward_store->open();
+    CHECK_RETURN_STATUS(s);
+    new_stores.push_back(std::move(forward_store));
+  }
+
 
   // create persist scalar indexer
   if (column_schema->has_invert_index()) {
@@ -3800,7 +3935,7 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
         }
       }
     } else {
-      auto new_block_id = allocate_block_id();
+      auto new_block_id = allocate_column_block(BlockType::SCALAR_INDEX);
       std::string new_invert_index_path =
           FileHelper::MakeInvertIndexPath(path_, id(), new_block_id);
 
@@ -3843,22 +3978,10 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     publish_persisted_read_state();
   });
   // create and append persist scalar indexer
-  for (auto &block : new_blocks) {
-    auto forward_path = FileHelper::MakeForwardBlockPath(
-        path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
-
-    BaseForwardStore::Ptr forward_store;
-    if (options_.enable_mmap_) {
-      forward_store = std::make_shared<MmapForwardStore>(forward_path);
-    } else {
-      forward_store = std::make_shared<BufferPoolForwardStore>(forward_path);
-    }
-    auto s = forward_store->open();
-    CHECK_RETURN_STATUS(s);
-    persist_stores_.push_back(forward_store);
-    segment_meta_->add_persisted_block(block);
+  for (size_t i = 0; i < new_blocks.size(); ++i) {
+    persist_stores_.push_back(std::move(new_stores[i]));
+    segment_meta_->add_persisted_block(new_blocks[i]);
   }
-
   // collection_schema append new field
   auto s = collection_schema_->add_field(column_schema);
   CHECK_RETURN_STATUS(s);
@@ -3930,11 +4053,30 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   std::vector<BlockMeta> new_blocks;
   auto status = WriteColumnInBlocks(
       new_column_name, new_column, filter_column_blocks, path_,
-      segment_meta_->id(), [this]() { return allocate_block_id(); },
+      segment_meta_->id(),
+      [this]() { return allocate_column_block(BlockType::SCALAR); },
       !options_.enable_mmap_, &new_blocks);
   if (!status.ok()) {
     return Status::InternalError(status.message());
   }
+
+  std::vector<BaseForwardStore::Ptr> new_stores;
+  new_stores.reserve(new_blocks.size());
+  for (auto &block : new_blocks) {
+    auto forward_path = FileHelper::MakeForwardBlockPath(
+        path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
+
+    BaseForwardStore::Ptr forward_store;
+    if (options_.enable_mmap_) {
+      forward_store = std::make_shared<MmapForwardStore>(forward_path);
+    } else {
+      forward_store = std::make_shared<BufferPoolForwardStore>(forward_path);
+    }
+    auto s = forward_store->open();
+    CHECK_RETURN_STATUS(s);
+    new_stores.push_back(std::move(forward_store));
+  }
+
 
   if (new_column_schema->has_invert_index()) {
     if (invert_indexers_) {
@@ -3957,7 +4099,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
         }
       }
     } else {
-      auto new_block_id = allocate_block_id();
+      auto new_block_id = allocate_column_block(BlockType::SCALAR_INDEX);
       std::string new_invert_index_path =
           FileHelper::MakeInvertIndexPath(path_, id(), new_block_id);
 
@@ -4002,6 +4144,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
         block.del_column(old_field_schema->name());
         if (block.columns().empty()) {
           segment_meta_->remove_block(block.id());
+          if (column_change_) invert_indexers_.reset();
         }
         break;
       }
@@ -4067,6 +4210,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
 
   // delete single column store file
   for (auto block_id : will_del_block_ids) {
+    if (column_change_) continue;
     // delete forward store file
     std::string filepath = FileHelper::MakeForwardBlockPath(
         path_, meta()->id(), block_id, !options_.enable_mmap_);
@@ -4078,22 +4222,10 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   }
 
   // create and append persist scalar indexer
-  for (auto &block : new_blocks) {
-    auto forward_path = FileHelper::MakeForwardBlockPath(
-        path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
-
-    BaseForwardStore::Ptr forward_store;
-    if (options_.enable_mmap_) {
-      forward_store = std::make_shared<MmapForwardStore>(forward_path);
-    } else {
-      forward_store = std::make_shared<BufferPoolForwardStore>(forward_path);
-    }
-    auto s = forward_store->open();
-    CHECK_RETURN_STATUS(s);
-    persist_stores_.push_back(forward_store);
-    segment_meta_->add_persisted_block(block);
+  for (size_t i = 0; i < new_blocks.size(); ++i) {
+    persist_stores_.push_back(std::move(new_stores[i]));
+    segment_meta_->add_persisted_block(new_blocks[i]);
   }
-
   // collection_schema append new field
   auto alter_status =
       collection_schema_->alter_field(column_name, new_column_schema);
@@ -4161,13 +4293,14 @@ Status SegmentImpl::drop_column(const std::string &column_name) {
     persist_stores_.erase(persist_stores_.begin() + local_idx);
   }
 
-  if (!options_.enable_mmap_) {
+  if (!column_change_ && !options_.enable_mmap_) {
     zvec::ailego::MemoryLimitPool::get_instance().init(
         GlobalConfig::Instance().memory_limit_bytes());
   }
 
   // delete single column store file
   for (auto block_id : will_del_block_ids) {
+    if (column_change_) continue;
     // delete forward store file
     std::string filepath = FileHelper::MakeForwardBlockPath(
         path_, meta()->id(), block_id, !options_.enable_mmap_);
@@ -4185,7 +4318,8 @@ Status SegmentImpl::drop_column(const std::string &column_name) {
 
     s = invert_indexers_->remove_column_indexer(old_field_schema->name());
     CHECK_RETURN_STATUS(s);
-    invert_indexers_->flush();
+    s = invert_indexers_->flush();
+    CHECK_RETURN_STATUS(s);
 
     auto &persist_blocks = segment_meta_->persisted_blocks();
     for (auto &block : persist_blocks) {
@@ -4194,6 +4328,7 @@ Status SegmentImpl::drop_column(const std::string &column_name) {
         if (block.columns_.empty()) {
           // remove block meta from segment meta
           segment_meta_->remove_block(block.id_);
+          if (column_change_) invert_indexers_.reset();
         }
         break;
       }
@@ -4214,84 +4349,66 @@ Status SegmentImpl::drop_column(const std::string &column_name) {
 
 
 void SegmentImpl::fresh_persist_block_offset() {
-  // Clear
-  for (size_t i = 0; i <= static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE);
-       ++i) {
-    if (std::holds_alternative<std::vector<int>>(persist_block_offsets_[i])) {
-      std::get<std::vector<int>>(persist_block_offsets_[i]).clear();
-    } else if (std::holds_alternative<
-                   std::unordered_map<std::string, std::vector<int>>>(
-                   persist_block_offsets_[i])) {
-      std::get<std::unordered_map<std::string, std::vector<int>>>(
-          persist_block_offsets_[i])
-          .clear();
-    }
-    std::visit(
-        [](auto &&arg) {
-          using T = std::decay_t<decltype(arg)>;
-          if constexpr (std::is_same_v<T, std::vector<BlockMeta>> ||
-                        std::is_same_v<
-                            T, std::unordered_map<std::string,
-                                                  std::vector<BlockMeta>>>) {
-            arg.clear();
-          }
-        },
-        persist_block_metas_[i]);
-  }
+  PersistedBlocks<int> offsets;
+  PersistedBlocks<BlockMeta> metas;
+  build_persist_block_offsets(*segment_meta_, offsets, metas);
+  persist_block_offsets_ = std::move(offsets);
+  persist_block_metas_ = std::move(metas);
+}
 
-  for (const auto &block : segment_meta_->persisted_blocks()) {
-    size_t type_index = static_cast<size_t>(block.type());
+void SegmentImpl::build_persist_block_offsets(
+    const SegmentMeta &segment_meta, PersistedBlocks<int> &offsets,
+    PersistedBlocks<BlockMeta> &metas) {
+  using ColumnBlocks = std::unordered_map<std::string, std::vector<BlockMeta>>;
+  using ColumnOffsets = std::unordered_map<std::string, std::vector<int>>;
+  const auto scalar = static_cast<size_t>(BlockType::SCALAR);
+  auto &scalar_blocks = std::get<std::vector<BlockMeta>>(metas[scalar]);
+  for (const auto type :
+       {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
+    auto index = static_cast<size_t>(type);
+    metas[index].emplace<ColumnBlocks>();
+    offsets[index].emplace<ColumnOffsets>();
+  }
+  for (const auto &block : segment_meta.persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
-      if (std::holds_alternative<std::vector<BlockMeta>>(
-              persist_block_metas_[type_index])) {
-        std::get<std::vector<BlockMeta>>(persist_block_metas_[type_index])
-            .push_back(block);
-      } else {
-        persist_block_metas_[type_index] = std::vector<BlockMeta>{block};
-        persist_block_offsets_[type_index] = std::vector<int>();
-      }
+      scalar_blocks.push_back(block);
     } else if (block.type() == BlockType::VECTOR_INDEX ||
                block.type() == BlockType::VECTOR_INDEX_QUANTIZE) {
-      if (block.columns().size() == 1) {
-        auto column_name = block.columns()[0];
-        if (std::holds_alternative<
-                std::unordered_map<std::string, std::vector<BlockMeta>>>(
-                persist_block_metas_[type_index])) {
-          auto block_map =
-              std::get<std::unordered_map<std::string, std::vector<BlockMeta>>>(
-                  persist_block_metas_[type_index]);
-          auto iter = block_map.find(column_name);
-          if (iter != block_map.end()) {
-            auto &block_metas = iter->second;
-            block_metas.push_back(block);
-          } else {
-            block_map.insert(
-                std::make_pair(column_name, std::vector<BlockMeta>{block}));
-            auto block_offsets_map =
-                std::get<std::unordered_map<std::string, std::vector<int>>>(
-                    persist_block_offsets_[type_index]);
-            block_offsets_map.insert(
-                std::make_pair(column_name, std::vector<int>()));
-          }
-
-          std::get<std::unordered_map<std::string, std::vector<BlockMeta>>>(
-              persist_block_metas_[type_index])[column_name]
-              .push_back(block);
-        } else {
-          std::unordered_map<std::string, std::vector<BlockMeta>> new_map;
-          new_map[column_name].push_back(block);
-          persist_block_metas_[type_index] = std::move(new_map);
-          persist_block_offsets_[type_index] =
-              std::unordered_map<std::string, std::vector<int>>();
-        }
-      } else {
+      if (block.columns().size() != 1) {
         LOG_ERROR("Add block meta: %s failed, block.columns.size != 1",
                   block.to_string().c_str());
+        continue;
+      }
+      auto index = static_cast<size_t>(block.type());
+      std::get<ColumnBlocks>(metas[index])[block.columns().front()].push_back(
+          block);
+    }
+  }
+  if (!scalar_blocks.empty() && !scalar_blocks.front().columns().empty()) {
+    auto &scalar_offsets = std::get<std::vector<int>>(offsets[scalar]);
+    const auto &column = scalar_blocks.front().columns().front();
+    scalar_offsets.reserve(scalar_blocks.size());
+    int offset = 0;
+    for (const auto &block : scalar_blocks) {
+      if (!block.contain_column(column)) continue;
+      scalar_offsets.push_back(offset);
+      offset += static_cast<int>(block.doc_count());
+    }
+  }
+  for (const auto type :
+       {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
+    const auto index = static_cast<size_t>(type);
+    auto &column_offsets = std::get<ColumnOffsets>(offsets[index]);
+    for (const auto &[column, blocks] : std::get<ColumnBlocks>(metas[index])) {
+      auto &output = column_offsets[column];
+      output.reserve(blocks.size());
+      int offset = 0;
+      for (const auto &block : blocks) {
+        output.push_back(offset);
+        offset += static_cast<int>(block.doc_count());
       }
     }
   }
-
-  calculate_block_offsets();
 }
 
 Result<SegmentImpl::PersistedReadStatePtr>
@@ -4421,56 +4538,6 @@ void SegmentImpl::publish_persisted_read_state() {
         static_cast<long long>(persisted_read_state_->num_rows),
         persisted_read_state_->owning_views,
         static_cast<unsigned long long>(elapsed.micro_seconds()));
-  }
-}
-
-void SegmentImpl::calculate_block_offsets() {
-  for (size_t type_index = 0;
-       type_index <= static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE);
-       ++type_index) {
-    auto &block_offsets = persist_block_offsets_[type_index];
-    int current_offset = 0;
-
-    // Visit the appropriate container based on the variant type
-    std::visit(
-        [&current_offset, &block_offsets](auto &&blocks) {
-          using T = std::decay_t<decltype(blocks)>;
-
-          if constexpr (std::is_same_v<T, std::vector<BlockMeta>>) {
-            // For SCALAR type - simple vector
-            auto &offset_vector = std::get<std::vector<int>>(block_offsets);
-            offset_vector.clear();
-            offset_vector.reserve(blocks.size());
-            if (!blocks.empty()) {
-              auto &filter_col_name = blocks[0].columns()[0];
-              for (const auto &block : blocks) {
-                if (!block.contain_column(filter_col_name)) continue;
-                offset_vector.push_back(current_offset);
-                current_offset += static_cast<int>(block.doc_count_);
-              }
-            }
-          } else if constexpr (std::is_same_v<T, std::unordered_map<
-                                                     std::string,
-                                                     std::vector<BlockMeta>>>) {
-            // For other types - map with column names
-            auto &offset_map =
-                std::get<std::unordered_map<std::string, std::vector<int>>>(
-                    block_offsets);
-            offset_map.clear();
-
-            for (const auto &[column_name, block_list] : blocks) {
-              auto &column_offsets = offset_map[column_name];
-              column_offsets.reserve(block_list.size());
-              int column_offset = 0;
-
-              for (const auto &block : block_list) {
-                column_offsets.push_back(column_offset);
-                column_offset += static_cast<int>(block.doc_count_);
-              }
-            }
-          }
-        },
-        persist_block_metas_[type_index]);
   }
 }
 
@@ -5101,93 +5168,85 @@ Status SegmentImpl::append_wal(const Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::finish_memory_components() {
-  // Caller holds seg_mtx_ exclusively (flush_unsafe(), reached from the
-  // public flush(), insert, dump and close).
+Status SegmentImpl::finish_memory_components(
+    bool reopen_for_serving, uint32_t delete_snapshot_path_suffix) {
+  const auto &block = segment_meta_->writing_forward_block().value();
+  auto next_meta = std::make_shared<SegmentMeta>(*segment_meta_);
+  next_meta->add_persisted_block(block);
+  next_meta->set_writing_forward_block(
+      {block_id_allocator_.load(), BlockType::SCALAR, block.max_doc_id_ + 1, 0,
+       0, block.columns_});
 
-  auto block = segment_meta_->writing_forward_block().value();
+  decltype(vector_indexers_) next_vector_indexers;
+  decltype(quant_vector_indexers_) next_quant_indexers;
+  if (reopen_for_serving) {
+    next_vector_indexers = vector_indexers_;
+    next_quant_indexers = quant_vector_indexers_;
+  }
+  const auto stage_vectors = [&](const auto &writers, const auto &block_ids,
+                                 BlockType type, auto &readers) {
+    for (const auto &[column, indexer] : writers) {
+      next_meta->add_persisted_block({block_ids.at(column),
+                                      type,
+                                      block.min_doc_id_,
+                                      block.max_doc_id_,
+                                      block.doc_count_,
+                                      {column}});
+      if (reopen_for_serving) readers[column].push_back(indexer);
+    }
+  };
+  stage_vectors(memory_vector_indexers_, memory_vector_block_ids_,
+                BlockType::VECTOR_INDEX, next_vector_indexers);
+  stage_vectors(quant_memory_vector_indexers_, quant_memory_vector_block_ids_,
+                BlockType::VECTOR_INDEX_QUANTIZE, next_quant_indexers);
 
-  // close for loading persist block
-  auto s = memory_store_->close();
-  CHECK_RETURN_STATUS(s);
-  memory_store_.reset();
+  PersistedBlocks<int> next_offsets;
+  PersistedBlocks<BlockMeta> next_block_metas;
+  if (reopen_for_serving) {
+    build_persist_block_offsets(*next_meta, next_offsets, next_block_metas);
+    persist_stores_.reserve(persist_stores_.size() + 1);
+  }
 
-  // load forward store
-  auto persist_forward_store_path = FileHelper::MakeForwardBlockPath(
-      path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
-
+  // Keep the live batches until both the serving reader and the manifest
+  // are ready. The manifest also selects this flush's deletion snapshot.
+  auto status = memory_store_->finalize();
+  CHECK_RETURN_STATUS(status);
   BaseForwardStore::Ptr persist_store;
-  if (options_.enable_mmap_) {
-    persist_store =
-        std::make_shared<MmapForwardStore>(persist_forward_store_path);
-  } else {
-    persist_store =
-        std::make_shared<BufferPoolForwardStore>(persist_forward_store_path);
-  }
-  s = persist_store->open();
-  CHECK_RETURN_STATUS(s);
-  persist_stores_.push_back(persist_store);
-
-  BlockMeta b{block.id_,         block.type_,      block.min_doc_id_,
-              block.max_doc_id_, block.doc_count_, block.columns_};
-  segment_meta_->add_persisted_block(b);
-
-  // remove indexer from memory to persist
-  for (auto &[column_name, indexer] : memory_vector_indexers_) {
-    auto block_id = memory_vector_block_ids_[column_name];
-    BlockMeta vb =
-        BlockMeta{block_id,          BlockType::VECTOR_INDEX, block.min_doc_id_,
-                  block.max_doc_id_, block.doc_count_,        {column_name}};
-    auto it = vector_indexers_.find(column_name);
-    if (it == vector_indexers_.end()) {
-      std::vector<VectorColumnIndexer::Ptr> vector_indexers{indexer};
-      vector_indexers_.emplace(column_name, std::move(vector_indexers));
+  if (reopen_for_serving) {
+    const auto path = FileHelper::MakeForwardBlockPath(path_, id(), block.id_,
+                                                       !options_.enable_mmap_);
+    if (options_.enable_mmap_) {
+      persist_store = std::make_shared<MmapForwardStore>(path);
     } else {
-      it->second.push_back(indexer);
+      persist_store = std::make_shared<BufferPoolForwardStore>(path);
     }
-    segment_meta_->add_persisted_block(vb);
+    status = persist_store->open();
+    CHECK_RETURN_STATUS(status);
   }
+  status = update_version(next_meta, delete_snapshot_path_suffix);
+  CHECK_RETURN_STATUS(status);
 
-  // remove quant indexer from memory to persist
-  for (auto &[column_name, indexer] : quant_memory_vector_indexers_) {
-    auto block_id = quant_memory_vector_block_ids_[column_name];
-    BlockMeta block_meta(block_id, BlockType::VECTOR_INDEX_QUANTIZE,
-                         block.min_doc_id_, block.max_doc_id_, block.doc_count_,
-                         {column_name});
-
-    auto it = quant_vector_indexers_.find(column_name);
-    if (it == quant_vector_indexers_.end()) {
-      std::vector<VectorColumnIndexer::Ptr> vector_indexers;
-      vector_indexers.push_back(indexer);
-      quant_vector_indexers_.emplace(column_name, std::move(vector_indexers));
-    } else {
-      it->second.push_back(indexer);
-    }
-    segment_meta_->add_persisted_block(block_meta);
-  }
-
-  // clear memory vector indexers
+  segment_meta_ = std::move(next_meta);
+  allocate_block_id();
+  memory_store_.reset();
+  if (!reopen_for_serving) return Status::OK();
+  persist_stores_.push_back(std::move(persist_store));
+  persist_block_offsets_ = std::move(next_offsets);
+  persist_block_metas_ = std::move(next_block_metas);
+  vector_indexers_.swap(next_vector_indexers);
+  quant_vector_indexers_.swap(next_quant_indexers);
   memory_vector_indexers_.clear();
   quant_memory_vector_indexers_.clear();
   memory_vector_block_ids_.clear();
   quant_memory_vector_block_ids_.clear();
-
-  fresh_persist_block_offset();
   return Status::OK();
 }
 
-Status SegmentImpl::update_version(uint32_t delete_snapshot_path_suffix) {
-  if (version_manager_) {
-    if (delete_snapshot_path_suffix != UINT32_MAX) {
-      version_manager_->set_delete_snapshot_path_suffix(
-          delete_snapshot_path_suffix);
-    }
-    auto s = version_manager_->reset_writing_segment_meta(segment_meta_);
-    CHECK_RETURN_STATUS(s);
-    s = version_manager_->flush();
-    CHECK_RETURN_STATUS(s);
-  }
-  return Status::OK();
+Status SegmentImpl::update_version(const SegmentMeta::Ptr &meta,
+                                   uint32_t delete_snapshot_path_suffix) {
+  return version_manager_ ? version_manager_->flush_writing_segment(
+                                meta, delete_snapshot_path_suffix)
+                          : Status::OK();
 }
 
 BlockID SegmentImpl::allocate_block_id() {
@@ -5250,6 +5309,18 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
   CHECK_RETURN_STATUS_EXPECTED(s);
 
   return segment;
+}
+
+Status Segment::FlushForClose(const Ptr &segment) {
+  return static_cast<SegmentImpl &>(*segment).flush_for_close();
+}
+
+Result<Segment::Ptr> Segment::StageColumnChange(const Ptr &source) {
+  return static_cast<const SegmentImpl &>(*source).stage_column_change();
+}
+
+void Segment::CommitColumnChange(const Ptr &staged) noexcept {
+  static_cast<SegmentImpl &>(*staged).commit_column_change();
 }
 
 Result<Segment::Ptr> Segment::Open(const std::string &path,
