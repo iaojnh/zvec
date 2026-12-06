@@ -16,6 +16,7 @@
 #include <arrow/api.h>
 #include <zvec/db/doc_iterator.h>
 #include "db/common/constants.h"
+#include "db/common/parquet_read_status.h"
 #include "db/common/query_result_memory.h"
 #include "db/doc_iterator_internal.h"
 #include "db/index/common/doc_field_converter.h"
@@ -241,8 +242,10 @@ Result<Doc::Ptr> DocIterator::next() try {
             return tl::make_unexpected(
                 Status(StatusCode::RESOURCE_EXHAUSTED, status.ToString()));
           }
-          impl_->error =
-              Status::InternalError("ReadNext failed: ", status.ToString());
+          impl_->error = detail::IsParquetRowLimit(status)
+                             ? Status::InvalidArgument(status.message())
+                             : Status::InternalError("ReadNext failed: ",
+                                                     status.ToString());
           return tl::make_unexpected(impl_->error);
         }
         if (batch && batch->num_rows() > 0) {

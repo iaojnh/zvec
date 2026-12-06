@@ -15,6 +15,7 @@
 #include "parquet_buffer_pool.h"
 #include <atomic>
 #include <limits>
+#include <optional>
 #if defined(_WIN32) || defined(_WIN64)
 #include <io.h>
 #ifndef NOMINMAX
@@ -36,6 +37,8 @@
 #include <parquet/arrow/reader.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
+#include "db/common/parquet_read_mode.h"
+#include "bounded_parquet_file.h"
 #include "parquet_memory_pool.h"
 #include "parquet_metadata_budget.h"
 
@@ -273,6 +276,7 @@ ParquetBufferID::ParquetBufferID(const std::string &filename, int column,
       device_id == metadata_source.device_id &&
       generation == metadata_source.generation) {
     metadata = metadata_source.metadata;
+    bounded_metadata = metadata_source.bounded_metadata;
   }
 }
 
@@ -303,6 +307,7 @@ ParquetBufferID ParquetBufferID::for_column(int new_column,
         (result.file_id != file_id || result.device_id != device_id ||
          result.mtime != mtime)) {
       result.metadata.reset();
+      result.bounded_metadata.reset();
     }
   }
   return result;
@@ -356,6 +361,71 @@ std::shared_ptr<arrow::ChunkedArray> ParquetBufferContextHandle::data() const {
 }
 
 namespace {
+bool CacheHasHeadroom(const ParquetBufferID &id,
+                      const detail::BoundedParquetFile &file) {
+  if (id.row_group < 0 || id.row_group >= file.num_row_groups()) return false;
+  const auto bytes = file.EstimateColumnBytes(id.row_group, id.column);
+  if (bytes < 0) return false;
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  if (!budget.capacity()) return true;
+  constexpr size_t kDecodeHeadroom = 2 * 1024 * 1024;
+  const auto available = budget.prefetch_available();
+  if (available <= kDecodeHeadroom) return false;
+  const auto room = (available - kDecodeHeadroom) / 2;
+  const auto rows = file.row_group_rows(id.row_group);
+  return static_cast<uint64_t>(rows) <= room / sizeof(int64_t) &&
+         static_cast<uint64_t>(bytes) <=
+             room - static_cast<size_t>(rows) * sizeof(int64_t);
+}
+
+arrow::Result<std::shared_ptr<arrow::ChunkedArray>> LoadBoundedColumn(
+    const ParquetBufferID &id,
+    const std::shared_ptr<arrow::io::RandomAccessFile> &input,
+    arrow::MemoryPool *pool, ailego::MemoryReservation &metadata) {
+  if (!id.generation) {
+    ParquetBufferID observed;
+    if (!ReadOpenedFileIdentity(input, observed) ||
+        observed.file_id != id.file_id || observed.device_id != id.device_id ||
+        observed.mtime != id.mtime) {
+      return arrow::Status::IOError("Parquet file changed before cache load");
+    }
+  }
+  auto file = id.bounded_metadata.lock();
+  if (!file) {
+    ARROW_ASSIGN_OR_RAISE(
+        file, detail::BoundedParquetFile::Open(input, pool, /*optional=*/true));
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      auto reader, file->OpenRowGroup(id.row_group, {id.column}, pool,
+                                     /*optional=*/true));
+  if (reader->schema()->num_fields() != 1)
+    return arrow::Status::Invalid("Expected one Parquet column");
+  const auto type = reader->schema()->field(0)->type();
+  const auto rows = file->row_group_rows(id.row_group);
+  const auto batch_metadata = ArrayMetadataBytes(*type);
+  if (batch_metadata > SIZE_MAX - 128) throw std::bad_alloc();
+  // Reserve Arrow object and vector storage before each batch is decoded.
+  metadata.add(512);
+  arrow::ArrayVector chunks;
+  int64_t remaining = rows;
+  for (;;) {
+    const auto charged = metadata.bytes();
+    metadata.add(batch_metadata + 128);
+    ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
+    if (!batch) {
+      metadata.retain_at_most(charged);
+      break;
+    }
+    if (batch->num_columns() != 1 || batch->num_rows() > remaining)
+      return arrow::Status::Invalid("Unexpected Parquet column batch");
+    remaining -= batch->num_rows();
+    chunks.push_back(batch->column(0));
+  }
+  if (remaining != 0)
+    return arrow::Status::Invalid("Incomplete Parquet column");
+  return arrow::ChunkedArray::Make(std::move(chunks), type);
+}
+
 // Keep hot cache values contiguous across scan batches, with a bounded copy
 // workspace. Tight budgets retain the original small decoded chunks.
 constexpr int64_t kCachedStringChunkBytes = 32 * 1024 * 1024;
@@ -471,6 +541,7 @@ bool detail::ParquetBufferLoader::load(const ParquetBufferID &buffer_id,
 arrow::Status detail::ParquetBufferLoader::load_checked(
     const ParquetBufferID &buffer_id, ParquetBufferPayload &payload,
     size_t &size) try {
+  ARROW_ASSIGN_OR_RAISE(const auto mode, GetParquetReadMode());
   payload.memory_pool = GetParquetMemoryPool();
   arrow::MemoryPool *mem_pool = payload.memory_pool.get();
 
@@ -486,10 +557,21 @@ arrow::Status detail::ParquetBufferLoader::load_checked(
                    std::string(file_name.data(), file_name.size()), mem_pool));
   }
 
+  if (mode == ParquetReadMode::kBounded) {
+    ARROW_ASSIGN_OR_RAISE(auto column,
+                          LoadBoundedColumn(buffer_id, input, mem_pool,
+                                            payload.metadata_memory));
+    ARROW_ASSIGN_OR_RAISE(payload.arrow,
+                          CoalesceCachedStringChunks(std::move(column),
+                                                     mem_pool));
+    retain_buffers(payload, size);
+    return arrow::Status::OK();
+  }
+
   std::unique_ptr<parquet::arrow::FileReader> reader;
   // Configure both the low-level Parquet reader and Arrow output builders;
   // OpenFile(input, pool) alone leaves ReaderProperties on the default pool.
-  parquet::ReaderProperties read_properties(mem_pool);
+  parquet::ReaderProperties read_properties(ParquetPagePool(mem_pool));
   read_properties.enable_buffered_stream();
   read_properties.set_buffer_size(64 * 1024);
   auto arrow_properties = BudgetedParquetArrowProperties();
@@ -623,21 +705,34 @@ ParquetBufferContextHandle ParquetBufferPool::try_acquire_buffer(
 }
 
 arrow::Result<ParquetBufferContextHandle>
-ParquetBufferPool::acquire_buffer_checked(
-    const ParquetBufferID &buffer_id) try {
+ParquetBufferPool::acquire_buffer_checked(const ParquetBufferID &buffer_id) {
+  ARROW_ASSIGN_OR_RAISE(const auto mode, detail::GetParquetReadMode());
+  std::optional<ailego::MemoryLimitPool::ScopedNoAdmissionWait> no_budget_wait;
+  if (mode == detail::ParquetReadMode::kBounded) no_budget_wait.emplace();
+  return acquire_cached(buffer_id, /*wait_for_load=*/true);
+}
+
+arrow::Result<ParquetBufferContextHandle> ParquetBufferPool::acquire_cached(
+    const ParquetBufferID &buffer_id, bool wait_for_load) try {
   auto &cache = cache_for(buffer_id);
   auto arrow = cache.retain(buffer_id);
   if (!arrow) {
     // Hold the shared load slot through decoding, charging and publication.
     // acquire() rechecks the entry and coalesces concurrent loads of one key.
-    LoadSlot slot(*this);
-    arrow = cache.acquire(buffer_id);
+    LoadSlot slot(*this, wait_for_load);
+    if (slot.acquired()) {
+      std::optional<ailego::MemoryLimitPool::ScopedNoAdmissionWait> optional;
+      if (!wait_for_load) optional.emplace();
+      arrow = wait_for_load ? cache.acquire(buffer_id)
+                            : cache.try_acquire(buffer_id);
+    }
   }
   if (!arrow) {
-    // This loader throws on read/format errors. An empty result can only be
-    // the cache's admission refusal, before any payload is published.
+    // The loader throws on read/format errors. A bounded fill can also
+    // decline a busy slot without joining a queue.
     return arrow::Status::OutOfMemory(
-        "Parquet cache admission exceeds shared budget: ",
+        wait_for_load ? "Parquet cache admission exceeds shared budget: "
+                      : "Optional Parquet cache fill unavailable: ",
         buffer_id.to_string());
   }
   try {
@@ -650,6 +745,25 @@ ParquetBufferPool::acquire_buffer_checked(
   return error.status();
 } catch (const std::bad_alloc &) {
   return arrow::Status::OutOfMemory("Parquet cache allocation failed");
+}
+
+arrow::Result<ParquetBufferContextHandle> ParquetBufferPool::acquire_for_read(
+    const ParquetBufferID &id, const detail::BoundedParquetFile &file,
+    bool load_cold, bool *attempted_cold) try {
+  if (attempted_cold) *attempted_cold = false;
+  ARROW_ASSIGN_OR_RAISE(const auto mode, detail::GetParquetReadMode());
+  if (mode != detail::ParquetReadMode::kBounded)
+    return arrow::Status::Invalid("Bounded Parquet reader mode is not enabled");
+  auto resident = try_acquire_buffer(id);
+  if (resident.borrowed_data()) return resident;
+  if (!load_cold || !CacheHasHeadroom(id, file))
+    return ParquetBufferContextHandle{};
+  if (attempted_cold) *attempted_cold = true;
+  auto loaded = acquire_cached(id, /*wait_for_load=*/false);
+  if (loaded.status().IsOutOfMemory()) return ParquetBufferContextHandle{};
+  return loaded;
+} catch (const std::bad_alloc &) {
+  return ParquetBufferContextHandle{};
 }
 
 void ParquetBufferPool::release(const ParquetBufferID &buffer_id) {
@@ -671,14 +785,21 @@ ParquetBufferPool::Cache &ParquetBufferPool::cache_for(
   return caches_[hash % kCacheShards].cache;
 }
 
-ParquetBufferPool::LoadSlot::LoadSlot(ParquetBufferPool &pool) : pool_(pool) {
+ParquetBufferPool::LoadSlot::LoadSlot(ParquetBufferPool &pool, bool wait_for_load)
+    : pool_(pool) {
   std::unique_lock<std::mutex> lock(pool_.load_mutex_);
-  pool_.load_cv_.wait(
-      lock, [&] { return pool_.active_loads_ < kMaxConcurrentLoads; });
+  if (wait_for_load) {
+    pool_.load_cv_.wait(
+        lock, [&] { return pool_.active_loads_ < kMaxConcurrentLoads; });
+  } else if (pool_.active_loads_ >= kMaxConcurrentLoads) {
+    return;
+  }
   ++pool_.active_loads_;
+  acquired_ = true;
 }
 
 ParquetBufferPool::LoadSlot::~LoadSlot() {
+  if (!acquired_) return;
   {
     std::lock_guard<std::mutex> lock(pool_.load_mutex_);
     --pool_.active_loads_;

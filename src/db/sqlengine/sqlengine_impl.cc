@@ -20,6 +20,7 @@
 #include <zvec/db/index_params.h>
 #include <zvec/db/type.h>
 #include "db/common/constants.h"
+#include "db/common/parquet_read_status.h"
 #include "db/common/query_input_memory.h"
 #include "db/common/query_result_memory.h"
 #include "db/index/column/fts_column/fts_ast_rewriter.h"
@@ -184,7 +185,9 @@ Result<std::unique_ptr<arrow::RecordBatchReader>> SQLEngineImpl::prepare_search(
   auto reader = search_by_query_info(collection, segments, &query_infos,
                                      max_queued_bytes);
   if (!reader) {
-    if (reader.error().code() == StatusCode::RESOURCE_EXHAUSTED) return reader;
+    if (reader.error().code() == StatusCode::RESOURCE_EXHAUSTED ||
+        reader.error().code() == StatusCode::INVALID_ARGUMENT)
+      return reader;
     return tl::make_unexpected(Status::InternalError(
         "Execute plan failed (query): ", reader.error().c_str()));
   }
@@ -259,7 +262,8 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
   }
   auto reader = search_by_query_info(collection, segments, &query_infos);
   if (!reader) {
-    if (reader.error().code() == StatusCode::RESOURCE_EXHAUSTED)
+    if (reader.error().code() == StatusCode::RESOURCE_EXHAUSTED ||
+        reader.error().code() == StatusCode::INVALID_ARGUMENT)
       return tl::make_unexpected(reader.error());
     return tl::make_unexpected(Status::InternalError(
         "Execute plan failed (group_by): ", reader.error().c_str()));
@@ -691,9 +695,9 @@ Result<DocPtrList> SQLEngineImpl::fill_result(
   while (true) {
     auto read_res = reader->ReadNext(&record_batch);
     if (!read_res.ok()) {
-      if (read_res.IsOutOfMemory())
+      if (detail::ReadStatusCode(read_res) != StatusCode::INTERNAL_ERROR)
         return tl::make_unexpected(
-            Status(StatusCode::RESOURCE_EXHAUSTED, read_res.ToString()));
+            Status(detail::ReadStatusCode(read_res), read_res.ToString()));
       return tl::make_unexpected(
           Status::InternalError("Read next record batch failed (fill_result): ",
                                 read_res.ToString()));
@@ -738,9 +742,9 @@ Result<GroupResults> SQLEngineImpl::fill_group_by_result(
   while (true) {
     auto read_res = reader->ReadNext(&record_batch);
     if (!read_res.ok()) {
-      if (read_res.IsOutOfMemory())
+      if (detail::ReadStatusCode(read_res) != StatusCode::INTERNAL_ERROR)
         return tl::make_unexpected(
-            Status(StatusCode::RESOURCE_EXHAUSTED, read_res.ToString()));
+            Status(detail::ReadStatusCode(read_res), read_res.ToString()));
       return tl::make_unexpected(Status::InternalError(
           "Read next record batch failed (group_by): ", read_res.ToString()));
     }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <thread>
 #include <utility>
@@ -13,6 +14,7 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
+#include <zvec/db/config.h>
 #include "ailego/pattern/defer.h"
 #include "db/common/constants.h"
 #include "db/common/global_resource.h"
@@ -325,6 +327,198 @@ TEST(SegmentStreamTest, ReaderSourceDoesNotPrefetchPastPressure) {
   EXPECT_EQ(1024, batch->num_rows());
   ASSERT_TRUE((*reader)->Close().ok());
   EXPECT_LE(calls->load(), 4);
+}
+
+TEST(SegmentStreamTest, NestedTableReadsFromManagedIoPool) {
+  class Reader : public arrow::RecordBatchReader {
+   public:
+    explicit Reader(arrow::internal::Executor *executor)
+        : executor_(executor) {}
+
+    std::shared_ptr<arrow::Schema> schema() const override {
+      return arrow::schema({arrow::field("row", arrow::int32())});
+    }
+
+    arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch> *batch) override {
+      if (!executor_->OwnsThisThread()) {
+        return arrow::Status::Invalid("Read ran outside the managed I/O pool");
+      }
+      if (reads++ != 0) {
+        return arrow::Status::OutOfMemory("Later batch exceeds memory budget");
+      }
+      arrow::Int32Builder builder;
+      ARROW_RETURN_NOT_OK(builder.Append(7));
+      ARROW_ASSIGN_OR_RAISE(auto array, builder.Finish());
+      *batch = arrow::RecordBatch::Make(schema(), 1, {std::move(array)});
+      return arrow::Status::OK();
+    }
+
+    int reads{0};
+
+   private:
+    arrow::internal::Executor *executor_;
+  };
+
+  auto *executor = GlobalResource::Instance().arrow_io_thread_pool();
+  ASSERT_NE(nullptr, executor);
+  auto source = std::make_shared<Reader>(executor);
+  auto declaration = arrow::acero::Declaration::Sequence(
+      {{"record_batch_reader_source",
+        arrow::acero::RecordBatchReaderSourceNodeOptions{source}},
+       {"fetch", arrow::acero::FetchNodeOptions{0, 1}}});
+  auto result = ExecuteManagedPlanToTable(
+      std::move(declaration), arrow::default_memory_pool());
+  ASSERT_TRUE(result.ok()) << result.status().ToString();
+  EXPECT_EQ(1, (*result)->num_rows());
+  EXPECT_EQ(1, source->reads);
+}
+
+void CheckResidentReadLimit(ailego::ProcessRssBudget::PressureLevel pressure,
+                            int expected_reads) {
+  class Reader : public ResidentRecordBatchReader {
+   public:
+    Reader() {
+      constexpr int64_t kRows = 16 * 1024;
+      arrow::Int32Builder builder;
+      EXPECT_TRUE(builder.AppendValues(std::vector<int32_t>(kRows, 7)).ok());
+      first_ = arrow::RecordBatch::Make(schema(), kRows,
+                                        {builder.Finish().ValueOrDie()});
+    }
+
+    std::shared_ptr<arrow::Schema> schema() const override {
+      return arrow::schema({arrow::field("row", arrow::int32())});
+    }
+
+    arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch> *) override {
+      return arrow::Status::Invalid("Unexpected fallback from resident reader");
+    }
+
+    arrow::Result<bool> ReadNextResident(
+        std::shared_ptr<arrow::RecordBatch> *batch) override {
+      if (reads++ != 0) {
+        return arrow::Status::OutOfMemory("Injected resident read failure");
+      }
+      *batch = std::move(first_);
+      return true;
+    }
+
+    int reads{0};
+
+   private:
+    std::shared_ptr<arrow::RecordBatch> first_;
+  };
+
+  auto *cpu = GlobalResource::Instance().arrow_query_thread_pool();
+  ASSERT_NE(nullptr, cpu);
+  ASSERT_EQ(2, cpu->GetCapacity());
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  pool.set_memory_pressure(pressure);
+  auto restore_pressure = ailego::ScopeGuard::Make([&] {
+    pool.set_memory_pressure(ailego::ProcessRssBudget::PressureLevel::kNormal);
+  });
+  if (expected_reads == 2) {
+    // The optional resident window can be skipped under pressure. Give the
+    // 64 KiB batch more room than the reader's 64-to-1 prefetch threshold.
+    ASSERT_GE(pool.prefetch_available(), 8UL << 20);
+  } else {
+    ASSERT_EQ(0u, pool.prefetch_available());
+  }
+  auto unblock_cpu = arrow::Future<>::Make();
+  auto blocked_cpu = arrow::Future<>::Make();
+  ASSERT_TRUE(cpu->Spawn([unblock_cpu, blocked_cpu]() mutable {
+                   blocked_cpu.MarkFinished();
+                   unblock_cpu.Wait();
+                 })
+                  .ok());
+  auto release = ailego::ScopeGuard::Make([&] { unblock_cpu.MarkFinished(); });
+  ASSERT_TRUE(blocked_cpu.Wait(3));
+
+  auto source = std::make_shared<Reader>();
+  PlanInfo plan(arrow::acero::Declaration::Sequence(
+                    {{"record_batch_reader_source",
+                      arrow::acero::RecordBatchReaderSourceNodeOptions{source}},
+                     {"fetch", arrow::acero::FetchNodeOptions{0, 1}}}),
+                source->schema(), /*budgeted=*/true);
+  auto opened = plan.execute_to_reader();
+  ASSERT_TRUE(opened) << opened.error().message();
+  auto batch = (*opened)->Next();
+  ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+  ASSERT_NE(nullptr, *batch);
+  EXPECT_EQ(1, (*batch)->num_rows());
+  auto end = (*opened)->Next();
+  ASSERT_TRUE(end.ok()) << end.status().ToString();
+  EXPECT_EQ(nullptr, *end);
+  EXPECT_EQ(expected_reads, source->reads);
+}
+
+TEST(SegmentStreamTest, LimitIgnoresUnusedResidentReadFailure) {
+  const auto previous_style = ::testing::FLAGS_gtest_death_test_style;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto restore_style = ailego::ScopeGuard::Make(
+      [&] { ::testing::FLAGS_gtest_death_test_style = previous_style; });
+  EXPECT_EXIT(
+      {
+        EXPECT_TRUE(arrow::SetCpuThreadPoolCapacity(2).ok());
+        EXPECT_TRUE(arrow::io::SetIOThreadPoolCapacity(1).ok());
+        GlobalConfig::ConfigData config;
+        config.memory_limit_bytes = 512UL << 20;
+        config.query_thread_count = 1;
+        config.optimize_thread_count = 1;
+        auto initialized = GlobalConfig::Instance().initialize(config);
+        EXPECT_TRUE(initialized.ok()) << initialized.message();
+        if (initialized.ok()) {
+          using Pressure = ailego::ProcessRssBudget::PressureLevel;
+          CheckResidentReadLimit(Pressure::kNormal, 2);
+          CheckResidentReadLimit(Pressure::kBackground, 1);
+        }
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
+TEST(SegmentStreamTest, CloseWaitsForReadAndReleasesQueuedBatch) {
+  auto schema = arrow::schema({arrow::field("row", arrow::int32())});
+  arrow::Int32Builder builder;
+  ASSERT_TRUE(builder.AppendValues(std::vector<int32_t>(1024, 7)).ok());
+  auto values = builder.Finish().ValueOrDie();
+  std::weak_ptr<arrow::Buffer> storage = values->data()->buffers[1];
+  auto first = std::make_shared<Batch>(arrow::compute::ExecBatch(
+      *arrow::RecordBatch::Make(schema, 1024, {std::move(values)})));
+  auto started = arrow::Future<>::Make();
+  auto pending = arrow::Future<Batch>::Make();
+  std::unique_ptr<arrow::RecordBatchReader> reader;
+  auto release = ailego::ScopeGuard::Make([&] {
+    if (!pending.is_finished()) pending.MarkFinished(Batch{});
+  });
+  auto source = [first, started, pending]() mutable -> arrow::Future<Batch> {
+    if (*first) return std::exchange(*first, {});
+    started.MarkFinished();
+    return pending;
+  };
+  PlanInfo plan({"source",
+                 arrow::acero::SourceNodeOptions{
+                     schema, source, arrow::compute::Ordering::Implicit()}},
+                schema);
+  auto opened = plan.execute_to_reader(8192);
+  ASSERT_TRUE(opened) << opened.error().message();
+  reader = std::move(*opened);
+  ASSERT_TRUE(started.Wait(3));
+  EXPECT_FALSE(storage.expired());
+
+  auto closing = arrow::Future<>::Make();
+  auto closed = std::async(std::launch::async, [&] {
+    closing.MarkFinished();
+    return reader->Close();
+  });
+  EXPECT_TRUE(closing.Wait(3));
+  EXPECT_EQ(std::future_status::timeout,
+            closed.wait_for(std::chrono::milliseconds(20)));
+  EXPECT_FALSE(storage.expired());
+  pending.MarkFinished(Batch{});
+  ASSERT_EQ(std::future_status::ready,
+            closed.wait_for(std::chrono::seconds(3)));
+  EXPECT_TRUE(closed.get().ok());
+  EXPECT_TRUE(storage.expired());
 }
 
 TEST(SegmentStreamTest, DistinctBuffersAreBoundedAndReleased) {

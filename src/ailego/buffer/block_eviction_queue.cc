@@ -61,6 +61,13 @@ namespace ailego {
 
 namespace {
 
+using AdmissionClock = std::chrono::steady_clock;
+thread_local MemoryLimitPool::ScopedNoAdmissionWait *no_admission_wait =
+    nullptr;
+thread_local AdmissionClock::time_point admission_deadline =
+    AdmissionClock::time_point::max();
+thread_local bool no_wait_reclaim_active = false;
+
 constexpr size_t kMinimumPageBytes = 4096UL;
 constexpr size_t kSlabBytes = MemoryLimitPool::slab_size();
 constexpr size_t kSlabAlignment = MemoryLimitPool::slab_alignment();
@@ -177,6 +184,25 @@ bool discard_slab_page(char *page, size_t page_size) {
 }
 
 }  // namespace
+
+MemoryLimitPool::ScopedNoAdmissionWait::ScopedNoAdmissionWait() noexcept
+    : previous_(no_admission_wait) {
+  no_admission_wait = this;
+}
+
+MemoryLimitPool::ScopedNoAdmissionWait::~ScopedNoAdmissionWait() {
+  no_admission_wait = previous_;
+}
+
+MemoryLimitPool::ScopedAdmissionDeadline::ScopedAdmissionDeadline(
+    AdmissionClock::time_point deadline) noexcept
+    : previous_(admission_deadline) {
+  admission_deadline = std::min(previous_, deadline);
+}
+
+MemoryLimitPool::ScopedAdmissionDeadline::~ScopedAdmissionDeadline() {
+  admission_deadline = previous_;
+}
 
 struct alignas(std::max_align_t) MemoryLimitPool::QueueAllocationHeader {
   size_t bytes{0};
@@ -2498,44 +2524,54 @@ bool MemoryLimitPool::wait_for_available(size_t buffer_size,
                                          std::chrono::milliseconds timeout,
                                          bool required) {
   if (buffer_size == 0) return true;
+  const auto ready = [this, buffer_size, required] {
+    const size_t capacity = pool_size_.load(std::memory_order_relaxed);
+    const size_t used = used_size_.load(std::memory_order_relaxed);
+    if (capacity < used || buffer_size > capacity - used) {
+      return false;
+    }
+    if (buffer_size > process_rss_.available()) return false;
+    if (!required && process_rss_.pressure()) return false;
+    // A page can be denied below the total capacity: unconsumed external
+    // cache headroom is not available to page admission. Use the same
+    // page-limit predicate as eviction instead of turning backpressure
+    // into immediate successful waits while pages still cannot fit.
+    if (!is_cacheable_buffer_size(buffer_size)) return true;
+    const size_t limit = page_admission_limit();
+    if (used >= limit || buffer_size > limit - used) return false;
+    for (const auto &shard : free_shards_)
+      if (shard.count.load(std::memory_order_relaxed) != 0) return true;
+    const size_t committed = committed_size_.load(std::memory_order_relaxed);
+    const size_t fixed = fixed_used();
+    const size_t backed = committed > fixed ? committed - fixed : 0;
+    const size_t slots_per_slab = slab_size() / buffer_size - 1;
+    const size_t slabs = slab_count_.load(std::memory_order_relaxed);
+    // A full slab needs another resident header as well as the payload.
+    // Otherwise an apparent one-page allowance causes immediate waits
+    // to spin out before the dirty-writeback worker can run. Outstanding
+    // non-page backing only makes this hint conservative; allocation is
+    // retried after a timeout, without taking allocator locks under CV.
+    const bool has_slot =
+        slabs != 0 && backed / buffer_size / slabs < slots_per_slab;
+    const size_t extra = has_slot ? 0 : buffer_size;
+    return committed <= capacity && buffer_size <= capacity - committed &&
+           extra <= capacity - committed - buffer_size &&
+           extra <= capacity - used - buffer_size;
+  };
+  if (no_admission_wait) return ready();
+  auto wait_end = admission_deadline;
+  const bool scoped = wait_end != AdmissionClock::time_point::max();
+  if (scoped) {
+    const auto now = AdmissionClock::now();
+    if (wait_end <= now || timeout <= std::chrono::milliseconds::zero())
+      return ready();
+    if (timeout < std::chrono::ceil<std::chrono::milliseconds>(wait_end - now))
+      wait_end = now + timeout;
+  }
   capacity_waits_.fetch_add(1, std::memory_order_relaxed);
   std::unique_lock<std::mutex> lock(capacity_mutex_);
-  const bool available =
-      capacity_cv_.wait_for(lock, timeout, [this, buffer_size, required] {
-        const size_t capacity = pool_size_.load(std::memory_order_relaxed);
-        const size_t used = used_size_.load(std::memory_order_relaxed);
-        if (capacity < used || buffer_size > capacity - used) {
-          return false;
-        }
-        if (buffer_size > process_rss_.available()) return false;
-        if (!required && process_rss_.pressure()) return false;
-        // A page can be denied below the total capacity: unconsumed external
-        // cache headroom is not available to page admission. Use the same
-        // page-limit predicate as eviction instead of turning backpressure
-        // into immediate successful waits while pages still cannot fit.
-        if (!is_cacheable_buffer_size(buffer_size)) return true;
-        const size_t limit = page_admission_limit();
-        if (used >= limit || buffer_size > limit - used) return false;
-        for (const auto &shard : free_shards_)
-          if (shard.count.load(std::memory_order_relaxed) != 0) return true;
-        const size_t committed =
-            committed_size_.load(std::memory_order_relaxed);
-        const size_t fixed = fixed_used();
-        const size_t backed = committed > fixed ? committed - fixed : 0;
-        const size_t slots_per_slab = slab_size() / buffer_size - 1;
-        const size_t slabs = slab_count_.load(std::memory_order_relaxed);
-        // A full slab needs another resident header as well as the payload.
-        // Otherwise an apparent one-page allowance causes immediate waits
-        // to spin out before the dirty-writeback worker can run. Outstanding
-        // non-page backing only makes this hint conservative; allocation is
-        // retried after a timeout, without taking allocator locks under CV.
-        const bool has_slot =
-            slabs != 0 && backed / buffer_size / slabs < slots_per_slab;
-        const size_t extra = has_slot ? 0 : buffer_size;
-        return committed <= capacity && buffer_size <= capacity - committed &&
-               extra <= capacity - committed - buffer_size &&
-               extra <= capacity - used - buffer_size;
-      });
+  const bool available = scoped ? capacity_cv_.wait_until(lock, wait_end, ready)
+                                : capacity_cv_.wait_for(lock, timeout, ready);
   if (!available) {
     capacity_wait_timeouts_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -2792,6 +2828,8 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
   using std::chrono::milliseconds;
   const bool reuse = request.native_bytes == 0 && request.rss_bytes == 0;
   const bool required = wait;
+  auto *no_wait = no_admission_wait;
+  const auto scoped_deadline = admission_deadline;
   AdmissionDenials denials(request.native_bytes, request.rss_bytes,
                            process_rss_);
   auto unregister_native = ScopeGuard::Make([&] {
@@ -2803,8 +2841,9 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
   };
   const auto try_once = [&] {
     denials.reset_attempt();
-    const bool admitted = admit(wait ? &denials : nullptr);
-    if (admitted || !wait) return admitted;
+    const bool observe_denial = wait && !no_wait;
+    const bool admitted = admit(observe_denial ? &denials : nullptr);
+    if (admitted || !observe_denial) return admitted;
     if (!denials.rss && request.rss_bytes && !impossible()) {
       const auto rss =
           process_rss_.observe_denial(request.rss_bytes, denials.rss_watch);
@@ -2815,9 +2854,59 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
   // The deadline bounds waiting and starting another reclaim pass. A
   // synchronous reclaim already in progress can finish after the deadline.
   if (try_once()) return true;
+  if (no_wait) {
+    const auto decline = [no_wait] {
+      for (auto *scope = no_wait; scope; scope = scope->previous_) {
+        scope->denied_ = true;
+      }
+      return false;
+    };
+    const auto time_left = [scoped_deadline] {
+      return scoped_deadline == Clock::time_point::max() ||
+             Clock::now() < scoped_deadline;
+    };
+    // A reclaimer's own speculative allocation does not belong to the
+    // foreground attempt or decide whether that caller should retry.
+    if (no_wait_reclaim_active) return false;
+    if (impossible() || !time_left()) return decline();
+    no_wait_reclaim_active = true;
+    auto finish_recovery =
+        ScopeGuard::Make([] { no_wait_reclaim_active = false; });
+    const auto refresh = [&] {
+      if (request.rss_bytes || reuse)
+        process_rss_.refresh_after_reclaim(request.rss_bytes);
+    };
+
+    // First discard idle backing. If this is insufficient, give evictable
+    // owners one normal bounded pass, without joining capacity waiters.
+    size_t shortfall = admission_shortfall(request);
+    if (shortfall) trim_free_buffers(shortfall);
+    refresh();
+    if (time_left() && try_once()) return true;
+    shortfall = admission_shortfall(request);
+    if (reclaim_inline && shortfall) {
+      bool maintenance;
+      {
+        std::lock_guard<std::mutex> lock(bg_identity_mutex_);
+        maintenance = bg_identity_ == std::this_thread::get_id();
+      }
+      if (!maintenance && time_left() &&
+          BlockEvictionQueue::get_instance().reclaim_for_allocation(
+              shortfall)) {
+        trim_free_buffers(admission_shortfall(request));
+        refresh();
+        if (time_left() && try_once()) return true;
+      }
+    }
+    bg_cv_.notify_one();
+    high_watermark_hits_.fetch_add(1, std::memory_order_relaxed);
+    return decline();
+  }
   const auto denied_at = Clock::now();
-  const auto first_wait_end = denied_at + milliseconds(100);
-  const auto deadline = denied_at + std::chrono::seconds(5);
+  const auto deadline =
+      std::min(scoped_deadline, denied_at + std::chrono::seconds(5));
+  if (deadline <= denied_at) return false;
+  const auto first_wait_end = std::min(deadline, denied_at + milliseconds(100));
   const auto retry = [&] { return Clock::now() < deadline && try_once(); };
   // Maintenance can release idle backing and prove residency itself, but
   // cannot wait for its own worker or recursively invoke eviction owners.
@@ -3217,6 +3306,28 @@ MemoryLimitPool::WorkspaceBuffer *MemoryLimitPool::try_acquire_workspace_buffer(
   // The existing sampler counts private resident pages, not virtual capacity.
   register_cache_mapping(buffer);
   return buffer;
+}
+
+bool MemoryLimitPool::shrink_workspace_buffer(WorkspaceBuffer *buffer,
+                                              size_t bytes) {
+  if (!buffer || !bytes || bytes > buffer->bytes ||
+      bytes % MemoryHelper::PageSize() != 0) {
+    return false;
+  }
+  const size_t released = buffer->bytes - bytes;
+  if (!released) return true;
+  {
+    std::lock_guard<std::mutex> lock(cache_mapping_mutex_);
+    auto *tail = buffer->data + bytes;
+#if defined(_WIN32)
+    if (!::VirtualFree(tail, released, MEM_DECOMMIT)) return false;
+#else
+    if (!File::TryMemoryUnmap(tail, released)) return false;
+#endif
+    buffer->bytes = bytes;
+  }
+  release_unmapped_external(released, buffer->stamp);
+  return true;
 }
 
 bool MemoryLimitPool::release_workspace_buffer(WorkspaceBuffer *buffer) {

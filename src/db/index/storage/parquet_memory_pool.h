@@ -31,6 +31,17 @@ class FileMetaData;
 namespace zvec {
 namespace detail {
 
+// Use the same backing allocator but identify refusals from the physical
+// Parquet stream, whose reads have a fixed size specified in the page header.
+class ParquetPageMemoryPool final : public arrow::ProxyMemoryPool {
+ public:
+  using ProxyMemoryPool::ProxyMemoryPool;
+  arrow::Status Allocate(int64_t size, int64_t alignment,
+                         uint8_t **out) override;
+  arrow::Status Reallocate(int64_t old_size, int64_t new_size,
+                           int64_t alignment, uint8_t **ptr) override;
+};
+
 // Isolate Parquet buffers from the general-purpose heap when budgeted. Small
 // buffers share reusable backing blocks; large buffers use mappings. Backing
 // capacity is admitted before decoding, including temporary buffers.
@@ -79,6 +90,10 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     return "parquet_mapped";
   }
 
+  arrow::MemoryPool *page_pool() {
+    return &page_pool_;
+  }
+
   // Includes OS page rounding, alignment padding, and the mapping header.
   // This is mapped capacity, not RSS and not an additional budget charge.
   int64_t mapped_bytes() const {
@@ -111,7 +126,13 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
   std::atomic<size_t> charged_bytes_{0};
   std::array<std::mutex, kSmallClasses> small_mutexes_;
   std::array<SmallChunk *, kSmallClasses> small_chunks_{};
+  ParquetPageMemoryPool page_pool_{this};
 };
+
+inline arrow::MemoryPool *ParquetPagePool(arrow::MemoryPool *pool) {
+  auto *managed = dynamic_cast<ParquetMemoryPool *>(pool);
+  return managed ? managed->page_pool() : pool;
+}
 
 // Cached Arrow buffers retain this owner because Arrow stores a raw pool
 // pointer. Do not replace the shared owner with a loader-local pool.

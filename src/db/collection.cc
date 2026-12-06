@@ -48,6 +48,7 @@
 #include "db/common/document_memory.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
+#include "db/common/parquet_read_status.h"
 #include "db/common/profiler.h"
 #include "db/common/query_input_memory.h"
 #include "db/common/query_result_memory.h"
@@ -1862,10 +1863,9 @@ Status CollectionImpl::internal_fetch_by_doc(const Doc &doc,
   return Status::OK();
 } catch (const DocIdMap::ReadError &error) {
   return error.status();
-} catch (const std::bad_alloc &) {
-  return Status(
-      StatusCode::RESOURCE_EXHAUSTED,
-      "Insufficient memory budget to read the document before update");
+} catch (const std::bad_alloc &error) {
+  return detail::ReadAllocationError(
+      error, "Insufficient memory budget to read the document before update");
 }
 
 Status CollectionImpl::handle_upsert(Doc &doc) {
@@ -2444,10 +2444,9 @@ CollectionImpl::resolve_internal_ids_snapshot_impl(
   return result;
 } catch (const DocIdMap::ReadError &error) {
   return tl::make_unexpected(error.status());
-} catch (const std::bad_alloc &) {
-  return tl::make_unexpected(
-      Status(StatusCode::RESOURCE_EXHAUSTED,
-             "Insufficient shared budget for resolved IDs"));
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(detail::ReadAllocationError(
+      error, "Insufficient shared budget for resolved IDs"));
 }
 
 Result<DocPtrList> CollectionImpl::query(const MultiQuery &query) const {
@@ -2513,9 +2512,9 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const SearchQuery &query) const
   auto ss = sanitize_sparse_vector(sanitized_query.target_, field_schema);
   CHECK_RETURN_STATUS_EXPECTED(ss);
   return sql_engine_->execute(schema_, sanitized_query, segments);
-} catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                    "Query input exceeds memory budget"));
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(
+      detail::ReadAllocationError(error, "Query input exceeds memory budget"));
 }
 
 Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const
@@ -2793,9 +2792,9 @@ Result<DocPtrMap> CollectionImpl::fetch(
     }
   }
   return std::move(result->docs);
-} catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                    "Insufficient native fetch result budget"));
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(detail::ReadAllocationError(
+      error, "Insufficient native fetch result budget"));
 }
 
 Result<internal::FetchResultSnapshot>
@@ -2837,9 +2836,9 @@ CollectionImpl::fetch_result_snapshot_impl(
   }
   return internal::FetchResultSnapshot{std::move(routing_memory),
                                        std::move(*docs), schema_, nullptr};
-} catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                    "Insufficient native fetch result budget"));
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(detail::ReadAllocationError(
+      error, "Insufficient native fetch result budget"));
 }
 
 Result<std::shared_ptr<internal::ForwardFetchResult>>
@@ -2970,9 +2969,9 @@ Result<DocPtrMap> CollectionImpl::fetch_unsafe(
   return results;
 } catch (const DocIdMap::ReadError &error) {
   return tl::make_unexpected(error.status());
-} catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                    "Insufficient native fetch result budget"));
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(detail::ReadAllocationError(
+      error, "Insufficient native fetch result budget"));
 }
 
 Result<std::string> CollectionImpl::debug_get_hnsw_storage_mode(

@@ -264,6 +264,44 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
 
 class ZVEC_AILEGO_API MemoryLimitPool {
  public:
+  // Synchronous allocation attempts in this thread still use normal native
+  // and RSS admission. On refusal they may reclaim, but never wait for
+  // capacity or a background residency proof. Install separately on each
+  // executor thread that performs an opted-in attempt.
+  class ZVEC_AILEGO_API ScopedNoAdmissionWait {
+   public:
+    ScopedNoAdmissionWait() noexcept;
+    ~ScopedNoAdmissionWait();
+    ScopedNoAdmissionWait(const ScopedNoAdmissionWait &) = delete;
+    ScopedNoAdmissionWait &operator=(const ScopedNoAdmissionWait &) = delete;
+
+    // A native/RSS admission failed in this scope or an inner scope.
+    bool denied() const noexcept {
+      return denied_;
+    }
+
+   private:
+    friend class MemoryLimitPool;
+    ScopedNoAdmissionWait *previous_;
+    bool denied_{false};
+  };
+
+  // Bound the wait for every allocation in this thread to one absolute time.
+  // Nested scopes retain the earlier deadline. Even an expired deadline
+  // allows the first real admission check.
+  class ZVEC_AILEGO_API ScopedAdmissionDeadline {
+   public:
+    explicit ScopedAdmissionDeadline(
+        std::chrono::steady_clock::time_point deadline) noexcept;
+    ~ScopedAdmissionDeadline();
+    ScopedAdmissionDeadline(const ScopedAdmissionDeadline &) = delete;
+    ScopedAdmissionDeadline &operator=(const ScopedAdmissionDeadline &) =
+        delete;
+
+   private:
+    std::chrono::steady_clock::time_point previous_;
+  };
+
   static MemoryLimitPool &get_instance() {
     // Retain process-wide state while any loaded image may reference it.
     static std::atomic<MemoryLimitPool *> instance{nullptr};
@@ -396,6 +434,14 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   // RSS headroom; unused planning capacity is not an allocated lazy mapping.
   bool try_charge_workspace_plan(size_t bytes);
   void release_workspace_plan(size_t bytes);
+  // A soft estimate may take currently free logical capacity. No reclaim or
+  // waiting in the caller when contention makes the estimate unavailable.
+  size_t try_reserve_available_workspace_plan(size_t estimate) {
+    std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+    const size_t bytes = std::min(estimate, native_available());
+    return bytes && try_charge_fixed_once(bytes, &external_used_size_,
+                                         Backing::kPlan, 0, nullptr) ? bytes : 0;
+  }
 
   //! Reserve non-evictable buffer-pool metadata capacity.
   bool try_charge_metadata(const size_t buffer_size);
@@ -485,6 +531,9 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   struct WorkspaceBuffer : CacheBuffer {};
   WorkspaceBuffer *try_acquire_workspace_buffer(size_t bytes,
                                                 bool required = true);
+  // Release the native pages after the live prefix without moving the buffer.
+  // The new size must be page-aligned and nonzero.
+  bool shrink_workspace_buffer(WorkspaceBuffer *buffer, size_t bytes);
   // Failed unmapping retains the descriptor, registration and backing debit.
   bool release_workspace_buffer(WorkspaceBuffer *buffer);
   // Reassigning an already charged mapping must preserve mandatory-workspace

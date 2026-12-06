@@ -45,6 +45,7 @@
 #include <zvec/db/status.h>
 #include <zvec/db/type.h>
 #include "db/common/document_memory.h"
+#include "db/common/parquet_read_status.h"
 #include "db/common/query_result_memory.h"
 #include "db/index/storage/parquet_memory_pool.h"
 #include "db/index/storage/request_scratch.h"
@@ -1597,8 +1598,7 @@ Result<Doc::Ptr> SegmentImpl::fetch_document(uint64_t g_doc_id) {
   if (!table_result.ok()) {
     const auto &status = table_result.status();
     return tl::make_unexpected(
-        Status(status.IsOutOfMemory() ? StatusCode::RESOURCE_EXHAUSTED
-                                      : StatusCode::INTERNAL_ERROR,
+        Status(detail::ReadStatusCode(status),
                "Failed to read document before update: " + status.ToString()));
   }
   auto table = std::move(table_result).ValueOrDie();
@@ -1614,8 +1614,7 @@ Result<Doc::Ptr> SegmentImpl::fetch_document(uint64_t g_doc_id) {
     if (!scalar.ok()) {
       const auto &status = scalar.status();
       return tl::make_unexpected(
-          Status(status.IsOutOfMemory() ? StatusCode::RESOURCE_EXHAUSTED
-                                        : StatusCode::INTERNAL_ERROR,
+          Status(detail::ReadStatusCode(status),
                  "Failed to read document scalar: " + status.ToString()));
     }
     values.emplace_back(std::move(scalar).ValueOrDie());
@@ -1664,9 +1663,7 @@ Result<TablePtr> SegmentImpl::fetch_forward_batch(
     auto result = fetch_checked({column}, rows, /*strict=*/true, memory_pool);
     if (!result.ok()) {
       const auto &status = result.status();
-      return tl::make_unexpected(Status(status.IsOutOfMemory()
-                                            ? StatusCode::RESOURCE_EXHAUSTED
-                                            : StatusCode::INTERNAL_ERROR,
+      return tl::make_unexpected(Status(detail::ReadStatusCode(status),
                                         "Failed to fetch forward column " +
                                             column + ": " + status.ToString()));
     }
@@ -1695,10 +1692,9 @@ Result<Doc::Ptr> fetch_document(Segment &segment, uint64_t doc_id) try {
   return doc;
 } catch (const DocIdMap::ReadError &error) {
   return tl::make_unexpected(error.status());
-} catch (const std::bad_alloc &) {
-  return tl::make_unexpected(
-      Status(StatusCode::RESOURCE_EXHAUSTED,
-             "Insufficient memory budget to read the document before update"));
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(detail::ReadAllocationError(
+      error, "Insufficient memory budget to read the document before update"));
 }
 
 arrow::Result<TablePtr> fetch_table(
@@ -1711,8 +1707,9 @@ arrow::Result<TablePtr> fetch_table(
   auto table = segment.fetch(columns, segment_doc_ids);
   if (!table) return arrow::Status::IOError("Segment forward fetch failed");
   return table;
-} catch (const std::bad_alloc &) {
-  return arrow::Status::OutOfMemory("Segment forward fetch allocation failed");
+} catch (const std::bad_alloc &error) {
+  return detail::ArrowReadAllocationError(
+      error, "Segment forward fetch allocation failed");
 }
 
 Result<TablePtr> fetch_forward_batch(
@@ -3979,8 +3976,7 @@ TablePtr SegmentImpl::fetch_unsafe(const std::vector<std::string> &columns,
   if (!result.ok()) {
     // A global allocation failure is not a missing document. Per-batch
     // workspaces retain the nullable path so fetch_docs can shrink its batch.
-    if (memory_pool == nullptr && result.status().IsOutOfMemory())
-      throw std::bad_alloc();
+    if (memory_pool == nullptr) detail::ThrowParquetReadError(result.status());
     LOG_ERROR("Segment forward fetch failed: %s",
               result.status().ToString().c_str());
     return nullptr;
@@ -4023,8 +4019,9 @@ arrow::Result<TablePtr> SegmentImpl::fetch_checked(
   }
   return fetch_normal(columns, result_schema, segment_doc_ids, strict,
                       memory_pool);
-} catch (const std::bad_alloc &) {
-  return arrow::Status::OutOfMemory("Segment forward fetch allocation failed");
+} catch (const std::bad_alloc &error) {
+  return detail::ArrowReadAllocationError(
+      error, "Segment forward fetch allocation failed");
 }
 
 namespace {
@@ -4764,23 +4761,32 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     }
     auto expr = p_result.ValueOrDie();
 
+    std::vector<std::string> projected_columns;
+    for (const auto &ref : arrow::compute::FieldsInExpression(expr)) {
+      const auto *name = ref.name();
+      if (!name) {
+        return Status::InvalidArgument(
+            "Column expressions must use named fields");
+      }
+      projected_columns.push_back(*name);
+    }
+    std::sort(projected_columns.begin(), projected_columns.end());
+    projected_columns.erase(
+        std::unique(projected_columns.begin(), projected_columns.end()),
+        projected_columns.end());
+
     auto result = ReadBlocksAsTable(scalar_blocks, path_, segment_meta_->id(),
-                                    !options_.enable_mmap_);
+                                    !options_.enable_mmap_, projected_columns);
     if (!result.ok()) {
-      if (result.status().IsOutOfMemory())
-        return Status(StatusCode::RESOURCE_EXHAUSTED,
-                      result.status().ToString());
-      return Status::InternalError(result.status().message());
+      return Status(detail::ReadStatusCode(result.status()),
+                    result.status().ToString());
     }
     auto table = std::move(result).ValueOrDie();
     auto eval_result = EvaluateExpressionOnTable(
         table, column_schema->name(), expr, expected_type, query_memory_pool());
     if (!eval_result.ok()) {
-      if (eval_result.status().IsOutOfMemory())
-        return Status(StatusCode::RESOURCE_EXHAUSTED,
-                      eval_result.status().ToString());
-      return Status::InternalError("evaluate expression failed:",
-                                   eval_result.status().message());
+      return Status(detail::ReadStatusCode(eval_result.status()),
+                    eval_result.status().ToString());
     }
     auto result_table = eval_result.ValueOrDie();
     if (result_table->num_columns() != 1) {
@@ -4932,12 +4938,12 @@ Status SegmentImpl::alter_column(const std::string &column_name,
     }
   }
 
-  auto result = ReadBlocksAsTable(filter_column_blocks, path_,
-                                  segment_meta_->id(), !options_.enable_mmap_);
+  auto result =
+      ReadBlocksAsTable(filter_column_blocks, path_, segment_meta_->id(),
+                        !options_.enable_mmap_, {column_name});
   if (!result.ok()) {
-    if (result.status().IsOutOfMemory())
-      return Status(StatusCode::RESOURCE_EXHAUSTED, result.status().ToString());
-    return Status::InternalError(result.status().message());
+    return Status(detail::ReadStatusCode(result.status()),
+                  result.status().ToString());
   }
   auto table = std::move(result).ValueOrDie();
 
@@ -4947,11 +4953,8 @@ Status SegmentImpl::alter_column(const std::string &column_name,
       EvaluateExpressionOnTable(table, new_column_name, expr,
                                 new_arrow_field->type(), query_memory_pool());
   if (!eval_result.ok()) {
-    if (eval_result.status().IsOutOfMemory())
-      return Status(StatusCode::RESOURCE_EXHAUSTED,
-                    eval_result.status().ToString());
-    return Status::InternalError("evaluate expression failed:",
-                                 eval_result.status().message());
+    return Status(detail::ReadStatusCode(eval_result.status()),
+                  eval_result.status().ToString());
   }
   auto result_table = eval_result.ValueOrDie();
   if (result_table->num_columns() != 1) {
@@ -5591,6 +5594,8 @@ Status SegmentImpl::load_persist_scalar_blocks() {
         auto status = rb_reader->ReadNext(&batch);
         if (!status.ok()) {
           LOG_ERROR("Read batch failed: %s", status.message().c_str());
+          if (status.IsOutOfMemory())
+            return Status(StatusCode::RESOURCE_EXHAUSTED, status.ToString());
           return Status::InternalError(status.message());
         }
 
@@ -5898,10 +5903,8 @@ Result<std::optional<uint64_t>> SegmentImpl::find_persisted_doc_id(
       RecordBatchPtr batch;
       const auto status = reader->ReadNext(&batch);
       if (!status.ok()) {
-        return tl::make_unexpected(Status(status.IsOutOfMemory()
-                                              ? StatusCode::RESOURCE_EXHAUSTED
-                                              : StatusCode::INTERNAL_ERROR,
-                                          status.ToString()));
+        return tl::make_unexpected(
+            Status(detail::ReadStatusCode(status), status.ToString()));
       }
       if (!batch) break;
       const auto keys = std::dynamic_pointer_cast<arrow::StringArray>(

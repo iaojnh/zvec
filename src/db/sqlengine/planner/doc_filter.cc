@@ -19,9 +19,10 @@
 #include <arrow/util/thread_pool.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/logger/logger.h>
-#include "db/common/global_resource.h"
+#include "db/common/parquet_read_status.h"
 #include "db/index/storage/parquet_memory_pool.h"
 #include "db/sqlengine/planner/invert_search.h"
+#include "db/sqlengine/planner/plan_info.h"
 
 namespace zvec::sqlengine {
 
@@ -41,27 +42,15 @@ Status DocFilter::compute_filter() {
   }
 
   if (forward_plan_) {
-    auto *pool = segment_->uses_buffer_storage()
-                     ? detail::GetParquetMemoryPool().get()
-                     : arrow::default_memory_pool();
-    arrow::acero::QueryOptions options;
-    options.memory_pool = pool;
-    if (segment_->uses_buffer_storage()) {
-      // This nested filter can run on a managed CPU worker. Run its CPU
-      // continuations on the caller to avoid waiting on the same pool, and
-      // send blocking reads to the separately admitted I/O workers.
-      options.use_threads = false;
-      options.custom_io_executor =
-          GlobalResource::Instance().arrow_io_thread_pool();
-      if (!options.custom_io_executor)
-        return Status(StatusCode::RESOURCE_EXHAUSTED,
-                      "Managed Arrow I/O executor unavailable");
-    }
     auto forward_result =
-        arrow::acero::DeclarationToTable(*forward_plan_, options);
+        segment_->uses_buffer_storage()
+            ? ExecuteManagedPlanToTable(*forward_plan_,
+                                        detail::GetParquetMemoryPool().get())
+            : arrow::acero::DeclarationToTable(*forward_plan_);
     if (!forward_result.ok()) {
-      if (forward_result.status().IsOutOfMemory())
-        return Status(StatusCode::RESOURCE_EXHAUSTED,
+      if (detail::ReadStatusCode(forward_result.status()) !=
+          StatusCode::INTERNAL_ERROR)
+        return Status(detail::ReadStatusCode(forward_result.status()),
                       forward_result.status().ToString());
       return Status::InternalError("Execute filter bitmap failed: ",
                                    forward_result.status().ToString());
@@ -84,10 +73,9 @@ Status DocFilter::compute_filter() {
     const auto columns = query_info_->get_forward_filter_field_names();
     auto prepared = segment_->prepare_forward_read(columns, with_deletion);
     if (!prepared.ok()) {
-      const auto &status = prepared.status();
-      return Status(status.IsOutOfMemory() ? StatusCode::RESOURCE_EXHAUSTED
-                                           : StatusCode::INTERNAL_ERROR,
-                    status.ToString());
+      return Status(
+          detail::ReadStatusCode(prepared.status()),
+          "Prepare forward read failed: " + prepared.status().ToString());
     }
     auto state = prepared.MoveValueUnsafe();
     forward_rows_ = state.num_rows;
@@ -109,11 +97,9 @@ Status DocFilter::compute_filter() {
     arrow::compute::ExecContext context(pool);
     auto bind_res = forward_filter_expr_->Bind(*schema, &context);
     if (!bind_res.ok()) {
-      if (bind_res.status().IsOutOfMemory())
-        return Status(StatusCode::RESOURCE_EXHAUSTED,
-                      bind_res.status().ToString());
-      return Status::InternalError("Bind forward filter expression failed",
-                                   bind_res.status().ToString());
+      return Status(detail::ReadStatusCode(bind_res.status()),
+                    "Bind forward filter expression failed: " +
+                        bind_res.status().ToString());
     }
     *forward_filter_expr_ = bind_res.MoveValueUnsafe();
     forward_prepared_ = true;
@@ -148,9 +134,9 @@ Result<bool> DocFilter::is_filtered_checked(uint64_t id) const try {
   auto matches = get_forward_bit(id);
   if (!matches) return tl::make_unexpected(std::move(matches.error()));
   return !*matches;
-} catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                    "Forward filter evaluation failed"));
+} catch (const std::bad_alloc &error) {
+  return tl::make_unexpected(
+      detail::ReadAllocationError(error, "Forward filter evaluation failed"));
 }
 
 Result<bool> DocFilter::get_forward_bit(uint64_t id) const {

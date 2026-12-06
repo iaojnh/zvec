@@ -27,6 +27,7 @@
 #include <parquet/arrow/reader.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/db/status.h>
+#include "db/index/storage/bounded_parquet_file.h"
 #include "base_forward_store.h"
 #include "parquet_buffer_pool.h"
 
@@ -108,15 +109,22 @@ class BufferPoolForwardStore
   /// Get the physical schema of the file
   /// \return A shared pointer to the arrow schema representing the physical
   /// structure of the data
-  const std::shared_ptr<arrow::Schema> physic_schema() const override {
-    return physic_schema_;
-  }
+  const std::shared_ptr<arrow::Schema> physic_schema() const override;
 
   TablePtr get_table() override {
     return nullptr;
   }
 
  private:
+  arrow::Result<TablePtr> fetch_checked(const std::vector<std::string> &columns,
+                                        const std::vector<int> &indices,
+                                        arrow::MemoryPool *pool,
+                                        bool cache_cold_columns);
+
+  arrow::Result<detail::BoundedParquetFile::Projection> project_columns(
+      const std::vector<std::string> &columns) const;
+  detail::BoundedParquetFile::Ptr bounded_file_;
+
   /// Validate that the requested columns exist in the schema
   /// \param columns The list of column names to validate
   /// \return true if all columns are valid, false otherwise

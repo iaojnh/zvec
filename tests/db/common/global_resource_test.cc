@@ -122,6 +122,32 @@ TEST(GlobalResourceStartupDeathTest,
   ::testing::FLAGS_gtest_death_test_style = previous_style;
 }
 
+TEST(GlobalResourceStartupDeathTest, ReducesArrowCapacityWhenStacksDoNotFit) {
+  const auto previous_style = ::testing::FLAGS_gtest_death_test_style;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+      {
+        if (!arrow::SetCpuThreadPoolCapacity(1024).ok() ||
+            !arrow::io::SetIOThreadPoolCapacity(1).ok()) {
+          std::_Exit(1);
+        }
+        GlobalConfig::ConfigData config;
+        config.memory_limit_bytes = 128ULL << 20;
+        config.query_thread_count = 1;
+        config.optimize_thread_count = 1;
+        if (!GlobalConfig::Instance().initialize(config).ok()) std::_Exit(2);
+        auto *executor = GlobalResource::Instance().arrow_query_thread_pool();
+        if (!executor || executor->GetCapacity() >= 1024) std::_Exit(3);
+        auto result = executor->Submit([] { return 7; });
+        if (!result.ok() || !result->result().ok() || *result->result() != 7) {
+          std::_Exit(4);
+        }
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+  ::testing::FLAGS_gtest_death_test_style = previous_style;
+}
+
 TEST(GlobalResourceStartupDeathTest, ExplicitStartupCompletesLazyMemoryPolicy) {
   const auto previous_style = ::testing::FLAGS_gtest_death_test_style;
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";

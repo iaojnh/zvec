@@ -17,6 +17,7 @@
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/config.h>
+#include "db/common/parquet_read_status.h"
 #include "db/index/segment/segment_fetch_internal.h"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/fts_rank_batch.h"
@@ -56,13 +57,8 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
     if (!state.fts_result_) {
       auto fts_ret = self->prepare();
       if (!fts_ret) {
-        if (fts_ret.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
-          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-              arrow::Status::OutOfMemory(fts_ret.error().message()));
-        }
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("prepare fts failed:",
-                                          fts_ret.error().c_str()));
+            detail::ArrowReadStatus(fts_ret.error(), "prepare fts failed:"));
       }
       state.fts_result_ = fts_ret.value();
       if (!packed_rank) state.iter_ = state.fts_result_->create_iterator();

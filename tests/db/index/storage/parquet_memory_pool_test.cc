@@ -22,8 +22,10 @@
 #include <filesystem>
 #include <future>
 #include <limits>
+#include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <ailego/utility/memory_helper.h>
@@ -548,6 +550,45 @@ TEST_F(ParquetBudgetTest, ReusedQueryBufferShrinksWithoutAdditionalQuota) {
   EXPECT_EQ(37, buffer->data()[1023]);
   EXPECT_EQ(charged, pool.charged_bytes());
   EXPECT_EQ(1024, pool.bytes_allocated());
+}
+
+TEST_F(ParquetBudgetTest, CompletesStringBuilderWithoutAdditionalBacking) {
+  auto &native = ailego::MemoryLimitPool::get_instance();
+  for (auto [first_size, second_size] :
+       {std::pair{3000, 1024}, std::pair{12000, 4000}}) {
+    SCOPED_TRACE(first_size);
+    ParquetMemoryPool pool(arrow::default_memory_pool(), true);
+    const std::string first(first_size, 'a');
+    const std::string second(second_size, 'b');
+    arrow::StringBuilder builder(&pool);
+    auto status = builder.Append(first);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    status = builder.Append(second);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    ASSERT_GT(builder.value_data_capacity(), first_size + second_size);
+    const auto *data = builder.value_data();
+    const auto charged = pool.charged_bytes();
+
+    constexpr size_t kHeadroom = 4096;
+    ASSERT_GT(native.capacity(), native.used() + kHeadroom);
+    const size_t held = native.capacity() - native.used() - kHeadroom;
+    ASSERT_TRUE(native.try_charge_workspace_plan(held));
+    auto release = ailego::ScopeGuard::Make(
+        [&] { native.release_workspace_plan(held); });
+
+    std::shared_ptr<arrow::StringArray> result;
+    status = builder.Finish(&result);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    ASSERT_EQ(result->length(), 2);
+    EXPECT_EQ(result->GetView(0), first);
+    EXPECT_EQ(result->GetView(1), second);
+    EXPECT_EQ(result->value_data()->data(), data);
+    EXPECT_GT(pool.charged_bytes(), 0u);
+    EXPECT_LE(pool.charged_bytes(), charged);
+    result.reset();
+    EXPECT_EQ(pool.charged_bytes(), 0u);
+    EXPECT_EQ(pool.bytes_allocated(), 0);
+  }
 }
 
 TEST_F(ParquetBudgetTest, LimitedHeadroomFallsBackToShrinkableMapping) {

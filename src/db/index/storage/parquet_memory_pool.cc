@@ -21,6 +21,7 @@
 #include <new>
 #include <parquet/metadata.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include "db/common/parquet_read_status.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -46,11 +47,14 @@ constexpr size_t kMediumReuseMinimumBudget = 128 * 1024 * 1024;
 
 arrow::Status RefusedBacking(const char *operation, size_t requested) {
   auto &budget = ailego::MemoryLimitPool::get_instance();
+  const size_t backing = budget.retained_block_size(requested);
+  const size_t limit = budget.native_allocation_limit();
+  if (budget.capacity() && backing > limit)
+    return ParquetAllocationExceedsLimit(backing, limit);
   // Preserve the refusal and report the allocator's final snapshot. Logical
   // reservations, retained backing and sampled RSS can deny independently.
   return arrow::Status::OutOfMemory(
-      operation, ": requested_bytes=", requested,
-      " backing_bytes=", budget.retained_block_size(requested),
+      operation, ": requested_bytes=", requested, " backing_bytes=", backing,
       " used=", budget.used(), " committed=", budget.committed(),
       " capacity=", budget.capacity(), " metadata=", budget.metadata_used(),
       " external=", budget.external_used(),
@@ -60,7 +64,7 @@ arrow::Status RefusedBacking(const char *operation, size_t requested) {
 
 enum class BackingKind { Heap, Mapping, Retained, SmallChunk };
 
-using MappingProjection = ailego::ProcessRssBudget::MaterializationStamp;
+using WorkspaceBuffer = ailego::MemoryLimitPool::WorkspaceBuffer;
 
 struct MappingHeader {
   void *base;
@@ -103,7 +107,7 @@ arrow::Status MappingSize(int64_t size, int64_t alignment, size_t *out) {
   const uint64_t limit = std::min<uint64_t>(
       std::numeric_limits<size_t>::max(), std::numeric_limits<int64_t>::max());
   const uint64_t padding = static_cast<uint64_t>(alignment - 1) +
-                           sizeof(MappingHeader) + sizeof(MappingProjection);
+                           sizeof(MappingHeader) + sizeof(WorkspaceBuffer *);
   if (padding > limit || static_cast<uint64_t>(size) > limit - padding ||
       static_cast<uint64_t>(size) + padding > limit - (page_size - 1)) {
     return arrow::Status::OutOfMemory("Parquet mapping size overflow");
@@ -144,6 +148,20 @@ bool ReleaseMappingTail(void *tail, size_t size) {
 }
 
 }  // namespace
+
+arrow::Status ParquetPageMemoryPool::Allocate(int64_t size, int64_t alignment,
+                                              uint8_t **out) {
+  return ParquetPageAllocationStatus(
+      ProxyMemoryPool::Allocate(size, alignment, out));
+}
+
+arrow::Status ParquetPageMemoryPool::Reallocate(int64_t old_size,
+                                                int64_t new_size,
+                                                int64_t alignment,
+                                                uint8_t **ptr) {
+  return ParquetPageAllocationStatus(
+      ProxyMemoryPool::Reallocate(old_size, new_size, alignment, ptr));
+}
 
 struct alignas(64) ParquetMemoryPool::SmallChunk {
   SmallChunk *next{nullptr};
@@ -316,28 +334,37 @@ arrow::Status ParquetMemoryPool::Allocate(int64_t size, int64_t alignment,
   } else {
     size_t mapped_size = 0;
     ARROW_RETURN_NOT_OK(MappingSize(size, alignment, &mapped_size));
-    const size_t charge =
-        enforce_budget_ && budget.capacity() ? mapped_size : 0;
-    using Pending = ailego::MemoryLimitPool::PendingAllocation;
-    Pending pending(budget, Pending::Kind::kWorkspace);
-    if (!pending.reserve(charge)) {
-      return arrow::Status::OutOfMemory(
-          "Parquet decode exceeds shared budget: requested=", charge,
-          " used=", budget.used(), " capacity=", budget.capacity());
+    WorkspaceBuffer *workspace = nullptr;
+    void *base = nullptr;
+    if (enforce_budget_ && budget.capacity()) {
+      workspace = budget.try_acquire_workspace_buffer(mapped_size);
+      if (!workspace) {
+        const auto limit =
+            budget.native_allocation_limit(sizeof(WorkspaceBuffer));
+        if (mapped_size > limit)
+          return ParquetAllocationExceedsLimit(mapped_size, limit);
+        return arrow::Status::OutOfMemory(
+            "Cannot acquire Parquet decode backing: requested=", mapped_size,
+            " used=", budget.used(), " capacity=", budget.capacity());
+      }
+      base = workspace->data;
+      mapped_size = workspace->bytes;
+    } else {
+      base = MapMemory(mapped_size);
+      if (base == nullptr) {
+        return arrow::Status::OutOfMemory("Cannot map Parquet buffer of ", size,
+                                          " bytes");
+      }
     }
-    void *base = MapMemory(mapped_size);
-    if (base == nullptr) {
-      return arrow::Status::OutOfMemory("Cannot map Parquet buffer of ", size,
-                                        " bytes");
-    }
-    // Keep the stamp at the mapping base without growing the small-buffer
-    // header or its size classes.
-    new (base) MappingProjection(pending.commit_mapping());
+    // Keep the registered workspace owner at the mapping base without
+    // expanding the small-buffer header or changing its size classes.
+    new (base) WorkspaceBuffer *(workspace);
     const uintptr_t start = reinterpret_cast<uintptr_t>(base) +
-                            sizeof(MappingProjection) + sizeof(MappingHeader);
+                            sizeof(WorkspaceBuffer *) + sizeof(MappingHeader);
     const uintptr_t aligned = (start + static_cast<uintptr_t>(alignment - 1)) &
                               ~static_cast<uintptr_t>(alignment - 1);
     auto *buffer = reinterpret_cast<uint8_t *>(aligned);
+    const size_t charge = workspace ? mapped_size : 0;
     new (buffer - sizeof(MappingHeader))
         MappingHeader{base, mapped_size, charge};
     *out = buffer;
@@ -371,10 +398,10 @@ std::optional<arrow::Status> ParquetMemoryPool::try_reallocate_in_place(
       reinterpret_cast<uintptr_t>(*ptr) % alignment == 0) {
     auto *header =
         reinterpret_cast<MappingHeader *>(*ptr - sizeof(MappingHeader));
-    if (reuse_medium_buffers_ && header->kind == BackingKind::Retained &&
-        header->charged >= static_cast<size_t>(kMappedAllocationThreshold)) {
-      // Keep the entire admitted backing until Free. A query shrink must
-      // still succeed when pressure prevents allocating a second buffer.
+    if (header->kind == BackingKind::Retained ||
+        header->kind == BackingKind::SmallChunk) {
+      // Keep the backing charged until Free. Shrinking the logical size of a
+      // pooled allocation needs no replacement or additional budget.
       stats_.DidReallocateBytes(old_size, new_size);
       return arrow::Status::OK();
     }
@@ -392,8 +419,13 @@ std::optional<arrow::Status> ParquetMemoryPool::try_reallocate_in_place(
           ((needed + page_size - 1) / page_size) * page_size;
       const size_t released = header->size - mapped_size;
       if (released) {
-        auto *tail = static_cast<uint8_t *>(header->base) + mapped_size;
-        if (!ReleaseMappingTail(tail, released)) {
+        auto *workspace = *static_cast<WorkspaceBuffer **>(header->base);
+        const bool shrunk =
+            workspace ? budget.shrink_workspace_buffer(workspace, mapped_size)
+                      : ReleaseMappingTail(
+                            static_cast<uint8_t *>(header->base) + mapped_size,
+                            released);
+        if (!shrunk) {
           return arrow::Status::IOError("Cannot shrink Parquet mapping");
         }
         // Refund backing only after it has actually been unmapped.
@@ -402,8 +434,6 @@ std::optional<arrow::Status> ParquetMemoryPool::try_reallocate_in_place(
         header->charged -= refund;
         mapped_bytes_.fetch_sub(released, std::memory_order_relaxed);
         charged_bytes_.fetch_sub(refund, std::memory_order_relaxed);
-        budget.release_unmapped_external(
-            refund, *static_cast<const MappingProjection *>(header->base));
       }
       stats_.DidReallocateBytes(old_size, new_size);
       return arrow::Status::OK();
@@ -456,15 +486,14 @@ void ParquetMemoryPool::Free(uint8_t *buffer, int64_t size, int64_t alignment) {
     const auto header = *reinterpret_cast<const MappingHeader *>(
         buffer - sizeof(MappingHeader));
     if (header.kind == BackingKind::Mapping) {
-      const auto projection =
-          *static_cast<const MappingProjection *>(header.base);
-      const bool released = UnmapMemory(header.base, header.size);
+      auto *workspace = *static_cast<WorkspaceBuffer **>(header.base);
+      const bool released = workspace ? ailego::MemoryLimitPool::get_instance()
+                                            .release_workspace_buffer(workspace)
+                                      : UnmapMemory(header.base, header.size);
       assert(released);
       if (!released) return;
       mapped_bytes_.fetch_sub(static_cast<int64_t>(header.size),
                               std::memory_order_relaxed);
-      ailego::MemoryLimitPool::get_instance().release_unmapped_external(
-          header.charged, projection);
       charged_bytes_.fetch_sub(header.charged, std::memory_order_relaxed);
     } else if (header.kind == BackingKind::Heap) {
       small_pool_->Free(static_cast<uint8_t *>(header.base), header.size,

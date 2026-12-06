@@ -1,0 +1,83 @@
+// Copyright 2025-present the zvec project
+// SPDX-License-Identifier: Apache-2.0
+
+#include "db/index/storage/parquet_read_admission.h"
+#include <ailego/pattern/scope_guard.h>
+
+namespace zvec::detail {
+
+ParquetReadAdmission &ParquetReadAdmission::instance() {
+  static ParquetReadAdmission queue;
+  return queue;
+}
+
+bool ParquetReadAdmission::Turn::contended() const noexcept {
+  return instance().busy_.load(std::memory_order_acquire);
+}
+
+bool ParquetReadAdmission::Turn::acquire() {
+  if (state_ != State::kUnused) return state_ == State::kAcquired;
+  state_ = State::kExpired;
+  if (!deadline_) deadline_ = Clock::now() + std::chrono::milliseconds(100);
+  auto &queue = instance();
+  std::unique_lock lock(queue.mutex_);
+  if (Clock::now() >= *deadline_) return false;
+
+  if (queue.held_ || queue.head_) {
+    Waiter waiter;
+    waiter.previous = queue.tail_;
+    if (queue.tail_) {
+      queue.tail_->next = &waiter;
+    } else {
+      queue.head_ = &waiter;
+    }
+    queue.tail_ = &waiter;
+    auto unlink = ailego::ScopeGuard::Make([&] {
+      const bool first = queue.head_ == &waiter;
+      queue.remove(waiter);
+      if (first && !queue.held_) queue.wake_next();
+    });
+    const bool ready = waiter.ready.wait_until(lock, *deadline_, [&] {
+      return !queue.held_ && queue.head_ == &waiter;
+    });
+    if (!ready || Clock::now() >= *deadline_) return false;
+    queue.held_ = true;
+  } else {
+    queue.held_ = true;
+  }
+
+  queue.busy_.store(true, std::memory_order_release);
+  state_ = State::kAcquired;
+  return true;
+}
+
+ParquetReadAdmission::Turn::~Turn() {
+  if (state_ != State::kAcquired) return;
+  auto &queue = instance();
+  std::lock_guard lock(queue.mutex_);
+  queue.held_ = false;
+  queue.wake_next();
+}
+
+void ParquetReadAdmission::remove(Waiter &waiter) {
+  if (waiter.previous) {
+    waiter.previous->next = waiter.next;
+  } else {
+    head_ = waiter.next;
+  }
+  if (waiter.next) {
+    waiter.next->previous = waiter.previous;
+  } else {
+    tail_ = waiter.previous;
+  }
+}
+
+void ParquetReadAdmission::wake_next() {
+  if (head_) {
+    head_->ready.notify_one();
+  } else {
+    busy_.store(false, std::memory_order_release);
+  }
+}
+
+}  // namespace zvec::detail

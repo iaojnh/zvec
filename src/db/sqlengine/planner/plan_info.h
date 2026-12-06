@@ -50,6 +50,11 @@ struct PlanStream {
   }
 };
 
+// A nested filter runs CPU continuations on the caller and reads through the
+// dedicated I/O pool, one batch at a time.
+arrow::Result<std::shared_ptr<arrow::Table>> ExecuteManagedPlanToTable(
+    arrow::acero::Declaration declaration, arrow::MemoryPool *pool);
+
 class PlanInfo {
  public:
   using Ptr = std::shared_ptr<PlanInfo>;

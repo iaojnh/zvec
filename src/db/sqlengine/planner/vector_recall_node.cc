@@ -27,6 +27,7 @@
 #include <zvec/db/index_params.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/type.h>
+#include "db/common/parquet_read_status.h"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "db/index/segment/segment_fetch_internal.h"
 #include "db/sqlengine/common/util.h"
@@ -84,10 +85,8 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
       auto vector_ret = state.self_->prepare();
       if (!vector_ret) {
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            vector_ret.error().code() == StatusCode::RESOURCE_EXHAUSTED
-                ? arrow::Status::OutOfMemory(vector_ret.error().message())
-                : arrow::Status::ExecutionError("prepare vector failed:",
-                                                vector_ret.error().c_str()));
+            detail::ArrowReadStatus(vector_ret.error(),
+                                    "prepare vector failed:"));
       }
       state.vector_result_ = vector_ret.value();
       state.iter_ = state.vector_result_->create_iterator();
@@ -301,11 +300,8 @@ VectorRecallNode::State::collect_batch() {
             *self_->segment_, field.field_name, indices);
       }
       if (!array_res) {
-        if (array_res.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
-          return arrow::Status::OutOfMemory(array_res.error().message());
-        }
-        return arrow::Status::ExecutionError("fetch vector failed:",
-                                             array_res.error().c_str());
+        return detail::ArrowReadStatus(array_res.error(),
+                                       "fetch vector failed:");
       }
       ARROW_ASSIGN_OR_RAISE(
           record_batch,

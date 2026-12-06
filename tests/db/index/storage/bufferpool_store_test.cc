@@ -179,9 +179,10 @@ TEST_F(BufferPoolStoreTest, PathAndOpenedFileUseTheSameCacheIdentity) {
 
 TEST_F(BufferPoolStoreTest, ProjectedReadsRefreshIdentityBetweenRequests) {
   const auto timestamp = std::filesystem::last_write_time(parquet_path);
-  const auto schema = arrow::schema(
-      {arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
-       arrow::field(USER_ID, arrow::utf8()), arrow::field("text", arrow::utf8())});
+  const auto schema =
+      arrow::schema({arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
+                     arrow::field(USER_ID, arrow::utf8()),
+                     arrow::field("text", arrow::utf8())});
   auto write = [&](int version) {
     arrow::UInt64Builder ids;
     arrow::StringBuilder keys, text;
@@ -241,8 +242,8 @@ TEST_F(BufferPoolStoreTest, ResidentGatherReleasesPinsOnAllocationRefusal) {
   const auto pool = detail::GetParquetMemoryPool();
   {
     detail::FetchMemoryPool refused(pool.get(), 0);
-    EXPECT_EQ(nullptr,
-              BufferPoolForwardStore::fetch_blocks(columns, blocks, 3, &refused));
+    EXPECT_EQ(nullptr, BufferPoolForwardStore::fetch_blocks(columns, blocks, 3,
+                                                            &refused));
     EXPECT_TRUE(refused.exceeded());
     EXPECT_EQ(refused.bytes_allocated(), 0);
   }
@@ -280,14 +281,15 @@ TEST_F(BufferPoolStoreTest,
                     .ok());
   }
   auto schema = arrow::schema({arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
-                                arrow::field(USER_ID, arrow::utf8()),
-                                arrow::field("payload", arrow::utf8())});
+                               arrow::field(USER_ID, arrow::utf8()),
+                               arrow::field("payload", arrow::utf8())});
   auto table = arrow::Table::Make(
       schema, {ids.Finish().ValueOrDie(), keys.Finish().ValueOrDie(),
                payloads.Finish().ValueOrDie()});
   auto file = arrow::io::FileOutputStream::Open(parquet_path).ValueOrDie();
-  ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(),
-                                         file, 3).ok());
+  ASSERT_TRUE(
+      parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, 3)
+          .ok());
   ASSERT_TRUE(file->Close().ok());
   auto store = std::make_shared<BufferPoolForwardStore>(parquet_path);
   ASSERT_TRUE(store->open().ok());
@@ -612,7 +614,12 @@ TEST_F(BufferPoolStoreTest, ParquetScan) {
     std::shared_ptr<arrow::RecordBatch> batch;
     EXPECT_TRUE(reader->ReadNext(&batch).IsOutOfMemory());
     EXPECT_EQ(nullptr, batch);
-    EXPECT_EQ(before, pool.external_used());
+    // A terminal reader may also return its original projection reservation.
+    const auto after = pool.external_used();
+    EXPECT_LE(after, before);
+    EXPECT_TRUE(reader->ReadNext(&batch).IsOutOfMemory());
+    EXPECT_EQ(nullptr, batch);
+    EXPECT_EQ(after, pool.external_used());
   }
   auto recovered = store->fetch_checked({"id"}, {0, 1},
                                         detail::GetParquetMemoryPool().get());
@@ -716,6 +723,8 @@ TEST_F(BufferPoolStoreTest, ParquetFetchSingleRow) {
   auto store = std::make_shared<BufferPoolForwardStore>(parquet_path);
   EXPECT_TRUE(store->open().ok());
 
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto open_charge = pool.external_used();
   ExecBatchPtr batch = store->fetch({"id", "name", "score"}, 0);
   ASSERT_TRUE(batch != nullptr);
   EXPECT_EQ(batch->length, 1);
@@ -726,7 +735,6 @@ TEST_F(BufferPoolStoreTest, ParquetFetchSingleRow) {
   ASSERT_NE(nullptr, name);
   ASSERT_NE(nullptr, name->value);
   const auto expected_name = name->value->ToString();
-  auto &pool = ailego::PoolPayloadBudget::get_instance();
   ASSERT_GT(pool.external_used(), 0u);
   EXPECT_GT(ailego::BlockEvictionQueue::get_instance().batch_recycle(1024), 0u);
   // The selected string owns budgeted bytes after the cache is recycled.
@@ -740,6 +748,8 @@ TEST_F(BufferPoolStoreTest, ParquetFetchSingleRow) {
   EXPECT_EQ(id_value->value, 1);
   batch.reset();
   name.reset();
+  EXPECT_EQ(open_charge, pool.external_used());
+  store.reset();
   EXPECT_EQ(0u, pool.external_used());
 }
 
@@ -1034,8 +1044,8 @@ TEST_F(BufferPoolStoreTest, BatchFetchNullableListsAcrossRowGroups) {
     EXPECT_TRUE(refused.exceeded());
     EXPECT_EQ(0, refused.bytes_allocated());
   }
-  auto gathered = BufferPoolForwardStore::fetch_blocks(
-      scalar_columns, blocks, rows.size(), pool.get());
+  auto gathered = BufferPoolForwardStore::fetch_blocks(scalar_columns, blocks,
+                                                       rows.size(), pool.get());
   ASSERT_NE(gathered, nullptr);
   EXPECT_TRUE(gathered->ValidateFull().ok());
   EXPECT_TRUE(gathered->Equals(**expected));
@@ -1047,8 +1057,8 @@ TEST_F(BufferPoolStoreTest, BatchFetchNullableListsAcrossRowGroups) {
     const auto &owned = row_owners.back();
     block.row_view = {owned.data(), owned.size()};
   }
-  auto borrowed = BufferPoolForwardStore::fetch_blocks(
-      scalar_columns, blocks, rows.size(), pool.get());
+  auto borrowed = BufferPoolForwardStore::fetch_blocks(scalar_columns, blocks,
+                                                       rows.size(), pool.get());
   ASSERT_NE(borrowed, nullptr);
   EXPECT_TRUE(borrowed->Equals(**expected));
   row_owners.clear();
@@ -1145,10 +1155,12 @@ TEST_F(BufferPoolStoreTest, SelectedRowsPlanReusesSpilledStorageUnderPressure) {
     ASSERT_TRUE(plan.prepare(column).ok());
     size_t visited = 0;
     ASSERT_TRUE(plan.visit<arrow::Int64Array>(
-        column, [&](const arrow::Int64Array &array, int64_t row, int) {
-          EXPECT_EQ(rows[visited++].second, array.Value(row));
-          return arrow::Status::OK();
-        }).ok());
+                        column,
+                        [&](const arrow::Int64Array &array, int64_t row, int) {
+                          EXPECT_EQ(rows[visited++].second, array.Value(row));
+                          return arrow::Status::OK();
+                        })
+                    .ok());
     EXPECT_EQ(rows.size(), visited);
   };
   check(10);  // Spill both the offsets and selected positions.
@@ -1675,7 +1687,8 @@ TEST_F(BufferPoolStoreTest, DirectDocRetainsResultAdmissionAndOwnsFields) {
 }
 
 TEST_F(BufferPoolStoreTest, WideDocAndManyGroupFetchKeepBudgetedOverflow) {
-  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(128 * 1024 * 1024));
+  ASSERT_EQ(0,
+            ailego::PoolPayloadBudget::get_instance().init(128 * 1024 * 1024));
   arrow::UInt64Builder ids;
   arrow::StringBuilder keys;
   arrow::Int64Builder numbers;
@@ -1694,11 +1707,13 @@ TEST_F(BufferPoolStoreTest, WideDocAndManyGroupFetchKeepBudgetedOverflow) {
     }
   }
   arrow::FieldVector fields{arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
-                             arrow::field(USER_ID, arrow::utf8())};
-  arrow::ArrayVector arrays{ids.Finish().ValueOrDie(), keys.Finish().ValueOrDie()};
+                            arrow::field(USER_ID, arrow::utf8())};
+  arrow::ArrayVector arrays{ids.Finish().ValueOrDie(),
+                            keys.Finish().ValueOrDie()};
   auto numeric = numbers.Finish().ValueOrDie();
   for (int column = 0; column < 20; ++column) {
-    fields.push_back(arrow::field("c" + std::to_string(column), arrow::int64()));
+    fields.push_back(
+        arrow::field("c" + std::to_string(column), arrow::int64()));
     arrays.push_back(numeric);
   }
   fields.push_back(arrow::field("items", arrow::list(arrow::int64())));
@@ -1706,7 +1721,8 @@ TEST_F(BufferPoolStoreTest, WideDocAndManyGroupFetchKeepBudgetedOverflow) {
   auto source = arrow::Table::Make(arrow::schema(fields), arrays);
   auto output = arrow::io::FileOutputStream::Open(parquet_path).ValueOrDie();
   ASSERT_TRUE(parquet::arrow::WriteTable(*source, arrow::default_memory_pool(),
-                                         output, 1).ok());
+                                         output, 1)
+                  .ok());
   ASSERT_TRUE(output->Close().ok());
   auto store = std::make_shared<BufferPoolForwardStore>(parquet_path);
   ASSERT_TRUE(store->open().ok());
@@ -1717,7 +1733,8 @@ TEST_F(BufferPoolStoreTest, WideDocAndManyGroupFetchKeepBudgetedOverflow) {
   auto doc_columns = columns;
   doc_columns.pop_back();
   auto doc = store->fetch_doc(
-      doc_columns, arrow::schema(SelectFields(source->schema(), doc_columns)), 7);
+      doc_columns, arrow::schema(SelectFields(source->schema(), doc_columns)),
+      7);
   ASSERT_NE(doc, nullptr);
   // Prewarm every row group so the resident gather reaches all spill paths.
   std::vector<int> selected;
@@ -1736,7 +1753,8 @@ TEST_F(BufferPoolStoreTest, WideDocAndManyGroupFetchKeepBudgetedOverflow) {
   for (size_t row = 0; row < selected.size(); ++row) {
     for (int column = 0; column < source->num_columns(); ++column) {
       auto actual = table->column(column)->GetScalar(row).ValueOrDie();
-      auto expected = source->column(column)->GetScalar(selected[row]).ValueOrDie();
+      auto expected =
+          source->column(column)->GetScalar(selected[row]).ValueOrDie();
       EXPECT_TRUE(actual->Equals(*expected));
     }
   }
@@ -1917,6 +1935,27 @@ TEST_F(BufferPoolStoreTest,
     EXPECT_GT(batches, 1);
   };
   {
+    // The complete column might fit, but cache preparation would consume
+    // workspace reserved for reading other columns and returning results.
+    constexpr size_t kHeadroom = 14 * 1024 * 1024;
+    ASSERT_GT(pool.available(), kHeadroom);
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.available() - kHeadroom);
+    auto point = store->fetch({"value"}, kRows - 1);
+    ASSERT_NE(nullptr, point);
+    const auto &expected = static_cast<const arrow::StringArray &>(*array);
+    EXPECT_EQ(expected.GetView(kRows - 1),
+              point->values[0].scalar_as<arrow::StringScalar>().view());
+    auto batch = store->fetch_checked({"value"}, {kRows - 1, 0}, nullptr);
+    ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+    const auto &values =
+        static_cast<const arrow::StringArray &>(*(*batch)->column(0)->chunk(0));
+    EXPECT_EQ(expected.GetView(kRows - 1), values.GetView(0));
+    EXPECT_EQ(expected.GetView(0), values.GetView(1));
+    auto uncached = ParquetBufferPool::get_instance().try_acquire_buffer(id);
+    EXPECT_EQ(uncached.borrowed_data(), nullptr);
+  }
+  {
     constexpr size_t kStreamingHeadroom = 4 * 1024 * 1024;
     ASSERT_GT(pool.available(), kStreamingHeadroom);
     ailego::MemoryReservation pressure;
@@ -1938,7 +1977,8 @@ TEST_F(BufferPoolStoreTest, ConcurrentDocReadersSurviveCacheRetirement) {
   auto expected = store->fetch_doc(columns, schema, 0);
   ASSERT_NE(expected, nullptr);
   const auto expected_name = expected->get<std::string>("name");
-  const size_t active_before = detail::SharedResultMemoryAllowance().active_bytes();
+  const size_t active_before =
+      detail::SharedResultMemoryAllowance().active_bytes();
   const ParquetBufferID file(parquet_path, 0, 0);
   std::atomic<bool> start{false};
   std::atomic<int> ready{0};
@@ -1969,12 +2009,14 @@ TEST_F(BufferPoolStoreTest, ConcurrentDocReadersSurviveCacheRetirement) {
     ParquetBufferPool::get_instance().retire_file(file);
   for (auto &reader : readers) reader.join();
   EXPECT_EQ(0, failures.load());
-  EXPECT_EQ(active_before, detail::SharedResultMemoryAllowance().active_bytes());
+  EXPECT_EQ(active_before,
+            detail::SharedResultMemoryAllowance().active_bytes());
   store.reset();
   EXPECT_EQ(expected_name, expected->get<std::string>("name"));
 }
 
-TEST_F(BufferPoolStoreTest, RecordBatchCopyEstimatePreservesSlicedPayloadCharge) {
+TEST_F(BufferPoolStoreTest,
+       RecordBatchCopyEstimatePreservesSlicedPayloadCharge) {
   arrow::UInt64Builder ids;
   arrow::StringBuilder names;
   arrow::BinaryBuilder data;
@@ -1987,14 +2029,15 @@ TEST_F(BufferPoolStoreTest, RecordBatchCopyEstimatePreservesSlicedPayloadCharge)
   ASSERT_TRUE(data.Append("longtail").ok());
   ASSERT_TRUE(data.Append("suffix").ok());
   auto schema = arrow::schema({arrow::field("id", arrow::uint64()),
-                                arrow::field("name", arrow::utf8()),
-                                arrow::field("data", arrow::binary())});
+                               arrow::field("name", arrow::utf8()),
+                               arrow::field("data", arrow::binary())});
   auto batch = arrow::RecordBatch::Make(
-      schema, 5, {ids.Finish().ValueOrDie(), names.Finish().ValueOrDie(),
-                  data.Finish().ValueOrDie()});
+      schema, 5,
+      {ids.Finish().ValueOrDie(), names.Finish().ValueOrDie(),
+       data.Finish().ValueOrDie()});
   ASSERT_TRUE(batch->ValidateFull().ok());
-  const size_t per_row = sizeof(Doc) + 256 + (192 + 2 * 2) +
-                         (192 + 4 * 2) + (192 + 4 * 2);
+  const size_t per_row =
+      sizeof(Doc) + 256 + (192 + 2 * 2) + (192 + 4 * 2) + (192 + 4 * 2);
   EXPECT_EQ(per_row * 3 + 6 + 11,
             detail::EstimateQueryResult(*batch->Slice(1, 3)));
   EXPECT_EQ(per_row * 5 + 17 + 23, detail::EstimateQueryResult(*batch));

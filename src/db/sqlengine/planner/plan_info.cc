@@ -17,6 +17,7 @@
 #include <atomic>
 #include <limits>
 #include <mutex>
+#include <utility>
 #include <arrow/acero/query_context.h>
 #include <arrow/api.h>
 #include <arrow/io/interfaces.h>
@@ -27,6 +28,7 @@
 #include <zvec/ailego/pattern/expected.hpp>
 #include "db/common/error_code.h"
 #include "db/common/global_resource.h"
+#include "db/common/parquet_read_status.h"
 #include "db/index/storage/parquet_memory_pool.h"
 #include "db/index/storage/resident_record_batch_reader.h"
 
@@ -105,22 +107,32 @@ class BoundedSource : public arrow::acero::ExecNode {
   arrow::Status InputFinished(ExecNode *, int) override {
     return arrow::Status::Invalid("Source has no inputs");
   }
-  arrow::Status StartProducing() override {
-    ARROW_ASSIGN_OR_RAISE(
-        auto done, plan_->query_context()->BeginExternalTask("zvec source"));
-    if (!done.is_valid()) return arrow::Status::OK();
+  arrow::Status StartProducing() override try {
+    // Loop invokes its first iteration immediately. Arm its completion and
+    // cleanup callbacks before a pull can start or a scheduler task is owed.
+    auto first_batch = arrow::Future<Batch>::Make();
     arrow::CallbackOptions options;
     options.executor = plan_->query_context()->executor();
     options.should_schedule = arrow::ShouldSchedule::IfDifferentExecutor;
-    arrow::Loop([this, options]() -> arrow::Future<arrow::ControlFlow<int>> {
-      if (stopped()) return finish_deliveries();
-      return pull().Then([this](const Batch &batch) { return consume(batch); },
-                         [this](const arrow::Status &error)
-                             -> arrow::Future<arrow::ControlFlow<int>> {
-                           return fail_deliveries(error);
-                         },
-                         options);
-    }).AddCallback([this, done](const arrow::Result<int> &result) mutable {
+    arrow::Loop([this, options, first = first_batch]() mutable
+                -> arrow::Future<arrow::ControlFlow<int>> {
+      if (!first.is_valid() && stopped()) return finish_deliveries();
+      auto read = first.is_valid() ? std::exchange(first, {}) : pull();
+      return read.Then(
+          [this](const Batch &batch) { return consume(batch); },
+          [this](const arrow::Status &error)
+              -> arrow::Future<arrow::ControlFlow<int>> {
+            // An earlier batch can satisfy a downstream LIMIT
+            // while we wait for its delivery to finish.
+            return finish_work().Then(
+                [this, error]() -> arrow::Future<arrow::ControlFlow<int>> {
+                  if (stopped()) return arrow::Break(count_);
+                  return error;
+                });
+          },
+          options);
+    }).AddCallback([this](const arrow::Result<int> &result) {
+      auto done = std::exchange(source_task_, {});
       // A failed delivery can end the loop while the next read is in flight.
       // Await both local work and nested plans before reporting completion.
       if (reader_stopped_)
@@ -143,7 +155,39 @@ class BoundedSource : public arrow::acero::ExecNode {
                 });
           });
     });
+    ARROW_ASSIGN_OR_RAISE(
+        source_task_, plan_->query_context()->BeginExternalTask("zvec source"));
+    if (!source_task_.is_valid()) return arrow::Status::OK();
+    auto publish = [this,
+                    first_batch](const arrow::Result<Batch> &batch) mutable {
+      try {
+        first_batch.MarkFinished(batch);
+      } catch (const std::bad_alloc &) {
+        // Arrow boxes the batch before publishing. Only retry a pending gate.
+        if (first_batch.is_finished()) throw;
+        first_batch.MarkFinished(std::move(start_error_));
+      }
+    };
+    if (stopped()) {
+      publish(Batch{});
+    } else {
+      auto first_read = pull();
+      try {
+        if (first_read.TryAddCallback([&publish] { return publish; }))
+          return arrow::Status::OK();
+      } catch (const std::bad_alloc &) {
+        // TryAddCallback on a pending Future either installs the callback or
+        // throws before installation. Keep any submitted read in finish_work's
+        // existing drain so cancellation cannot release it early.
+        prefetched_ = std::move(first_read);
+        first_batch.MarkFinished(std::move(start_error_));
+        return arrow::Status::OK();
+      }
+      publish(first_read.result());
+    }
     return arrow::Status::OK();
+  } catch (const std::bad_alloc &) {
+    return arrow::Status::OutOfMemory("Starting bounded source");
   }
   void PauseProducing(ExecNode *, int32_t counter) override {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -390,6 +434,9 @@ class BoundedSource : public arrow::acero::ExecNode {
   size_t delivery_bytes_{0};
   size_t next_delivery_bytes_{0};
   size_t delivery_window_bytes_{0};
+  arrow::Status start_error_ =
+      arrow::Status::OutOfMemory("Starting bounded source");
+  arrow::Future<> source_task_;
   arrow::Future<Batch> prefetched_;
   std::vector<arrow::Future<>> deliveries_;
   std::shared_ptr<ailego::MemoryReservation> delivery_metadata_;
@@ -407,7 +454,8 @@ class BoundedSource : public arrow::acero::ExecNode {
 
 arrow::Result<arrow::acero::Declaration> bound_sources(
     arrow::acero::Declaration plan,
-    arrow::internal::Executor *managed_io = nullptr) {
+    arrow::internal::Executor *managed_io = nullptr,
+    bool prefetch_resident = true) {
   static const auto registered =
       arrow::acero::default_exec_factory_registry()->AddFactory(
           "zvec_bounded_source",
@@ -449,7 +497,7 @@ arrow::Result<arrow::acero::Declaration> bound_sources(
     auto reader_resident =
         std::shared_ptr<std::atomic<bool>>(input, &input->resident);
     const bool managed =
-        managed_io &&
+        prefetch_resident && managed_io &&
         GlobalResource::Instance().arrow_query_thread_pool()->GetCapacity() > 1;
     arrow::AsyncGenerator<BoundedSource::Batch> generator =
         [input, executor, managed, reader_stopped,
@@ -571,7 +619,8 @@ arrow::Result<arrow::acero::Declaration> bound_sources(
   if (plan.factory_name == "source") plan.factory_name = "zvec_bounded_source";
   for (auto &input : plan.inputs) {
     if (auto *child = std::get_if<arrow::acero::Declaration>(&input)) {
-      ARROW_ASSIGN_OR_RAISE(*child, bound_sources(*child, managed_io));
+      ARROW_ASSIGN_OR_RAISE(
+          *child, bound_sources(*child, managed_io, prefetch_resident));
     }
   }
   return plan;
@@ -662,10 +711,12 @@ class BoundedPlanReader : public arrow::RecordBatchReader {
 
   arrow::Status Close() override {
     if (!reader_) return arrow::Status::OK();
-    plan_->StopProducing();
-    auto status = plan_->finished().status();
+    auto finished = plan_->finished();
+    if (!finished.is_finished()) plan_->StopProducing();
+    auto status = finished.status();
     // Release queued batches only after upstream tasks have stopped.
     reader_.reset();
+    plan_.reset();
     // An explicit early close is successful cancellation, not a query error.
     return status.IsCancelled() ? arrow::Status::OK() : status;
   }
@@ -677,6 +728,22 @@ class BoundedPlanReader : public arrow::RecordBatchReader {
   bool started_{false};
 };
 }  // namespace
+
+arrow::Result<std::shared_ptr<arrow::Table>> ExecuteManagedPlanToTable(
+    arrow::acero::Declaration declaration, arrow::MemoryPool *pool) {
+  arrow::acero::QueryOptions options;
+  options.use_threads = false;
+  options.memory_pool = pool;
+  options.custom_io_executor =
+      GlobalResource::Instance().arrow_io_thread_pool();
+  if (!options.custom_io_executor) {
+    return arrow::Status::OutOfMemory("Managed Arrow I/O executor unavailable");
+  }
+  ARROW_ASSIGN_OR_RAISE(auto bound, bound_sources(std::move(declaration),
+                                                  options.custom_io_executor,
+                                                  /*prefetch_resident=*/false));
+  return arrow::acero::DeclarationToTable(std::move(bound), options);
+}
 
 Result<PlanStream> PlanInfo::execute_to_generator(size_t max_queued_bytes) {
   auto make = [&]() -> arrow::Result<PlanStream> {
@@ -717,11 +784,8 @@ Result<PlanStream> PlanInfo::execute_to_generator(size_t max_queued_bytes) {
   };
   auto result = make();
   if (!result.ok()) {
-    if (result.status().IsOutOfMemory())
-      return tl::make_unexpected(
-          Status(StatusCode::RESOURCE_EXHAUSTED, result.status().ToString()));
-    return tl::make_unexpected(
-        Status::InternalError(result.status().ToString()));
+    return tl::make_unexpected(Status(detail::ReadStatusCode(result.status()),
+                                      result.status().ToString()));
   }
   return std::move(*result);
 }
@@ -759,9 +823,9 @@ Result<std::unique_ptr<arrow::RecordBatchReader>> PlanInfo::execute_to_reader(
           ? BoundedPlanReader::Make(plan_, max_queued_bytes, pool, budgeted_)
           : arrow::acero::DeclarationToReader(plan_, true, pool);
   if (!res.ok()) {
-    if (res.status().IsOutOfMemory())
-      return tl::make_unexpected(
-          Status(StatusCode::RESOURCE_EXHAUSTED, res.status().ToString()));
+    if (detail::ReadStatusCode(res.status()) != StatusCode::INTERNAL_ERROR)
+      return tl::make_unexpected(Status(detail::ReadStatusCode(res.status()),
+                                        res.status().ToString()));
     return tl::make_unexpected(Status::InternalError(
         "execute plan_info failed: ", res.status().ToString()));
   }

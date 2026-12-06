@@ -232,8 +232,8 @@ int GlobalResource::initialize_locked(uint64_t memory_limit_bytes,
 
     // Query workers schedule segments; Arrow has its own CPU and I/O
     // parallelism. Keep its capacities independent of query_thread_count.
-    const int arrow_cpu_workers = arrow::GetCpuThreadPoolCapacity();
-    const int arrow_io_workers = arrow::io::GetIOThreadPoolCapacity();
+    int arrow_cpu_workers = arrow::GetCpuThreadPoolCapacity();
+    int arrow_io_workers = arrow::io::GetIOThreadPoolCapacity();
 
     if (!preserve_existing_pool) {
       // Locate the image with an anchor in a product translation unit so the
@@ -241,11 +241,20 @@ int GlobalResource::initialize_locked(uint64_t memory_limit_bytes,
       // data, and BSS outlive collection.close; reserve them before publishing.
       static const char image_anchor = 0;
       detail::ReserveNativeImage(&image_anchor);
-      // Admit the actual Arrow capacities before creating the private pools.
-      detail::ReserveNativeWorkerStacks(
-          query_workers, optimize_workers, optimize_thread_count,
-          static_cast<size_t>(arrow_cpu_workers) +
-              static_cast<size_t>(arrow_io_workers));
+      // Arrow's configured capacities are upper bounds. Admit its pools in
+      // smaller steps when those capacities alone would prevent DB startup.
+      for (;;) {
+        try {
+          detail::ReserveNativeWorkerStacks(
+              query_workers, optimize_workers, optimize_thread_count,
+              static_cast<size_t>(arrow_cpu_workers) + arrow_io_workers);
+          break;
+        } catch (const std::bad_alloc &) {
+          if (arrow_cpu_workers == 1 && arrow_io_workers == 1) throw;
+          arrow_cpu_workers = std::max(1, arrow_cpu_workers / 2);
+          arrow_io_workers = std::max(1, arrow_io_workers / 2);
+        }
+      }
     }
     auto query_thread_pool = std::make_unique<ailego::ThreadPool>(
         query_workers, query_thread_binding);

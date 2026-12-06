@@ -16,14 +16,18 @@
 #pragma once
 
 #include <algorithm>
+#include <exception>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <new>
 #include <string>
 #include <arrow/api.h>
 #include <arrow/compute/api.h>
 #include <arrow/filesystem/api.h>
 #include <arrow/io/file.h>
+#include <arrow/ipc/options.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/result.h>
 #include <arrow/status.h>
@@ -33,7 +37,9 @@
 #include <zvec/db/schema.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/parquet_read_mode.h"
 #include "db/index/common/meta.h"
+#include "db/index/storage/bounded_parquet_file.h"
 #include "chunked_file_writer.h"
 #include "parquet_memory_pool.h"
 #include "parquet_metadata_budget.h"
@@ -772,115 +778,171 @@ inline arrow::Result<std::shared_ptr<arrow::Array>> SelectArrayByIndices(
   return arrow::compute::Take(*arr, *indices_array);
 }
 
+inline arrow::Result<std::shared_ptr<arrow::Table>> ReadProjectedParquetBlock(
+    const std::shared_ptr<arrow::io::RandomAccessFile> &file,
+    const std::vector<std::string> &columns, arrow::MemoryPool *pool) {
+  ARROW_ASSIGN_OR_RAISE(const auto mode, detail::GetParquetReadMode());
+  if (mode == detail::ParquetReadMode::kBounded) {
+    ARROW_ASSIGN_OR_RAISE(auto input,
+                          detail::BoundedParquetFile::Open(file, pool));
+    ARROW_ASSIGN_OR_RAISE(auto projection, input->Project(columns));
+    std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+    for (int group = 0; group < input->num_row_groups(); ++group) {
+      if (input->row_group_rows(group) == 0) continue;
+      ARROW_ASSIGN_OR_RAISE(
+          auto reader, input->OpenRowGroup(group, projection.columns, pool));
+      for (;;) {
+        ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
+        if (!batch) break;
+        batches.push_back(std::move(batch));
+      }
+    }
+    return arrow::Table::FromRecordBatches(projection.schema, batches);
+  }
+
+  ARROW_ASSIGN_OR_RAISE(
+      auto native_reader,
+      detail::OpenBudgetedParquetReader(
+          file, parquet::ReaderProperties(detail::ParquetPagePool(pool))));
+  std::unique_ptr<parquet::arrow::FileReader> reader;
+  ARROW_RETURN_NOT_OK(parquet::arrow::FileReader::Make(
+      pool, std::move(native_reader), detail::BudgetedParquetArrowProperties(),
+      &reader));
+  std::shared_ptr<arrow::Schema> schema;
+  ARROW_RETURN_NOT_OK(reader->GetSchema(&schema));
+  std::vector<int> fields;
+  fields.reserve(columns.size());
+  for (const auto &name : columns) {
+    const auto index = schema->GetFieldIndex(name);
+    if (index < 0) {
+      return arrow::Status::Invalid("Missing projected Parquet column: ", name);
+    }
+    fields.push_back(index);
+  }
+  const auto leaves =
+      detail::ParquetLeafColumns(*reader->parquet_reader()->metadata(), fields);
+  std::shared_ptr<arrow::Table> table;
+  ARROW_RETURN_NOT_OK(reader->ReadTable(leaves, &table));
+  return table;
+}
+
+inline arrow::Result<std::shared_ptr<arrow::Table>> ReadProjectedIpcBlock(
+    const std::shared_ptr<arrow::io::RandomAccessFile> &file,
+    const std::vector<std::string> &columns) {
+  ARROW_ASSIGN_OR_RAISE(auto source,
+                        arrow::ipc::RecordBatchFileReader::Open(file));
+  auto options = arrow::ipc::IpcReadOptions::Defaults();
+  for (const auto &name : columns) {
+    const auto index = source->schema()->GetFieldIndex(name);
+    if (index < 0) {
+      return arrow::Status::Invalid("Missing projected IPC column: ", name);
+    }
+    options.included_fields.push_back(index);
+  }
+  if (options.included_fields.size() !=
+      static_cast<size_t>(source->schema()->num_fields())) {
+    ARROW_ASSIGN_OR_RAISE(
+        source, arrow::ipc::RecordBatchFileReader::Open(file, options));
+  }
+
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+  for (int i = 0; i < source->num_record_batches(); ++i) {
+    ARROW_ASSIGN_OR_RAISE(auto batch, source->ReadRecordBatch(i));
+    batches.push_back(std::move(batch));
+  }
+  return arrow::Table::FromRecordBatches(source->schema(), batches);
+}
+
 inline arrow::Result<std::shared_ptr<arrow::Table>> ReadBlocksAsTable(
     const std::vector<BlockMeta> &scalar_blocks, const std::string &base_path,
-    uint32_t collection_id, bool use_parquet) {
-  auto pool = use_parquet ? detail::GetParquetMemoryPool().get()
-                          : arrow::default_memory_pool();
-
-  if (scalar_blocks.empty()) {
-    return arrow::Status::Invalid("No block metadata provided");
-  }
-
-  using ColData = std::pair<std::shared_ptr<arrow::Field>,
-                            std::shared_ptr<arrow::ChunkedArray>>;
-  std::map<uint64_t, std::map<std::string, ColData>> segments;
-  std::map<uint64_t, uint32_t> segment_doc_count;
-  std::set<uint64_t> ordered_min_ids;
+    uint32_t segment_id, bool use_parquet,
+    const std::vector<std::string> &columns) try {
+  struct RowRange {
+    uint32_t rows;
+    std::map<std::string, std::pair<std::shared_ptr<arrow::Field>,
+                                    std::shared_ptr<arrow::ChunkedArray>>>
+        columns;
+  };
+  std::map<uint64_t, RowRange> ranges;
+  auto *pool = use_parquet ? detail::GetParquetQueryMemoryPool().get()
+                           : arrow::default_memory_pool();
 
   for (const auto &block : scalar_blocks) {
-    if (block.doc_count_ == 0 || block.columns_.empty()) continue;
+    if (block.doc_count() == 0 || block.columns().empty()) continue;
 
-    uint64_t start_row = block.min_doc_id_;
-    uint32_t expected_count = block.doc_count_;
+    auto &range =
+        ranges.try_emplace(block.min_doc_id(), RowRange{block.doc_count(), {}})
+            .first->second;
+    if (range.rows != block.doc_count()) {
+      return arrow::Status::Invalid("Inconsistent rows in forward block ",
+                                    block.id());
+    }
 
-    std::string filepath = FileHelper::MakeForwardBlockPath(
-        base_path, collection_id, block.id_, use_parquet);
+    std::vector<std::string> selected;
+    for (const auto &name : columns) {
+      if (block.contain_column(name)) selected.push_back(name);
+    }
+    if (selected.empty()) continue;
 
-    try {
-      std::shared_ptr<arrow::io::RandomAccessFile> file;
-      std::string resolved_path;
-      ARROW_RETURN_NOT_OK(CreateRandomAccessFileByUri(
-          filepath, &file, &resolved_path, /*enable_mmap=*/false, pool));
-
-      std::shared_ptr<arrow::Table> table;
-
-      if (use_parquet) {
-        std::unique_ptr<parquet::arrow::FileReader> reader;
-        ARROW_ASSIGN_OR_RAISE(auto native_reader,
-                              detail::OpenBudgetedParquetReader(
-                                  file, parquet::ReaderProperties(pool)));
-        ARROW_RETURN_NOT_OK(parquet::arrow::FileReader::Make(
-            pool, std::move(native_reader),
-            detail::BudgetedParquetArrowProperties(), &reader));
-        ARROW_RETURN_NOT_OK(reader->ReadTable(&table));
-      } else {
-        ARROW_ASSIGN_OR_RAISE(auto reader,
-                              arrow::ipc::RecordBatchFileReader::Open(file));
-
-        std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
-        for (int i = 0; i < reader->num_record_batches(); ++i) {
-          ARROW_ASSIGN_OR_RAISE(auto batch, reader->ReadRecordBatch(i));
-          batches.push_back(batch);
-        }
-
-        ARROW_ASSIGN_OR_RAISE(table, arrow::Table::FromRecordBatches(batches));
+    const auto path = FileHelper::MakeForwardBlockPath(base_path, segment_id,
+                                                       block.id(), use_parquet);
+    std::shared_ptr<arrow::io::RandomAccessFile> file;
+    std::string resolved_path;
+    ARROW_RETURN_NOT_OK(CreateRandomAccessFileByUri(
+        path, &file, &resolved_path, /*enable_mmap=*/false, pool));
+    ARROW_ASSIGN_OR_RAISE(auto table,
+                          use_parquet
+                              ? ReadProjectedParquetBlock(file, selected, pool)
+                              : ReadProjectedIpcBlock(file, selected));
+    if (table->num_rows() != range.rows) {
+      return arrow::Status::Invalid("Unexpected row count in forward block ",
+                                    block.id());
+    }
+    for (const auto &name : selected) {
+      const auto index = table->schema()->GetFieldIndex(name);
+      if (index < 0) {
+        return arrow::Status::Invalid("Missing column ", name,
+                                      " in forward block ", block.id());
       }
-
-      if (segments.find(start_row) == segments.end()) {
-        segments[start_row] = {};
-        segment_doc_count[start_row] = expected_count;
-        ordered_min_ids.insert(start_row);
-      }
-
-      for (int i = 0; i < table->num_columns(); ++i) {
-        const auto &field = table->schema()->field(i);
-        auto original_chunked_array = table->column(i);
-
-        segments[start_row][field->name()] = {field, original_chunked_array};
-      }
-    } catch (const std::bad_alloc &) {
-      return arrow::Status::OutOfMemory("DDL block read budget exhausted");
-    } catch (const std::exception &e) {
-      return arrow::Status::IOError("Failed to read block ",
-                                    std::to_string(block.id_), ": ", e.what());
+      range.columns[name] = {table->field(index), table->column(index)};
     }
   }
 
-  if (segments.empty()) {
+  if (ranges.empty()) {
     return arrow::Status::Invalid("No valid data blocks found");
   }
-
-  std::vector<uint64_t> sorted_starts(ordered_min_ids.begin(),
-                                      ordered_min_ids.end());
-  std::sort(sorted_starts.begin(), sorted_starts.end());
-
-  std::vector<std::shared_ptr<arrow::Table>> segment_tables;
-  for (uint64_t start_row : sorted_starts) {
-    auto &col_map = segments[start_row];
-    uint32_t count = segment_doc_count[start_row];
-
-    std::vector<std::shared_ptr<arrow::Field>> fields;
-    std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
-
-    for (const auto &kv : col_map) {
-      fields.push_back(kv.second.first);
-      columns.push_back(kv.second.second);
+  if (columns.empty()) {
+    int64_t rows = 0;
+    for (const auto &range : ranges) {
+      rows += range.second.rows;
     }
-
-    auto schema = std::make_shared<arrow::Schema>(fields);
-    std::shared_ptr<arrow::Table> table =
-        arrow::Table::Make(schema, columns, count);
-    if (!table) {
-      return arrow::Status::Invalid(
-          "Failed to create table from schema and columns");
-    }
-    segment_tables.push_back(table);
+    // ConcatenateTables derives the row count from the first column, so a
+    // constant expression needs one empty table with an explicit row count.
+    return arrow::Table::Make(arrow::schema({}), arrow::ChunkedArrayVector{},
+                              rows);
   }
-
-  ARROW_ASSIGN_OR_RAISE(auto final_table,
-                        arrow::ConcatenateTables(segment_tables));
-  return final_table;
+  std::vector<std::shared_ptr<arrow::Table>> tables;
+  tables.reserve(ranges.size());
+  for (const auto &[start_row, range] : ranges) {
+    std::vector<std::shared_ptr<arrow::Field>> fields;
+    std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays;
+    for (const auto &column : columns) {
+      auto match = range.columns.find(column);
+      if (match == range.columns.end()) {
+        return arrow::Status::Invalid("Missing forward column ", column,
+                                      " for row range ", start_row);
+      }
+      fields.push_back(match->second.first);
+      arrays.push_back(match->second.second);
+    }
+    tables.push_back(arrow::Table::Make(arrow::schema(std::move(fields)),
+                                        std::move(arrays), range.rows));
+  }
+  return arrow::ConcatenateTables(tables);
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("DDL block read budget exhausted");
+} catch (const std::exception &error) {
+  return arrow::Status::IOError("Failed to read DDL blocks: ", error.what());
 }
 
 inline arrow::Result<std::shared_ptr<arrow::Table>> EvaluateExpressionOnTable(

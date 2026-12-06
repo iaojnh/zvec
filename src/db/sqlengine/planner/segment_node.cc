@@ -18,6 +18,7 @@
 #include <arrow/record_batch.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
+#include "db/common/parquet_read_status.h"
 
 namespace zvec::sqlengine {
 
@@ -35,8 +36,7 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> SegmentNode::gen() {
           if (self->segment_plans_.empty()) return arrow::Break(Batch{});
           auto result =
               self->segment_plans_.back()->execute_to_generator(64 * 1024);
-          if (!result)
-            return arrow::Status::ExecutionError(result.error().message());
+          if (!result) return detail::ArrowReadStatus(result.error());
           self->current_ = std::move(*result);
           self->segment_plans_.pop_back();
         }

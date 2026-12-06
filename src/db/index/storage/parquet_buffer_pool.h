@@ -42,6 +42,10 @@ class FileMetaData;
 
 namespace zvec {
 
+namespace detail {
+class BoundedParquetFile;
+}  // namespace detail
+
 struct ParquetBufferID {
   int column{0};
   int row_group{0};
@@ -55,6 +59,7 @@ struct ParquetBufferID {
   // A reader may lend its already parsed footer to a cache miss. Cache keys
   // must not keep that footer alive after the owning reader is closed.
   std::weak_ptr<parquet::FileMetaData> metadata;
+  std::weak_ptr<detail::BoundedParquetFile> bounded_metadata;
 
   ParquetBufferID() = default;
   ParquetBufferID(const std::string &filename,
@@ -203,6 +208,10 @@ class ParquetBufferPool {
   arrow::Result<ParquetBufferContextHandle> acquire_buffer_checked(
       const ParquetBufferID &buffer_id);
 
+  arrow::Result<ParquetBufferContextHandle> acquire_for_read(
+      const ParquetBufferID &buffer_id, const detail::BoundedParquetFile &file,
+      bool load_cold = true, bool *attempted_cold = nullptr);
+
   void retire_file(const ParquetBufferID &file) {
     for (auto &shard : caches_) {
       shard.cache.retire_if([&file](const ParquetBufferID &key) {
@@ -245,16 +254,21 @@ class ParquetBufferPool {
 
   class LoadSlot {
    public:
-    explicit LoadSlot(ParquetBufferPool &pool);
+    LoadSlot(ParquetBufferPool &pool, bool wait_for_load);
     ~LoadSlot();
     LoadSlot(const LoadSlot &) = delete;
     LoadSlot &operator=(const LoadSlot &) = delete;
+    bool acquired() const { return acquired_; }
 
    private:
     ParquetBufferPool &pool_;
+    bool acquired_{false};
   };
 
   Cache &cache_for(const ParquetBufferID &buffer_id);
+
+  arrow::Result<ParquetBufferContextHandle> acquire_cached(
+      const ParquetBufferID &buffer_id, bool wait_for_load);
 
   std::shared_ptr<arrow::ChunkedArray> retain(const ParquetBufferID &buffer_id);
 

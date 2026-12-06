@@ -59,6 +59,11 @@ foreach(CC_SRCS ${ALL_TEST_SRCS})
     INCS . .. ../../src
     LDFLAGS ${APPLE_FRAMEWORK_LIBS}
   )
+  # Exercise the opt-in store and DDL entry points in their own test processes.
+  if(CC_TARGET STREQUAL "parquet_forward_projection_test" OR
+     CC_TARGET STREQUAL "parquet_ddl_projection_test")
+    set_tests_properties(${CC_TARGET} PROPERTIES ENVIRONMENT "ZVEC_PARQUET_READER=bounded")
+  endif()
   db_test_force_load_core(${CC_TARGET})
   cc_test_suite(zvec ${CC_TARGET})
 endforeach()
