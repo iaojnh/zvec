@@ -23,6 +23,7 @@
 #include <arrow/io/interfaces.h>
 #include <arrow/util/align_util.h>
 #include <arrow/util/async_generator.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
@@ -35,6 +36,8 @@
 namespace zvec::sqlengine {
 
 namespace {
+using Pool = ailego::MemoryLimitPool;
+
 struct ReadAheadSourceOptions : arrow::acero::SourceNodeOptions {
   ReadAheadSourceOptions(
       std::shared_ptr<arrow::Schema> schema,
@@ -135,6 +138,7 @@ class BoundedSource : public arrow::acero::ExecNode {
       auto done = std::exchange(source_task_, {});
       // A failed delivery can end the loop while the next read is in flight.
       // Await both local work and nested plans before reporting completion.
+      read_context_->Cancel();
       if (reader_stopped_)
         reader_stopped_->store(true, std::memory_order_release);
       finish_work().AddCallback(
@@ -218,6 +222,7 @@ class BoundedSource : public arrow::acero::ExecNode {
       wake = resume_;
       resume_ = arrow::Future<>::MakeFinished();
     }
+    read_context_->Cancel();
     if (!wake.is_finished()) wake.MarkFinished();
     return arrow::Status::OK();
   }
@@ -233,6 +238,10 @@ class BoundedSource : public arrow::acero::ExecNode {
       prefetched_ = {};
       return ready;
     }
+    auto read = std::make_shared<Pool::ReadAdmissionContext>(read_context_);
+    Pool::ScopedReadAdmission scope(read);
+    if (read->cancelled())
+      return arrow::Status::Cancelled("Bounded source stopped");
     return generator_();
   } catch (const std::bad_alloc &) {
     return arrow::Status::OutOfMemory("Source allocation failed");
@@ -292,6 +301,7 @@ class BoundedSource : public arrow::acero::ExecNode {
   arrow::Future<> finish_work() {
     auto deliveries = drain_deliveries();
     if (!prefetched_.is_valid()) return deliveries;
+    read_context_->Cancel();
     auto read = std::move(prefetched_);
     prefetched_ = {};
     // Cancellation must await even an unused read, without surfacing a read
@@ -388,6 +398,7 @@ class BoundedSource : public arrow::acero::ExecNode {
             } catch (const std::exception &error) {
               status = arrow::Status::ExecutionError(error.what());
             }
+            if (!status.ok()) read_context_->Cancel();
             owned.values.clear();
             metadata.reset();
             done.MarkFinished(status);
@@ -440,6 +451,11 @@ class BoundedSource : public arrow::acero::ExecNode {
   arrow::Future<Batch> prefetched_;
   std::vector<arrow::Future<>> deliveries_;
   std::shared_ptr<ailego::MemoryReservation> delivery_metadata_;
+  // The source owns cancellation across its lifetime. Each pull starts a new
+  // lazy wait budget, inheriting only cancellation and an explicit deadline.
+  const std::shared_ptr<Pool::ReadAdmissionContext> read_context_ =
+      std::make_shared<Pool::ReadAdmissionContext>(
+          Pool::CurrentReadAdmission());
   arrow::AsyncGenerator<Batch> generator_;
   std::function<arrow::Future<>()> finish_;
   arrow::compute::Ordering ordering_;
@@ -468,7 +484,11 @@ arrow::Result<arrow::acero::Declaration> bound_sources(
             if (!inputs.empty() || !source || !source->generator ||
                 !source->output_schema)
               return arrow::Status::Invalid("Invalid bounded source options");
-            return exec->EmplaceNode<BoundedSource>(exec, *source);
+            try {
+              return exec->EmplaceNode<BoundedSource>(exec, *source);
+            } catch (const std::bad_alloc &) {
+              return arrow::Status::OutOfMemory("Creating bounded source");
+            }
           });
   ARROW_RETURN_NOT_OK(registered);
   if (plan.factory_name == "record_batch_reader_source") {
@@ -515,12 +535,16 @@ arrow::Result<arrow::acero::Declaration> bound_sources(
       input->next = 0;
       if (!input->error.ok()) return input->error;
       if (input->finished) return BoundedSource::Batch{};
-      auto future = executor->Submit(
-          [input, managed, reader_stopped,
-           reader_resident]() -> arrow::Result<BoundedSource::Batch> {
+      auto future =
+          executor->Submit([input, managed, reader_stopped, reader_resident,
+                            read = Pool::CurrentReadAdmission()]()
+                               -> arrow::Result<BoundedSource::Batch> {
+            Pool::ScopedReadAdmission scope(read);
             try {
               if (reader_stopped->load(std::memory_order_acquire))
                 return BoundedSource::Batch{};
+              if (read->cancelled())
+                return arrow::Status::Cancelled("Bounded source stopped");
               std::shared_ptr<arrow::RecordBatch> batch;
               bool resident = false;
               if (managed) {

@@ -709,11 +709,17 @@ ParquetBufferPool::acquire_buffer_checked(const ParquetBufferID &buffer_id) {
   ARROW_ASSIGN_OR_RAISE(const auto mode, detail::GetParquetReadMode());
   std::optional<ailego::MemoryLimitPool::ScopedNoAdmissionWait> no_budget_wait;
   if (mode == detail::ParquetReadMode::kBounded) no_budget_wait.emplace();
-  return acquire_cached(buffer_id, /*wait_for_load=*/true);
+  const auto context = ailego::MemoryLimitPool::CurrentReadAdmission();
+  // A logical read can stream on a cache miss. Do not join an optional
+  // column load owned by another read when cancellation must remain local.
+  return acquire_cached(buffer_id, /*wait_for_load=*/!context);
 }
 
 arrow::Result<ParquetBufferContextHandle> ParquetBufferPool::acquire_cached(
     const ParquetBufferID &buffer_id, bool wait_for_load) try {
+  const auto context = ailego::MemoryLimitPool::CurrentReadAdmission();
+  if (context && context->cancelled())
+    return arrow::Status::Cancelled("Parquet cache load cancelled");
   auto &cache = cache_for(buffer_id);
   auto arrow = cache.retain(buffer_id);
   if (!arrow) {

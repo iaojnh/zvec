@@ -4,6 +4,7 @@
 #include <array>
 #include <numeric>
 #include <arrow/compute/api.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include "db/index/segment/segment_fetch_internal.h"
 #include "db/sqlengine/common/util.h"
@@ -85,7 +86,9 @@ arrow::Status TopKMergeNode::prepare() {
     const size_t count = std::min(std::max(size_t{1}, pool_->count()), end);
     ailego::BudgetedVector<Result<std::unique_ptr<arrow::RecordBatchReader>>>
         readers(count);
-    auto start = [&](size_t i) {
+    auto start = [&, read = ailego::MemoryLimitPool::CurrentReadAdmission()](
+                     size_t i) {
+      ailego::MemoryLimitPool::ScopedReadAdmission scope(read);
       try {
         readers[i] = plans_[end - 1 - i]->execute_to_reader(64 * 1024);
       } catch (const std::bad_alloc &) {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "db/index/storage/parquet_read_admission.h"
+#include <algorithm>
 #include <ailego/pattern/scope_guard.h>
 
 namespace zvec::detail {
@@ -18,13 +19,23 @@ bool ParquetReadAdmission::Turn::contended() const noexcept {
 bool ParquetReadAdmission::Turn::acquire() {
   if (state_ != State::kUnused) return state_ == State::kAcquired;
   state_ = State::kExpired;
-  if (!deadline_) deadline_ = Clock::now() + std::chrono::milliseconds(100);
+  using Pool = ailego::MemoryLimitPool;
+  using ReadAdmission = Pool::ReadAdmissionContext;
+  const auto context = Pool::CurrentReadAdmission();
+  const auto stopped = [&] { return context && context->cancelled(); };
+  if (stopped()) return false;
+  if (!deadline_) {
+    deadline_ = context ? context->StartContention()
+                        : Clock::now() + ReadAdmission::kWaitBudget;
+  }
+  *deadline_ = std::min(*deadline_, Pool::CurrentAdmissionDeadline());
   auto &queue = instance();
+  Waiter waiter;
+  ReadAdmission::WakeOnCancel wake(context.get(), queue.mutex_, waiter.ready);
   std::unique_lock lock(queue.mutex_);
-  if (Clock::now() >= *deadline_) return false;
+  if (stopped() || Clock::now() >= *deadline_) return false;
 
   if (queue.held_ || queue.head_) {
-    Waiter waiter;
     waiter.previous = queue.tail_;
     if (queue.tail_) {
       queue.tail_->next = &waiter;
@@ -38,9 +49,9 @@ bool ParquetReadAdmission::Turn::acquire() {
       if (first && !queue.held_) queue.wake_next();
     });
     const bool ready = waiter.ready.wait_until(lock, *deadline_, [&] {
-      return !queue.held_ && queue.head_ == &waiter;
+      return stopped() || (!queue.held_ && queue.head_ == &waiter);
     });
-    if (!ready || Clock::now() >= *deadline_) return false;
+    if (!ready || stopped() || Clock::now() >= *deadline_) return false;
     queue.held_ = true;
   } else {
     queue.held_ = true;

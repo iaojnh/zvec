@@ -24,6 +24,7 @@
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
 #include "db/sqlengine/planner/segment_node.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
+#include "../acero_read_admission_test.h"
 
 namespace zvec::sqlengine {
 namespace {
@@ -60,6 +61,70 @@ bool expires(const std::weak_ptr<int> &lease) {
   while (!lease.expired() && std::chrono::steady_clock::now() < deadline)
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   return lease.expired();
+}
+
+TEST(SegmentStreamTest, ClosingMergeWakesQueuedChildRead) {
+  ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(128UL << 20));
+  using Turn = detail::ParquetReadAdmission::Turn;
+  Turn holder;
+  ASSERT_TRUE(holder.acquire());
+  std::promise<arrow::Status> worker_result;
+  auto result = worker_result.get_future();
+  auto source = std::make_shared<test::AdmissionReader>([&](auto *) {
+    auto status = detail::WithParquetAdmission(
+        [] {
+          return arrow::Status::Invalid(
+              "Unexpected FIFO handoff to stopped segment");
+        },
+        [] {});
+    worker_result.set_value(status);
+    return status;
+  });
+  auto child = test::AdmissionPlan(source);
+  auto node =
+      std::make_shared<SegmentNode>(std::vector<PlanInfo::Ptr>{child}, nullptr);
+  PlanInfo merge(
+      {"source", AsyncSourceNodeOptions{node->schema(), node->gen(),
+                                        [node] { return node->finish(); }}},
+      node->schema(), true);
+  auto stream = merge.execute_to_generator(64 * 1024);
+  ASSERT_TRUE(stream) << stream.error().message();
+  auto pending = stream->generator();
+  ASSERT_TRUE(detail::ParquetReadAdmissionTestAccess::WaitForQueueSize(1));
+  auto closed = stream->close();
+  ASSERT_TRUE(closed.Wait(3));
+  EXPECT_TRUE(closed.status().ok() || closed.status().IsCancelled())
+      << closed.status().ToString();
+  EXPECT_TRUE(pending.Wait(3));
+  ASSERT_EQ(std::future_status::ready,
+            result.wait_for(std::chrono::seconds(3)));
+  const auto status = result.get();
+  EXPECT_TRUE(status.IsCancelled()) << status.ToString();
+  EXPECT_TRUE(detail::ParquetReadAdmissionTestAccess::WaitForQueueSize(0));
+}
+
+TEST(SegmentStreamTest, CloseCancelsReadWaitingForFifo) {
+  ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(128UL << 20));
+  auto *io = GlobalResource::Instance().arrow_io_thread_pool();
+  ASSERT_NE(nullptr, io);
+  test::CheckReadCancellation(false, io);
+}
+
+TEST(SegmentStreamTest, CloseCancelsReadWaitingForNativeCapacity) {
+  ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(128UL << 20));
+  auto *io = GlobalResource::Instance().arrow_io_thread_pool();
+  ASSERT_NE(nullptr, io);
+  test::CheckReadCancellation(true, io);
+}
+
+TEST(SegmentStreamTest, ParentCancellationReachesConsumer) {
+  ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(128UL << 20));
+  test::CheckParentCancellation();
+}
+
+TEST(SegmentStreamTest, LaterBatchGetsFreshWaitWithinRequestDeadline) {
+  ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(128UL << 20));
+  test::CheckBatchReadDeadlines();
 }
 
 TEST(SegmentStreamTest, FetchVectorFinishPropagatesOutOfMemory) {
@@ -179,10 +244,15 @@ TEST(SegmentStreamTest, DeliveryErrorWaitsForOutstandingPrefetch) {
   auto restore_cpu = ailego::ScopeGuard::Make(
       [&] { EXPECT_TRUE(cpu->SetCapacity(cpu_count).ok()); });
 
+  struct RejectOptions : arrow::acero::ExecNodeOptions {
+    arrow::Future<> prefetch_started = arrow::Future<>::Make();
+  };
   class RejectDelivery : public arrow::acero::ExecNode {
    public:
-    RejectDelivery(arrow::acero::ExecPlan *plan, ExecNode *input)
-        : ExecNode(plan, {input}, {"input"}, input->output_schema()) {}
+    RejectDelivery(arrow::acero::ExecPlan *plan, ExecNode *input,
+                   arrow::Future<> prefetch_started)
+        : ExecNode(plan, {input}, {"input"}, input->output_schema()),
+          prefetch_started_(std::move(prefetch_started)) {}
     const char *kind_name() const override {
       return "RejectDelivery";
     }
@@ -190,6 +260,10 @@ TEST(SegmentStreamTest, DeliveryErrorWaitsForOutstandingPrefetch) {
       return inputs_[0]->ordering();
     }
     arrow::Status InputReceived(ExecNode *, arrow::compute::ExecBatch) override {
+      if (deliveries_.fetch_add(1) != 63) return arrow::Status::OK();
+      if (!prefetch_started_.Wait(3))
+        return arrow::Status::Invalid(
+            "Source did not reach full delivery window");
       return arrow::Status::IOError("injected delivery failure");
     }
     arrow::Status InputFinished(ExecNode *, int) override {
@@ -209,15 +283,21 @@ TEST(SegmentStreamTest, DeliveryErrorWaitsForOutstandingPrefetch) {
     arrow::Status StopProducingImpl() override {
       return arrow::Status::OK();
     }
+
+   private:
+    std::atomic<int> deliveries_{0};
+    arrow::Future<> prefetch_started_;
   };
   static const auto registered =
       arrow::acero::default_exec_factory_registry()->AddFactory(
           "zvec_test_reject_delivery",
           [](arrow::acero::ExecPlan *plan,
              std::vector<arrow::acero::ExecNode *> inputs,
-             const arrow::acero::ExecNodeOptions &)
+             const arrow::acero::ExecNodeOptions &options)
               -> arrow::Result<arrow::acero::ExecNode *> {
-            return plan->EmplaceNode<RejectDelivery>(plan, inputs.at(0));
+            return plan->EmplaceNode<RejectDelivery>(
+                plan, inputs.at(0),
+                static_cast<const RejectOptions &>(options).prefetch_started);
           });
   ASSERT_TRUE(registered.ok());
 
@@ -226,7 +306,8 @@ TEST(SegmentStreamTest, DeliveryErrorWaitsForOutstandingPrefetch) {
   ASSERT_TRUE(builder.AppendValues(std::vector<int32_t>(1024, 42)).ok());
   auto batch = arrow::RecordBatch::Make(schema, 1024,
                                         {builder.Finish().ValueOrDie()});
-  auto started = arrow::Future<>::Make();
+  RejectOptions reject;
+  auto started = reject.prefetch_started;
   auto gate = arrow::Future<Batch>::Make();
   auto release = ailego::ScopeGuard::Make([&] {
     if (!gate.is_finished()) gate.MarkFinished(Batch{});
@@ -242,10 +323,10 @@ TEST(SegmentStreamTest, DeliveryErrorWaitsForOutstandingPrefetch) {
   };
   PlanInfo plan(
       arrow::acero::Declaration::Sequence(
-          {{"source", arrow::acero::SourceNodeOptions{
-                           schema, source,
-                           arrow::compute::Ordering::Implicit()}},
-           {"zvec_test_reject_delivery", arrow::acero::ExecNodeOptions{}}}),
+          {{"source",
+            arrow::acero::SourceNodeOptions{
+                schema, source, arrow::compute::Ordering::Implicit()}},
+           {"zvec_test_reject_delivery", reject}}),
       schema, true);
   auto stream = plan.execute_to_generator(8192);
   ASSERT_TRUE(stream);

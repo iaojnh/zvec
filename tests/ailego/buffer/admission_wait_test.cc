@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <memory>
 #include <thread>
 #include <gtest/gtest.h>
@@ -162,6 +163,100 @@ TEST(AdmissionWaitTest, ReusesEarliestDeadlineAcrossAllocations) {
   plan.reset();
   buffer = pool.try_acquire_workspace_buffer(kMiB);
   ASSERT_NE(nullptr, buffer);
+  EXPECT_TRUE(pool.release_workspace_buffer(buffer));
+  EXPECT_EQ(waits, pool.stats().capacity_waits);
+}
+
+TEST(AdmissionWaitTest, ReadOperationsGetFreshDeadlinesUnderOneSource) {
+  using Context = MemoryLimitPool::ReadAdmissionContext;
+  using Clock = Context::Clock;
+  using namespace std::chrono_literals;
+  const auto limit = Clock::now() + 3s;
+  auto request = std::make_shared<Context>(nullptr, limit);
+  auto source = std::make_shared<Context>(request);
+  auto first = std::make_shared<Context>(source);
+  EXPECT_EQ(limit, first->deadline());
+  const auto started = first->StartContention();
+  EXPECT_LT(started, limit);
+  EXPECT_EQ(started, first->StartContention());
+
+  auto next = std::make_shared<Context>(source);
+  EXPECT_EQ(limit, next->deadline());
+  first->Cancel();
+  EXPECT_FALSE(next->cancelled());
+  {
+    MemoryLimitPool::ScopedReadAdmission scoped(next);
+    EXPECT_EQ(next, MemoryLimitPool::CurrentReadAdmission());
+    EXPECT_EQ(limit, MemoryLimitPool::CurrentAdmissionDeadline());
+    const auto earlier = Clock::now() + 25ms;
+    MemoryLimitPool::ScopedAdmissionDeadline timeout(earlier);
+    EXPECT_EQ(earlier, MemoryLimitPool::CurrentAdmissionDeadline());
+  }
+  EXPECT_FALSE(MemoryLimitPool::CurrentReadAdmission());
+  request->Cancel();
+  EXPECT_TRUE(next->cancelled());
+}
+
+TEST(AdmissionWaitTest, CancelsNativeCapacityWaitBeforeBudgetIsRefunded) {
+  using Context = MemoryLimitPool::ReadAdmissionContext;
+  using Clock = Context::Clock;
+  using namespace std::chrono_literals;
+  auto &pool = MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, pool.init(kCapacity));
+  ASSERT_TRUE(pool.configure_process_rss_limit(0));
+  const size_t occupied = std::max(pool.used(), pool.committed());
+  ASSERT_GT(kCapacity, occupied + kMiB / 4);
+  const size_t held = kCapacity - occupied - kMiB / 4;
+  ASSERT_TRUE(pool.try_charge_workspace_plan(held));
+  std::unique_ptr<MemoryLimitPool, ReleaseWorkspacePlan> plan(
+      &pool, ReleaseWorkspacePlan{held});
+  const auto before = pool.stats().capacity_waits;
+  auto source = std::make_shared<Context>();
+  auto read = std::make_shared<Context>(source);
+  auto waiting = std::async(std::launch::async, [&] {
+    MemoryLimitPool::ScopedReadAdmission scope(read);
+    auto *buffer = pool.try_acquire_workspace_buffer(kMiB);
+    pool.release_workspace_buffer(buffer);
+    return buffer != nullptr;
+  });
+  const auto ready_limit = Clock::now() + 3s;
+  while (pool.stats().capacity_waits == before && Clock::now() < ready_limit)
+    std::this_thread::yield();
+  EXPECT_GT(pool.stats().capacity_waits, before);
+  EXPECT_EQ(std::future_status::timeout, waiting.wait_for(0ms));
+  source->Cancel();
+  EXPECT_EQ(std::future_status::ready, waiting.wait_for(1s));
+  EXPECT_FALSE(waiting.get());
+  EXPECT_EQ(occupied + held, std::max(pool.used(), pool.committed()));
+
+  plan.reset();
+  auto *buffer = pool.try_acquire_workspace_buffer(kMiB);
+  ASSERT_NE(nullptr, buffer);
+  EXPECT_TRUE(pool.release_workspace_buffer(buffer));
+}
+
+TEST(AdmissionWaitTest, NativeWaitUsesTheRemainingLogicalReadDeadline) {
+  using Context = MemoryLimitPool::ReadAdmissionContext;
+  using Clock = Context::Clock;
+  using namespace std::chrono_literals;
+  auto &pool = MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, pool.init(kCapacity));
+  ASSERT_TRUE(pool.configure_process_rss_limit(0));
+  const size_t occupied = std::max(pool.used(), pool.committed());
+  ASSERT_GT(kCapacity, occupied + kMiB / 4);
+  const size_t held = kCapacity - occupied - kMiB / 4;
+  ASSERT_TRUE(pool.try_charge_workspace_plan(held));
+  std::unique_ptr<MemoryLimitPool, ReleaseWorkspacePlan> plan(
+      &pool, ReleaseWorkspacePlan{held});
+  auto read = std::make_shared<Context>();
+  MemoryLimitPool::ScopedReadAdmission scope(read);
+  const auto deadline = read->StartContention();
+  EXPECT_FALSE(pool.wait_for_available(kMiB, 2s));
+  EXPECT_GE(Clock::now(), deadline);
+  EXPECT_EQ(deadline, MemoryLimitPool::CurrentAdmissionDeadline());
+  const auto waits = pool.stats().capacity_waits;
+  auto *buffer = pool.try_acquire_workspace_buffer(kMiB);
+  EXPECT_EQ(nullptr, buffer);
   EXPECT_TRUE(pool.release_workspace_buffer(buffer));
   EXPECT_EQ(waits, pool.stats().capacity_waits);
 }

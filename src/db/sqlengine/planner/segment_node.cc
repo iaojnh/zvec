@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <arrow/record_batch.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include "db/common/parquet_read_status.h"
@@ -30,28 +31,34 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> SegmentNode::gen() {
     // Scalar queries do not need every segment's candidates simultaneously.
     // Preserve reverse traversal, start one bounded source at a time, and never
     // block the CPU executor waiting for a child plan on that same executor.
-    return arrow::Loop([self]() -> arrow::Future<arrow::ControlFlow<Batch>> {
-      try {
-        if (!self->current_.generator) {
-          if (self->segment_plans_.empty()) return arrow::Break(Batch{});
-          auto result =
-              self->segment_plans_.back()->execute_to_generator(64 * 1024);
-          if (!result) return detail::ArrowReadStatus(result.error());
-          self->current_ = std::move(*result);
-          self->segment_plans_.pop_back();
-        }
-        return self->current_.generator().Then(
-            [self](const Batch &batch) -> arrow::ControlFlow<Batch> {
-              if (batch) return arrow::Break(batch);
-              self->current_ = {};
-              return arrow::ControlFlow<Batch>{};
-            });
-      } catch (const std::bad_alloc &) {
-        return arrow::Status::OutOfMemory("Segment stream allocation failed");
-      } catch (const std::exception &error) {
-        return arrow::Status::ExecutionError(error.what());
-      }
-    });
+    return arrow::Loop(
+        [self, read = ailego::MemoryLimitPool::CurrentReadAdmission()]()
+            -> arrow::Future<arrow::ControlFlow<Batch>> {
+          ailego::MemoryLimitPool::ScopedReadAdmission scope(read);
+          if (read && read->cancelled())
+            return arrow::Status::Cancelled("Segment scan stopped");
+          try {
+            if (!self->current_.generator) {
+              if (self->segment_plans_.empty()) return arrow::Break(Batch{});
+              auto result =
+                  self->segment_plans_.back()->execute_to_generator(64 * 1024);
+              if (!result) return detail::ArrowReadStatus(result.error());
+              self->current_ = std::move(*result);
+              self->segment_plans_.pop_back();
+            }
+            return self->current_.generator().Then(
+                [self](const Batch &batch) -> arrow::ControlFlow<Batch> {
+                  if (batch) return arrow::Break(batch);
+                  self->current_ = {};
+                  return arrow::ControlFlow<Batch>{};
+                });
+          } catch (const std::bad_alloc &) {
+            return arrow::Status::OutOfMemory(
+                "Segment stream allocation failed");
+          } catch (const std::exception &error) {
+            return arrow::Status::ExecutionError(error.what());
+          }
+        });
   };
 }
 
