@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <zvec/ailego/utility/file_helper.h>
@@ -33,16 +34,59 @@
 
 namespace zvec::core {
 
-// An exclusively owned Buffer Pool file for build inputs that append
-// segments as data arrives. On POSIX the file and its private directory are
-// unlinked immediately after open so the OS reclaims them even on abnormal
-// process exit; on Windows they are removed when the storage is destroyed.
+// An exclusively owned Buffer Pool file for fixed or appendable build scratch.
+// On POSIX the file and its private directory are unlinked immediately after
+// open so the OS reclaims them even on abnormal process exit; on Windows they
+// are removed when the storage is destroyed.
 class TemporaryBufferStorage {
  public:
   using Pointer = std::shared_ptr<TemporaryBufferStorage>;
 
   TemporaryBufferStorage(const TemporaryBufferStorage &) = delete;
   TemporaryBufferStorage &operator=(const TemporaryBufferStorage &) = delete;
+
+  static int CreateWithDefault(const std::string &prefix,
+                               const std::string &default_name, size_t bytes,
+                               Pointer *out) try {
+    if (!prefix.empty()) return Create(prefix, bytes, out);
+    std::error_code error;
+    const auto temp_dir = std::filesystem::temp_directory_path(error);
+    if (!error) {
+      const int ret = Create(
+          ailego::FileHelper::PathToUtf8(temp_dir / default_name), bytes, out);
+      if (ret == 0 || ret == IndexError_NoMemory ||
+          ret == IndexError_InvalidArgument) {
+        return ret;
+      }
+    }
+    return Create(ailego::FileHelper::PathToUtf8(
+                      std::filesystem::path(".") / default_name),
+                  bytes, out);
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  } catch (const std::exception &) {
+    return IndexError_Runtime;
+  }
+
+  static int Create(const std::string &prefix, size_t bytes, Pointer *out) try {
+    if (!out || bytes == 0 ||
+        bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+      return IndexError_InvalidArgument;
+    }
+    Pointer candidate;
+    int ret = CreateEmpty(prefix, &candidate);
+    if (ret != 0) return ret;
+    constexpr const char *kWorkspace = "workspace";
+    ret = candidate->storage_->append(kWorkspace, bytes);
+    if (ret != 0) return ret;
+    candidate->segment_ = candidate->storage_->get(kWorkspace);
+    if (!candidate->segment_) return IndexError_ReadData;
+    candidate->size_ = bytes;
+    *out = std::move(candidate);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
 
   static int CreateEmpty(const std::string &prefix, Pointer *out,
                          bool *directory_unwritable = nullptr) {
@@ -77,6 +121,7 @@ class TemporaryBufferStorage {
 #endif
 
   ~TemporaryBufferStorage() {
+    segment_.reset();
     if (storage_) storage_->close();
     storage_.reset();
     // Only remove the file we created and our empty, exclusively owned
@@ -89,6 +134,48 @@ class TemporaryBufferStorage {
     unlink_posix(/*final_attempt=*/true);
 #endif
   }
+
+  int read(size_t offset, void *out, size_t bytes) const {
+    if (offset > size_ || bytes > size_ - offset || (!out && bytes)) {
+      return IndexError_InvalidArgument;
+    }
+    if (bytes == 0 || segment_->fetch(offset, out, bytes) == bytes) return 0;
+    return segment_->read_error();
+  }
+
+  int write(size_t offset, const void *data, size_t bytes) {
+    if (offset > size_ || bytes > size_ - offset || (!data && bytes)) {
+      return IndexError_InvalidArgument;
+    }
+    if (bytes == 0 || segment_->write(offset, data, bytes) == bytes) return 0;
+    return segment_->write_error();
+  }
+
+  template <typename Interface>
+  class Slice final : public Interface {
+   public:
+    Slice(Pointer storage, size_t base, size_t size)
+        : storage_(std::move(storage)), base_(base), size_(size) {}
+
+    int read(size_t offset, void *out, size_t bytes) const override {
+      if (!storage_ || offset > size_ || bytes > size_ - offset ||
+          offset > std::numeric_limits<size_t>::max() - base_)
+        return IndexError_InvalidArgument;
+      return storage_->read(base_ + offset, out, bytes);
+    }
+
+    int write(size_t offset, const void *data, size_t bytes) override {
+      if (!storage_ || offset > size_ || bytes > size_ - offset ||
+          offset > std::numeric_limits<size_t>::max() - base_)
+        return IndexError_InvalidArgument;
+      return storage_->write(base_ + offset, data, bytes);
+    }
+
+   private:
+    Pointer storage_;
+    size_t base_;
+    size_t size_;
+  };
 
   int flush() {
     try {
@@ -281,6 +368,8 @@ class TemporaryBufferStorage {
   std::string relative_path_;
 #endif
   IndexStorage::Pointer storage_;
+  IndexStorage::Segment::Pointer segment_;
+  size_t size_{0};
 };
 
 }  // namespace zvec::core
