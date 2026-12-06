@@ -10,11 +10,23 @@ endif()
 
 foreach(CC_SRCS ${ALL_TEST_SRCS})
   get_filename_component(CC_TARGET ${CC_SRCS} NAME_WE)
-  cc_gtest(
-      NAME ${CC_TARGET}
-      STRICT
-      LIBS zvec_ailego core_framework core_metric core_quantizer zvec_turbo
-      SRCS ${CC_SRCS}
-      INCS . ${PROJECT_ROOT_DIR}/src/core/ ${PROJECT_ROOT_DIR}/src/turbo/
-    )
+  if(CC_TARGET STREQUAL "turbo_opq_rotator_qr_no_malloc_test")
+    # Isolated EIGEN_NO_MALLOC check: must not link zvec_turbo or any
+    # production Eigen translation unit to avoid cross-TU ODR conflicts.
+    cc_gtest(
+        NAME ${CC_TARGET}
+        STRICT
+        SRCS ${CC_SRCS}
+        INCS . ${PROJECT_ROOT_DIR}/src/turbo/
+             ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.7.0/include
+      )
+  else()
+    cc_gtest(
+        NAME ${CC_TARGET}
+        STRICT
+        LIBS zvec_ailego core_framework core_metric core_quantizer core_utility zvec_turbo
+        SRCS ${CC_SRCS}
+        INCS . ${PROJECT_ROOT_DIR}/src/core/ ${PROJECT_ROOT_DIR}/src/turbo/
+      )
+  endif()
 endforeach()

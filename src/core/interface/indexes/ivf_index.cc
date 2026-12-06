@@ -224,6 +224,11 @@ int IVFIndex::open(const std::string &file_path,
       session_ret != 0) {
     return session_ret;
   }
+  std::shared_ptr<DiskAnnContextRegistry> next_owned_contexts;
+  if (storage_options.type == StorageOptions::StorageType::kBufferPool) {
+    const int reg_ret = allocate_query_context_registry(&next_owned_contexts);
+    if (reg_ret != 0) return reg_ret;
+  }
   auto storage = core::IndexFactory::CreateStorage(name);
   if (!storage) return core::IndexError_NoExist;
   int ret = storage->init(storage_params);
@@ -240,7 +245,7 @@ int IVFIndex::open(const std::string &file_path,
     if (ret != 0) {
       LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path.c_str(),
                 core::IndexError::What(ret));
-      return core::IndexError_Runtime;
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     ret = load_streamer(storage);
     if (ret != 0) return ret;
@@ -260,6 +265,10 @@ int IVFIndex::open(const std::string &file_path,
       IVFIndex fresh;
       ret = fresh.init(param_);
       if (ret != 0) return ret;
+      if (fresh.ivf_quantizer_) {
+        ret = fresh.ivf_quantizer_->set_budget_memory(target_uses_buffer_pool);
+        if (ret != 0) return ret;
+      }
       builder_ = std::move(fresh.builder_);
       streamer_ = std::move(fresh.streamer_);
       converter_ = std::move(fresh.converter_);
@@ -269,6 +278,9 @@ int IVFIndex::open(const std::string &file_path,
       proxima_index_params_ = std::move(fresh.proxima_index_params_);
       streamer_vector_meta_ = fresh.streamer_vector_meta_;
       ivf_quantizer_ = std::move(fresh.ivf_quantizer_);
+    } else if (ivf_quantizer_) {
+      ret = ivf_quantizer_->set_budget_memory(target_uses_buffer_pool);
+      if (ret != 0) return ret;
     }
     build_stage_ = BuildStage::kCollecting;
     is_trained_ = false;
@@ -280,7 +292,7 @@ int IVFIndex::open(const std::string &file_path,
   doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
   file_path_ = std::move(next_path);
   is_read_only_ = storage_options.read_only;
-  commit_open_session(std::move(next_session));
+  commit_open_session(std::move(next_session), std::move(next_owned_contexts));
   is_open_ = true;
   return 0;
 } catch (const std::bad_alloc &) {
@@ -422,11 +434,18 @@ int IVFIndex::dump_and_open() {
     }
 
     // The new index is now published on disk. Advance to kDumped and release
-    // the build state and build input ownership chain before opening the
-    // published output so buffer-pool cache admission sees the freed budget.
+    // the build state, training quantizer, stale streamer, and build input
+    // ownership chain before opening the published output so Buffer Pool
+    // admission sees the freed budget (no double-charged model).
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
     builder_.reset();
+    ivf_quantizer_.reset();
+    if (streamer_) {
+      streamer_->close();
+      streamer_.reset();
+    }
+    clear_owned_query_contexts();
     converter_.reset();
     holder_.reset();
     buffered_input_.reset();
@@ -445,7 +464,7 @@ int IVFIndex::dump_and_open() {
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
               core::IndexError::What(ret));
-    return core::IndexError_Runtime;
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
   ret = load_streamer(storage_);
   if (ret != 0) return ret;

@@ -524,8 +524,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     const bool borrows_source = (lifetime != nullptr);
     const bool budget_borrowed =
         borrows_source && stable != nullptr && stable->budget_borrowed_tables();
+    const bool budget_source_samples = ShouldBudgetWorkspace(holder.get());
     holder_ = std::make_shared<RandomAccessIndexHolder>(
-        meta_, std::move(lifetime), budget_borrowed);
+        meta_, std::move(lifetime), budget_borrowed, budget_source_samples);
     if (!holder_) {
       return IndexError_NoMemory;
     }
@@ -978,13 +979,21 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
   if (turbo_quantizer_) {
     std::string code(turbo_quantizer_->quantized_datapoint_vector_length(),
                      '\0');
+    turbo::Quantizer::QuantizeWorkspace workspace;
+    bool workspace_prepared = false;
     for (size_t i = 0; i < labels_.size(); ++i) {
       for (auto id : labels_[i]) {
+        if (!workspace_prepared) {
+          ret = turbo_quantizer_->prepare_encode_workspace(workspace);
+          ivf_check_error_code(ret);
+          workspace_prepared = true;
+        }
         uint64_t key = 0;
         const void *data = nullptr;
         ret = read_vector(id, &key, &data);
         ivf_check_error_code(ret);
-        turbo_quantizer_->quantize_data(data, &code[0]);
+        ret = turbo_quantizer_->quantize_data(data, code.data(), workspace);
+        ivf_check_error_code(ret);
         record_dumped_id(id);
         ret = ivf_dumper->dump_inverted_vector(i, key, code.data());
         ivf_check_error_code(ret);
@@ -1080,9 +1089,13 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
 
 int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
   if (turbo_quantizer_) {
+    int ret = turbo_quantizer_->set_budget_memory(budget_workspace_);
+    ivf_check_with_msg(ret, "Failed to configure Turbo IVF quantizer budget");
     if (turbo_quantizer_->require_train()) {
-      int ret = turbo_quantizer_->train(
-          source_holder_ ? source_holder_ : holder_, thread_count_);
+      turbo_quantizer_->set_buffered_training(!training_storage_path_.empty(),
+                                              training_storage_path_);
+      ret = turbo_quantizer_->train(source_holder_ ? source_holder_ : holder_,
+                                    thread_count_);
       ivf_check_with_msg(ret, "Failed to train Turbo IVF posting quantizer");
     }
     quantized_meta_ = turbo_quantizer_->meta();

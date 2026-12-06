@@ -37,6 +37,14 @@ inline const std::string PARAM_DISKANN_BUILDER_TRAIN_SAMPLE_RATIO(
 inline const std::string PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM(
     "zvec.diskann.builder.max_pq_chunk_num");
 
+// Build-local prefix for paging PQ training workspaces.
+inline const std::string PARAM_DISKANN_PQ_TRAINING_STORAGE_PATH(
+    "zvec.diskann.builder.pq_training_storage_path");
+// Build-local policy for accounting builder quantizer memory against the
+// shared Buffer Pool budget.
+inline const std::string PARAM_DISKANN_BUDGET_WORKSPACE(
+    "zvec.diskann.builder.budget_workspace");
+
 inline const std::string PARAM_DISKANN_SEARCHER_LIST_SIZE(
     "zvec.diskann.searcher.list_size");
 inline const std::string PARAM_DISKANN_SEARCHER_CACHE_NODE_NUM(

@@ -16,6 +16,7 @@
 #include <string_view>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_framework.h>
 #include "ivf_distance_calculator.h"
 #include "ivf_index_format.h"
@@ -47,6 +48,9 @@ class IVFEntity {
 
   //! Prepare the posting distance once per query, after centroid selection.
   int bind_query(const void *query, const IndexQueryMeta &qmeta);
+
+  //! Release any bound query LUT and its budget reservation after scoring.
+  void unbind_query() noexcept;
 
   const turbo::DistanceImpl &query_distance() const {
     return query_distance_;
@@ -446,8 +450,10 @@ class IVFEntity {
   // Legacy rows are already encoded. This helper only supplies distance
   // kernels; it must not change query transformation or provider decoding.
   turbo::Quantizer::Pointer distance_quantizer_{};
-  // Each context owns its entity clone and therefore its query buffer/LUT.
-  std::string query_encoding_{};
+  // Each context owns its entity clone and therefore its single query LUT.
+  // Declared before query_distance_ / packed_query_ so handles borrowing its
+  // bytes are always destroyed before the buffer and its reservation.
+  ailego::BudgetedStringWorkspace query_encoding_{};
   turbo::DistanceImpl query_distance_{};
   turbo::PackedCodeQuantizer *packed_quantizer_{nullptr};
   // Non-owning view into query_encoding_; both belong to this context.

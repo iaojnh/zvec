@@ -128,6 +128,9 @@ class HnswStreamer : public IndexStreamer {
   //! Create a context
   Context::Pointer create_context() const override;
 
+  //! Create a context and report exact failure status (e.g. NoMemory).
+  int create_context_with_status(Context::Pointer &context) const override;
+
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
 

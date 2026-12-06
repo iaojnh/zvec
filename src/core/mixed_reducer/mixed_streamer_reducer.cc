@@ -135,6 +135,39 @@ int MaterializeMergedInput(const MergedProviderIndexHolder::Pointer &source,
 
 }  // namespace
 
+struct MixedStreamerReducer::AddWorkerBuffers {
+  IndexStreamer::Context::Pointer target_context;
+};
+
+bool MixedStreamerReducer::source_needs_encode(
+    size_t source_streamer_index) const {
+  const auto &streamer = streamers_[source_streamer_index];
+  const auto &reformer = source_streamers_reformers_[source_streamer_index];
+  const auto &quantizer = source_streamers_quantizers_[source_streamer_index];
+  bool need_revert = (target_streamer_->meta().reformer_name() !=
+                          streamer->meta().reformer_name() &&
+                      reformer != nullptr);
+  if (target_builder_ && reformer) {
+    need_revert = true;
+  }
+  bool need_encode = need_revert || reformer == nullptr;
+  if (quantizer != nullptr) {
+    const auto &source_meta = streamer->meta();
+    const auto &target_meta = target_streamer_->meta();
+    const bool same_layout =
+        target_builder_ == nullptr && !quantizer->require_train() &&
+        turbo::QuantizerStorageDataTypeMatches(target_meta, source_meta) &&
+        target_meta.quantizer_name() == source_meta.quantizer_name() &&
+        target_meta.metric_name() == source_meta.metric_name() &&
+        target_meta.data_type() == source_meta.data_type() &&
+        target_meta.dimension() == source_meta.dimension() &&
+        target_meta.unit_size() == source_meta.unit_size() &&
+        target_meta.extra_meta_size() == source_meta.extra_meta_size();
+    need_encode = !same_layout;
+  }
+  return need_encode;
+}
+
 int MixedStreamerReducer::init(const ailego::Params &params) {
   enable_pk_rewrite_ =
       params.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_ENABLE_PK_REWRITE);
@@ -157,6 +190,7 @@ int MixedStreamerReducer::cleanup() {
   source_streamers_reformers_.clear();
   source_streamers_quantizers_.clear();
   source_streamers_sessions_.clear();
+  source_streamers_budget_reads_.clear();
   merged_holder_.reset();
   if (target_streamer_) {
     target_streamer_->cleanup();
@@ -200,13 +234,14 @@ int MixedStreamerReducer::feed_streamer_with_reformer(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer reformer,
     const std::shared_ptr<zvec::turbo::Quantizer> &quantizer) {
   return feed_streamer_with_reformer_session(std::move(streamer), reformer,
-                                             quantizer, nullptr);
+                                             quantizer, nullptr, false);
 }
 
 int MixedStreamerReducer::feed_streamer_with_reformer_session(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
     const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
-    const std::shared_ptr<const std::atomic<bool>> &session_active) {
+    const std::shared_ptr<const std::atomic<bool>> &session_active,
+    bool budget_read) {
   if (!(state_ == STATE_STREAMER_SET || state_ == STATE_FEED)) {
     LOG_ERROR("Set target streamer or feed before feed");
     return IndexError_Uninitialized;
@@ -267,6 +302,7 @@ int MixedStreamerReducer::feed_streamer_with_reformer_session(
   source_streamers_reformers_.push_back(reformer);
   source_streamers_quantizers_.push_back(quantizer);
   source_streamers_sessions_.push_back(session_active);
+  source_streamers_budget_reads_.push_back(budget_read);
 
   state_ = STATE_FEED;
   return 0;
@@ -301,10 +337,11 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
     return 0;
   }
 
-  std::vector<int> add_results(num_of_add_threads_, -1);
+  std::vector<AddWorkerBuffers> worker_buffers;
+  std::vector<int> add_results(num_of_add_threads_, 0);
   auto add_group = thread_pool_->make_group();
 
-  std::vector<int> read_results(streamers_.size(), -1);
+  std::vector<int> read_results(streamers_.size(), 0);
   // TODO: use id instead of key
   // When merging into a non-empty target (e.g. reusing one input as base),
   // append new docs after the existing ones instead of overwriting from 0.
@@ -320,26 +357,74 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
     }
   }
 
-  if (is_sparse_) {
-    for (size_t i = 0; i < num_of_add_threads_; i++) {
-      add_group->submit(ailego::Closure::New(
-          this, &MixedStreamerReducer::add_sparse_vec, &add_results[i]));
+  // Always close the queue and join submitted workers before worker_buffers
+  // and add_results go out of scope, including on exception or early exit.
+  bool workers_joined = false;
+  auto finish_workers = [&]() {
+    if (workers_joined) return;
+    workers_joined = true;
+    if (is_sparse_) {
+      sparse_mt_list_.done();
+    } else {
+      mt_list_.done();
     }
+    if (add_group) add_group->wait_finish();
+  };
+  AILEGO_DEFER([&]() { finish_workers(); });
 
+  // Prepare all writer contexts lazily on the first record that survives
+  // filtering, before enqueuing or starting any writer. Empty-after-filter
+  // merges therefore skip writer allocation completely, while context creation
+  // failure rejects cleanly before any write without hanging the producer.
+  bool writers_started = false;
+  auto ensure_writers_ready = [&]() -> int {
+    if (writers_started) return 0;
+    if (!add_group) return IndexError_Runtime;
+    try {
+      worker_buffers.resize(num_of_add_threads_);
+      for (auto &buf : worker_buffers) {
+        const int ctx_ret =
+            target_streamer_->create_context_with_status(buf.target_context);
+        if (ctx_ret != 0) return ctx_ret;
+      }
+      if (is_sparse_) {
+        for (size_t i = 0; i < num_of_add_threads_; ++i) {
+          add_group->submit(ailego::Closure::New(
+              this, &MixedStreamerReducer::add_sparse_vec, &add_results[i],
+              &worker_buffers[i]));
+        }
+      } else {
+        for (size_t i = 0; i < num_of_add_threads_; ++i) {
+          add_group->submit(ailego::Closure::New(this,
+                                                 &MixedStreamerReducer::add_vec,
+                                                 &add_results[i],
+                                                 &worker_buffers[i]));
+        }
+      }
+      writers_started = true;
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
+  };
+
+  if (is_sparse_) {
     for (size_t i = 0; i < streamers_.size(); i++) {
       // due to filter, producing can't be parallel
-      read_results[i] = read_sparse_vec(i, filter, id_offset, &next_id);
-      id_offset += streamers_[i]->create_sparse_provider()->count();
+      auto provider = streamers_[i]->create_sparse_provider();
+      if (!provider) {
+        LOG_ERROR("Failed to create source sparse provider, index=%zu", i);
+        read_results[i] = IndexError_Runtime;
+        break;
+      }
+      read_results[i] = read_sparse_vec(i, filter, id_offset, &next_id,
+                                        ensure_writers_ready);
+      if (read_results[i] != 0) {
+        break;
+      }
+      id_offset += provider->count();
     }
-
-    sparse_mt_list_.done();
   } else {
-    for (size_t i = 0; i < num_of_add_threads_; i++) {
-      add_group->submit(ailego::Closure::New(
-          this, &MixedStreamerReducer::add_vec, &add_results[i]));
-      // add_vec(&add_results[i]);
-    }
-
     for (size_t i = 0; i < streamers_.size(); i++) {
       auto provider = streamers_[i]->create_provider();
       if (!provider) {
@@ -347,32 +432,44 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
         read_results[i] = IndexError_Runtime;
         break;
       }
-      read_results[i] = read_vec(i, provider, filter, id_offset, &next_id);
+      read_results[i] = read_vec(i, provider, filter, id_offset, &next_id,
+                                 ensure_writers_ready);
       if (read_results[i] != 0) {
         break;
       }
       id_offset += provider->count();
     }
-
-    mt_list_.done();
   }
-  add_group->wait_finish();
+  finish_workers();
 
-  auto check_results = [](const std::vector<int> &results) -> bool {
-    return std::all_of(std::begin(results), std::end(results),
-                       [](int item) { return item == 0; });
-  };
+  // Prioritize worker NoMemory over producer Runtime caused by queue shutdown.
+  if (std::find(add_results.begin(), add_results.end(),
+                static_cast<int>(IndexError_NoMemory)) != add_results.end()) {
+    LOG_ERROR("add vector failed with NoMemory");
+    return IndexError_NoMemory;
+  }
+  if (std::find(read_results.begin(), read_results.end(),
+                static_cast<int>(IndexError_NoMemory)) != read_results.end()) {
+    LOG_ERROR("Get vector from entities failed with NoMemory");
+    return IndexError_NoMemory;
+  }
 
+  const auto add_error = std::find_if(add_results.begin(), add_results.end(),
+                                      [](int item) { return item != 0; });
   const auto read_error = std::find_if(read_results.begin(), read_results.end(),
                                        [](int item) { return item != 0; });
   if (read_error != read_results.end()) {
+    if (add_error != add_results.end() && *read_error == IndexError_Runtime) {
+      LOG_ERROR("add vector failed, ret=%d", *add_error);
+      return *add_error;
+    }
     LOG_ERROR("Get vector from entities failed");
     return *read_error;
   }
 
-  if (!check_results(add_results)) {
-    LOG_ERROR("add vector failed");
-    return IndexError_Runtime;
+  if (add_error != add_results.end()) {
+    LOG_ERROR("add vector failed, ret=%d", *add_error);
+    return *add_error;
   }
 
   stats_.set_reduced_costtime(timer.seconds());
@@ -410,11 +507,10 @@ int MixedStreamerReducer::dump(const IndexDumper::Pointer &dumper) {
   return ret;
 }
 
-int MixedStreamerReducer::read_vec(size_t source_streamer_index,
-                                   const IndexProvider::Pointer &provider,
-                                   const IndexFilter &filter,
-                                   const uint32_t id_offset,
-                                   uint32_t *next_id) {
+int MixedStreamerReducer::read_vec(
+    size_t source_streamer_index, const IndexProvider::Pointer &provider,
+    const IndexFilter &filter, const uint32_t id_offset, uint32_t *next_id,
+    const std::function<int()> &ensure_writers_ready) try {
   const auto &streamer = streamers_[source_streamer_index];
   const auto &reformer = source_streamers_reformers_[source_streamer_index];
   const auto &quantizer = source_streamers_quantizers_[source_streamer_index];
@@ -433,25 +529,7 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
   // True for reverted legacy vectors, dequantized turbo vectors and plain
   // sources whose stored format already is the original one; false for raw
   // copies from a source whose stored layout matches the target.
-  bool need_encode = need_revert || reformer == nullptr;
-  if (quantizer != nullptr) {
-    // Quantizer-encoded records can be copied raw only into an identical
-    // target layout, including the metric: INT4 IP and L2 tails have the
-    // same size but different meanings. Otherwise (or when a builder consumes
-    // original vectors), dequantize back to the original format.
-    const auto &source_meta = streamer->meta();
-    const auto &target_meta = target_streamer_->meta();
-    const bool same_layout =
-        target_builder_ == nullptr && !quantizer->require_train() &&
-        turbo::QuantizerStorageDataTypeMatches(target_meta, source_meta) &&
-        target_meta.quantizer_name() == source_meta.quantizer_name() &&
-        target_meta.metric_name() == source_meta.metric_name() &&
-        target_meta.data_type() == source_meta.data_type() &&
-        target_meta.dimension() == source_meta.dimension() &&
-        target_meta.unit_size() == source_meta.unit_size() &&
-        target_meta.extra_meta_size() == source_meta.extra_meta_size();
-    need_encode = !same_layout;
-  }
+  const bool need_encode = source_needs_encode(source_streamer_index);
 
   if (!provider) {
     LOG_ERROR("Source provider is null, index=%zu", source_streamer_index);
@@ -465,6 +543,8 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     return iter_ret;
   }
 
+  std::string decode_buf;
+  zvec::turbo::Quantizer::QuantizeWorkspace decode_workspace;
   while (iterator->is_valid()) {
     if (iterator->status() != 0) {
       return iterator->status();
@@ -496,25 +576,29 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     std::vector<uint8_t> bytes;
     bool needs_convert = false;
     if (quantizer != nullptr && need_encode) {
-      std::string original_vector;
-      if (quantizer->dequantize(vector_data, source_streamer_query_meta,
-                                &original_vector) != 0) {
-        LOG_ERROR("Failed to dequantize the vector, index=%zu key=%zu",
-                  source_streamer_index, static_cast<size_t>(iterator->key()));
-        return IndexError_Runtime;
+      decode_buf.clear();
+      const int dret = quantizer->dequantize(
+          vector_data, source_streamer_query_meta, &decode_buf,
+          decode_workspace);
+      if (dret != 0) {
+        LOG_ERROR("Failed to dequantize the vector, index=%zu key=%zu ret=%d",
+                  source_streamer_index, static_cast<size_t>(iterator->key()),
+                  dret);
+        return dret == IndexError_NoMemory ? dret : IndexError_Runtime;
       }
-      bytes.resize(original_vector.size());
-      memcpy(bytes.data(), original_vector.data(), bytes.size());
+      bytes.resize(decode_buf.size());
+      memcpy(bytes.data(), decode_buf.data(), bytes.size());
       needs_convert = true;
     } else if (need_revert) {
-      std::string new_vector;
-      if (reformer->revert(vector_data, source_streamer_query_meta,
-                           &new_vector) != 0) {
-        LOG_ERROR("Failed to revert the vector");
-        return IndexError_Runtime;
+      decode_buf.clear();
+      const int rret = reformer->revert(vector_data, source_streamer_query_meta,
+                                        &decode_buf);
+      if (rret != 0) {
+        LOG_ERROR("Failed to revert the vector, ret=%d", rret);
+        return rret == IndexError_NoMemory ? rret : IndexError_Runtime;
       }
-      bytes.resize(new_vector.size());
-      memcpy(bytes.data(), new_vector.data(), bytes.size());
+      bytes.resize(decode_buf.size());
+      memcpy(bytes.data(), decode_buf.data(), bytes.size());
       needs_convert = true;
     } else {
       // TODO: eliminate the copy
@@ -532,6 +616,12 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
       return IndexError_Mismatch;
     }
 
+    if (ensure_writers_ready) {
+      if (const int wret = ensure_writers_ready(); wret != 0) {
+        return wret;
+      }
+    }
+
     // TODO: use id instead of key
     if (!mt_list_.produce(
             VectorItem((*next_id)++, std::move(bytes), needs_convert))) {
@@ -542,11 +632,26 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     iterator->next();
   }
   return iterator->status();
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-void MixedStreamerReducer::add_vec(int *result) {
+void MixedStreamerReducer::add_vec(int *result, AddWorkerBuffers *buffers) try {
+  AILEGO_DEFER([&]() {
+    // make producer quit
+    mt_list_.done();
+  });
   ailego::ElapsedTime timer;
-  auto target_streamer_context = target_streamer_->create_context();
+  IndexStreamer::Context::Pointer target_streamer_context =
+      buffers ? std::move(buffers->target_context) : nullptr;
+  if (!target_streamer_context) {
+    const int ctx_ret =
+        target_streamer_->create_context_with_status(target_streamer_context);
+    if (ctx_ret != 0) {
+      *result = ctx_ret;
+      return;
+    }
+  }
   auto target_streamer_query_meta = IndexQueryMeta{
       IndexMeta::MetaType::MT_DENSE, target_streamer_->meta().data_type(),
       target_streamer_->meta().dimension()};
@@ -556,10 +661,10 @@ void MixedStreamerReducer::add_vec(int *result) {
   target_streamer_query_meta.set_extra_meta_size(
       target_streamer_->meta().extra_meta_size());
 
-  AILEGO_DEFER([&]() {
-    // make producer quit
-    mt_list_.done();
-  });
+  // Streaming row-wise merge uses plain-heap single-row encode scratch so
+  // per-row encoding does not introduce mid-stream shared-pool denials.
+  zvec::turbo::Quantizer::QuantizeWorkspace encode_workspace;
+  std::string encode_output;
 
   VectorItem vector_item;
   while (mt_list_.consume(&vector_item)) {
@@ -577,10 +682,18 @@ void MixedStreamerReducer::add_vec(int *result) {
       // the target layout. A target without quantizer or reformer stores
       // the original format directly, so no encoding is needed.
       if (target_streamer_quantizer_ != nullptr) {
-        new_vector.resize(
-            target_streamer_quantizer_->quantized_datapoint_vector_length());
-        target_streamer_quantizer_->quantize_data(vector, new_vector.data());
-        vector = new_vector.data();
+        if (encode_output.empty()) {
+          encode_output.resize(
+              target_streamer_quantizer_->quantized_datapoint_vector_length());
+        }
+        const int qret = target_streamer_quantizer_->quantize_data(
+            vector, encode_output.data(), encode_workspace);
+        if (qret != 0) {
+          LOG_ERROR("Failed to quantize vector, ret=%d", qret);
+          *result = qret;
+          return;
+        }
+        vector = encode_output.data();
         add_meta.set_meta(
             target_streamer_query_meta.data_type(),
             target_streamer_query_meta.dimension(),
@@ -612,11 +725,29 @@ void MixedStreamerReducer::add_vec(int *result) {
   *result = 0;
   LOG_DEBUG("add_vec. cost time: [%zu]s", (size_t)timer.seconds());
   return;
+} catch (const std::bad_alloc &) {
+  *result = IndexError_NoMemory;
+} catch (const std::exception &) {
+  *result = IndexError_Runtime;
 }
 
-void MixedStreamerReducer::add_sparse_vec(int *result) {
+void MixedStreamerReducer::add_sparse_vec(int *result,
+                                          AddWorkerBuffers *buffers) try {
+  AILEGO_DEFER([&]() {
+    // make producer quit
+    sparse_mt_list_.done();
+  });
   ailego::ElapsedTime timer;
-  auto target_streamer_context = target_streamer_->create_context();
+  IndexStreamer::Context::Pointer target_streamer_context =
+      buffers ? std::move(buffers->target_context) : nullptr;
+  if (!target_streamer_context) {
+    const int ctx_ret =
+        target_streamer_->create_context_with_status(target_streamer_context);
+    if (ctx_ret != 0) {
+      *result = ctx_ret;
+      return;
+    }
+  }
   auto target_streamer_query_meta = IndexQueryMeta{
       IndexMeta::MetaType::MT_SPARSE,
       target_streamer_->meta().data_type(),
@@ -624,11 +755,6 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
 
   auto need_convert = !is_target_and_source_same_reformer_ &&
                       target_streamer_reformer_ != nullptr;
-
-  AILEGO_DEFER([&]() {
-    // make producer quit
-    sparse_mt_list_.done();
-  });
 
   SparseVectorItem sparse_vector_item;
   while (sparse_mt_list_.consume(&sparse_vector_item)) {
@@ -669,13 +795,17 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
   *result = 0;
   LOG_DEBUG("add_sparse_vec. cost time: [%zu]s", (size_t)timer.seconds());
   return;
+} catch (const std::bad_alloc &) {
+  *result = IndexError_NoMemory;
+} catch (const std::exception &) {
+  *result = IndexError_Runtime;
 }
 
 
-int MixedStreamerReducer::read_sparse_vec(size_t source_streamer_index,
-                                          const IndexFilter &filter,
-                                          const uint32_t id_offset,
-                                          uint32_t *next_id) {
+int MixedStreamerReducer::read_sparse_vec(
+    size_t source_streamer_index, const IndexFilter &filter,
+    const uint32_t id_offset, uint32_t *next_id,
+    const std::function<int()> &ensure_writers_ready) try {
   const auto &streamer = streamers_[source_streamer_index];
   const auto &reformer = source_streamers_reformers_[source_streamer_index];
   const bool need_revert =
@@ -724,6 +854,12 @@ int MixedStreamerReducer::read_sparse_vec(size_t source_streamer_index,
     memcpy(sparse_indices.data(), iterator->sparse_indices(),
            sparse_indices.size() * sizeof(uint32_t));
 
+    if (ensure_writers_ready) {
+      if (const int wret = ensure_writers_ready(); wret != 0) {
+        return wret;
+      }
+    }
+
     // TODO: use id instead of key
     if (!sparse_mt_list_.produce(SparseVectorItem((*next_id)++,
                                                   std::move(sparse_indices),
@@ -735,6 +871,8 @@ int MixedStreamerReducer::read_sparse_vec(size_t source_streamer_index,
     iterator->next();
   }
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
@@ -772,6 +910,8 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
     source.reformer = source_streamers_reformers_[i];
     source.quantizer = source_streamers_quantizers_[i];
     source.session_active = source_streamers_sessions_[i];
+    source.budget_read = i < source_streamers_budget_reads_.size() &&
+                         source_streamers_budget_reads_[i];
     const auto &meta = streamers_[i]->meta();
     source.provider_meta = IndexQueryMeta{
         meta.meta_type(),

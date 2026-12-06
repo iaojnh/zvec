@@ -1153,4 +1153,21 @@ TEST_F(ExternalFlatTest, EmptyIndexAndEmptyCandidates) {
   ASSERT_EQ(0, index->search_with_source(Vector(query), qp, source, &result));
   EXPECT_TRUE(result.doc_list_.empty());
 }
+
+TEST_F(ExternalFlatTest, FirstSearchWithSourceMarksIndexTrained) {
+  BatchSource source(8);
+  auto index = open_index(Param(true), test_path("lazy_train_flat"));
+  ASSERT_NO_FATAL_FAILURE(add_vectors(index.get(), source));
+  EXPECT_FALSE(index->is_trained());
+
+  const auto target = std::next(source.rows.begin(), 2);
+  auto qp = FlatQueryParamBuilder().with_topk(3).build();
+  SearchResult result;
+  ASSERT_EQ(0, index->search_with_source(Vector(target->second), qp, source,
+                                         &result));
+  EXPECT_TRUE(index->is_trained());
+  ASSERT_EQ(3u, result.doc_list_.size());
+  EXPECT_EQ(target->first, result.doc_list_[0].key());
+  EXPECT_FLOAT_EQ(0.0f, result.doc_list_[0].score());
+}
 }  // namespace

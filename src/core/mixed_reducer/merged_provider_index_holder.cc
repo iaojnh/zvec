@@ -801,10 +801,27 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
 int DecodeRow(const MergedProviderIndexHolder::Source &source, const void *data,
               size_t row_bytes, bool budgeted,
               ailego::BudgetedStringWorkspace &scratch) {
+  size_t decode_bytes = row_bytes;
+  if (source.quantizer) {
+    const size_t raw_dim =
+        source.quantizer->dim() > 0
+            ? static_cast<size_t>(source.quantizer->dim())
+            : source.provider_meta.dimension();
+    decode_bytes = std::max(decode_bytes, raw_dim * sizeof(float));
+  }
   if (budgeted) {
-    scratch.reserve(row_bytes);
+    // Discard any unbudgeted capacity left over from an earlier MMAP source
+    // so ReserveStringCapacity enforces admission for this Buffer Pool source.
+    if (scratch.memory.bytes() == 0 && scratch.value.capacity() > 0) {
+      std::string().swap(scratch.value);
+    }
+    scratch.reserve(decode_bytes);
   } else {
-    scratch.value.reserve(row_bytes);
+    if (scratch.memory.bytes() > 0) {
+      std::string().swap(scratch.value);
+      scratch.memory = {};
+    }
+    scratch.value.reserve(decode_bytes);
   }
   scratch.value.clear();
   const int ret =
@@ -939,7 +956,8 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
 
     if (source.need_revert) {
       int ret = DecodeRow(source, source_data, owner_->element_size(),
-                          owner_->budget_memory_, reverted_);
+                          owner_->budget_memory_ || source.budget_read,
+                          reverted_);
       if (ret != 0) return this->fail(ret, "Failed to revert source vector");
       source_data = reverted_.value.data();
     }
@@ -2039,6 +2057,7 @@ MergedProviderIndexHolder::MergedProviderIndexHolder(
   sources_ = std::move(sources);
   for (auto &source : sources_) {
     source.filter_blocks.set_budgeted(budget_memory_);
+    any_source_budgeted_ = any_source_budgeted_ || source.budget_read;
   }
 }
 
@@ -2185,7 +2204,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
           }
           if (source.need_revert) {
             int ret = DecodeRow(source, source_data, element_size(),
-                                budget_memory_, decoded);
+                                budget_memory_ || source.budget_read, decoded);
             if (ret != 0) {
               LOG_ERROR("Failed to decode source vector, source=%zu ret=%d",
                         source_index, ret);

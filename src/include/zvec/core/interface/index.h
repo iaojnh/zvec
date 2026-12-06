@@ -214,7 +214,8 @@ class ZVEC_CORE_API Index {
                             const BaseIndexQueryParam::Pointer &search_param,
                             SearchResult *result,
                             core::IndexContext::Pointer &context);
-  int _prepare_dense_query(const VectorData &query, std::string *query_storage,
+  int _prepare_dense_query(const VectorData &query,
+                           ailego::BudgetedStringWorkspace *query_storage,
                            const void **prepared_query,
                            core::IndexQueryMeta *prepared_meta);
   int _execute_dense_search(const void *query,
@@ -273,8 +274,15 @@ class ZVEC_CORE_API Index {
   }
 
  protected:
+  int init_context_with_status();
   bool init_context();
   core::IndexContext::Pointer &acquire_context();
+
+  struct DiskAnnContextRegistry;
+  struct ThreadDiskAnnContexts;
+  struct ThreadOwnedContexts;
+  static ThreadDiskAnnContexts &thread_diskann_contexts();
+  static ThreadOwnedContexts &thread_owned_contexts();
 
   class QueryContext {
    public:
@@ -295,29 +303,41 @@ class ZVEC_CORE_API Index {
 
    private:
     Index &index_;
-    core::IndexContext::Pointer diskann_;
-    core::IndexContext::Pointer *context_{&diskann_};
+    std::shared_ptr<DiskAnnContextRegistry> registry_;
+    std::shared_ptr<const std::atomic<bool>> session_;
+    core::IndexContext::Pointer owned_;
+    core::IndexContext::Pointer *context_{&owned_};
     int status_{core::IndexError_Runtime};
     bool reusable_{false};
+    bool is_diskann_{false};
   };
+
+  int add_with_context(const VectorData &vector, uint32_t doc_id,
+                       core::IndexContext::Pointer &context);
+  int prepare_search_preconditions(
+      const BaseIndexQueryParam::Pointer &search_param);
+  int search_with_context(const VectorData &vector,
+                          const BaseIndexQueryParam::Pointer &search_param,
+                          SearchResult *result, QueryContext &acquired);
 
  private:
   bool restore_before_open_{false};
 
-  struct DiskAnnContextRegistry;
-  struct ThreadDiskAnnContexts;
-  static ThreadDiskAnnContexts &thread_diskann_contexts();
   std::shared_ptr<DiskAnnContextRegistry> diskann_contexts_;
+  std::shared_ptr<DiskAnnContextRegistry> owned_query_contexts_;
 
  protected:
   int reset_build_pipeline(const BaseIndexParam &param);
   virtual void release_build_input() {}
+  virtual void release_quantizers_on_close() {}
   int open_with_session(const std::string &file_path,
                         StorageOptions storage_options,
                         std::shared_ptr<std::atomic<bool>> next_session);
   int flush_if_reopening_same_file(const std::string &file_path);
   static int allocate_open_session(
       std::shared_ptr<std::atomic<bool>> *out) noexcept;
+  static int allocate_query_context_registry(
+      std::shared_ptr<DiskAnnContextRegistry> *out) noexcept;
   static int normalize_read_status(int status) noexcept {
     if (status == core::IndexError_NoMemory ||
         status == core::IndexError_Busy) {
@@ -326,8 +346,10 @@ class ZVEC_CORE_API Index {
     return core::IndexError_Runtime;
   }
   void commit_open_session(
-      std::shared_ptr<std::atomic<bool>> next_session) noexcept;
+      std::shared_ptr<std::atomic<bool>> next_session,
+      std::shared_ptr<DiskAnnContextRegistry> next_contexts = nullptr) noexcept;
   void end_open_session() noexcept;
+  void clear_owned_query_contexts() noexcept;
 
   // Reinitialize after abandoning a build or cleaning up the
   // dedicated IVF RaBitQ streamer.
@@ -486,6 +508,9 @@ class ZVEC_CORE_API IVFIndex : public Index {
   void release_build_input() override {
     DocCache(doc_cache_.get_allocator()).swap(doc_cache_);
     doc_cache_count_.store(0, std::memory_order_release);
+  }
+  void release_quantizers_on_close() override {
+    ivf_quantizer_.reset();
   }
 
   bool allow_deferred_dump_reads() const override;
@@ -693,6 +718,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   DiskAnnIndexParam param_{};
   std::mutex mutex_{};
   DocCache doc_cache_{DocCache::allocator_type{false}};
+  bool target_uses_buffer_pool_{false};
   std::string file_path_;
 };
 

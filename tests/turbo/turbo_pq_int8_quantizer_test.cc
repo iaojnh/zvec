@@ -19,9 +19,12 @@
 #include <random>
 #include <vector>
 #include <ailego/internal/cpu_features.h>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/turbo/turbo.h>
+#include "../ailego/buffer/pool_payload_budget.h"
 // Every ISA header unconditionally: the kernels live in the library, which
 // compiles each one with its own march flags. This TU is built for the
 // baseline arch, so guarding the includes with __AVX2__ / __ARM_NEON would
@@ -2046,5 +2049,93 @@ TEST(PqInt8Quantizer, DiskAnnCosineAdcRejectsUnsupportedPreprocessing) {
     ASSERT_EQ(0, q.init(meta, params));
     EXPECT_FALSE(q.quantize_cosine_query(input.data(), output.data()));
     EXPECT_FALSE(q.cosine_inverse_norms(codes.data(), 1, 2, output.data()));
+  }
+}
+
+TEST(PqQuantizer, OpqDecodeAndEncodeOverloadsRespectWorkspaceBudgetPolicy) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore = ailego::ScopeGuard::Make([&] {
+    EXPECT_EQ(0u, pool.used());
+    EXPECT_EQ(0, pool.init(previous_capacity));
+  });
+
+  static constexpr uint32_t kDim = 64;
+  static constexpr uint32_t kChunks = 8;
+  auto holder = make_random_holder(32, kDim, 1337);
+  std::vector<float> sample(kDim);
+  for (uint32_t i = 0; i < kDim; ++i) {
+    sample[i] = static_cast<float>((i % 13) + 1) * 0.25f;
+  }
+
+  for (const char *name :
+       {"PqInt4Quantizer", "PqInt8Quantizer", "PqFastQuantizer"}) {
+    SCOPED_TRACE(name);
+    auto q = IndexFactory::CreateQuantizer(name);
+    ASSERT_NE(nullptr, q);
+    IndexMeta meta(IndexMeta::DT_FP32, kDim);
+    meta.set_metric("Cosine", 0, Params());
+    Params params;
+    params.set("num_chunk", kChunks);
+    params.set("rotate_type", std::string("opq"));
+    params.set("opq_iter", uint32_t{1});
+    params.set("opq_pq_iter", uint32_t{2});
+    ASSERT_EQ(0, q->init(meta, params));
+    ASSERT_EQ(0, q->set_budget_memory(true));
+    ASSERT_EQ(0, q->train(holder));
+
+    const size_t code_len = q->quantized_datapoint_vector_length();
+    std::string baseline_code(code_len, '\0');
+    q->quantize_data(sample.data(), baseline_code.data());
+
+    const bool supports_dequantize = std::string(name) != "PqFastQuantizer";
+    const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+    std::string baseline_decoded;
+    if (supports_dequantize) {
+      ASSERT_EQ(0, q->dequantize(baseline_code.data(), qmeta, &baseline_decoded));
+      ASSERT_EQ(kDim * sizeof(float), baseline_decoded.size());
+    }
+
+    // Leave 128 B headroom: strictly below one FP32 vector (256 B) for both
+    // OPQ inverse-rotation and Cosine/OPQ encode scratch.
+    ailego::MemoryReservation filler;
+    const size_t avail = ailego::MemoryLimitPool::get_instance().available();
+    ASSERT_GT(avail, 128u);
+    ASSERT_NO_THROW(filler.add(avail - 128u));
+
+    // Encode overloads: 2-param preserves budgeted behavior; 3-param respects
+    // caller's plain-heap workspace; prepare_encode_workspace enforces budget.
+    std::string code_2(code_len, '\0');
+    EXPECT_THROW(q->quantize_data(sample.data(), code_2.data()), std::bad_alloc);
+
+    zvec::turbo::Quantizer::QuantizeWorkspace plain_ws;
+    std::string code_3(code_len, '\0');
+    EXPECT_EQ(0, q->quantize_data(sample.data(), code_3.data(), plain_ws));
+    EXPECT_EQ(baseline_code, code_3);
+
+    zvec::turbo::Quantizer::QuantizeWorkspace budgeted_ws;
+    EXPECT_EQ(IndexError_NoMemory, q->prepare_encode_workspace(budgeted_ws));
+
+    if (supports_dequantize) {
+      // Decode overloads: 3-param keeps OPQ inverse-rotation budgeted; 4-param
+      // with plain-heap workspace succeeds and matches full-headroom output
+      // byte-for-byte; 4-param with budgeted workspace returns NoMemory.
+      std::string decoded_3;
+      EXPECT_EQ(IndexError_NoMemory,
+                q->dequantize(baseline_code.data(), qmeta, &decoded_3));
+
+      std::string decoded_4;
+      EXPECT_EQ(0, q->dequantize(baseline_code.data(), qmeta, &decoded_4,
+                                 plain_ws));
+      EXPECT_EQ(baseline_decoded, decoded_4);
+
+      zvec::turbo::Quantizer::QuantizeWorkspace budgeted_decode_ws;
+      budgeted_decode_ws.set_budgeted(true);
+      std::string decoded_4_budgeted;
+      EXPECT_EQ(IndexError_NoMemory,
+                q->dequantize(baseline_code.data(), qmeta, &decoded_4_budgeted,
+                              budgeted_decode_ws));
+    }
   }
 }

@@ -730,6 +730,8 @@ int IVFEntity::load_quantizer(const IndexStorage::Pointer &container) {
               meta_.quantizer_name().c_str());
     return IndexError_NoExist;
   }
+  ret = quantizer->set_budget_memory(container->vec_buffer_pool() != nullptr);
+  ivf_check_with_msg(ret, "Failed to configure Turbo IVF quantizer budget");
   ret = quantizer->init(raw_meta, meta_.quantizer_params());
   ivf_check_with_msg(ret, "Failed to initialize Turbo IVF quantizer");
   const bool matched_input =
@@ -750,7 +752,8 @@ int IVFEntity::load_quantizer(const IndexStorage::Pointer &container) {
   if (segment->data_size() != 0) {
     IndexStorage::MemoryBlock data;
     if (segment->read(0, data, segment->data_size()) != segment->data_size()) {
-      return IndexError_ReadData;
+      return segment->read_error() != 0 ? segment->read_error()
+                                        : IndexError_ReadData;
     }
     ret = quantizer->deserialize(data.data(), segment->data_size());
     ivf_check_with_msg(ret, "Failed to restore Turbo IVF quantizer");
@@ -785,7 +788,19 @@ int IVFEntity::load_quantizer(const IndexStorage::Pointer &container) {
   return 0;
 }
 
-int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) {
+void IVFEntity::unbind_query() noexcept {
+  // Always clear handles/views borrowing query_encoding_ before releasing it.
+  query_distance_ = turbo::DistanceImpl{};
+  packed_query_ = {};
+  if (query_encoding_.memory.bytes() > 0) {
+    std::string().swap(query_encoding_.value);
+    query_encoding_.memory = {};
+  } else {
+    query_encoding_.value.clear();
+  }
+}
+
+int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) try {
   if (distance_quantizer_) {
     // The legacy pipeline has already converted the query to the posting
     // layout.
@@ -797,13 +812,31 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) {
   }
   query_distance_ = turbo::DistanceImpl{};
   packed_query_ = {};
-  query_encoding_.reserve(quantizer_->quantized_query_vector_length());
-  auto &encoded = query_encoding_;
+  const size_t lut_bytes = quantizer_->quantized_query_vector_length();
+  if (quantizer_->budget_memory()) {
+    if (query_encoding_.memory.bytes() == 0 &&
+        query_encoding_.value.capacity() > 0) {
+      std::string().swap(query_encoding_.value);
+    }
+    query_encoding_.reserve(lut_bytes);
+  } else {
+    if (query_encoding_.memory.bytes() > 0) {
+      std::string().swap(query_encoding_.value);
+      query_encoding_.memory = {};
+    }
+    query_encoding_.value.reserve(lut_bytes);
+  }
+  auto &encoded = query_encoding_.value;
   encoded.clear();
   IndexQueryMeta encoded_meta;
   int ret = quantizer_->quantize(query, qmeta, &encoded, &encoded_meta);
-  ivf_check_with_msg(ret, "Failed to encode Turbo IVF query");
-  if (encoded.size() != quantizer_->quantized_query_vector_length()) {
+  if (ret != 0) {
+    unbind_query();
+    LOG_ERROR("Failed to encode Turbo IVF query, ret=%d", ret);
+    return ret;
+  }
+  if (encoded.size() != lut_bytes) {
+    unbind_query();
     LOG_ERROR("Unexpected Turbo IVF query code size");
     return IndexError_InvalidArgument;
   }
@@ -811,12 +844,16 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) {
     packed_query_ = std::string_view(encoded.data(), encoded.size());
     return 0;
   }
-  query_distance_ = quantizer_->distance(encoded.data(), encoded_meta);
+  query_distance_ = quantizer_->distance_borrowed(encoded.data(), encoded_meta);
   if (!query_distance_.valid()) {
+    unbind_query();
     LOG_ERROR("Turbo quantizer does not support IVF posting distances");
     return IndexError_Unsupported;
   }
   return 0;
+} catch (const std::bad_alloc &) {
+  unbind_query();
+  return IndexError_NoMemory;
 }
 
 int IVFEntity::load(const IndexStorage::Pointer &container) {
@@ -1191,7 +1228,7 @@ int IVFEntity::search_many(
   const bool row_major = meta_.major_order() == IndexMeta::MO_ROW;
   std::vector<float> distances(block_vecs * n), tile;
   std::vector<const void *> rows(block_vecs), query_ptrs;
-  for (const auto *q : queries) query_ptrs.push_back(q->query_storage().data());
+  for (const auto *q : queries) query_ptrs.push_back(q->query_data());
   scatter_vector_.resize(element_size);
   const auto calculate = [&](const void *features, size_t m, float *out) {
     for (size_t i = 0; i < m; ++i) {

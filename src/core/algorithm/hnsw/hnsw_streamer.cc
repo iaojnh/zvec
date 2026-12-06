@@ -104,7 +104,13 @@ int HnswStreamer::RestoreQuantizer(
                     static_cast<uint32_t>(input_dim));
   raw_meta.set_metric(quantized_meta.metric_name(), 0,
                       quantized_meta.metric_params());
-  int ret = quantizer->init(raw_meta, params);
+  int ret = quantizer->set_budget_memory(storage->vec_buffer_pool() != nullptr);
+  if (ret != 0) {
+    LOG_ERROR("Failed to configure turbo quantizer %s budget, ret=%d",
+              quantized_meta.quantizer_name().c_str(), ret);
+    return ret;
+  }
+  ret = quantizer->init(raw_meta, params);
   if (ret != 0) {
     LOG_ERROR("Failed to init turbo quantizer %s, ret=%d",
               quantized_meta.quantizer_name().c_str(), ret);
@@ -882,21 +888,29 @@ int HnswStreamer::dump(const IndexDumper::Pointer &dumper) {
 }
 
 IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
+  Context::Pointer context;
+  create_context_with_status(context);
+  return context;
+}
+
+int HnswStreamer::create_context_with_status(Context::Pointer &context) const
+    try {
+  context.reset();
   if (ailego_unlikely(state_ != STATE_OPENED)) {
     LOG_ERROR("Create context failed, open storage first!");
-    return Context::Pointer();
+    return IndexError_NoReady;
   }
 
   HnswEntity::Pointer entity = entity_->clone();
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("CreateContext clone init failed");
-    return Context::Pointer();
+    return IndexError_NoMemory;
   }
   std::unique_ptr<HnswContext> ctx(
       new (std::nothrow) HnswContext(meta_.dimension(), metric_, entity));
   if (ailego_unlikely(ctx == nullptr)) {
     LOG_ERROR("Failed to new HnswContext");
-    return Context::Pointer();
+    return IndexError_NoMemory;
   }
   ctx->set_ef(ef_);
   ctx->set_po(po_);
@@ -911,9 +925,10 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
   ctx->set_force_padding_topk(force_padding_topk_enabled_);
   ctx->set_bruteforce_threshold(bruteforce_threshold_);
 
-  if (ailego_unlikely(ctx->init(HnswContext::kStreamerContext)) != 0) {
-    LOG_ERROR("Init HnswContext failed");
-    return Context::Pointer();
+  const int init_ret = ctx->init(HnswContext::kStreamerContext);
+  if (ailego_unlikely(init_ret != 0)) {
+    LOG_ERROR("Init HnswContext failed, ret=%d", init_ret);
+    return init_ret;
   }
   uint32_t estimate_doc_count = 0;
   if (meta_.streamer_params().get(PARAM_HNSW_STREAMER_ESTIMATE_DOC_COUNT,
@@ -925,7 +940,10 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
 
   if (build_vector_source_) ctx->set_vector_source(build_vector_source_);
 
-  return Context::Pointer(std::move(ctx));
+  context = Context::Pointer(std::move(ctx));
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 IndexProvider::Pointer HnswStreamer::create_provider() const {

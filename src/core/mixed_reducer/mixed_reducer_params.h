@@ -35,7 +35,8 @@ class SourceSessionStreamerReducer {
   virtual int feed_streamer_with_reformer_session(
       IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
       const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
-      const std::shared_ptr<const std::atomic<bool>> &session_active) = 0;
+      const std::shared_ptr<const std::atomic<bool>> &session_active,
+      bool budget_read = false) = 0;
 };
 
 

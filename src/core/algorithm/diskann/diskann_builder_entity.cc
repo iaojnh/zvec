@@ -16,6 +16,7 @@
 #include <iostream>
 #include <numeric>
 #include <ailego/pattern/defer.h>
+#include <turbo/quantizer/quantizer.h>
 #include "utility/ordinal_access_holder.h"
 #include "diskann_algorithm.h"
 #include "diskann_util.h"
@@ -39,7 +40,6 @@ void DiskAnnBuilderEntity::clear() {
   reserved_docs_ = 0;
   entrypoints_.clear();
   meta_.clear();
-  std::string().swap(pq_quantizer_meta_buffer_);
   std::vector<uint8_t>().swap(block_compressed_data_);
   meta_header_.clear();
   pq_meta_.clear();
@@ -186,7 +186,15 @@ int64_t DiskAnnBuilderEntity::dump_segment(const IndexDumper::Pointer &dumper,
 }
 
 int DiskAnnBuilderEntity::dump_pq_meta_segment(
+    const turbo::Quantizer &quantizer,
     const IndexDumper::Pointer &dumper) const {
+  const size_t codebook_size = quantizer.serialized_size();
+  if (codebook_size == 0 ||
+      codebook_size != pq_meta_.quantizer_meta_buffer_size)
+    return IndexError_InvalidLength;
+  if (codebook_size > std::numeric_limits<size_t>::max() -
+                          sizeof(DiskAnnPqMeta) - (AlignSize(1) - 1))
+    return IndexError_Overflow;
   uint32_t crc = 0U;
 
   // write meta
@@ -199,20 +207,19 @@ int DiskAnnBuilderEntity::dump_pq_meta_segment(
 
   crc = ailego::Crc32c::Hash(&pq_meta_, sizeof(DiskAnnPqMeta), crc);
 
-  // write serialized quantizer meta buffer
-  size_t size_meta_buffer = dumper->write(pq_quantizer_meta_buffer_.data(),
-                                          pq_meta_.quantizer_meta_buffer_size);
-  if (size_meta_buffer != pq_meta_.quantizer_meta_buffer_size) {
-    LOG_ERROR("Failed to dump quantizer meta buffer, expect: %zu, actual: %zu",
-              (size_t)pq_meta_.quantizer_meta_buffer_size, size_meta_buffer);
-    return IndexError_WriteData;
-  }
+  size_t written = 0;
+  const int status =
+      quantizer.serialize_to([&](const void *data, size_t bytes) -> int {
+        if (bytes > codebook_size - written) return IndexError_InvalidLength;
+        if (dumper->write(data, bytes) != bytes) return IndexError_WriteData;
+        crc = ailego::Crc32c::Hash(data, bytes, crc);
+        written += bytes;
+        return 0;
+      });
+  if (status != 0) return status;
+  if (written != codebook_size) return IndexError_InvalidLength;
 
-  crc = ailego::Crc32c::Hash(pq_quantizer_meta_buffer_.data(),
-                             pq_meta_.quantizer_meta_buffer_size, crc);
-
-  // write size
-  size_t size_total = size_pq_meta + size_meta_buffer;
+  const size_t size_total = sizeof(DiskAnnPqMeta) + written;
 
   // write pad
   size_t padding_size = AlignSize(size_total) - size_total;
@@ -364,6 +371,7 @@ int DiskAnnBuilderEntity::dump_entrypoint_segment(
 }
 
 int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
+                               const turbo::Quantizer &quantizer,
                                const IndexDumper::Pointer &dumper) {
   if (!holder || holder->count() != this->doc_cnt() ||
       holder->element_size() != meta_.element_size()) {
@@ -625,7 +633,7 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
   }
 
   // dump pq meta
-  ret = dump_pq_meta_segment(dumper);
+  ret = dump_pq_meta_segment(quantizer, dumper);
   if (ret != 0) {
     LOG_ERROR("Dump pq meta segment failed");
 

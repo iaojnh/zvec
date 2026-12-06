@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_streamer.h"
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_segment_storage.h>
 #include "ivf_centroid_index.h"
@@ -200,6 +201,7 @@ int IVFStreamer::search_bf(
   ivf_check_with_msg(ret, "Failed to transform querys");
 
   // TODO: do batch search in matrix
+  AILEGO_DEFER([&]() { entity->unbind_query(); });
   for (size_t q = 0; q < count; ++q) {
     ret = entity->bind_query(query, iv_qmeta);
     ivf_check_error_code(ret);
@@ -274,6 +276,7 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
   ret = entity->transform(query, qmeta, count, &query, &iv_qmeta);
   ivf_check_with_msg(ret, "Failed to transform querys");
 
+  AILEGO_DEFER([&]() { entity->unbind_query(); });
   for (size_t q = 0; q < count; ++q) {
     ret = entity->bind_query(query, iv_qmeta);
     ivf_check_error_code(ret);
@@ -316,38 +319,48 @@ const IndexSearcher::Stats &IVFStreamer::stats() const {
 }
 
 IndexSearcher::Context::Pointer IVFStreamer::create_context() const {
+  Context::Pointer context;
+  create_context_with_status(context);
+  return context;
+}
+
+int IVFStreamer::create_context_with_status(Context::Pointer &context) const
+    try {
+  context.reset();
   if (searcher_state_ != STATE_LOADED) {
     LOG_ERROR("Load the index first before create context");
-    return nullptr;
+    return IndexError_NoReady;
   }
 
   auto entity = entity_->clone();
   if (!entity) {
     LOG_ERROR("Failed to clone IVFEntity");
-    return nullptr;
+    return IndexError_NoMemory;
   }
 
   auto centroid_index_ctx = centroid_index_->create_context();
   if (!centroid_index_ctx) {
     LOG_ERROR("Failed to create centroid index context");
-    return nullptr;
+    return IndexError_NoMemory;
   }
 
-  auto context =
-      new (std::nothrow) IVFSearcherContext(entity, centroid_index_ctx);
-  if (!context) {
+  std::unique_ptr<IVFSearcherContext> ctx(
+      new (std::nothrow) IVFSearcherContext(entity, centroid_index_ctx));
+  if (!ctx) {
     LOG_ERROR("Failed to alloc IVFSearcherContext");
-    return nullptr;
+    return IndexError_NoMemory;
   }
-  int ret = context->init(params_);
+  int ret = ctx->init(params_);
   if (ret != 0) {
-    delete context;
-    return nullptr;
+    return ret;
   }
 
-  context->set_magic(magic_);
+  ctx->set_magic(magic_);
 
-  return Context::Pointer(context);
+  context = Context::Pointer(std::move(ctx));
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 IndexProvider::Pointer IVFStreamer::create_provider() const {

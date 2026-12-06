@@ -507,6 +507,9 @@ using PqCase = std::tuple<int, bool, MetricType, bool>;
 class IVFPqTest : public testing::TestWithParam<PqCase> {
  protected:
   void SetUp() override {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    previous_capacity_ = pool.capacity();
+    ASSERT_EQ(0, pool.init(128U << 20));
     path_ = std::string("ivf_pq_") +
             testing::UnitTest::GetInstance()->current_test_info()->name();
     std::replace(path_.begin(), path_.end(), '/', '_');
@@ -520,6 +523,8 @@ class IVFPqTest : public testing::TestWithParam<PqCase> {
   void TearDown() override {
     for (const auto &suffix : {"", ".fine", ".merge"})
       test_util::RemoveTestFiles(path_ + suffix);
+    EXPECT_EQ(0,
+              ailego::MemoryLimitPool::get_instance().init(previous_capacity_));
   }
   IVFIndexParam::Pointer param(bool pq = true) const {
     auto builder = IVFIndexParamBuilder()
@@ -568,6 +573,7 @@ class IVFPqTest : public testing::TestWithParam<PqCase> {
       EXPECT_FLOAT_EQ(entry.second, found->second);
     }
   }
+  size_t previous_capacity_{0};
   std::string path_;
   std::vector<std::vector<float>> vectors_;
 };

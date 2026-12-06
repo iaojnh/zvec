@@ -44,6 +44,18 @@ class DistanceImpl {
         query_storage_(std::move(quantized_query)),
         dim_(dim) {}
 
+  //! Construct a non-owning handle referencing a caller-owned query buffer
+  //! that outlives this DistanceImpl (e.g. a budgeted query workspace).
+  static DistanceImpl Borrowed(DistanceFunc func, BatchDistanceFunc batch_func,
+                               const void *quantized_query, size_t dim) {
+    DistanceImpl impl;
+    impl.func_ = std::move(func);
+    impl.batch_func_ = std::move(batch_func);
+    impl.borrowed_query_ = quantized_query;
+    impl.dim_ = dim;
+    return impl;
+  }
+
   //! Whether the handle is ready to compute distances.
   bool valid() const {
     return static_cast<bool>(func_);
@@ -57,7 +69,7 @@ class DistanceImpl {
   //! Compute the distance between the stored query and `candidate`.
   float operator()(const void *candidate) const {
     float d = 0.0f;
-    func_(candidate, query_storage_.data(), dim_, &d);
+    func_(candidate, query_data(), dim_, &d);
     return d;
   }
 
@@ -65,19 +77,25 @@ class DistanceImpl {
   //! stored query. Falls back to the scalar path when no batch function
   //! is bound.
   void batch(const void **candidates, size_t num, float *out) const {
+    const void *query = query_data();
     if (batch_func_) {
-      batch_func_(candidates, query_storage_.data(), num, dim_, out, nullptr);
+      batch_func_(candidates, query, num, dim_, out, nullptr);
       return;
     }
     for (size_t i = 0; i < num; ++i) {
       out[i] = 0.0f;
-      func_(candidates[i], query_storage_.data(), dim_, out + i);
+      func_(candidates[i], query, dim_, out + i);
     }
   }
 
   //! Access the quantized query bytes (for pairwise helpers).
   const std::string &query_storage() const {
     return query_storage_;
+  }
+
+  //! Pointer to the active query bytes (borrowed or owned).
+  const void *query_data() const {
+    return borrowed_query_ ? borrowed_query_ : query_storage_.data();
   }
 
   size_t dim() const {
@@ -100,6 +118,7 @@ class DistanceImpl {
   DistanceFunc func_{};
   BatchDistanceFunc batch_func_{};
   std::string query_storage_{};
+  const void *borrowed_query_{nullptr};
   size_t dim_{0};
 };
 

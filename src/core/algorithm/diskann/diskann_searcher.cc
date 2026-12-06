@@ -144,12 +144,15 @@ int DiskAnnSearcher::load(IndexStorage::Pointer storage,
     LOG_ERROR("Read quantizer meta buffer failed, ret=%d", ret);
     return ret;
   }
-  auto quantizer = DiskAnnUtil::create_quantizer_from_meta_buffer(
+  // DiskANN separates its read-side model and workspace from the page-cache
+  // budget (including both bypass-only and small-cache Buffer Pool opens).
+  turbo::Quantizer::Pointer quantizer;
+  ret = DiskAnnUtil::create_quantizer_from_meta_buffer(
       quantizer_meta_buffer.bytes, meta_,
-      static_cast<uint32_t>(entity_.pq_chunk_num()),
-      entity_.legacy_pq_layout());
-  if (!quantizer) {
-    return IndexError_NoExist;
+      static_cast<uint32_t>(entity_.pq_chunk_num()), entity_.legacy_pq_layout(),
+      /*budget_memory=*/false, &quantizer);
+  if (ret != 0) {
+    return ret;
   }
 
   diskann_indexer_ = std::make_shared<DiskAnnIndexer>(meta_);

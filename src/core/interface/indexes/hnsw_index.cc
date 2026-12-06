@@ -114,6 +114,8 @@ int HNSWIndex::open(const std::string &file_path,
     return session_ret;
   }
   if (!is_open_) {
+    const int restore_ret = restore_build_pipeline(param_);
+    if (restore_ret != 0) return restore_ret;
     std::string next_file_path(file_path);
     int ret = Index::open_with_session(file_path, storage_options,
                                        std::move(next_session));
@@ -268,8 +270,12 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
 }
 
 int HNSWIndex::prepare_streamer_open(const StorageOptions &options) {
+  const bool target_uses_buffer_pool =
+      options.type == StorageOptions::StorageType::kBufferPool;
   if (options.create_new) {
-    return 0;
+    return turbo_quantizer_
+               ? turbo_quantizer_->set_budget_memory(target_uses_buffer_pool)
+               : 0;
   }
   core::IndexMeta persisted_meta;
   if (core::IndexHelper::DeserializeFromStorage(storage_.get(),
@@ -308,7 +314,7 @@ int HNSWIndex::prepare_streamer_open(const StorageOptions &options) {
         config_meta.element_size() == persisted_meta.element_size();
   }
   if (matches_config) {
-    return 0;
+    return turbo_quantizer_->set_budget_memory(target_uses_buffer_pool);
   }
 
   std::shared_ptr<zvec::turbo::Quantizer> restored;
@@ -424,33 +430,66 @@ std::string HNSWIndex::storage_mode() const {
 int HNSWIndex::add_with_source(const VectorData &vector_data,
                                const uint32_t doc_id,
                                const core::VectorSource &src) {
-  auto &context = acquire_context();
-  if (!context) {
-    LOG_ERROR("Failed to acquire context for AddWithSource");
+  if (pending_quantizer_training_) return core::IndexError_NoReady;
+  if (!is_open_) {
+    LOG_ERROR("Index is not open");
     return core::IndexError_Runtime;
   }
-  if (auto *ctx = dynamic_cast<core::HnswContext *>(context.get())) {
+  if (is_read_only_) {
+    LOG_ERROR("Cannot add to read-only index");
+    return core::IndexError_Runtime;
+  }
+  QueryContext acquired(*this);
+  auto &context = acquired.get();
+  if (acquired.status() != 0 || !context) {
+    LOG_ERROR("Failed to acquire context for AddWithSource");
+    return acquired.status();
+  }
+  auto *ctx = dynamic_cast<core::HnswContext *>(context.get());
+  if (ctx) {
     ctx->set_vector_source(&src);
     if (std::holds_alternative<DenseVector>(vector_data.vector)) {
       ctx->set_external_build_query(
           std::get<DenseVector>(vector_data.vector).data);
     }
   }
-  return Index::add(vector_data, doc_id);
+  AILEGO_DEFER([&]() {
+    if (ctx) {
+      ctx->set_vector_source(nullptr);
+      ctx->set_external_build_query(nullptr);
+    }
+  });
+  const int ret = add_with_context(vector_data, doc_id, context);
+  acquired.keep_on_success(ret);
+  return ret;
 }
 
 int HNSWIndex::search_with_source(
     const VectorData &query, const BaseIndexQueryParam::Pointer &search_param,
     const core::VectorSource &src, SearchResult *result) {
-  auto &context = acquire_context();
-  if (!context) {
-    LOG_ERROR("Failed to acquire context for SearchWithSource");
+  if (!is_open_) {
+    LOG_ERROR("Index is not open");
     return core::IndexError_Runtime;
   }
-  if (auto *ctx = dynamic_cast<core::HnswContext *>(context.get())) {
+  if (const int ret = prepare_search_preconditions(search_param); ret != 0) {
+    return ret;
+  }
+  QueryContext acquired(*this);
+  auto &context = acquired.get();
+  if (acquired.status() != 0 || !context) {
+    LOG_ERROR("Failed to acquire context for SearchWithSource");
+    return acquired.status();
+  }
+  auto *ctx = dynamic_cast<core::HnswContext *>(context.get());
+  if (ctx) {
     ctx->set_vector_source(&src);
   }
-  return Index::search(query, search_param, result);
+  AILEGO_DEFER([&]() {
+    if (ctx) {
+      ctx->set_vector_source(nullptr);
+    }
+  });
+  return search_with_context(query, search_param, result, acquired);
 }
 
 int HNSWIndex::create_and_init_streamer(const BaseIndexParam &param) {
