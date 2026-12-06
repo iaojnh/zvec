@@ -22,6 +22,25 @@
 
 namespace zvec {
 
+namespace {
+class ReusableIvfResults final : public VectorIndexResults {
+ public:
+  ReusableIvfResults(core_interface::SearchResult &result,
+                     core_interface::Index::DocumentBufferReturn target)
+      : VectorIndexResults(false, std::move(result.doc_list_),
+                           std::move(result.reverted_vector_list_),
+                           std::move(result.reverted_sparse_values_list_),
+                           result.take_reverted_memory()),
+        target_(std::move(target)) {}
+  ~ReusableIvfResults() override {
+    target_.recycle(docs());
+  }
+
+ private:
+  core_interface::Index::DocumentBufferReturn target_;
+};
+}  // namespace
+
 VectorColumnIndexer::Ptr VectorColumnIndexer::CreateForCollection(
     const std::string &index_file_path, const FieldSchema &field_schema) {
   auto indexer =
@@ -257,6 +276,12 @@ Result<IndexResults::Ptr> VectorColumnIndexer::search(
     return result;
   }
 
+  if (!is_sparse_ && field_schema_.index_type() == IndexType::IVF) {
+    auto target = index->document_buffer_return(search_result.doc_list_);
+    if (target)
+      return std::make_shared<ReusableIvfResults>(search_result,
+                                                  std::move(target));
+  }
   auto result = std::make_shared<VectorIndexResults>(
       is_sparse_, std::move(search_result.doc_list_),
       std::move(search_result.reverted_vector_list_),

@@ -14,6 +14,7 @@
 
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
@@ -45,6 +46,54 @@ class IVFBufferedBuildTest : public ::testing::Test {
     EXPECT_EQ(0, pool.init(capacity_));
   }
 };
+
+TEST_F(IVFBufferedBuildTest, ResultCapacityReturnsAfterLastUseOnAnotherThread) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto param = IVFIndexParamBuilder()
+                   .with_dimension(4)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_n_list(2)
+                   .with_n_iters(2)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  auto path = (directory_ / "document-owner").string();
+  ASSERT_EQ(
+      0, index->open(path, {StorageOptions::StorageType::kBufferPool, true}));
+  float row[4]{};
+  for (uint32_t i = 0; i < 64; ++i) {
+    row[0] = static_cast<float>(i);
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row}}, i));
+  }
+  ASSERT_EQ(0, index->train());
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kBufferPool,
+                                  false, true}));
+  const auto query =
+      IVFQueryParamBuilder().with_nprobe(2).with_topk(10).build();
+  SearchResult first, held, next;
+  ASSERT_EQ(0, index->search(VectorData{DenseVector{row}}, query, &first));
+  auto target = index->document_buffer_return(first.doc_list_);
+  ASSERT_TRUE(target);
+  auto *address = first.doc_list_.data();
+  ASSERT_EQ(0, index->search(VectorData{DenseVector{row}}, query, &held));
+  ASSERT_NE(address, held.doc_list_.data());
+  std::thread release([&] { target.recycle(first.doc_list_); });
+  release.join();
+  ASSERT_EQ(0, index->search(VectorData{DenseVector{row}}, query, &next));
+  EXPECT_EQ(address, next.doc_list_.data());
+  auto late = index->document_buffer_return(held.doc_list_);
+  ASSERT_TRUE(late);
+  ASSERT_EQ(0, index->close());
+  index.reset();
+  ASSERT_EQ(10u, held.doc_list_.size());
+  EXPECT_EQ(63u, held.doc_list_.front().key());
+  std::thread late_release([&] { late.recycle(held.doc_list_); });
+  late_release.join();
+  EXPECT_TRUE(std::filesystem::remove(path));
+}
 
 TEST_F(IVFBufferedBuildTest, ExternalLabelSortPreservesOriginalVectorOrder) {
   // More than 4096 records force an external merge of the bucket ordinals.

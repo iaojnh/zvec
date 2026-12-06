@@ -29,6 +29,7 @@
 #include "ailego/pattern/defer.h"
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/chunk_read_storage.h"
 #include "utility/merge_source_snapshot.h"
 #include "utility/utility_params.h"
 #if DISKANN_SUPPORTED
@@ -235,12 +236,15 @@ struct IndexContextRegistry {
   struct Slot {
     core::IndexContext::Pointer context;
     size_t users{0};
+    uint64_t serial{0};
+    core::IndexDocumentList spare_documents;
   };
   using Entry = std::pair<const std::thread::id, Slot>;
   std::map<std::thread::id, Slot, std::less<std::thread::id>,
            ailego::BudgetedAllocator<Entry>>
       slots;
   std::mutex mutex;
+  uint64_t last_serial{0};
   std::mutex merge_mutex;
   std::weak_ptr<MergeSourceSession> merge_source;
   bool restore_merge_pipeline{false};
@@ -328,8 +332,60 @@ core::IndexContext::Pointer &Index::acquire_context(bool active) {
     contexts_->slots.erase(std::this_thread::get_id());
     throw std::bad_alloc();
   }
+  if (!slot.serial && contexts_->last_serial < UINT64_MAX)
+    slot.serial = ++contexts_->last_serial;
+  if (active && slot.context && slot.spare_documents.capacity()) {
+    auto *documents = slot.context->mutable_result(0);
+    if (documents && documents->empty() && !documents->capacity() &&
+        documents->get_allocator() == slot.spare_documents.get_allocator())
+      documents->swap(slot.spare_documents);
+  }
   slot.users += active;
   return slot.context;
+}
+
+Index::DocumentBufferReturn Index::document_buffer_return(
+    const core::IndexDocumentList &documents) const {
+  DocumentBufferReturn target;
+  // Only keep small, already charged arrays from ordinary dense IVF.
+  if (param_.index_type != IndexType::kIVF || is_sparse_ ||
+      !dynamic_cast<const core::ChunkReadStorage *>(storage_.get()) ||
+      (param_.quantizer_param &&
+       param_.quantizer_param->type != QuantizerType::kNone) ||
+      documents.empty() ||
+      documents.capacity() > 8192 / sizeof(core::IndexDocument) ||
+      documents.get_allocator().process_rss() ||
+      !ailego::BudgetedAllocator<core::IndexDocument>::charged(
+          documents.data()))
+    return target;
+  std::lock_guard<std::mutex> lock(contexts_->mutex);
+  const auto thread = std::this_thread::get_id();
+  auto it = contexts_->slots.find(thread);
+  if (it != contexts_->slots.end() && it->second.context) {
+    target.registry_ = contexts_;
+    target.thread_ = thread;
+    target.serial_ = it->second.serial;
+  }
+  return target;
+}
+
+void Index::DocumentBufferReturn::recycle(
+    core::IndexDocumentList &documents) const {
+  // Payloads can release page pins. Destroy them before acquiring the registry
+  // lock.
+  documents.clear();
+  auto registry = registry_.lock();
+  if (!registry || !serial_ || !documents.capacity() ||
+      documents.capacity() > 8192 / sizeof(core::IndexDocument) ||
+      documents.get_allocator().process_rss() ||
+      !ailego::BudgetedAllocator<core::IndexDocument>::charged(
+          documents.data()))
+    return;
+  std::lock_guard<std::mutex> lock(registry->mutex);
+  auto it = registry->slots.find(thread_);
+  if (it != registry->slots.end() && it->second.serial == serial_ &&
+      !it->second.spare_documents.capacity())
+    it->second.spare_documents.swap(documents);
 }
 
 void Index::release_context() {

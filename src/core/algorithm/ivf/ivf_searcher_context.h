@@ -50,8 +50,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   //! Retrieve mutable result with index
   IndexDocumentList *mutable_result(size_t idx) override {
-    ailego_assert_with(idx < results_.size(), "invalid idx");
-    return &results_[idx];
+    return idx < results_.size() ? &results_[idx] : nullptr;
   }
 
   inline IndexCandidateHeap *result_heap() {
