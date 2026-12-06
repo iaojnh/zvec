@@ -19,7 +19,7 @@
 #include "db/index/storage/parquet_field_projection.h"
 #include "db/index/storage/parquet_file_metadata.h"
 #include "db/index/storage/parquet_memory_pool.h"
-#include "db/index/storage/parquet_nested_decode.h"
+#include "db/index/storage/parquet_projected_reader.h"
 #include "db/index/storage/parquet_read_admission.h"
 
 namespace zvec::detail {
@@ -542,7 +542,7 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
   }
 
   arrow::Result<std::unique_ptr<ParquetColumnDecoder>> OpenColumn(
-      const ParquetFieldProjection &plan) {
+      const ParquetFieldProjection &plan, size_t required_retained) {
     ailego::MemoryReservation chunk_memory;
     std::vector<ParquetDecodeChunk> chunks;
     ailego::ReserveVectorCapacity(chunks, chunk_memory,
@@ -575,33 +575,40 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
           writer == ParquetWriterCompatibility::kLegacyCompressedV2;
       chunks.push_back({offset, c.total_compressed_size, c.num_values, codec,
                         always_compressed, tail, unknown_dictionary_version,
-                        unknown_compression_version});
+                        unknown_compression_version, c.data_page_offset,
+                        c.total_uncompressed_size});
     }
     if (chunks.size() == 1) {
       auto simple = ParquetColumnDecoder::Open(
           file_->file_, plan.field, *plan.descriptor->Column(0), chunks.front(),
-          rows_, pool_, ParquetPagePool(pool_));
+          rows_, pool_, ParquetPagePool(pool_), required_retained);
       if (simple.ok() || !simple.status().IsNotImplemented()) return simple;
     }
-    return OpenNestedParquetColumn(file_->file_, plan.field, *plan.descriptor,
-                                   chunks, rows_, pool_,
-                                   ParquetPagePool(pool_));
+    // ResolveField keeps field_bytes only when Apply returned the original
+    // inferred field. A compact descriptor no longer carries that proof.
+    const bool needs_embedded = plan.field_bytes == 0 &&
+                                file_->embedded_schema_ &&
+                                file_->embedded_schema_->HasMatchingSchema();
+    return OpenProjectedParquetColumn(
+        file_->file_, plan.field, *plan.descriptor, chunks, rows_, pool_,
+        ParquetPagePool(pool_), required_retained, needs_embedded);
   }
   arrow::Status Read(std::shared_ptr<arrow::RecordBatch> *out) {
     if (decoders_.empty()) {
       FileInput input{*file_->file_, {}};
+      size_t required_retained =
+          file_->directory_.live_bytes() + retained_field_bytes_;
       for (size_t i = 0; i < columns_.size(); ++i) {
         auto create =
             [&]() -> arrow::Result<std::unique_ptr<ParquetColumnDecoder>> {
-          if (!compact_) return OpenColumn(plans_[i]);
+          if (!compact_) return OpenColumn(plans_[i], required_retained);
           const auto node = file_->directory_.top_level_node(columns_[i]);
           ARROW_ASSIGN_OR_RAISE(
-              auto plan,
-              ProjectParquetDescriptor(
-                  input.view(file_->size_), file_->directory_, node,
-                  file_->directory_.live_bytes() + retained_field_bytes_));
+              auto plan, ProjectParquetDescriptor(input.view(file_->size_),
+                                                  file_->directory_, node,
+                                                  required_retained));
           plan.field = schema_->field(static_cast<int>(i));
-          return OpenColumn(plan);
+          return OpenColumn(plan, required_retained);
         };
         auto opened = create();
         if (!opened.ok())
@@ -617,10 +624,11 @@ class BoundedRowGroupReader final : public arrow::RecordBatchReader {
                 "Unexpected end of Parquet row group");
           skip -= batch->length();
         }
+        required_retained += cursor->cursor_bytes();
         decoders_.push_back(std::move(cursor));
       }
-      // Leaf cursors now own their primitive descriptors and exact row
-      // positions. A fresh decode attempt reconstructs projections on demand.
+      // Each cursor now owns its single-field schema and row position. A fresh
+      // decode attempt reconstructs projections on demand.
       decltype(plans_){}.swap(plans_);
       compact_ = true;
     }

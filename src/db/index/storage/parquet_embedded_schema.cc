@@ -7,14 +7,19 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <typeinfo>
 #include <utility>
 #include <arrow/buffer.h>
 #include <arrow/extension/json.h>
 #include <arrow/extension/uuid.h>
+#include <arrow/io/memory.h>
+#include <arrow/ipc/writer.h>
 #include <arrow/memory_pool.h>
 #include <arrow/type.h>
 #include <arrow/type_traits.h>
+#include <arrow/util/base64.h>
 #include <arrow/util/key_value_metadata.h>
+#include "db/common/parquet_read_status.h"
 #include "db/index/storage/parquet_file_metadata.h"
 
 namespace zvec::detail {
@@ -708,7 +713,99 @@ arrow::Result<std::shared_ptr<arrow::Field>> ApplyField(
   return std::shared_ptr<arrow::Field>(std::move(owner), field);
 }
 
+arrow::Status ProjectedSchemaTooLarge() {
+  return arrow::Status::CapacityError(
+             "Projected Arrow IPC schema exceeds capacity")
+      .WithDetail(ParquetLimitDetail());
+}
+
+bool AddProjectedWireBytes(size_t bytes, size_t &total) {
+  constexpr size_t kMaxFlatBuffer = std::numeric_limits<int32_t>::max();
+  if (bytes > kMaxFlatBuffer - total) return false;
+  total += bytes;
+  return true;
+}
+
+arrow::Status EstimateProjectedField(const arrow::Field &field, int depth,
+                                     size_t &wire) {
+  if (depth > kIpcMaxDepth || !AddProjectedWireBytes(128, wire) ||
+      !AddProjectedWireBytes(field.name().size(), wire))
+    return ProjectedSchemaTooLarge();
+
+  const auto &type = *field.type();
+  if (type.id() == arrow::Type::TIMESTAMP) {
+    if (!AddProjectedWireBytes(
+            static_cast<const arrow::TimestampType &>(type).timezone().size(),
+            wire))
+      return ProjectedSchemaTooLarge();
+  } else if (type.id() == arrow::Type::EXTENSION) {
+    // Do not invoke a user extension's serialization callback on this path.
+    if (typeid(type) != typeid(arrow::extension::JsonExtensionType) &&
+        typeid(type) != typeid(arrow::extension::UuidType))
+      return arrow::Status::NotImplemented(
+          "Unsupported extension in projected Arrow IPC schema");
+    if (!AddProjectedWireBytes(192, wire)) return ProjectedSchemaTooLarge();
+  } else if (type.id() == arrow::Type::DICTIONARY) {
+    return arrow::Status::NotImplemented(
+        "Unsupported dictionary in projected Arrow IPC schema");
+  }
+
+  if (const auto &metadata = field.metadata()) {
+    for (int64_t i = 0; i < metadata->size(); ++i) {
+      if (!AddProjectedWireBytes(64, wire) ||
+          !AddProjectedWireBytes(metadata->key(i).size(), wire) ||
+          !AddProjectedWireBytes(metadata->value(i).size(), wire))
+        return ProjectedSchemaTooLarge();
+    }
+  }
+  for (const auto &child : type.fields())
+    ARROW_RETURN_NOT_OK(EstimateProjectedField(*child, depth + 1, wire));
+  return arrow::Status::OK();
+}
+
 }  // namespace
+
+arrow::Result<ProjectedArrowSchemaEstimate> EstimateProjectedArrowSchema(
+    const arrow::Field &field) {
+  size_t wire = 256;
+  ARROW_RETURN_NOT_OK(EstimateProjectedField(field, 0, wire));
+  // The native footer retains independent base64 bytes for Thrift and
+  // KeyValueMetadata, and Arrow retains the deserialized origin and manifest.
+  // FlatBuffers growth and decoding scratch are live only while opening.
+  constexpr size_t kRetainedCopies = 6;
+  constexpr size_t kPeakCopies = 10;
+  if (wire > std::numeric_limits<size_t>::max() / kPeakCopies)
+    return ProjectedSchemaTooLarge();
+  return ProjectedArrowSchemaEstimate{wire * kRetainedCopies,
+                                      wire * kPeakCopies};
+}
+
+arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>>
+SerializeProjectedArrowSchema(const std::shared_ptr<arrow::Field> &field,
+                              arrow::MemoryPool *pool) try {
+  if (!field || !pool)
+    return arrow::Status::Invalid("Missing projected Arrow IPC field or pool");
+
+  // SerializeSchema does not pass its pool through to IPC write options in
+  // Arrow 21. A schema-only stream sets the pool for both Arrow buffers.
+  auto options = arrow::ipc::IpcWriteOptions::Defaults();
+  options.memory_pool = pool;
+  ARROW_ASSIGN_OR_RAISE(auto sink,
+                        arrow::io::BufferOutputStream::Create(1024, pool));
+  ARROW_ASSIGN_OR_RAISE(
+      auto writer,
+      arrow::ipc::MakeStreamWriter(sink, arrow::schema({field}), options));
+  ARROW_RETURN_NOT_OK(writer->Close());
+  ARROW_ASSIGN_OR_RAISE(auto ipc, sink->Finish());
+
+  const std::string_view wire(reinterpret_cast<const char *>(ipc->data()),
+                              static_cast<size_t>(ipc->size()));
+  auto metadata = std::make_shared<arrow::KeyValueMetadata>();
+  metadata->Append("ARROW:schema", arrow::util::base64_encode(wire));
+  return metadata;
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("Serializing projected Arrow IPC schema");
+}
 
 arrow::Result<std::shared_ptr<ParquetEmbeddedSchema>>
 ParquetEmbeddedSchema::Open(const std::shared_ptr<arrow::Buffer> &encoded,

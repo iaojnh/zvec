@@ -16,7 +16,7 @@
 #include <parquet/metadata.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "db/common/parquet_read_status.h"
-#include "db/index/storage/parquet_nested_decode.h"
+#include "db/index/storage/parquet_projected_reader.h"
 
 namespace zvec::detail {
 namespace {
@@ -24,11 +24,15 @@ namespace {
 struct Encoded {
   std::shared_ptr<arrow::io::BufferReader> file;
   std::shared_ptr<parquet::FileMetaData> metadata;
-  ParquetDecodeChunk Chunk(int group) const {
-    auto c = metadata->RowGroup(group)->ColumnChunk(0);
-    return {c->has_dictionary_page() ? c->dictionary_page_offset()
-                                     : c->data_page_offset(),
-            c->total_compressed_size(), c->num_values(), c->compression()};
+  ParquetDecodeChunk Chunk(int group, int leaf = 0) const {
+    auto c = metadata->RowGroup(group)->ColumnChunk(leaf);
+    ParquetDecodeChunk chunk{
+        c->has_dictionary_page() ? c->dictionary_page_offset()
+                                 : c->data_page_offset(),
+        c->total_compressed_size(), c->num_values(), c->compression()};
+    chunk.data_page_offset = c->data_page_offset();
+    chunk.uncompressed_size = c->total_uncompressed_size();
+    return chunk;
   }
 };
 
@@ -36,11 +40,14 @@ arrow::Result<Encoded> Encode(
     const std::shared_ptr<arrow::Field> &field,
     const std::shared_ptr<arrow::Array> &array, int64_t group_size = 19,
     bool store_schema = false,
-    parquet::Compression::type codec = parquet::Compression::UNCOMPRESSED) {
+    parquet::Compression::type codec = parquet::Compression::UNCOMPRESSED,
+    parquet::ParquetDataPageVersion version =
+        parquet::ParquetDataPageVersion::V1) {
   auto schema = arrow::schema({field});
   ARROW_ASSIGN_OR_RAISE(auto sink, arrow::io::BufferOutputStream::Create());
   parquet::WriterProperties::Builder props;
-  props.data_pagesize(64)
+  props.data_page_version(version)
+      ->data_pagesize(64)
       ->write_batch_size(1)
       ->dictionary_pagesize_limit(64)
       ->compression(codec)
@@ -395,32 +402,44 @@ TEST(ParquetColumnDecode, KeepsBatchesBoundedWithoutAFileFooter) {
   auto c = file.Chunk(0);
   auto body = std::make_shared<arrow::io::BufferReader>(
       file.file->ReadAt(0, c.offset + c.length).ValueOrDie());
-  arrow::ProxyMemoryPool pages(arrow::default_memory_pool());
-  arrow::ProxyMemoryPool output(arrow::default_memory_pool());
-  auto decoder = ParquetColumnDecoder::Open(body, field,
-                                            *file.metadata->schema()->Column(0),
-                                            c, rows, &output, &pages)
-                     .ValueOrDie();
-  int64_t offset = 0;
-  while (offset < rows) {
-    auto batch = decoder->NextRows(7).ValueOrDie();
-    ASSERT_TRUE(batch);
-    ASSERT_TRUE(batch->Equals(values->Slice(offset, batch->length())));
-    offset += batch->length();
+  for (bool projected : {false, true}) {
+    SCOPED_TRACE(projected);
+    arrow::ProxyMemoryPool pages(arrow::default_memory_pool());
+    arrow::ProxyMemoryPool output(arrow::default_memory_pool());
+    auto opened =
+        projected
+            ? OpenProjectedParquetColumn(body, field, *file.metadata->schema(),
+                                         {c}, rows, &output, &pages)
+            : ParquetColumnDecoder::Open(body, field,
+                                         *file.metadata->schema()->Column(0), c,
+                                         rows, &output, &pages);
+    ASSERT_TRUE(opened.ok()) << opened.status();
+    auto decoder = std::move(*opened);
+    int64_t offset = 0;
+    while (offset < rows) {
+      auto batch = decoder->NextRows(7).ValueOrDie();
+      ASSERT_TRUE(batch);
+      ASSERT_GT(batch->length(), 0);
+      ASSERT_TRUE(batch->Equals(values->Slice(offset, batch->length())));
+      offset += batch->length();
+    }
+    EXPECT_FALSE(decoder->NextRows(1).ValueOrDie());
+    // The fixture has 2 MiB of values in one group, with ~1 KiB data pages.
+    RecordProperty(
+        projected ? "projected_page_peak_bytes" : "leaf_page_peak_bytes",
+        std::to_string(pages.max_memory()));
+    EXPECT_LT(pages.max_memory(), 256 << 10);
+    EXPECT_LT(output.max_memory(), 256 << 10);
+    EXPECT_EQ(output.bytes_allocated(), 0);
+    EXPECT_EQ(pages.bytes_allocated(), 0);
   }
-  EXPECT_FALSE(decoder->NextRows(1).ValueOrDie());
-  // The fixture has 2 MiB of values in one group, with ~1 KiB data pages.
-  EXPECT_LT(pages.max_memory(), 256 << 10);
-  EXPECT_LT(output.max_memory(), 256 << 10);
-  EXPECT_EQ(output.bytes_allocated(), 0);
-  EXPECT_EQ(pages.bytes_allocated(), 0);
-
+  auto *pool = arrow::default_memory_pool();
   c.num_values = 0;
   c.length = 0;
-  auto empty = ParquetColumnDecoder::Open(body, field,
-                                          *file.metadata->schema()->Column(0),
-                                          c, 0, &output, &pages)
-                   .ValueOrDie();
+  auto empty =
+      ParquetColumnDecoder::Open(
+          body, field, *file.metadata->schema()->Column(0), c, 0, pool, pool)
+          .ValueOrDie();
   EXPECT_FALSE(empty->NextRows(1).ValueOrDie());
 }
 
@@ -483,24 +502,17 @@ TEST(ParquetColumnDecode, NestedSiblingsAgreeAndOutliveProjectedSchema) {
   auto expected = records.Finish().ValueOrDie();
   auto encoded = Encode(field, expected, 2).ValueOrDie();
 
-  auto chunk = [&](int group, int leaf) {
-    auto column = encoded.metadata->RowGroup(group)->ColumnChunk(leaf);
-    return ParquetDecodeChunk{column->has_dictionary_page()
-                                  ? column->dictionary_page_offset()
-                                  : column->data_page_offset(),
-                              column->total_compressed_size(),
-                              column->num_values(), column->compression()};
-  };
   auto open = [&](int left_group, int right_group) {
-    return OpenNestedParquetColumn(
+    return OpenProjectedParquetColumn(
                encoded.file, field, *encoded.metadata->schema(),
-               {chunk(left_group, 0), chunk(right_group, 1)}, 2, pool, pool)
+               {encoded.Chunk(left_group, 0), encoded.Chunk(right_group, 1)}, 2,
+               pool, pool)
         .ValueOrDie();
   };
   DeniedPool denied(pool);
-  auto refused =
-      OpenNestedParquetColumn(encoded.file, field, *encoded.metadata->schema(),
-                              {chunk(0, 0), chunk(0, 1)}, 2, &denied, pool);
+  auto refused = OpenProjectedParquetColumn(
+      encoded.file, field, *encoded.metadata->schema(),
+      {encoded.Chunk(0, 0), encoded.Chunk(0, 1)}, 2, &denied, pool);
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(denied.tag, refused.status().detail());
   auto first = open(0, 0);
@@ -522,6 +534,237 @@ TEST(ParquetColumnDecode, NestedSiblingsAgreeAndOutliveProjectedSchema) {
   auto failed = inconsistent->NextRows(2).status();
   EXPECT_TRUE(failed.IsInvalid()) << failed;
   EXPECT_EQ(failed, inconsistent->NextRows(1).status());
+}
+
+arrow::Result<std::shared_ptr<arrow::Array>> RepeatedStructLists(
+    int group_rows, int divergent_row) {
+  auto children =
+      arrow::struct_({arrow::field("left", arrow::list(arrow::int32())),
+                      arrow::field("right", arrow::list(arrow::int32()))});
+  ARROW_ASSIGN_OR_RAISE(auto builder,
+                        arrow::MakeBuilder(arrow::list(children)));
+  auto &outer = static_cast<arrow::ListBuilder &>(*builder);
+  auto &records = static_cast<arrow::StructBuilder &>(*outer.value_builder());
+  auto &left = *static_cast<arrow::ListBuilder *>(records.field_builder(0));
+  auto &right = *static_cast<arrow::ListBuilder *>(records.field_builder(1));
+  auto &left_values = *static_cast<arrow::Int32Builder *>(left.value_builder());
+  auto &right_values =
+      *static_cast<arrow::Int32Builder *>(right.value_builder());
+  for (int group = 0; group < 2; ++group) {
+    for (int row = 0; row < group_rows; ++row) {
+      if (row % 9 == 0) {
+        ARROW_RETURN_NOT_OK(outer.AppendNull());
+        continue;
+      }
+      ARROW_RETURN_NOT_OK(outer.Append());
+      if (row % 9 == 1) continue;
+      const bool extra_struct = group == 1 && row == divergent_row;
+      for (int item = 0; item < 1 + row % 3 + extra_struct; ++item) {
+        if ((row + item) % 13 == 0) {
+          ARROW_RETURN_NOT_OK(records.AppendNull());
+          continue;
+        }
+        ARROW_RETURN_NOT_OK(records.Append());
+        if (row % 7 == 0) {
+          ARROW_RETURN_NOT_OK(left.AppendNull());
+        } else {
+          ARROW_RETURN_NOT_OK(left.Append());
+          if (row % 7 != 1) ARROW_RETURN_NOT_OK(left_values.Append(row));
+        }
+        ARROW_RETURN_NOT_OK(right.Append());
+        for (int value = 0; value < 17 + row % 5; ++value)
+          ARROW_RETURN_NOT_OK(right_values.Append(row * 100 + value));
+      }
+    }
+  }
+  return builder->Finish();
+}
+
+int64_t DataPageCount(const Encoded &encoded, int group, int leaf) {
+  const auto column = encoded.metadata->RowGroup(group)->ColumnChunk(leaf);
+  int64_t pages = 0;
+  for (const auto &stats : column->encoding_stats()) {
+    if (stats.page_type == parquet::PageType::DATA_PAGE ||
+        stats.page_type == parquet::PageType::DATA_PAGE_V2) {
+      pages += stats.count;
+    }
+  }
+  return pages;
+}
+
+TEST(ParquetColumnDecode, RepeatedStructSiblingLevelsAcrossDifferentPages) {
+  constexpr int kGroupRows = 64;
+  constexpr int kDivergentRow = 47;
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, budget.init(128UL << 20));
+  const auto baseline = budget.external_used();
+  arrow::ProxyMemoryPool output(arrow::default_memory_pool());
+  arrow::ProxyMemoryPool pages(arrow::default_memory_pool());
+  auto expected = RepeatedStructLists(kGroupRows, kDivergentRow);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  auto field = arrow::field("pairs", (*expected)->type());
+
+  for (const auto version : {parquet::ParquetDataPageVersion::V1,
+                             parquet::ParquetDataPageVersion::V2}) {
+    SCOPED_TRACE(static_cast<int>(version));
+    auto encoded = Encode(field, *expected, kGroupRows, false,
+                          parquet::Compression::UNCOMPRESSED, version);
+    ASSERT_TRUE(encoded.ok()) << encoded.status();
+    ASSERT_EQ(2, encoded->metadata->num_row_groups());
+    ASSERT_EQ(2, encoded->metadata->num_columns());
+    auto open = [&](int left_group, int right_group) {
+      return OpenProjectedParquetColumn(
+          encoded->file, field, *encoded->metadata->schema(),
+          {encoded->Chunk(left_group, 0), encoded->Chunk(right_group, 1)},
+          kGroupRows, &output, &pages);
+    };
+    for (int group = 0; group < 2; ++group) {
+      const auto left_pages = DataPageCount(*encoded, group, 0);
+      const auto right_pages = DataPageCount(*encoded, group, 1);
+      ASSERT_GT(left_pages, 1);
+      ASSERT_GT(right_pages, 1);
+      ASSERT_NE(left_pages, right_pages);
+
+      auto reader = open(group, group);
+      ASSERT_TRUE(reader.ok()) << reader.status();
+      for (int row = 0; row < kGroupRows; row += 8) {
+        auto batch = (*reader)->NextRows(8);
+        ASSERT_TRUE(batch.ok()) << batch.status();
+        ASSERT_TRUE(*batch);
+        EXPECT_TRUE(
+            (*batch)->Equals((*expected)->Slice(group * kGroupRows + row, 8)));
+        batch->reset();
+        if (row + 8 < kGroupRows) {
+          EXPECT_GT(budget.external_used(), baseline);
+          EXPECT_GT(output.bytes_allocated(), 0);
+        }
+      }
+      EXPECT_EQ(output.bytes_allocated(), 0);
+      EXPECT_EQ(pages.bytes_allocated(), 0);
+      EXPECT_EQ(budget.external_used(), baseline);
+    }
+
+    auto inconsistent = open(0, 1);
+    ASSERT_TRUE(inconsistent.ok()) << inconsistent.status();
+    auto prefix = (*inconsistent)->NextRows(8);
+    ASSERT_TRUE(prefix.ok()) << prefix.status();
+    ASSERT_TRUE(*prefix);
+    EXPECT_TRUE((*prefix)->Equals((*expected)->Slice(0, 8)));
+    prefix->reset();
+    arrow::Status failure;
+    for (int row = 8; row < kGroupRows && failure.ok(); row += 8)
+      failure = (*inconsistent)->NextRows(8).status();
+    EXPECT_TRUE(failure.IsInvalid()) << failure;
+    EXPECT_EQ((*inconsistent)->NextRows(1).status(), failure);
+    EXPECT_EQ(output.bytes_allocated(), 0);
+    EXPECT_EQ(pages.bytes_allocated(), 0);
+    EXPECT_EQ(budget.external_used(), baseline);
+  }
+}
+
+TEST(ParquetColumnDecode, ProjectedReaderSeparatesRetainedLimitFromPressure) {
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, budget.init(32UL << 20));
+  const auto limit = budget.native_allocation_limit();
+  const auto baseline = budget.external_used();
+  ASSERT_GT(limit, 1u << 20);
+
+  const auto expected = RepeatedStructLists(4, -1).ValueOrDie();
+  const auto field = arrow::field("pairs", expected->type());
+  const auto encoded = Encode(field, expected, 4).ValueOrDie();
+  auto *pool = arrow::default_memory_pool();
+  auto open = [&](size_t retained) {
+    return OpenProjectedParquetColumn(
+        encoded.file, field, *encoded.metadata->schema(),
+        {encoded.Chunk(0, 0), encoded.Chunk(0, 1)}, 4, pool, pool, retained,
+        /*use_embedded_field=*/false);
+  };
+  {
+    ailego::MemoryLimitPool::ScopedNoAdmissionWait check;
+    const auto refused = open(limit);
+    EXPECT_TRUE(IsParquetRowLimit(refused.status())) << refused.status();
+    EXPECT_FALSE(check.denied());
+  }
+  {
+    constexpr size_t kTooLittleForCursor = 4096;
+    ASSERT_GT(budget.available(), kTooLittleForCursor);
+    const auto occupied = budget.available() - kTooLittleForCursor;
+    ASSERT_TRUE(budget.try_charge_workspace_plan(occupied));
+    const auto release = ailego::ScopeGuard::Make(
+        [&] { budget.release_workspace_plan(occupied); });
+    ailego::MemoryLimitPool::ScopedNoAdmissionWait check;
+    const auto refused = open(0);
+    EXPECT_TRUE(refused.status().IsOutOfMemory()) << refused.status();
+    EXPECT_TRUE(check.denied());
+  }
+  auto reader = open(0);
+  ASSERT_TRUE(reader.ok()) << reader.status();
+  auto batch = (*reader)->NextRows(4);
+  ASSERT_TRUE(batch.ok()) << batch.status();
+  ASSERT_TRUE(*batch);
+  EXPECT_TRUE((*batch)->Equals(expected->Slice(0, 4)));
+  batch->reset();
+  EXPECT_EQ(budget.external_used(), baseline);
+}
+
+TEST(ParquetColumnDecode, ProjectedChildRetainsPublishedSchemaOwner) {
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, budget.init(32UL << 20));
+  const auto baseline = budget.external_used();
+  auto *pool = arrow::default_memory_pool();
+
+  arrow::Int32Builder numbers;
+  ASSERT_TRUE(numbers.AppendValues({11, 12, 13}).ok());
+  auto values = numbers.Finish().ValueOrDie();
+  auto nested = arrow::StructArray::Make({values}, {"value"}).ValueOrDie();
+  auto original =
+      arrow::StructArray::Make({nested, values}, {"nested", "other"})
+          .ValueOrDie();
+  auto encoded =
+      Encode(arrow::field("pairs", original->type()), original, 3).ValueOrDie();
+
+  struct SchemaOwner {
+    std::shared_ptr<arrow::Field> field;
+  };
+  auto owned = std::make_shared<SchemaOwner>(SchemaOwner{arrow::field(
+      "pairs",
+      arrow::struct_({arrow::field("nested", arrow::struct_({arrow::field(
+                                                 "value", arrow::int32())})),
+                      arrow::field("other", arrow::int32())}))});
+  std::weak_ptr<SchemaOwner> weak = owned;
+  std::shared_ptr<arrow::Field> projected(owned, owned->field.get());
+
+  std::shared_ptr<arrow::Array> child;
+  size_t reader_live = 0;
+  {
+    auto decoded = OpenProjectedParquetColumn(
+        encoded.file, projected, *encoded.metadata->schema(),
+        {encoded.Chunk(0, 0), encoded.Chunk(0, 1)}, 3, pool, pool);
+    ASSERT_TRUE(decoded.ok()) << decoded.status();
+    reader_live = budget.external_used();
+    ASSERT_GT(reader_live, baseline);
+    projected.reset();
+    owned.reset();
+    auto batch = (*decoded)->NextRows(3);
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    ASSERT_TRUE(*batch);
+    const auto &parent = static_cast<const arrow::StructArray &>(**batch);
+    child = arrow::MakeArray(parent.field(0)->Slice(1, 1)->data()->Copy());
+  }
+
+  const auto child_live = budget.external_used();
+  EXPECT_GE(child_live, baseline);
+  EXPECT_LT(child_live, reader_live);
+  ASSERT_FALSE(weak.expired());
+  const auto &published = static_cast<const arrow::StructArray &>(*child);
+  ASSERT_EQ(published.type()->field(0)->name(), "value");
+  const auto &published_values =
+      static_cast<const arrow::Int32Array &>(*published.field(0));
+  ASSERT_EQ(published_values.length(), 1);
+  EXPECT_EQ(published_values.Value(0), 12);
+  child.reset();
+  EXPECT_TRUE(weak.expired());
+  EXPECT_EQ(budget.external_used(), baseline);
 }
 
 TEST(ParquetColumnDecode, IdleLeafAllowanceFollowsCursorAndIgnoresFieldNames) {

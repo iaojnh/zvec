@@ -1,6 +1,8 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,44 +28,156 @@ parquet::Compression::type FixtureCodec() {
   return parquet::Compression::UNCOMPRESSED;
 }
 
+// Apply strict read limits once the production reader has resolved projection.
+class PageWindowFile final : public arrow::io::RandomAccessFile {
+ public:
+  explicit PageWindowFile(std::shared_ptr<arrow::io::BufferReader> source)
+      : source_(std::move(source)) {}
+
+  void SetPageWindows(std::vector<arrow::io::ReadRange> windows) {
+    windows_ = std::move(windows);
+  }
+
+  void RejectTrailer(int64_t file_size) {
+    trailer_ = file_size - 8;
+  }
+  size_t page_reads() const {
+    return page_reads_.load(std::memory_order_relaxed);
+  }
+  bool closed() const override {
+    return source_->closed();
+  }
+  arrow::Status Close() override {
+    return source_->Close();
+  }
+  arrow::Result<int64_t> GetSize() override {
+    return source_->GetSize();
+  }
+  arrow::Result<int64_t> Tell() const override {
+    return source_->Tell();
+  }
+  arrow::Status Seek(int64_t pos) override {
+    return source_->Seek(pos);
+  }
+
+  arrow::Result<int64_t> Read(int64_t count, void *out) override {
+    ARROW_RETURN_NOT_OK(CheckSequential());
+    return source_->Read(count, out);
+  }
+  arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t count) override {
+    ARROW_RETURN_NOT_OK(CheckSequential());
+    return source_->Read(count);
+  }
+  arrow::Result<int64_t> ReadAt(int64_t pos, int64_t count,
+                                void *out) override {
+    ARROW_RETURN_NOT_OK(CheckWindow(pos, count));
+    return source_->ReadAt(pos, count, out);
+  }
+  arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t pos,
+                                                       int64_t count) override {
+    ARROW_RETURN_NOT_OK(CheckWindow(pos, count));
+    return source_->ReadAt(pos, count);
+  }
+
+ private:
+  arrow::Status CheckSequential() const {
+    if (trailer_ < 0) return arrow::Status::OK();
+    return arrow::Status::IOError(
+        "Sequential read while decoding projected pages");
+  }
+  arrow::Status CheckWindow(int64_t pos, int64_t count) {
+    if (count == 0) return arrow::Status::OK();
+    if (trailer_ >= 0 && (pos >= trailer_ || count > trailer_ - pos))
+      return arrow::Status::IOError("Already opened Parquet trailer requested");
+    if (windows_.empty()) return arrow::Status::OK();
+    constexpr int64_t kMaxRead = 64 << 10;
+    for (const auto &window : windows_) {
+      if (count > 0 && count <= kMaxRead && pos >= window.offset &&
+          pos <= window.offset + window.length &&
+          count <= window.offset + window.length - pos) {
+        page_reads_.fetch_add(1, std::memory_order_relaxed);
+        return arrow::Status::OK();
+      }
+    }
+    return arrow::Status::IOError("Read outside projected page windows: ", pos,
+                                  " + ", count);
+  }
+
+  std::shared_ptr<arrow::io::BufferReader> source_;
+  std::vector<arrow::io::ReadRange> windows_;
+  int64_t trailer_ = -1;
+  std::atomic<size_t> page_reads_{0};
+};
+
 struct Fixture {
   std::string data;
   std::shared_ptr<parquet::FileMetaData> metadata;
+  int64_t shortened_bytes = 0;
 
   std::shared_ptr<arrow::io::BufferReader> Open() const {
     return std::make_shared<arrow::io::BufferReader>(
         arrow::Buffer::FromString(data));
   }
+
+  std::vector<arrow::io::ReadRange> PageWindows(const std::vector<int> &leaves,
+                                                int64_t padding,
+                                                int group_id = 0) const {
+    const auto end_of_pages =
+        static_cast<int64_t>(data.size()) - 8 - metadata->size();
+    const auto group = metadata->RowGroup(group_id);
+    std::vector<arrow::io::ReadRange> windows;
+    for (const auto leaf : leaves) {
+      const auto column = group->ColumnChunk(leaf);
+      const auto data_start = column->data_page_offset();
+      const auto dictionary_start = column->dictionary_page_offset();
+      const auto start = dictionary_start >= 4 ? dictionary_start : data_start;
+      const auto missing = leaf == 0 ? shortened_bytes : 0;
+      const auto declared = column->total_compressed_size() - missing;
+      windows.push_back(
+          {start, std::min(declared + padding, end_of_pages - start)});
+    }
+    return windows;
+  }
 };
 
 arrow::Result<Fixture> WriteFile(const std::string &creator, bool compressed_v2,
-                                 bool dictionary = false) {
-  constexpr size_t kRows = 512;
-  auto schema = arrow::schema({arrow::field("encoded", arrow::int64(), false),
-                               arrow::field("other", arrow::int64(), false)});
-  std::vector<int64_t> encoded(kRows, 17), other(kRows);
-  for (size_t i = 0; i < kRows; ++i) other[i] = i + 100;
+                                 bool dictionary = false, bool nested = false,
+                                 int64_t rows = 512, int64_t group_rows = 512) {
+  std::vector<int64_t> encoded(rows, 17), other(rows);
+  for (int64_t i = 0; i < rows; ++i) other[i] = i + 100;
   arrow::Int64Builder left, right;
   ARROW_RETURN_NOT_OK(left.AppendValues(encoded));
   ARROW_RETURN_NOT_OK(right.AppendValues(other));
   ARROW_ASSIGN_OR_RAISE(auto a, left.Finish());
   ARROW_ASSIGN_OR_RAISE(auto b, right.Finish());
+  std::string encoded_leaf = "encoded";
+  if (nested) {
+    arrow::FieldVector children{arrow::field("x", arrow::int64(), false),
+                                arrow::field("y", arrow::int64(), false)};
+    ARROW_ASSIGN_OR_RAISE(a, arrow::StructArray::Make({a, b}, children));
+    encoded_leaf += ".x";
+  }
+  auto schema = arrow::schema({arrow::field("encoded", a->type(), false),
+                               arrow::field("other", b->type(), false)});
   auto table = arrow::Table::Make(schema, {std::move(a), std::move(b)});
 
   parquet::WriterProperties::Builder properties;
   properties.created_by(creator)
+      ->data_pagesize(4096)
+      ->write_batch_size(256)
       ->disable_dictionary()
       ->disable_statistics()
       ->disable_write_page_index();
   if (compressed_v2) {
     properties.data_page_version(parquet::ParquetDataPageVersion::V2)
-        ->compression("encoded", FixtureCodec());
+        ->compression(encoded_leaf, FixtureCodec());
   } else if (dictionary) {
-    properties.enable_dictionary("encoded");
+    properties.enable_dictionary(encoded_leaf);
   }
   ARROW_ASSIGN_OR_RAISE(auto sink, arrow::io::BufferOutputStream::Create());
-  ARROW_RETURN_NOT_OK(parquet::arrow::WriteTable(
-      *table, arrow::default_memory_pool(), sink, kRows, properties.build()));
+  ARROW_RETURN_NOT_OK(
+      parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink,
+                                 group_rows, properties.build()));
   ARROW_ASSIGN_OR_RAISE(auto buffer, sink->Finish());
   auto file = std::make_shared<arrow::io::BufferReader>(buffer);
   auto metadata = parquet::ParquetFileReader::Open(file)->metadata();
@@ -104,6 +218,7 @@ void ShortenRecordedChunk(Fixture &file) {
   ASSERT_NE(at, std::string::npos);
   ASSERT_EQ(file.data.find(signature, at + 1), std::string::npos);
   file.data.replace(at + field_prefix.size(), old_size.size(), new_size);
+  file.shortened_bytes = kMissingBytes;
 }
 
 void MarkCompressedV2PageUncompressed(Fixture &file) {
@@ -121,23 +236,33 @@ void MarkCompressedV2PageUncompressed(Fixture &file) {
   file.data[at + fields.size() - 1] = '\x12';
 }
 
-arrow::Result<std::shared_ptr<arrow::Table>> ReadBounded(const Fixture &fixture,
-                                                         int column) {
+arrow::Result<std::shared_ptr<arrow::Table>> ReadBounded(
+    const Fixture &fixture, int column,
+    std::vector<arrow::io::ReadRange> windows = {}, int group = 0) {
+  auto input = std::make_shared<PageWindowFile>(fixture.Open());
   auto *pool = GetParquetMemoryPool().get();
-  ARROW_ASSIGN_OR_RAISE(auto file,
-                        BoundedParquetFile::Open(fixture.Open(), pool));
-  ARROW_ASSIGN_OR_RAISE(auto reader, file->OpenRowGroup(0, {column}, pool));
-  return reader->ToTable();
+  ARROW_ASSIGN_OR_RAISE(auto file, BoundedParquetFile::Open(input, pool));
+  const bool verify_windows = !windows.empty();
+  if (verify_windows) input->RejectTrailer(fixture.data.size());
+  ARROW_ASSIGN_OR_RAISE(auto reader, file->OpenRowGroup(group, {column}, pool));
+  input->SetPageWindows(std::move(windows));
+  ARROW_ASSIGN_OR_RAISE(auto table, reader->ToTable());
+  if (verify_windows && input->page_reads() == 0)
+    return arrow::Status::Invalid("Expected projected page reads");
+  return table;
 }
 
-void ExpectArrowValues(const Fixture &fixture, int column) {
+void ExpectArrowValues(const Fixture &fixture, int column,
+                       const std::vector<int> &leaves,
+                       std::vector<arrow::io::ReadRange> windows = {},
+                       int group = 0) {
   auto reference =
       parquet::arrow::OpenFile(fixture.Open(), arrow::default_memory_pool());
   ASSERT_TRUE(reference.ok()) << reference.status();
   std::shared_ptr<arrow::Table> expected;
-  auto status = (*reference)->ReadRowGroup(0, {column}, &expected);
+  auto status = (*reference)->ReadRowGroup(group, leaves, &expected);
   ASSERT_TRUE(status.ok()) << status;
-  auto actual = ReadBounded(fixture, column);
+  auto actual = ReadBounded(fixture, column, std::move(windows), group);
   ASSERT_TRUE(actual.ok()) << actual.status();
   EXPECT_TRUE((*actual)->Equals(*expected));
 }
@@ -147,13 +272,15 @@ TEST(ParquetWriterCompatibility, LegacyChunkTailStopsBeforeNextColumn) {
   for (const bool dictionary : {true, false}) {
     SCOPED_TRACE(dictionary);
     auto written = WriteFile("parquet-mr version 1.2.8 (build fixture)", false,
-                             dictionary);
+                             dictionary, /*nested=*/true);
     ASSERT_TRUE(written.ok()) << written.status();
     const auto column = written->metadata->RowGroup(0)->ColumnChunk(0);
     ASSERT_EQ(column->has_dictionary_page(), dictionary);
     ASSERT_NO_FATAL_FAILURE(ShortenRecordedChunk(*written));
-    ExpectArrowValues(*written, 0);
-    ExpectArrowValues(*written, 1);
+    constexpr int64_t kParquetMrTail = 100;
+    ExpectArrowValues(*written, 0, {0, 1},
+                      written->PageWindows({0, 1}, kParquetMrTail));
+    ExpectArrowValues(*written, 1, {2});
   }
 }
 
@@ -162,11 +289,12 @@ TEST(ParquetWriterCompatibility, LegacyV2WithLongBuildNameUsesCompression) {
   ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(128UL << 20));
   const auto creator =
       "parquet-cpp version 1.5.0 (build " + std::string(5000, 'x') + ")";
-  auto written = WriteFile(creator, true);
+  auto written = WriteFile(creator, true, false, /*nested=*/true);
   ASSERT_TRUE(written.ok()) << written.status();
   ASSERT_NO_FATAL_FAILURE(MarkCompressedV2PageUncompressed(*written));
-  ExpectArrowValues(*written, 0);
-  ExpectArrowValues(*written, 1);
+  ExpectArrowValues(*written, 0, {0, 1},
+                    written->PageWindows({0, 1}, /*padding=*/0));
+  ExpectArrowValues(*written, 1, {2});
 }
 
 TEST(ParquetWriterCompatibility, UnknownVersionAffectsOnlyAmbiguousV2Pages) {
@@ -174,17 +302,37 @@ TEST(ParquetWriterCompatibility, UnknownVersionAffectsOnlyAmbiguousV2Pages) {
   ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(128UL << 20));
   // At the 4 KiB boundary the application name can itself be incomplete.
   for (const auto leading_spaces : {size_t{5000}, size_t{4096 - 8}}) {
-    SCOPED_TRACE(leading_spaces);
-    auto written = WriteFile(
-        std::string(leading_spaces, ' ') + "parquet-cpp version 1.5.0", true);
-    ASSERT_TRUE(written.ok()) << written.status();
-    ExpectArrowValues(*written, 0);
-    ASSERT_NO_FATAL_FAILURE(MarkCompressedV2PageUncompressed(*written));
+    for (const bool nested : {false, true}) {
+      SCOPED_TRACE(leading_spaces);
+      SCOPED_TRACE(nested);
+      auto written = WriteFile(
+          std::string(leading_spaces, ' ') + "parquet-cpp version 1.5.0", true,
+          false, nested);
+      ASSERT_TRUE(written.ok()) << written.status();
+      const auto leaves = nested ? std::vector<int>{0, 1} : std::vector<int>{0};
+      ExpectArrowValues(*written, 0, leaves);
+      ASSERT_NO_FATAL_FAILURE(MarkCompressedV2PageUncompressed(*written));
 
-    auto compressed = ReadBounded(*written, 0);
-    EXPECT_TRUE(compressed.status().IsNotImplemented()) << compressed.status();
-    ExpectArrowValues(*written, 1);
+      auto compressed = ReadBounded(*written, 0);
+      EXPECT_TRUE(compressed.status().IsNotImplemented())
+          << compressed.status();
+      ExpectArrowValues(*written, 1, {nested ? 2 : 1});
+    }
   }
+}
+
+TEST(ParquetWriterCompatibility, WideNestedProjectionReadsOnlyPageWindows) {
+  ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(128UL << 20));
+  auto written =
+      WriteFile("parquet-cpp version 21.0.0", false, false,
+                /*nested=*/true, /*rows=*/100000, /*group_rows=*/50000);
+  ASSERT_TRUE(written.ok()) << written.status();
+  ASSERT_EQ(2, written->metadata->num_row_groups());
+  constexpr int kSecondGroup = 1;
+  const auto windows =
+      written->PageWindows({0, 1}, /*padding=*/0, kSecondGroup);
+  for (const auto &window : windows) ASSERT_GT(window.length, 256 << 10);
+  ExpectArrowValues(*written, 0, {0, 1}, windows, kSecondGroup);
 }
 
 }  // namespace

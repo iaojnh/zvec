@@ -165,30 +165,36 @@ class CheckedPages final : public parquet::PageReader {
     // PARQUET-816 can leave part of the last page beyond the recorded range.
     // Once all levels are read, the EOF check uses only the recorded range.
     stream_->AllowLegacyTail(remaining_ > 0);
-    auto page = pages_->NextPage();
-    if (unknown_compression_version_ && page &&
-        page->type() == parquet::PageType::DATA_PAGE_V2 &&
-        !static_cast<const parquet::DataPageV2 &>(*page).is_compressed()) {
-      throw parquet::ParquetStatusException(
-          arrow::Status::NotImplemented("Parquet writer version is too long to "
-                                        "determine V2 page compression"));
-    }
-    if (!page) {
-      if (remaining_ != 0) {
-        throw parquet::ParquetInvalidOrCorruptedFileException(
-            "Parquet column ends before its declared level count");
+    for (;;) {
+      auto page = pages_->NextPage();
+      if (unknown_compression_version_ && page &&
+          page->type() == parquet::PageType::DATA_PAGE_V2 &&
+          !static_cast<const parquet::DataPageV2 &>(*page).is_compressed()) {
+        throw parquet::ParquetStatusException(arrow::Status::NotImplemented(
+            "Parquet writer version is too long to "
+            "determine V2 page compression"));
       }
-    } else if (page->type() == parquet::PageType::DATA_PAGE ||
-               page->type() == parquet::PageType::DATA_PAGE_V2) {
-      const auto count =
-          static_cast<const parquet::DataPage &>(*page).num_values();
-      if (count < 0 || count > remaining_) {
-        throw parquet::ParquetInvalidOrCorruptedFileException(
-            "Parquet data page exceeds its column level count");
+      if (!page) {
+        if (remaining_ != 0) {
+          throw parquet::ParquetInvalidOrCorruptedFileException(
+              "Parquet column ends before its declared level count");
+        }
+      } else if (page->type() == parquet::PageType::DATA_PAGE ||
+                 page->type() == parquet::PageType::DATA_PAGE_V2) {
+        const auto count =
+            static_cast<const parquet::DataPage &>(*page).num_values();
+        if (count < 0 || count > remaining_) {
+          throw parquet::ParquetInvalidOrCorruptedFileException(
+              "Parquet data page exceeds its column level count");
+        }
+        // Arrow's RecordReader treats an empty data page as end-of-column.
+        // Its header consumed bytes, so advancing here also handles a run of
+        // empty pages without recursion.
+        if (count == 0) continue;
+        remaining_ -= count;
       }
-      remaining_ -= count;
+      return page;
     }
-    return page;
   }
 
  private:
@@ -212,6 +218,10 @@ class LeafDecoder final : public ParquetLeafDecoder {
         pool_(pool),
         rows_left_(rows),
         levels_left_(levels) {}
+
+  size_t cursor_bytes() const override {
+    return memory_.bytes();
+  }
 
   void AdoptAllowance(ailego::MemoryReservation memory) {
     memory_ = std::move(memory);
@@ -308,6 +318,10 @@ class Decoder final : public ParquetColumnDecoder {
           std::unique_ptr<ParquetLeafDecoder> leaf, arrow::MemoryPool *pool)
       : field_(std::move(field)), leaf_(std::move(leaf)), pool_(pool) {}
 
+  size_t cursor_bytes() const override {
+    return leaf_ ? leaf_->cursor_bytes() : 0;
+  }
+
   arrow::Result<std::shared_ptr<arrow::Array>> NextRows(
       int64_t max_rows) override {
     if (!failure_.ok()) return failure_;
@@ -397,16 +411,9 @@ class Decoder final : public ParquetColumnDecoder {
 };
 }  // namespace
 
-arrow::Result<std::unique_ptr<ParquetLeafDecoder>> ParquetLeafDecoder::Open(
-    std::shared_ptr<arrow::io::RandomAccessFile> file,
-    std::shared_ptr<arrow::DataType> leaf_type,
-    const parquet::ColumnDescriptor &descriptor, ParquetDecodeChunk chunk,
-    int64_t group_rows, arrow::MemoryPool *output_pool,
-    arrow::MemoryPool *page_pool) try {
-  if (!file || !leaf_type || !output_pool || !page_pool)
-    return arrow::Status::Invalid(
-        "Parquet decoder is missing its input or pool");
-  ARROW_ASSIGN_OR_RAISE(auto file_size, file->GetSize());
+arrow::Status ValidateParquetChunk(const ParquetDecodeChunk &chunk,
+                                   const parquet::ColumnDescriptor &descriptor,
+                                   int64_t file_size, int64_t group_rows) {
   if (chunk.offset < 0 || chunk.length < 0 || chunk.offset > file_size ||
       chunk.length > file_size - chunk.offset || chunk.legacy_tail_bytes < 0 ||
       chunk.legacy_tail_bytes > file_size - chunk.offset - chunk.length ||
@@ -420,6 +427,42 @@ arrow::Result<std::unique_ptr<ParquetLeafDecoder>> ParquetLeafDecoder::Open(
   if (!parquet::IsCodecSupported(chunk.codec))
     return arrow::Status::NotImplemented(
         "Unsupported Parquet compression codec");
+  return arrow::Status::OK();
+}
+
+std::unique_ptr<parquet::PageReader> OpenBoundedParquetPages(
+    std::shared_ptr<arrow::io::RandomAccessFile> file,
+    const ParquetDecodeChunk &chunk,
+    const parquet::ReaderProperties &properties) {
+  // Allow one extra level while probing the bounded stream for EOF.
+  // Otherwise PageReader trusts num_values and silently drops a trailing
+  // data page when that page starts on the declared end of the column.
+  const int64_t eof_probe_count =
+      chunk.num_values == std::numeric_limits<int64_t>::max()
+          ? chunk.num_values
+          : chunk.num_values + 1;
+  auto stream = std::make_shared<ChunkStream>(
+      std::move(file), chunk.offset, chunk.length, chunk.legacy_tail_bytes,
+      chunk.unknown_dictionary_version, properties.memory_pool());
+  auto pages = parquet::PageReader::Open(stream, eof_probe_count, chunk.codec,
+                                         properties, chunk.always_compressed);
+  return std::make_unique<CheckedPages>(std::move(pages), std::move(stream),
+                                        chunk.num_values,
+                                        chunk.unknown_compression_version);
+}
+
+arrow::Result<std::unique_ptr<ParquetLeafDecoder>> ParquetLeafDecoder::Open(
+    std::shared_ptr<arrow::io::RandomAccessFile> file,
+    std::shared_ptr<arrow::DataType> leaf_type,
+    const parquet::ColumnDescriptor &descriptor, ParquetDecodeChunk chunk,
+    int64_t group_rows, arrow::MemoryPool *output_pool,
+    arrow::MemoryPool *page_pool, size_t required_retained) try {
+  if (!file || !leaf_type || !output_pool || !page_pool)
+    return arrow::Status::Invalid(
+        "Parquet decoder is missing its input or pool");
+  ARROW_ASSIGN_OR_RAISE(auto file_size, file->GetSize());
+  ARROW_RETURN_NOT_OK(
+      ValidateParquetChunk(chunk, descriptor, file_size, group_rows));
 
   size_t retained = kEmptyLeafCursorBytes;
   size_t peak = retained;
@@ -429,7 +472,8 @@ arrow::Result<std::unique_ptr<ParquetLeafDecoder>> ParquetLeafDecoder::Open(
     peak = gzip ? kGzipCursorPeakBytes : retained;
   }
   auto &budget = ailego::MemoryLimitPool::get_instance();
-  if (budget.capacity() && peak > budget.native_allocation_limit())
+  if (budget.capacity() &&
+      peak > budget.native_allocation_limit(required_retained))
     return arrow::Status::OutOfMemory(
                "Parquet leaf cursor estimate of ", peak,
                " bytes exceeds configured native capacity")
@@ -444,19 +488,6 @@ arrow::Result<std::unique_ptr<ParquetLeafDecoder>> ParquetLeafDecoder::Open(
     std::shared_ptr<RecordReader> reader;
     if (group_rows != 0) {
       parquet::ReaderProperties properties(page_pool);
-      // Allow one extra level while probing the bounded stream for EOF.
-      // Otherwise PageReader trusts num_values and silently drops a trailing
-      // data page when that page starts on the declared end of the column.
-      const int64_t eof_probe_count =
-          chunk.num_values == std::numeric_limits<int64_t>::max()
-              ? chunk.num_values
-              : chunk.num_values + 1;
-      auto stream = std::make_shared<ChunkStream>(
-          std::move(file), chunk.offset, chunk.length, chunk.legacy_tail_bytes,
-          chunk.unknown_dictionary_version, page_pool);
-      auto pages =
-          parquet::PageReader::Open(stream, eof_probe_count, chunk.codec,
-                                    properties, chunk.always_compressed);
       // Derive spacing while the original parent chain is alive. Then keep
       // only the physical leaf required by Arrow's page and value decoders.
       const auto info = LevelInfo::ComputeLevelInfo(&descriptor);
@@ -470,9 +501,8 @@ arrow::Result<std::unique_ptr<ParquetLeafDecoder>> ParquetLeafDecoder::Open(
           descriptor.max_repetition_level());
       reader = RecordReader::Make(owned.get(), info, output_pool, false, false,
                                   physical_arrow_type);
-      reader->SetPageReader(std::make_unique<CheckedPages>(
-          std::move(pages), std::move(stream), chunk.num_values,
-          chunk.unknown_compression_version));
+      reader->SetPageReader(
+          OpenBoundedParquetPages(std::move(file), chunk, properties));
     }
     cursor = std::make_unique<LeafDecoder>(
         std::move(leaf_type), std::move(physical_arrow_type), std::move(owned),
@@ -494,7 +524,7 @@ arrow::Result<std::unique_ptr<ParquetColumnDecoder>> ParquetColumnDecoder::Open(
     std::shared_ptr<arrow::Field> field,
     const parquet::ColumnDescriptor &descriptor, ParquetDecodeChunk chunk,
     int64_t group_rows, arrow::MemoryPool *output_pool,
-    arrow::MemoryPool *page_pool) try {
+    arrow::MemoryPool *page_pool, size_t required_retained) try {
   if (!field) return arrow::Status::Invalid("Missing Parquet projected field");
   const bool list = field->type()->id() == arrow::Type::LIST ||
                     field->type()->id() == arrow::Type::LARGE_LIST ||
@@ -511,9 +541,9 @@ arrow::Result<std::unique_ptr<ParquetColumnDecoder>> ParquetColumnDecoder::Open(
         "Parquet leaf does not match projected field");
   }
   ARROW_ASSIGN_OR_RAISE(
-      auto reader,
-      ParquetLeafDecoder::Open(std::move(file), leaf->type(), descriptor, chunk,
-                               group_rows, output_pool, page_pool));
+      auto reader, ParquetLeafDecoder::Open(
+                       std::move(file), leaf->type(), descriptor, chunk,
+                       group_rows, output_pool, page_pool, required_retained));
   return std::make_unique<Decoder>(std::move(field), std::move(reader),
                                    output_pool);
 } catch (const std::bad_alloc &) {

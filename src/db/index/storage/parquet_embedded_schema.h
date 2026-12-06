@@ -16,6 +16,23 @@ class MemoryPool;
 
 namespace zvec::detail {
 
+struct ProjectedArrowSchemaEstimate {
+  size_t retained_bytes;
+  size_t peak_bytes;
+};
+
+// Covers the private heap for the selected schema in Arrow IPC and the
+// synthetic Parquet footer. Reserve the peak alongside the projected reader
+// before serialization, and retain the live allowance until that reader closes.
+arrow::Result<ProjectedArrowSchemaEstimate> EstimateProjectedArrowSchema(
+    const arrow::Field &field);
+
+// The caller holds the allowance returned by EstimateProjectedArrowSchema.
+// IPC output and temporary Arrow buffers use the supplied pool.
+arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>>
+SerializeProjectedArrowSchema(const std::shared_ptr<arrow::Field> &field,
+                              arrow::MemoryPool *pool);
+
 // Immutable overlay for selected Parquet fields. The embedded IPC schema is
 // validated once without materializing every field. The supplied pool must
 // outlive this object. A missing schema or a different column count is OK.

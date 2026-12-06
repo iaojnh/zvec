@@ -15,6 +15,7 @@
 #include <arrow/util/bit_util.h>
 #include <arrow/util/decimal.h>
 #include <parquet/schema.h>
+#include "db/common/parquet_read_status.h"
 
 namespace zvec::detail {
 namespace {
@@ -254,6 +255,42 @@ arrow::Result<std::shared_ptr<arrow::Array>> ConvertParquetLeafValues(
   return arrow::compute::Cast(*values, target,
                               arrow::compute::CastOptions::Safe(), &context);
 }
+namespace {
+// Arrow 21 builds nested all-null buffers by multiplying child counts and
+// byte widths. Check the full path before asking Arrow to materialize padding.
+bool FitsPaddedValues(const arrow::DataType &type, int64_t count) {
+  constexpr int64_t limit = std::numeric_limits<int64_t>::max();
+  if (type.id() == arrow::Type::FIXED_SIZE_LIST) {
+    const auto &list = static_cast<const arrow::FixedSizeListType &>(type);
+    const int32_t width = list.list_size();
+    return width >= 0 && (!width || count <= limit / width) &&
+           FitsPaddedValues(*list.value_type(), count * width);
+  }
+  if (type.id() == arrow::Type::STRUCT) {
+    for (const auto &field : type.fields()) {
+      if (!FitsPaddedValues(*field->type(), count)) return false;
+    }
+    return true;
+  }
+  if (type.id() == arrow::Type::EXTENSION)
+    return FitsPaddedValues(
+        *static_cast<const arrow::ExtensionType &>(type).storage_type(), count);
+  // Every physical buffer width supported by the decoder fits in int32.
+  // Common batch sizes need no layout allocation or per-buffer check.
+  if (count < limit / std::numeric_limits<int32_t>::max()) return true;
+  const bool trailing_offset =
+      arrow::is_base_binary_like(type) || arrow::is_var_length_list(type);
+  if (trailing_offset && count == limit) return false;
+  const auto slots = count + static_cast<int64_t>(trailing_offset);
+  for (const auto &buffer : type.layout().buffers) {
+    if (buffer.kind == arrow::DataTypeLayout::FIXED_WIDTH &&
+        buffer.byte_width > 0 && slots > limit / buffer.byte_width)
+      return false;
+  }
+  return true;
+}
+}  // namespace
+
 arrow::Result<std::shared_ptr<arrow::ArrayData>> PadFixedParquetValues(
     std::shared_ptr<arrow::ArrayData> child, int32_t width, int64_t count,
     int64_t nulls, const std::shared_ptr<arrow::Buffer> &validity,
@@ -261,12 +298,17 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> PadFixedParquetValues(
   if (width < 0 || count < 0 || nulls < 0 || nulls > count)
     return arrow::Status::Invalid("Invalid Parquet fixed-list counts");
   if (width && count > std::numeric_limits<int64_t>::max() / width)
-    return arrow::Status::CapacityError(
-        "Fixed-size Parquet list exceeds Arrow capacity");
+    return arrow::Status::OutOfMemory(
+               "Fixed-size Parquet list exceeds Arrow capacity")
+        .WithDetail(ParquetLimitDetail());
   if (child->length != (count - nulls) * width)
     return arrow::Status::Invalid(
         "Fixed-list child count disagrees with present parents");
   if (!nulls || !width) return child;
+  if (!FitsPaddedValues(*child->type, count * width))
+    return arrow::Status::OutOfMemory(
+               "Padded Parquet fixed-list values exceed Arrow capacity")
+        .WithDetail(ParquetLimitDetail());
   if (!validity || validity->size() < arrow::bit_util::BytesForBits(count))
     return arrow::Status::Invalid("Missing Parquet fixed-list parent validity");
   if (nulls == count) {
@@ -279,8 +321,9 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> PadFixedParquetValues(
   // nulls.
   if (count * width >
       std::numeric_limits<int64_t>::max() / int64_t{sizeof(int64_t)})
-    return arrow::Status::CapacityError(
-        "Fixed-list gather indices exceed Arrow capacity");
+    return arrow::Status::OutOfMemory(
+               "Fixed-list gather indices exceed Arrow capacity")
+        .WithDetail(ParquetLimitDetail());
   arrow::Int64Builder indices(pool);
   ARROW_RETURN_NOT_OK(indices.Reserve(count * width));
   int64_t pos = 0;
