@@ -16,14 +16,52 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <zvec/core/framework/index_builder.h>
+#include <zvec/core/framework/index_holder.h>
+#include <zvec/core/framework/index_provider.h>
 
 namespace zvec {
 namespace core {
 
 // Internal, optional capability; does not change the public IndexHolder ABI.
+// Reports whether reading vectors from this holder still depends on an external
+// paged file or borrowed merge source (as opposed to materialized in-memory
+// vectors). Wrappers forward their underlying holder's dependency.
+class ExternalSourceHolder {
+ public:
+  virtual ~ExternalSourceHolder() = default;
+
+  virtual bool reads_external_source() const = 0;
+};
+
+inline bool HolderReadsExternalSource(const IndexHolder *holder) {
+  if (!holder) return false;
+  if (const auto *external =
+          dynamic_cast<const ExternalSourceHolder *>(holder)) {
+    return external->reads_external_source();
+  }
+  return dynamic_cast<const IndexProvider *>(holder) != nullptr;
+}
+
+// Internal, optional capability; does not change the public IndexBuilder ABI.
+// Reports whether dump() still reads an external paged input or borrowed merge
+// source rather than already-materialized in-memory vectors.
+class DeferredDumpBuilder {
+ public:
+  virtual ~DeferredDumpBuilder() = default;
+
+  virtual bool dump_reads_external_source() const = 0;
+};
+
+inline bool BuilderDumpReadsExternalSource(const IndexBuilder *builder) {
+  const auto *deferred = dynamic_cast<const DeferredDumpBuilder *>(builder);
+  return deferred != nullptr && deferred->dump_reads_external_source();
+}
+
+// Internal, optional capability; does not change the public IndexHolder ABI.
 // The source must remain immutable and outlive its readers. Ordinals refer to
 // the holder's iteration order, not its keys. Each reader is single-threaded.
-class OrdinalAccessHolder {
+class OrdinalAccessHolder : public ExternalSourceHolder {
  public:
   class Reader {
    public:
@@ -40,7 +78,11 @@ class OrdinalAccessHolder {
     virtual void reset() = 0;
   };
 
-  virtual ~OrdinalAccessHolder() = default;
+  ~OrdinalAccessHolder() override = default;
+
+  bool reads_external_source() const override {
+    return false;
+  }
 
   // All errors must leave reader unchanged. NotImplemented must consume no
   // source data; other errors are not a request to fall back to

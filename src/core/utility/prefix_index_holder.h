@@ -16,13 +16,16 @@
 #include <algorithm>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
+#include "ordinal_access_holder.h"
 #include "stable_vector_holder.h"
 
 namespace zvec {
 namespace core {
 
 // A bounded view, preserving the source's iteration order and capabilities.
-class PrefixIndexHolder : public IndexHolder, public StableVectorHolder {
+class PrefixIndexHolder : public IndexHolder,
+                          public ExternalSourceHolder,
+                          public StableVectorHolder {
  public:
   PrefixIndexHolder(IndexHolder::Pointer source, size_t limit, IndexMeta meta)
       : source_(std::move(source)),
@@ -43,6 +46,9 @@ class PrefixIndexHolder : public IndexHolder, public StableVectorHolder {
   }
   bool multipass() const override {
     return source_->multipass();
+  }
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(source_.get());
   }
 
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override {

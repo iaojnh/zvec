@@ -20,8 +20,10 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "holder_builder.h"
+#include "staged_index_publish.h"
 
 namespace zvec::core_interface {
 
@@ -320,32 +322,25 @@ int IVFIndex::reset_builder() {
 
 int IVFIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
-    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-    if (!dumper) {
-      return core::IndexError_NoExist;
-    }
-
-    int ret = dumper->create(file_path_);
+    const bool dump_reads_external =
+        core::BuilderDumpReadsExternalSource(builder_.get());
+    int ret = PublishDumpedIndex(
+        file_path_, dump_reads_external,
+        [&](const core::IndexDumper::Pointer &dumper) -> int {
+          int dump_ret = builder_->dump(dumper);
+          if (dump_ret != 0) {
+            return dump_ret;
+          }
+          // Dump converter state (e.g., rotator for INT8+rotate) to dumper
+          if (converter_ && converter_->dump(dumper) != 0) {
+            LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
+            return core::IndexError_Runtime;
+          }
+          return 0;
+        });
     if (ret != 0) {
       return ret;
     }
-    AILEGO_DEFER([&]() {
-      if (dumper) dumper->close();
-    });
-    ret = builder_->dump(dumper);
-    if (ret != 0) {
-      return ret;
-    }
-    // Dump converter state (e.g., rotator for INT8+rotate) to dumper
-    if (converter_ && converter_->dump(dumper) != 0) {
-      LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
-      return core::IndexError_Runtime;
-    }
-    ret = dumper->close();
-    if (ret != 0) {
-      return ret;
-    }
-    dumper.reset();
 
     // The new index is now published on disk. Advance to kDumped and release
     // the built state immediately; a fresh builder is created only when a

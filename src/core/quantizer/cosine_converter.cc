@@ -20,6 +20,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/turbo/turbo.h>
 #include "rotator/rotator.h"
+#include "utility/ordinal_access_holder.h"
 #include "record_quantizer.h"
 #include "../metric/metric_params.h"
 
@@ -42,7 +43,7 @@ turbo::ConvertFunc ResolveFp16ConvertFunc() {
 
 /*! Cosine Converter Holder
  */
-class CosineConverterHolder : public IndexHolder {
+class CosineConverterHolder : public IndexHolder, public ExternalSourceHolder {
  public:
   static constexpr size_t NORM_SIZE = sizeof(float);
 
@@ -252,6 +253,10 @@ class CosineConverterHolder : public IndexHolder {
                                                           this->original_type_,
                                                           this->type_))
                 : IndexHolder::Iterator::Pointer();
+  }
+
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
   }
 
   static size_t ExtraDimension(IndexMeta::DataType type) {

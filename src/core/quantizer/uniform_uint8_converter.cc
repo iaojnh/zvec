@@ -22,6 +22,7 @@
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_param.h>
+#include "utility/ordinal_access_holder.h"
 #include "../metric/metric_params.h"
 
 namespace zvec {
@@ -225,7 +226,8 @@ class UniformUint8Converter : public IndexConverter {
     std::memcpy(output + dimension, &tail, sizeof(tail));
   }
 
-  class UniformUint8Holder : public IndexHolder {
+  class UniformUint8Holder : public IndexHolder,
+                             public ExternalSourceHolder {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -312,6 +314,10 @@ class UniformUint8Converter : public IndexConverter {
       auto iterator = holder_->create_iterator();
       return iterator ? std::make_unique<Iterator>(this, std::move(iterator))
                       : nullptr;
+    }
+
+    bool reads_external_source() const override {
+      return HolderReadsExternalSource(holder_.get());
     }
 
    private:

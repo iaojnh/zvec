@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_param.h>
 #include <zvec/turbo/turbo.h>
+#include "utility/ordinal_access_holder.h"
 #include "../metric/metric_params.h"
 
 namespace zvec {
@@ -315,7 +316,8 @@ class UniformUint4Converter : public IndexConverter {
     meta_.set_reformer("UniformUint4Reformer", 0, reformer_params);
   }
 
-  class UniformUint4Holder : public IndexHolder {
+  class UniformUint4Holder : public IndexHolder,
+                             public ExternalSourceHolder {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -411,6 +413,9 @@ class UniformUint4Converter : public IndexConverter {
       return iter ? IndexHolder::Iterator::Pointer(
                         new Iterator(this, std::move(iter)))
                   : IndexHolder::Iterator::Pointer();
+    }
+    bool reads_external_source() const override {
+      return HolderReadsExternalSource(front_.get());
     }
 
    private:

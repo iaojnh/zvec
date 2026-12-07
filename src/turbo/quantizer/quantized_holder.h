@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include "core/utility/ordinal_access_holder.h"
 #include "quantizer.h"
 
 namespace zvec {
@@ -25,7 +26,8 @@ namespace turbo {
 /*! Quantized Index Holder
  *
  */
-class QuantizedIndexHolder : public core::IndexHolder {
+class QuantizedIndexHolder : public core::IndexHolder,
+                             public core::ExternalSourceHolder {
  public:
   //! Constructor. The layout is taken from the quantizer, which must already
   //! be initialized (and trained, if it requires training).
@@ -60,6 +62,10 @@ class QuantizedIndexHolder : public core::IndexHolder {
   //! Retrieve if it can multi-pass
   bool multipass() const override {
     return front_->multipass();
+  }
+
+  bool reads_external_source() const override {
+    return core::HolderReadsExternalSource(front_.get());
   }
 
   //! Create a new iterator

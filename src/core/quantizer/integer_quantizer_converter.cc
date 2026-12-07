@@ -19,6 +19,7 @@
 #include <turbo/quantizer/entropy_integer_quantizer/integer_quantizer.h>
 #include <zvec/core/framework/index_factory.h>
 #include "rotator/rotator.h"
+#include "utility/ordinal_access_holder.h"
 #include "record_quantizer.h"
 #include "../metric/metric_params.h"
 
@@ -28,7 +29,8 @@ namespace core {
 /*! Integer Quantizer Converter Holder
  */
 template <class Quantizer>
-class IntegerQuantizerConverterHolder : public IndexHolder {
+class IntegerQuantizerConverterHolder : public IndexHolder,
+                                        public ExternalSourceHolder {
  public:
   /*! Integer Quantizer Converter Holder Iterator
    */
@@ -136,6 +138,10 @@ class IntegerQuantizerConverterHolder : public IndexHolder {
                       new IntegerQuantizerConverterHolder::Iterator(
                           this, std::move(iter)))
                 : IndexHolder::Iterator::Pointer();
+  }
+
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
   }
 
  private:
@@ -500,7 +506,8 @@ class IntegerStreamingConverter : public IndexConverter {
 
  private:
   //! IndexHolder for IntegerStreamingConverter
-  class IntegerStreamingConverterHolder : public IndexHolder {
+  class IntegerStreamingConverterHolder : public IndexHolder,
+                                          public ExternalSourceHolder {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -628,6 +635,10 @@ class IntegerStreamingConverter : public IndexConverter {
                         new IntegerStreamingConverterHolder::Iterator(
                             this, std::move(iter)))
                   : IndexHolder::Iterator::Pointer();
+    }
+
+    bool reads_external_source() const override {
+      return HolderReadsExternalSource(front_.get());
     }
 
    private:

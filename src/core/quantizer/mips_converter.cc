@@ -16,6 +16,7 @@
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/ailego/utility/type_helper.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/ordinal_access_holder.h"
 
 namespace zvec {
 namespace core {
@@ -64,7 +65,7 @@ static inline void ConvertSphericalInjection(const T1 *src, size_t dim,
 
 /*! MIPS Holder (Float)
  */
-class MipsConverterHolder : public IndexHolder {
+class MipsConverterHolder : public IndexHolder, public ExternalSourceHolder {
  public:
   /*! MIPS Holder Iterator
    */
@@ -188,6 +189,10 @@ class MipsConverterHolder : public IndexHolder {
                 : IndexHolder::Iterator::Pointer();
   }
 
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
+  }
+
  public:
   //! Disable them
   MipsConverterHolder() = delete;
@@ -203,7 +208,8 @@ class MipsConverterHolder : public IndexHolder {
 
 /*! MIPS Holder (Forced Half Float)
  */
-class MipsConverterForcedHalfHolder : public IndexHolder {
+class MipsConverterForcedHalfHolder : public IndexHolder,
+                                      public ExternalSourceHolder {
  public:
   /*! MIPS Holder Iterator
    */
@@ -328,6 +334,10 @@ class MipsConverterForcedHalfHolder : public IndexHolder {
                 : IndexHolder::Iterator::Pointer();
   }
 
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
+  }
+
  public:
   //! Disable them
   MipsConverterForcedHalfHolder() = delete;
@@ -343,7 +353,8 @@ class MipsConverterForcedHalfHolder : public IndexHolder {
 
 /*! MIPS Holder (Half Float)
  */
-class MipsConverterHalfHolder : public IndexHolder {
+class MipsConverterHalfHolder : public IndexHolder,
+                                public ExternalSourceHolder {
  public:
   /*! MIPS Holder Iterator
    */
@@ -466,6 +477,10 @@ class MipsConverterHalfHolder : public IndexHolder {
                       new MipsConverterHalfHolder::Iterator(this,
                                                             std::move(iter)))
                 : IndexHolder::Iterator::Pointer();
+  }
+
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
   }
 
  public:
