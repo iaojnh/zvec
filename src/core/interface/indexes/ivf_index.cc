@@ -277,6 +277,12 @@ int IVFIndex::train() {
   }
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (build_stage_ == BuildStage::kCollecting) {
+    if (!builder_) {
+      const int ret = reset_builder();
+      if (ret != 0) {
+        return ret;
+      }
+    }
     int ret = generate_holder();
     if (ret != 0) {
       return ret;
@@ -341,13 +347,11 @@ int IVFIndex::dump_and_open() {
     }
     dumper.reset();
 
-    // Release the full builder state before opening the persisted index.
-    // If opening fails, retry only open: the replacement builder is empty.
-    ret = reset_builder();
-    if (ret != 0) {
-      return ret;
-    }
+    // The new index is now published on disk. Advance to kDumped and release
+    // the built state immediately; a fresh builder is created only when a
+    // subsequent build or merge actually starts.
     build_stage_ = BuildStage::kDumped;
+    builder_.reset();
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }

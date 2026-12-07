@@ -1921,7 +1921,27 @@ class InspectableIVFIndex : public IVFIndex {
       zvec::core::IndexReformer::Pointer reformer) {
     return std::exchange(reformer_, std::move(reformer));
   }
+  zvec::core::IndexStorage::Pointer replace_storage(
+      zvec::core::IndexStorage::Pointer storage) {
+    return std::exchange(storage_, std::move(storage));
+  }
 };
+
+#if DISKANN_SUPPORTED
+class InspectableDiskAnnIndex : public DiskAnnIndex {
+ public:
+  int initialize(const BaseIndexParam &param) {
+    return init(param);
+  }
+  std::weak_ptr<zvec::core::IndexBuilder> build_state() const {
+    return builder_;
+  }
+  zvec::core::IndexStorage::Pointer replace_storage(
+      zvec::core::IndexStorage::Pointer storage) {
+    return std::exchange(storage_, std::move(storage));
+  }
+};
+#endif
 
 // Exercise converter/reformer lifetime on the retained legacy pipeline even
 // though new FP32-input IVF indexes now select Turbo posting quantizers.
@@ -2105,10 +2125,10 @@ TEST(IndexInterface, IvfRetriesOpeningWithoutRebuildingOrRedumping) {
   EXPECT_TRUE(build_state.expired());
   EXPECT_FALSE(conversion_state.expired());
   EXPECT_NE(nullptr, inspected->converted_input());
-  auto next_builder = inspected->build_state();
+  EXPECT_TRUE(inspected->build_state().expired());
   inspected->replace_reformer(std::move(reformer));
   ASSERT_EQ(0, target->train());
-  EXPECT_FALSE(next_builder.expired());
+  EXPECT_TRUE(inspected->build_state().expired());
   EXPECT_TRUE(conversion_state.expired());
   EXPECT_EQ(nullptr, inspected->converted_input());
   EXPECT_EQ(1u, target->get_doc_count());
@@ -2119,6 +2139,196 @@ TEST(IndexInterface, IvfRetriesOpeningWithoutRebuildingOrRedumping) {
             std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
   ASSERT_EQ(0, target->close());
   zvec::test_util::RemoveTestFiles(path);
+}
+
+TEST(IndexInterface,
+     IvfAndDiskAnnCommitDumpedBeforeReopenWithoutResettingBuilder) {
+  class FailingOpenStorage : public zvec::core::IndexStorage {
+   public:
+    int init(const zvec::ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    int open(const std::string &, bool) override {
+      return zvec::core::IndexError_NoMemory;
+    }
+    int flush() override {
+      return 0;
+    }
+    int close() override {
+      return 0;
+    }
+    int append(const std::string &, size_t) override {
+      return zvec::core::IndexError_Unsupported;
+    }
+    void refresh(uint64_t) override {}
+    uint64_t check_point() const override {
+      return 0;
+    }
+    Segment::Pointer get(const std::string &, int) override {
+      return nullptr;
+    }
+    bool has(const std::string &) const override {
+      return false;
+    }
+    uint32_t magic() const override {
+      return 0;
+    }
+  };
+
+  constexpr uint32_t kDim = 16;
+  constexpr uint32_t kCount = 32;
+  auto make_row = [](uint32_t id) {
+    std::vector<float> row(kDim);
+    for (uint32_t d = 0; d < kDim; ++d) {
+      row[d] = 100.0F + static_cast<float>(id) * 0.5F +
+               static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+
+  auto verify_target = [&](const Index::Pointer &target) {
+    ASSERT_EQ(kCount, target->get_doc_count());
+    for (uint32_t id : {0u, kCount / 2, kCount - 1}) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, target->fetch(id, &fetched)) << "doc_id=" << id;
+      const auto row = make_row(id);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                            row.size() * sizeof(float)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+  };
+
+  auto build_source = [&](const std::string &src_path) {
+    zvec::test_util::RemoveTestFiles(src_path);
+    auto src_param = FlatIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(kDim)
+                         .build();
+    auto src = IndexFactory::CreateAndInitIndex(*src_param);
+    EXPECT_NE(nullptr, src);
+    EXPECT_EQ(0,
+              src->open(src_path, {StorageOptions::StorageType::kMMAP, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      const auto row = make_row(id);
+      EXPECT_EQ(0, src->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    EXPECT_EQ(0, src->train());
+    return src;
+  };
+
+  // Lazy builder creation in IVFIndex::train() if builder_ starts null.
+  {
+    const std::string path = "ivf_lazy_builder_train.index";
+    zvec::test_util::RemoveTestFiles(path);
+    auto param = IVFIndexParamBuilder()
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(kDim)
+                     .with_n_list(2)
+                     .build();
+    auto inspected = std::make_shared<InspectableIVFIndex>();
+    ASSERT_EQ(0, inspected->initialize(*param));
+    inspected->replace_builder(nullptr);
+    ASSERT_TRUE(inspected->build_state().expired());
+    Index::Pointer target = inspected;
+    ASSERT_EQ(0, target->open(path, {StorageOptions::StorageType::kMMAP, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      const auto row = make_row(id);
+      ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, target->train());
+    EXPECT_TRUE(target->is_trained());
+    EXPECT_TRUE(inspected->build_state().expired());
+    verify_target(target);
+    ASSERT_EQ(0, target->close());
+    zvec::test_util::RemoveTestFiles(path);
+  }
+
+  for (auto storage_type : {StorageOptions::StorageType::kMMAP,
+                            StorageOptions::StorageType::kBufferPool}) {
+    const std::string tag =
+        storage_type == StorageOptions::StorageType::kMMAP ? "mmap" : "bp";
+    // IVF: post-dump reopen failure commits kDumped and releases builder_
+    // without allocating a replacement builder; retry only opens.
+    {
+      const std::string src_path = "ivf_commit_dumped_src_" + tag + ".flat";
+      const std::string dst_path = "ivf_commit_dumped_dst_" + tag + ".index";
+      zvec::test_util::RemoveTestFiles(dst_path);
+      auto source = build_source(src_path);
+
+      auto param = IVFIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDim)
+                       .with_n_list(2)
+                       .build();
+      auto inspected = std::make_shared<InspectableIVFIndex>();
+      ASSERT_EQ(0, inspected->initialize(*param));
+      Index::Pointer target = inspected;
+      ASSERT_EQ(0, target->open(dst_path, {storage_type, true}));
+      auto real_storage =
+          inspected->replace_storage(std::make_shared<FailingOpenStorage>());
+
+      EXPECT_NE(0, target->merge({source}, {}));
+      EXPECT_FALSE(target->is_trained());
+      EXPECT_TRUE(inspected->build_state().expired());
+
+      ASSERT_EQ(0, source->close());
+      inspected->replace_storage(std::move(real_storage));
+      ASSERT_EQ(0, target->train());
+      EXPECT_TRUE(target->is_trained());
+      EXPECT_TRUE(inspected->build_state().expired());
+      verify_target(target);
+      ASSERT_EQ(0, target->close());
+      zvec::test_util::RemoveTestFiles(src_path);
+      zvec::test_util::RemoveTestFiles(dst_path);
+    }
+
+#if DISKANN_SUPPORTED
+    // DiskANN: post-dump reopen failure commits kDumped and releases builder_
+    // without allocating a replacement builder; retry only opens.
+    {
+      const std::string src_path = "diskann_commit_dumped_src_" + tag + ".flat";
+      const std::string dst_path =
+          "diskann_commit_dumped_dst_" + tag + ".index";
+      zvec::test_util::RemoveTestFiles(dst_path);
+      auto source = build_source(src_path);
+
+      auto param = DiskAnnIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDim)
+                       .with_max_degree(8)
+                       .with_list_size(16)
+                       .with_pq_chunk_num(4)
+                       .build();
+      auto inspected = std::make_shared<InspectableDiskAnnIndex>();
+      ASSERT_EQ(0, inspected->initialize(*param));
+      Index::Pointer target = inspected;
+      ASSERT_EQ(0, target->open(dst_path, {storage_type, true}));
+      auto real_storage =
+          inspected->replace_storage(std::make_shared<FailingOpenStorage>());
+
+      EXPECT_EQ(zvec::core::IndexError_NoMemory, target->merge({source}, {}));
+      EXPECT_FALSE(target->is_trained());
+      EXPECT_TRUE(inspected->build_state().expired());
+
+      ASSERT_EQ(0, source->close());
+      inspected->replace_storage(std::move(real_storage));
+      ASSERT_EQ(0, target->train());
+      EXPECT_TRUE(target->is_trained());
+      EXPECT_TRUE(inspected->build_state().expired());
+      verify_target(target);
+      ASSERT_EQ(0, target->close());
+      zvec::test_util::RemoveTestFiles(src_path);
+      zvec::test_util::RemoveTestFiles(dst_path);
+    }
+#endif
+  }
 }
 
 TEST(IndexInterface, IvfFailedMergeCanResumeDumpOrRestartWithNewInputs) {

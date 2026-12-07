@@ -300,9 +300,11 @@ int DiskAnnIndex::dump_and_open() {
     ret = dumper->close();
     if (ret != 0) return ret;
     dumper.reset();
-    ret = reset_builder();
-    if (ret != 0) return ret;
+    // The new index is now published on disk. Advance to kDumped and release
+    // the built state immediately; a fresh builder is created only when a
+    // subsequent build or merge actually starts.
     build_stage_ = BuildStage::kDumped;
+    builder_.reset();
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }
