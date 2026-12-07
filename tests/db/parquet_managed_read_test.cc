@@ -649,5 +649,58 @@ TEST(ParquetReadAdmissionTest, ExpiredWaiterIsRemovedBeforeHandoff) {
   EXPECT_FALSE(Turn().contended());
 }
 
+TEST(ParquetReadAdmissionTest, CancelledHeadLeavesSiblingWaitingForHandoff) {
+  using Pool = ailego::MemoryLimitPool;
+  using Context = Pool::ReadAdmissionContext;
+  auto request = std::make_shared<Context>();
+  auto source = std::make_shared<Context>(request);
+  auto first_read = std::make_shared<Context>(source);
+  auto sibling_read = std::make_shared<Context>(request);
+  std::optional<Turn> owner(std::in_place, Clock::now() + 3s);
+  ASSERT_TRUE(owner->acquire());
+
+  const auto acquire = [](std::shared_ptr<Context> context) {
+    Pool::ScopedReadAdmission scope(std::move(context));
+    Turn turn(Clock::now() + 3s);
+    return turn.acquire();
+  };
+  auto first = std::async(std::launch::async, acquire, first_read);
+  ASSERT_TRUE(detail::ParquetReadAdmissionTestAccess::WaitForQueueSize(1));
+  auto sibling = std::async(std::launch::async, acquire, sibling_read);
+  ASSERT_TRUE(detail::ParquetReadAdmissionTestAccess::WaitForQueueSize(2));
+
+  source->cancel();
+  EXPECT_EQ(std::future_status::ready, first.wait_for(1s));
+  EXPECT_FALSE(first.get());
+  EXPECT_TRUE(first_read->cancelled());
+  EXPECT_FALSE(request->cancelled());
+  EXPECT_FALSE(sibling_read->cancelled());
+  EXPECT_TRUE(detail::ParquetReadAdmissionTestAccess::WaitForQueueSize(1));
+  EXPECT_EQ(std::future_status::timeout, sibling.wait_for(0ms));
+
+  owner.reset();
+  EXPECT_TRUE(sibling.get());
+  EXPECT_FALSE(Turn().contended());
+}
+
+TEST(ParquetReadAdmissionTest, CancelledAttemptDiscardsUnpublishedResources) {
+  using Pool = ailego::MemoryLimitPool;
+  auto context = std::make_shared<Pool::ReadAdmissionContext>();
+  Pool::ScopedReadAdmission scope(context);
+  int attempts = 0;
+  int discards = 0;
+  auto status = detail::WithParquetAdmission(
+      [&] {
+        ++attempts;
+        context->cancel();
+        return arrow::Status::OK();
+      },
+      [&] { ++discards; });
+  EXPECT_TRUE(status.IsCancelled()) << status;
+  EXPECT_EQ(attempts, 1);
+  EXPECT_EQ(discards, 1);
+  EXPECT_EQ(Clock::time_point::max(), context->deadline());
+}
+
 }  // namespace
 }  // namespace zvec

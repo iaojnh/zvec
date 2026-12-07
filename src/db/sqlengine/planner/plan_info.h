@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <functional>
 #include <list>
 #include <memory>
 #include <string>
@@ -29,11 +30,13 @@ class PlanInfo {
 
   PlanInfo(arrow::acero::Declaration plan,
            std::shared_ptr<arrow::Schema> schema, bool managed = false,
-           bool reads_segment_plans = false)
+           bool reads_segment_plans = false,
+           std::function<arrow::Status()> close_segments = {})
       : plan_(std::move(plan)),
         schema_(std::move(schema)),
         managed_(managed),
-        reads_segment_plans_(reads_segment_plans) {}
+        reads_segment_plans_(reads_segment_plans),
+        close_segments_(std::move(close_segments)) {}
 
   Result<std::unique_ptr<arrow::RecordBatchReader>> execute_to_reader();
 
@@ -46,6 +49,7 @@ class PlanInfo {
   std::shared_ptr<arrow::Schema> schema_;
   bool managed_;
   bool reads_segment_plans_;
+  std::function<arrow::Status()> close_segments_;
 };
 
 }  // namespace zvec::sqlengine

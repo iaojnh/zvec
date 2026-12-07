@@ -21,6 +21,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/managed_arrow.h"
 #include "db/sqlengine/planner/invert_search.h"
+#include "db/sqlengine/planner/managed_arrow_source.h"
 
 namespace zvec::sqlengine {
 namespace {
@@ -94,8 +95,14 @@ Status DocFilter::compute_filter() {
     auto declaration = *forward_plan_;
     arrow::acero::QueryOptions options;
     if (segment_->uses_buffer_storage()) {
-      options.memory_pool = segment_->query_memory_pool();
-      options.use_threads = false;
+      // This filter may run on a managed CPU worker. Use that caller for CPU
+      // continuations rather than waiting for work queued on the same pool.
+      auto managed = detail::ManagedArrowOptions(segment_->query_memory_pool(),
+                                                 /*use_threads=*/false);
+      if (!managed.ok()) return detail::ArrowQueryError(managed.status());
+      options = *managed;
+      auto bound = detail::BindManagedArrowSources(declaration);
+      if (!bound.ok()) return detail::ArrowQueryError(bound);
     }
     auto forward_result =
         arrow::acero::DeclarationToTable(std::move(declaration), options);

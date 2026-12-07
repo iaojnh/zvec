@@ -6,10 +6,14 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <arrow/acero/exec_plan.h>
 #include <arrow/status.h>
 #include <zvec/db/status.h>
 
 namespace zvec::detail {
+
+arrow::Result<arrow::acero::QueryOptions> ManagedArrowOptions(
+    arrow::MemoryPool *pool, bool use_threads = true);
 
 Status ArrowQueryError(const arrow::Status &status);
 

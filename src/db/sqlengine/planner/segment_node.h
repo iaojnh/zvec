@@ -43,6 +43,7 @@ class SegmentNode : public std::enable_shared_from_this<SegmentNode> {
   }
 
   arrow::AsyncGenerator<std::optional<arrow::compute::ExecBatch>> gen();
+  arrow::Status close();
 
  private:
   Status prepare();

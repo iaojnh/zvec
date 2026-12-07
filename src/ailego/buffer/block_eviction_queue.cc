@@ -65,6 +65,8 @@ thread_local MemoryLimitPool::ScopedNoAdmissionWait *no_admission_wait =
 thread_local AdmissionClock::time_point admission_deadline =
     AdmissionClock::time_point::max();
 thread_local bool no_wait_reclaim_active = false;
+thread_local std::shared_ptr<MemoryLimitPool::ReadAdmissionContext>
+    read_admission_context;
 
 constexpr size_t kMinimumPageBytes = 4096UL;
 constexpr size_t kSlabBytes = MemoryLimitPool::slab_size();
@@ -183,9 +185,97 @@ bool discard_slab_page(char *page, size_t page_size) {
 
 }  // namespace
 
+struct MemoryLimitPool::ReadAdmissionContext::Waiters {
+  std::mutex mutex;
+  WakeOnCancel *head = nullptr;
+};
+
+MemoryLimitPool::ReadAdmissionContext::ReadAdmissionContext(
+    std::shared_ptr<ReadAdmissionContext> parent,
+    Clock::time_point deadline_limit)
+    : parent_(std::move(parent)),
+      waiters_(parent_ ? parent_->waiters_ : std::make_shared<Waiters>()),
+      deadline_limit_(parent_
+                          ? std::min(deadline_limit, parent_->deadline_limit_)
+                          : deadline_limit) {}
+
+bool MemoryLimitPool::ReadAdmissionContext::cancelled() const noexcept {
+  for (auto *context = this; context; context = context->parent_.get()) {
+    if (context->cancelled_.load(std::memory_order_acquire)) return true;
+  }
+  return false;
+}
+
+void MemoryLimitPool::ReadAdmissionContext::cancel() noexcept {
+  if (cancelled_.exchange(true, std::memory_order_acq_rel)) return;
+  std::lock_guard registrations(waiters_->mutex);
+  for (auto *waiter = waiters_->head; waiter; waiter = waiter->next_) {
+    if (!waiter->context_->cancelled()) continue;
+    std::lock_guard waiting(waiter->mutex_);
+    waiter->condition_.notify_all();
+  }
+}
+
+MemoryLimitPool::ReadAdmissionContext::Clock::time_point
+MemoryLimitPool::ReadAdmissionContext::deadline() const noexcept {
+  const auto deadline =
+      Clock::duration(deadline_.load(std::memory_order_relaxed));
+  return std::min(deadline_limit_, Clock::time_point(deadline));
+}
+
+MemoryLimitPool::ReadAdmissionContext::Clock::time_point
+MemoryLimitPool::ReadAdmissionContext::start_contention() noexcept {
+  const auto deadline = Clock::now() + kWaitBudget;
+  auto expected = Clock::time_point::max().time_since_epoch().count();
+  deadline_.compare_exchange_strong(
+      expected, deadline.time_since_epoch().count(), std::memory_order_relaxed);
+  return this->deadline();
+}
+
+MemoryLimitPool::ReadAdmissionContext::WakeOnCancel::WakeOnCancel(
+    const ReadAdmissionContext *context, std::mutex &mutex,
+    std::condition_variable &condition)
+    : context_(context), mutex_(mutex), condition_(condition) {
+  if (!context_) return;
+  auto &waiters = *context_->waiters_;
+  std::lock_guard registrations(waiters.mutex);
+  next_ = waiters.head;
+  if (next_) next_->previous_ = this;
+  waiters.head = this;
+}
+
+MemoryLimitPool::ReadAdmissionContext::WakeOnCancel::~WakeOnCancel() {
+  if (!context_) return;
+  auto &waiters = *context_->waiters_;
+  std::lock_guard registrations(waiters.mutex);
+  if (previous_) {
+    previous_->next_ = next_;
+  } else {
+    waiters.head = next_;
+  }
+  if (next_) next_->previous_ = previous_;
+}
+
+MemoryLimitPool::ScopedReadAdmission::ScopedReadAdmission(
+    std::shared_ptr<ReadAdmissionContext> context) noexcept
+    : previous_(read_admission_context) {
+  if (context) read_admission_context = std::move(context);
+}
+
+MemoryLimitPool::ScopedReadAdmission::~ScopedReadAdmission() {
+  read_admission_context = std::move(previous_);
+}
+
+std::shared_ptr<MemoryLimitPool::ReadAdmissionContext>
+MemoryLimitPool::CurrentReadAdmission() noexcept {
+  return read_admission_context;
+}
+
 std::chrono::steady_clock::time_point
 MemoryLimitPool::CurrentAdmissionDeadline() noexcept {
-  return admission_deadline;
+  return read_admission_context
+             ? std::min(admission_deadline, read_admission_context->deadline())
+             : admission_deadline;
 }
 
 MemoryLimitPool::ScopedNoAdmissionWait::ScopedNoAdmissionWait() noexcept
@@ -2473,6 +2563,9 @@ bool MemoryLimitPool::wait_for_available(const size_t buffer_size,
 bool MemoryLimitPool::wait_for_available(size_t buffer_size,
                                          std::chrono::milliseconds timeout,
                                          bool required) {
+  const auto context = read_admission_context;
+  const auto stopped = [&] { return context && context->cancelled(); };
+  if (stopped()) return false;
   if (buffer_size == 0) return true;
   const auto ready = [this, buffer_size, required] {
     const size_t capacity = pool_size_.load(std::memory_order_relaxed);
@@ -2509,6 +2602,10 @@ bool MemoryLimitPool::wait_for_available(size_t buffer_size,
            extra <= capacity - used - buffer_size;
   };
   if (no_admission_wait) return ready();
+  if (context && timeout > std::chrono::milliseconds::zero()) {
+    if (ready()) return true;
+    context->start_contention();
+  }
   auto wait_end = CurrentAdmissionDeadline();
   const bool scoped = wait_end != AdmissionClock::time_point::max();
   if (scoped) {
@@ -2519,14 +2616,17 @@ bool MemoryLimitPool::wait_for_available(size_t buffer_size,
       wait_end = now + timeout;
   }
   capacity_waits_.fetch_add(1, std::memory_order_relaxed);
+  ReadAdmissionContext::WakeOnCancel wake(context.get(), capacity_mutex_,
+                                          capacity_cv_);
   std::unique_lock<std::mutex> lock(capacity_mutex_);
-  const bool available = scoped
-                             ? capacity_cv_.wait_until(lock, wait_end, ready)
-                             : capacity_cv_.wait_for(lock, timeout, ready);
+  const auto ready_or_stopped = [&] { return stopped() || ready(); };
+  const bool available =
+      scoped ? capacity_cv_.wait_until(lock, wait_end, ready_or_stopped)
+             : capacity_cv_.wait_for(lock, timeout, ready_or_stopped);
   if (!available) {
     capacity_wait_timeouts_.fetch_add(1, std::memory_order_relaxed);
   }
-  return available;
+  return available && !stopped();
 }
 
 bool MemoryLimitPool::try_charge_external(const size_t buffer_size) {
@@ -2768,6 +2868,9 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
   const bool reuse = request.native_bytes == 0 && request.rss_bytes == 0;
   const bool required = wait;
   auto *no_wait = no_admission_wait;
+  const auto context = read_admission_context;
+  const auto stopped = [&] { return context && context->cancelled(); };
+  if (stopped()) return false;
   AdmissionDenials denials(request.native_bytes, request.rss_bytes,
                            process_rss_);
   auto unregister_native = ScopeGuard::Make([&] {
@@ -2778,6 +2881,7 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
            request.rss_bytes > rss_allocation_limit();
   };
   const auto try_once = [&] {
+    if (stopped()) return false;
     denials.reset_attempt();
     const bool observe_denial = wait && !no_wait;
     const bool admitted = admit(observe_denial ? &denials : nullptr);
@@ -2792,6 +2896,7 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
   // The deadline bounds waiting and starting another reclaim pass. A
   // synchronous reclaim already in progress can finish after the deadline.
   if (try_once()) return true;
+  if (stopped()) return false;
   if (no_wait) {
     const auto decline = [no_wait] {
       for (auto *scope = no_wait; scope; scope = scope->previous_) {
@@ -2801,7 +2906,8 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
     };
     const auto time_left = [&] {
       const auto deadline = CurrentAdmissionDeadline();
-      return deadline == Clock::time_point::max() || Clock::now() < deadline;
+      return !stopped() &&
+             (deadline == Clock::time_point::max() || Clock::now() < deadline);
     };
     // A reclaimer's own speculative allocation does not belong to the
     // foreground attempt or decide whether that caller should retry.
@@ -2840,6 +2946,7 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
     high_watermark_hits_.fetch_add(1, std::memory_order_relaxed);
     return decline();
   }
+  if (wait && context && !impossible()) context->start_contention();
   const auto denied_at = Clock::now();
   const auto deadline =
       std::min(CurrentAdmissionDeadline(), denied_at + std::chrono::seconds(5));
@@ -2904,7 +3011,7 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
   // Close the race between the first denial and publishing priority.
   if (wait && retry()) return true;
   size_t previous_shortfall = std::numeric_limits<size_t>::max();
-  while (Clock::now() < deadline) {
+  while (!stopped() && Clock::now() < deadline) {
     const size_t shortfall = admission_shortfall(request);
     // Retry inline only after useful reclamation. A failed combined RSS gate
     // must never retry merely because either component would fit by itself.
@@ -2937,19 +3044,22 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
         break;
       }
     }
-    if (!wait || Clock::now() >= deadline || impossible()) break;
+    if (!wait || stopped() || Clock::now() >= deadline || impossible()) break;
     // Recovery at the gate that just refused admission can require a new
     // sample, even if the cached headroom has not increased yet.
     const auto room = room_for_request();
     capacity_waits_.fetch_add(1, std::memory_order_relaxed);
     {
+      ReadAdmissionContext::WakeOnCancel wake(context.get(), capacity_mutex_,
+                                              capacity_cv_);
       std::unique_lock<std::mutex> lock(capacity_mutex_);
       const auto now = Clock::now();
       const auto poll_until =
           now < first_wait_end ? first_wait_end : now + milliseconds(100);
       const bool progress =
           capacity_cv_.wait_until(lock, std::min(deadline, poll_until), [&] {
-            if (denials.used.changed_since_attempt(
+            if (stopped() ||
+                denials.used.changed_since_attempt(
                     used_release_generation_.load(std::memory_order_acquire)) ||
                 denials.committed.changed_since_attempt(
                     committed_release_generation_.load(
@@ -2964,6 +3074,7 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
       if (!progress)
         capacity_wait_timeouts_.fetch_add(1, std::memory_order_relaxed);
     }
+    if (stopped()) return false;
     // The final timed wait can end before an unannounced RSS drop has been
     // sampled. Retry once after every wake without starting another wait.
     if (try_once()) return true;

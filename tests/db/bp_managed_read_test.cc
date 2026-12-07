@@ -85,6 +85,73 @@ arrow::Result<std::shared_ptr<arrow::io::ReadableFile>> ThrowBadAllocOnAdopt(
 }
 #endif
 
+void CheckExecutorAdmission(const std::string &path) {
+  ASSERT_TRUE(arrow::SetCpuThreadPoolCapacity(1).ok());
+  ASSERT_TRUE(arrow::io::SetIOThreadPoolCapacity(64).ok());
+  GlobalConfig::ConfigData config;
+  config.memory_limit_bytes = 128UL << 20;
+  config.process_rss_limit_bytes =
+      std::max<uint64_t>(config.memory_limit_bytes,
+                         ailego::MemoryHelper::SelfRSS() + (64UL << 20));
+  config.query_thread_count = 1;
+  config.optimize_thread_count = 1;
+  auto configured = GlobalConfig::Instance().initialize(config);
+  ASSERT_TRUE(configured.ok()) << configured.message();
+  ASSERT_EQ(config.process_rss_limit_bytes,
+            ailego::MemoryLimitPool::get_instance().process_rss_limit());
+  CollectionSchema schema("bp_arrow_executor_admission");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "tag", DataType::INT32, false))
+                  .ok());
+  auto created =
+      Collection::CreateAndOpen(path, schema, {false, false, 1UL << 20});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  auto collection = std::move(*created);
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("key");
+  ASSERT_TRUE(docs[0].set<int32_t>("tag", 7));
+  auto written = collection->insert(docs);
+  ASSERT_TRUE(written.has_value()) << written.error().message();
+  ASSERT_TRUE(written->front().ok()) << written->front().message();
+  ASSERT_TRUE(collection->flush().ok());
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto occupied = std::max(pool.used(), pool.committed());
+  constexpr size_t kHeadroom = 8UL << 20;
+  ASSERT_GT(pool.capacity(), occupied + kHeadroom);
+  const auto held = pool.capacity() - occupied - kHeadroom;
+  ASSERT_TRUE(pool.try_charge_workspace_plan(held));
+  SearchQuery query;
+  query.topk_ = 1;
+  query.filter_ = "tag = 7";
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    auto rows = collection->query(query);
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    ASSERT_EQ(1u, rows->size());
+    ASSERT_EQ("key", rows->front()->pk_ref());
+  }
+  pool.release_workspace_plan(held);
+  ASSERT_TRUE(collection->close().ok());
+}
+
+TEST(BpManagedExecutorDeathTest, AdmitsBothPoolsBeforeGrowingEither) {
+  const std::string path = "bp_arrow_executor_admission";
+  std::filesystem::remove_all(path);
+  auto clean =
+      ailego::ScopeGuard::Make([&] { std::filesystem::remove_all(path); });
+  const auto previous_style = ::testing::FLAGS_gtest_death_test_style;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { ::testing::FLAGS_gtest_death_test_style = previous_style; });
+  EXPECT_EXIT(
+      {
+        CheckExecutorAdmission(path);
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
 std::vector<std::vector<uint8_t>> AllocateBallastAbove(size_t target_rss) {
   std::vector<std::vector<uint8_t>> chunks;
   constexpr size_t kChunkBytes = 16UL << 20;
@@ -286,6 +353,45 @@ class BpManagedReadTest : public testing::Test {
 
 class BpManagedRead : public BpManagedReadTest,
                       public testing::WithParamInterface<bool> {};
+
+TEST_F(BpManagedReadTest, FirstQueryCanUseFewerArrowWorkers) {
+  const std::string path = "bp_arrow_startup_budget";
+  std::filesystem::remove_all(path);
+  auto clean =
+      ailego::ScopeGuard::Make([&] { std::filesystem::remove_all(path); });
+  CollectionSchema schema("bp_arrow_startup_budget");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "tag", DataType::INT32, false))
+                  .ok());
+  auto created = Collection::CreateAndOpen(path, schema, {false, false});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  auto collection = std::move(*created);
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("key");
+  ASSERT_TRUE(docs[0].set<int32_t>("tag", 7));
+  auto result = collection->insert(docs);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_TRUE(result->front().ok()) << result->front().message();
+  ASSERT_TRUE(collection->flush().ok());
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto configured_limit = pool.process_rss_limit();
+  auto restore = ailego::ScopeGuard::Make([&] {
+    EXPECT_TRUE(pool.configure_process_rss_limit(configured_limit));
+    EXPECT_TRUE(arrow::SetCpuThreadPoolCapacity(1).ok());
+  });
+  ASSERT_TRUE(arrow::SetCpuThreadPoolCapacity(64).ok());
+  ASSERT_TRUE(pool.configure_process_rss_limit(ailego::MemoryHelper::SelfRSS() +
+                                               (24UL << 20)));
+  SearchQuery query;
+  query.topk_ = 1;
+  query.filter_ = "tag = 7";
+  auto rows = collection->query(query);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_EQ(1u, rows->size());
+  EXPECT_EQ("key", rows->front()->pk_ref());
+}
 
 TEST_F(BpManagedReadTest,
        FlushDefersReaderAndAlterPreservesDataOnBudgetRefusal) {
@@ -1414,7 +1520,7 @@ TEST_F(BpManagedReadTest,
     auto rows = collection->query(query);
     ASSERT_TRUE(rows.has_value()) << rows.error().message();
     ASSERT_EQ(1u, rows->size());
-    EXPECT_LE(BufferPoolForwardStore::total_reader_opens() - opens_before, 8u);
+    EXPECT_LE(BufferPoolForwardStore::total_reader_opens() - opens_before, 2u);
     EXPECT_LE(BufferPoolForwardStore::live_reader_count(), 16u);
   }
 

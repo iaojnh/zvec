@@ -74,12 +74,26 @@ class ParquetReadAdmission {
 template <typename Attempt, typename Discard>
 arrow::Status WithParquetAdmission(Attempt attempt, Discard discard,
                                    bool optional = false) {
+  using Pool = ailego::MemoryLimitPool;
+  const auto context = Pool::CurrentReadAdmission();
+  const auto stopped = [&] { return context && context->cancelled(); };
+  const auto cancelled = [] {
+    return arrow::Status::Cancelled("Parquet read cancelled");
+  };
+  if (stopped()) {
+    discard();
+    return cancelled();
+  }
   auto run = [&]() -> arrow::Status {
+    if (stopped()) return cancelled();
+    arrow::Status status;
     try {
-      return attempt();
+      status = attempt();
     } catch (const std::bad_alloc &) {
-      return arrow::Status::OutOfMemory("Allocating Parquet reader workspace");
+      status =
+          arrow::Status::OutOfMemory("Allocating Parquet reader workspace");
     }
+    return stopped() ? cancelled() : status;
   };
   if (optional) {
     ailego::MemoryLimitPool::ScopedNoAdmissionWait immediate;
@@ -91,10 +105,14 @@ arrow::Status WithParquetAdmission(Attempt attempt, Discard discard,
   {
     ailego::MemoryLimitPool::ScopedNoAdmissionWait immediate;
     auto status = run();
-    if (!status.IsOutOfMemory() || !immediate.denied()) return status;
+    if (!status.IsOutOfMemory() || !immediate.denied()) {
+      if (status.IsCancelled()) discard();
+      return status;
+    }
   }
   discard();
   if (!turn.acquire()) {
+    if (stopped()) return cancelled();
     return arrow::Status::OutOfMemory(
         "Timed out waiting for Parquet decode memory");
   }

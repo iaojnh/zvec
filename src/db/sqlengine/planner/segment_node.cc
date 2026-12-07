@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <arrow/record_batch.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include "db/common/managed_arrow.h"
@@ -72,14 +73,27 @@ SegmentNode::gen() {
   };
 }
 
+arrow::Status SegmentNode::close() {
+  arrow::Status status;
+  for (auto &reader : readers_) {
+    if (reader) status &= reader->Close();
+  }
+  readers_.clear();
+  segment_plans_.clear();
+  return status;
+}
+
 Status SegmentNode::prepare() {
   auto group = thread_pool_->make_group();
 
   std::vector<Result<std::unique_ptr<arrow::RecordBatchReader>>> results;
   results.resize(segment_plans_.size());
+  const auto read = ailego::MemoryLimitPool::CurrentReadAdmission();
   for (size_t i = 0; i < segment_plans_.size(); i++) {
-    group->execute(
-        [&, i] { results[i] = segment_plans_[i]->execute_to_reader(); });
+    group->execute([&, i, read] {
+      ailego::MemoryLimitPool::ScopedReadAdmission scope(read);
+      results[i] = segment_plans_[i]->execute_to_reader();
+    });
   }
   group->wait_finish();
   for (size_t i = 0; i < segment_plans_.size(); i++) {

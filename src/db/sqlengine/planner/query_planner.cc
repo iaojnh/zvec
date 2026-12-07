@@ -472,8 +472,10 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     node = ac::Declaration{
         "fetch", {std::move(node)}, ac::FetchNodeOptions{0, topn}};
   }
-  return std::make_shared<PlanInfo>(std::move(node), recall_node->schema(),
-                                    managed, /*reads_segment_plans=*/true);
+  return std::make_shared<PlanInfo>(
+      std::move(node), recall_node->schema(), managed,
+      /*reads_segment_plans=*/true,
+      [recall_node] { return recall_node->close(); });
 }
 
 Result<PlanInfo::Ptr> QueryPlanner::forward_scan(

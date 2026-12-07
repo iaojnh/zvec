@@ -20,12 +20,20 @@ bool ParquetReadAdmission::Turn::acquire() {
   if (state_ != State::kUnused) return state_ == State::kAcquired;
   state_ = State::kExpired;
   using Pool = ailego::MemoryLimitPool;
-  if (!deadline_) deadline_ = Clock::now() + kWaitBudget;
+  using ReadAdmission = Pool::ReadAdmissionContext;
+  const auto context = Pool::CurrentReadAdmission();
+  const auto stopped = [&] { return context && context->cancelled(); };
+  if (stopped()) return false;
+  if (!deadline_) {
+    deadline_ = context ? context->start_contention()
+                        : Clock::now() + ReadAdmission::kWaitBudget;
+  }
   *deadline_ = std::min(*deadline_, Pool::CurrentAdmissionDeadline());
   auto &queue = instance();
   Waiter waiter;
+  ReadAdmission::WakeOnCancel wake(context.get(), queue.mutex_, waiter.ready);
   std::unique_lock lock(queue.mutex_);
-  if (Clock::now() >= *deadline_) return false;
+  if (stopped() || Clock::now() >= *deadline_) return false;
 
   if (queue.held_ || queue.head_) {
     waiter.previous = queue.tail_;
@@ -40,9 +48,10 @@ bool ParquetReadAdmission::Turn::acquire() {
       queue.remove(waiter);
       if (first && !queue.held_) queue.wake_next();
     });
-    const bool ready = waiter.ready.wait_until(
-        lock, *deadline_, [&] { return !queue.held_ && queue.head_ == &waiter; });
-    if (!ready || Clock::now() >= *deadline_) return false;
+    const bool ready = waiter.ready.wait_until(lock, *deadline_, [&] {
+      return stopped() || (!queue.held_ && queue.head_ == &waiter);
+    });
+    if (!ready || stopped() || Clock::now() >= *deadline_) return false;
     queue.held_ = true;
   } else {
     queue.held_ = true;

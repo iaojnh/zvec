@@ -252,6 +252,69 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
 
 class ZVEC_AILEGO_API MemoryLimitPool {
  public:
+  // Each logical read owns a lazy wait budget. Child contexts inherit
+  // cancellation without sharing the parent's elapsed wait budget.
+  class ZVEC_AILEGO_API ReadAdmissionContext {
+   public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kWaitBudget = std::chrono::milliseconds(100);
+
+    explicit ReadAdmissionContext(
+        std::shared_ptr<ReadAdmissionContext> parent = nullptr,
+        Clock::time_point deadline_limit = Clock::time_point::max());
+
+    bool cancelled() const noexcept;
+    void cancel() noexcept;
+    Clock::time_point deadline_limit() const noexcept {
+      return deadline_limit_;
+    }
+    Clock::time_point deadline() const noexcept;
+    Clock::time_point start_contention() noexcept;
+
+    // Register and unregister outside the wait mutex. Cancellation takes
+    // the same mutex before notifying, so a wake cannot race with sleeping.
+    class ZVEC_AILEGO_API WakeOnCancel {
+     public:
+      WakeOnCancel(const ReadAdmissionContext *context, std::mutex &mutex,
+                   std::condition_variable &condition);
+      ~WakeOnCancel();
+      WakeOnCancel(const WakeOnCancel &) = delete;
+      WakeOnCancel &operator=(const WakeOnCancel &) = delete;
+
+     private:
+      friend class ReadAdmissionContext;
+      const ReadAdmissionContext *context_;
+      std::mutex &mutex_;
+      std::condition_variable &condition_;
+      WakeOnCancel *next_ = nullptr;
+      WakeOnCancel *previous_ = nullptr;
+    };
+
+   private:
+    struct Waiters;
+    std::shared_ptr<ReadAdmissionContext> parent_;
+    std::shared_ptr<Waiters> waiters_;
+    const Clock::time_point deadline_limit_;
+    std::atomic<bool> cancelled_{false};
+    std::atomic<Clock::duration::rep> deadline_{
+        Clock::time_point::max().time_since_epoch().count()};
+  };
+
+  // An asynchronous reader must install the same logical read context on
+  // every worker participating in that read.
+  class ZVEC_AILEGO_API ScopedReadAdmission {
+   public:
+    explicit ScopedReadAdmission(
+        std::shared_ptr<ReadAdmissionContext> context) noexcept;
+    ~ScopedReadAdmission();
+    ScopedReadAdmission(const ScopedReadAdmission &) = delete;
+    ScopedReadAdmission &operator=(const ScopedReadAdmission &) = delete;
+
+   private:
+    std::shared_ptr<ReadAdmissionContext> previous_;
+  };
+
+  static std::shared_ptr<ReadAdmissionContext> CurrentReadAdmission() noexcept;
   static std::chrono::steady_clock::time_point
   CurrentAdmissionDeadline() noexcept;
 
