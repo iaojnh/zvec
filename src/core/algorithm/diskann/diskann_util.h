@@ -325,44 +325,55 @@ class DiskAnnUtil {
   //! DiskAnn header; legacy codebooks are adopted after repacking.
   static turbo::Quantizer::Pointer create_quantizer_from_meta_buffer(
       std::string &meta_buffer, const IndexMeta &index_meta, uint32_t chunk_num,
-      bool legacy) {
+      bool legacy, int *status = nullptr) {
+    auto fail = [&](int code) {
+      if (status) *status = code;
+      return turbo::Quantizer::Pointer();
+    };
     const char *name = legacy ? "PqInt8Quantizer"
                               : quantizer_name_from_meta_buffer(meta_buffer);
     if (name == nullptr) {
       LOG_ERROR("Unsupported or corrupted quantizer meta buffer");
-      return turbo::Quantizer::Pointer();
+      return fail(IndexError_InvalidFormat);
     }
     auto quantizer = IndexFactory::CreateQuantizer(name);
     if (!quantizer) {
       LOG_ERROR("Create quantizer %s failed", name);
-      return turbo::Quantizer::Pointer();
+      return fail(IndexError_NoExist);
     }
     IndexMeta init_meta;
-    if (quantizer_init_meta(index_meta, &init_meta) != 0) {
-      return turbo::Quantizer::Pointer();
+    int ret = quantizer_init_meta(index_meta, &init_meta);
+    if (ret != 0) {
+      return fail(ret);
     }
     ailego::Params params;
     params.set("num_chunk", chunk_num);
-    if (quantizer->init(init_meta, params) != 0) {
+    ret = quantizer->init(init_meta, params);
+    if (ret != 0) {
       LOG_ERROR("Quantizer %s init failed", name);
-      return turbo::Quantizer::Pointer();
+      return fail(ret);
     }
     if (legacy) {
       std::string centroids;
-      if (legacy_pq_codebook_to_centroids(meta_buffer, init_meta, chunk_num,
-                                          &centroids) != 0) {
-        return turbo::Quantizer::Pointer();
+      ret = legacy_pq_codebook_to_centroids(meta_buffer, init_meta, chunk_num,
+                                            &centroids);
+      if (ret != 0) {
+        return fail(ret);
       }
-      if (quantizer->import_codebook(centroids.data(), centroids.size()) != 0) {
+      ret = quantizer->import_codebook(centroids.data(), centroids.size());
+      if (ret != 0) {
         LOG_ERROR("Quantizer %s legacy codebook import failed", name);
-        return turbo::Quantizer::Pointer();
+        return fail(ret);
       }
+      if (status) *status = 0;
       return quantizer;
     }
-    if (quantizer->deserialize(meta_buffer) != 0) {
+    ret = quantizer->deserialize(meta_buffer);
+    if (ret != 0) {
       LOG_ERROR("Quantizer %s deserialize failed", name);
-      return turbo::Quantizer::Pointer();
+      return fail(ret);
     }
+    if (status) *status = 0;
     return quantizer;
   }
 };
@@ -391,6 +402,76 @@ struct Neighbor {
 };
 
 //! NeighborPriorityQueue
+using PruneCandidates =
+    std::vector<Neighbor, ailego::BudgetedAllocator<Neighbor>>;
+
+// Retain exactly the prefix that sort + resize would pass to occlusion. The
+// traversal queue is independent: discarded history must not stop exploration.
+inline void CollectPruneCandidate(PruneCandidates &candidates,
+                                  const Neighbor &candidate,
+                                  diskann_id_t excluded, size_t limit) {
+  if (candidate.id == excluded || limit == 0) return;
+  if (candidates.size() == limit) {
+    if (!(candidate < candidates.front())) return;
+    std::pop_heap(candidates.begin(), candidates.end());
+    candidates.back() = candidate;
+  } else {
+    candidates.push_back(candidate);
+  }
+  std::push_heap(candidates.begin(), candidates.end());
+}
+
+// One reservation covers both encoding input and output. Shrink the batch on
+// pressure; even a one-row batch must be admitted before either buffer exists.
+class DiskAnnEncodeBuffer {
+ public:
+  int init(size_t rows, size_t element_bytes, size_t code_bytes) {
+    decltype(data_)().swap(data_);
+    rows_ = 0;
+    input_bytes_ = 0;
+    if (!rows || !element_bytes || !code_bytes ||
+        element_bytes > SIZE_MAX - code_bytes)
+      return IndexError_InvalidArgument;
+    const size_t row_bytes = element_bytes + code_bytes;
+    if (row_bytes > data_.max_size()) return IndexError_InvalidArgument;
+    size_t budget = 4u * 1024u * 1024u;
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    if (pool.capacity()) {
+      size_t available = pool.capacity();
+      available -= std::min(available, pool.external_used());
+      available -= std::min(available, pool.metadata_used());
+      budget = std::min(budget, available / 2);
+    }
+    size_t batch = std::min(rows, std::max<size_t>(1, budget / row_bytes));
+    for (;;) {
+      try {
+        data_.resize(batch * row_bytes);
+        rows_ = batch;
+        input_bytes_ = batch * element_bytes;
+        return 0;
+      } catch (const std::bad_alloc &) {
+        if (batch == 1) return IndexError_NoMemory;
+        batch /= 2;
+      }
+    }
+  }
+  size_t rows() const {
+    return rows_;
+  }
+  uint8_t *input() {
+    return data_.data();
+  }
+  uint8_t *codes() {
+    return rows_ ? data_.data() + input_bytes_ : nullptr;
+  }
+
+ private:
+  std::vector<uint8_t, ailego::BudgetedAllocator<uint8_t>> data_;
+  size_t rows_{0};
+  size_t input_bytes_{0};
+};
+
+//! NeighborPriorityQueue
 class NeighborPriorityQueue {
  public:
   NeighborPriorityQueue() : size_(0), capacity_(0), cur_(0) {}
@@ -399,6 +480,7 @@ class NeighborPriorityQueue {
       : size_(0), capacity_(capacity), cur_(0), data_(capacity + 1) {}
 
   void insert(const Neighbor &nbr) {
+    if (capacity_ == 0) return;
     if (size_ == capacity_ && data_[size_ - 1] < nbr) {
       return;
     }
@@ -460,8 +542,15 @@ class NeighborPriorityQueue {
     return capacity_;
   }
 
+  void admit_build_workspace() {
+    budget_build_workspace_ = true;
+  }
+
   void reserve(size_t capacity) {
+    if (capacity == SIZE_MAX) throw std::bad_alloc();
     if (capacity + 1 > data_.size()) {
+      if (budget_build_workspace_)
+        ailego::ReserveVectorCapacity(data_, build_memory_, capacity + 1);
       data_.resize(capacity + 1);
     }
     capacity_ = capacity;
@@ -484,10 +573,18 @@ class NeighborPriorityQueue {
     cur_ = 0;
   }
 
+  void release() {
+    decltype(data_)().swap(data_);
+    build_memory_.retain_at_most(0);
+    size_ = capacity_ = cur_ = 0;
+  }
+
  private:
   size_t size_;
   size_t capacity_;
   size_t cur_;
+  bool budget_build_workspace_{false};
+  ailego::MemoryReservation build_memory_;
   std::vector<Neighbor> data_;
 };
 

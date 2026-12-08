@@ -14,6 +14,7 @@
 #pragma once
 
 #include <zvec/core/framework/index_meta.h>
+#include "utility/graph_storage_error.h"
 #include "hnsw_sparse_entity.h"
 
 namespace zvec {
@@ -78,44 +79,68 @@ class HnswSparseDistCalculator {
   inline dist_t dist(const void *vec) {
     compare_cnt_++;
 
-    auto sparse_data = entity_->get_sparse_data_from_vector(vec);
-    if (sparse_data.first == nullptr) {
+    IndexStorage::MemoryBlock sparse_data;
+    int sparse_length = 0;
+    if (ailego_unlikely(vec == nullptr ||
+                        entity_->get_sparse_data_from_vector(
+                            vec, sparse_data, sparse_length) != 0 ||
+                        sparse_data.data() == nullptr)) {
       error_ = true;
       return 0.0f;
     }
 
-    return dist(sparse_data.first, query_);
+    return dist(sparse_data.data(), query_);
   }
 
   //! Return distance between query and node id.
   inline dist_t dist(node_id_t id) {
     compare_cnt_++;
 
-    const void *feat = entity_->get_vector_meta(id);
-    if (ailego_unlikely(feat == nullptr)) {
-      LOG_ERROR("Get nullptr vector, id=%u", id);
+    IndexStorage::MemoryBlock sparse_data;
+    if (!read_sparse_data(id, sparse_data)) return 0.0f;
+    return dist(sparse_data.data(), query_);
+  }
+
+  inline dist_t dist_payload(const void *payload) {
+    ++compare_cnt_;
+    if (!payload) {
       error_ = true;
       return 0.0f;
     }
+    return dist(payload, query_);
+  }
 
-    auto sparse_data = entity_->get_sparse_data_from_vector(feat);
-    if (sparse_data.first == nullptr) {
+  // Own at most two payloads while reusing the current pruning candidate.
+  inline bool read_sparse_data(node_id_t id, IndexStorage::MemoryBlock &block) {
+    IndexStorage::MemoryBlock meta;
+    int sparse_length = 0;
+    if (ailego_unlikely(entity_->get_vector_meta(id, meta) != 0 ||
+                        meta.data() == nullptr ||
+                        entity_->get_sparse_data_from_vector(
+                            meta.data(), block, sparse_length) != 0 ||
+                        block.data() == nullptr)) {
       error_ = true;
-      return 0.0f;
+      return false;
     }
+    return true;
+  }
 
-    return dist(sparse_data.first, query_);
+  inline dist_t dist_loaded(const void *lhs, const void *rhs) {
+    compare_cnt_++;
+    return dist(lhs, rhs);
   }
 
   //! Return dist node lhs between node rhs
   inline dist_t dist(node_id_t lhs, node_id_t rhs) {
     compare_cnt_++;
-    IndexStorage::MemoryBlock feat;
-    IndexStorage::MemoryBlock query;
-    if (ailego_unlikely(entity_->get_sparse_data(lhs, feat) != 0 ||
-                        entity_->get_sparse_data(rhs, query) != 0 ||
-                        feat.data() == nullptr || query.data() == nullptr)) {
-      LOG_ERROR("Get nullptr sparse vector");
+
+    IndexStorage::MemoryBlock feat, query;
+    CheckGraphStorage(read_sparse(lhs, feat));
+    if (feat.data()) {
+      CheckGraphStorage(read_sparse(rhs, query));
+    }
+    if (!feat.data() || !query.data()) {
+      LOG_ERROR("Get nullptr vector");
       error_ = true;
       return 0.0f;
     }
@@ -143,6 +168,10 @@ class HnswSparseDistCalculator {
     compare_cnt_ = 0;
   }
 
+  void set_error() {
+    error_ = true;
+  }
+
   inline bool error() const {
     return error_;
   }
@@ -157,6 +186,15 @@ class HnswSparseDistCalculator {
       delete;
 
  private:
+  int read_sparse(node_id_t id, IndexStorage::MemoryBlock &block) const {
+    IndexStorage::MemoryBlock meta;
+    int ret = entity_->get_vector_meta(id, meta);
+    if (ret != 0) return ret;
+    if (!meta.data()) return IndexError_ReadData;
+    int length = 0;
+    return entity_->get_sparse_data_from_vector(meta.data(), block, length);
+  }
+
   const HnswSparseEntity *entity_;
 
   IndexMetric::MatrixSparseDistance distance_;

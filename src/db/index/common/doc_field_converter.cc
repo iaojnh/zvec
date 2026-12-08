@@ -38,12 +38,12 @@ Status SparseVectorDataConverter(
   const IndexType *indices_ptr =
       reinterpret_cast<const IndexType *>(buffer.indices.data());
   size_t indices_size = buffer.indices.size() / sizeof(IndexType);
+  const size_t values_size = buffer.values.size() / sizeof(ValueType);
   std::vector<IndexType> indices_vector(indices_ptr,
                                         indices_ptr + indices_size);
 
   const ValueType *values_ptr =
       reinterpret_cast<const ValueType *>(buffer.values.data());
-  size_t values_size = buffer.values.size() / sizeof(ValueType);
   std::vector<ValueType> values_vector(values_ptr, values_ptr + values_size);
 
   std::pair<std::vector<IndexType>, std::vector<ValueType>> sparse_vector_pair(

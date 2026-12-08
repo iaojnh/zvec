@@ -13,8 +13,10 @@
 // limitations under the License.
 
 #include "flat_streamer.h"
+#include <array>
 #include <limits>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/group_candidate_collector.h"
 #include "flat_streamer_context.h"
 #include "flat_streamer_dumper.h"
 #include "flat_streamer_provider.h"
@@ -44,7 +46,9 @@ template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::init(const IndexMeta &imeta,
                                    const ailego::Params &params) {
   meta_ = imeta;
-  meta_.set_streamer("FlatStreamer", 0U, params);
+  auto persisted_params = params;
+  persisted_params.erase(PARAM_FLAT_KEY_LAYOUT);
+  meta_.set_streamer("FlatStreamer", 0U, std::move(persisted_params));
 
   // With a turbo quantizer the distances are computed by the quantizer's
   // SIMD kernels; the metric cannot describe the quantized layout
@@ -108,6 +112,12 @@ int FlatStreamer<BATCH_SIZE>::init(const IndexMeta &imeta,
   read_block_size_ = FLAT_DEFAULT_READ_BLOCK_SIZE;
   params.get(PARAM_FLAT_READ_BLOCK_SIZE, &read_block_size_);
   params.get(PARAM_FLAT_USE_ID_MAP, &use_key_info_map_);
+  uint32_t key_layout = 0;
+  params.get(PARAM_FLAT_KEY_LAYOUT, &key_layout);
+  key_layout_ =
+      key_layout <= static_cast<uint32_t>(FlatKeyLayout::kPositionalWithHoles)
+          ? static_cast<FlatKeyLayout>(key_layout)
+          : FlatKeyLayout::kGeneric;
   params.get(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, &use_contiguous_memory_);
 
   use_external_vector_ = false;
@@ -160,19 +170,25 @@ int FlatStreamer<BATCH_SIZE>::init(
 template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::cleanup() {
   if (state_ == STATE_OPENED) {
-    this->close();
+    const int status = this->close();
+    if (status != 0) return status;
   }
 
+  LOG_DEBUG("FlatStreamer cleanup");
+  return abort_open();
+}
+
+template <size_t BATCH_SIZE>
+int FlatStreamer<BATCH_SIZE>::abort_open() {
   entity_.reset();
   quantizer_.reset();
 
-  LOG_DEBUG("FlatStreamer cleanup");
   state_ = STATE_INIT;
   return 0;
 }
 
 template <size_t BATCH_SIZE>
-int FlatStreamer<BATCH_SIZE>::open(IndexStorage::Pointer stg) {
+int FlatStreamer<BATCH_SIZE>::open(IndexStorage::Pointer stg) try {
   if (!stg) {
     LOG_ERROR("Failed to open for invalid storage");
     return IndexError_InvalidArgument;
@@ -199,6 +215,7 @@ int FlatStreamer<BATCH_SIZE>::open(IndexStorage::Pointer stg) {
   entity_->set_linear_list_count(1);
   entity_->set_use_key_info_map(use_key_info_map_);
   entity_->set_use_external_vector(use_external_vector_);
+  entity_->set_key_layout(key_layout_);
   entity_->set_quantizer(quantizer_);
   *entity_->mutable_meta() = meta_;
 
@@ -223,6 +240,8 @@ int FlatStreamer<BATCH_SIZE>::open(IndexStorage::Pointer stg) {
   state_ = STATE_OPENED;
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
@@ -274,8 +293,7 @@ IndexStreamer::Context::UPointer FlatStreamer<BATCH_SIZE>::create_context()
     LOG_ERROR("Failed to create Context, open storage first!");
     return Context::UPointer();
   }
-  return IndexStreamer::Context::Pointer(
-      new FlatStreamerContext<BATCH_SIZE>(this));
+  return FlatStreamerContext<BATCH_SIZE>::Create(this);
 }
 
 template <size_t BATCH_SIZE>
@@ -285,9 +303,16 @@ IndexProvider::Pointer FlatStreamer<BATCH_SIZE>::create_provider() const {
 }
 
 template <size_t BATCH_SIZE>
+int FlatStreamer<BATCH_SIZE>::create_merge_source_snapshot(
+    IndexProvider::Pointer *provider) const {
+  if (state_ != STATE_OPENED || !entity_) return IndexError_NoReady;
+  return entity_->create_merge_source_snapshot(provider);
+}
+
+template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::add_impl(uint64_t pkey, const void *query,
                                        const IndexQueryMeta &qmeta,
-                                       Context::UPointer &context) {
+                                       Context::UPointer &context) try {
   if (!query || qmeta.dimension() != meta_.dimension() ||
       qmeta.data_type() != meta_.data_type() ||
       qmeta.element_size() != meta_.element_size()) {
@@ -335,12 +360,14 @@ int FlatStreamer<BATCH_SIZE>::add_impl(uint64_t pkey, const void *query,
   }
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::add_with_id_impl(uint32_t id, const void *query,
                                                const IndexQueryMeta &qmeta,
-                                               Context::Pointer &context) {
+                                               Context::Pointer &context) try {
   if (!query || qmeta.dimension() != meta_.dimension() ||
       qmeta.data_type() != meta_.data_type() ||
       qmeta.element_size() != meta_.element_size()) {
@@ -381,13 +408,34 @@ int FlatStreamer<BATCH_SIZE>::add_with_id_impl(uint32_t id, const void *query,
   }
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+template <size_t BATCH_SIZE>
+int FlatStreamer<BATCH_SIZE>::prepare_add_with_id(
+    uint32_t id, const void *query, const IndexQueryMeta &qmeta,
+    Context::Pointer &context, std::unique_ptr<PreparedAdd> *out) {
+  if (state_ != STATE_OPENED || use_external_vector_)
+    return IndexError_Unsupported;
+  if (!query || qmeta.dimension() != meta_.dimension() ||
+      qmeta.data_type() != meta_.data_type() ||
+      qmeta.element_size() != meta_.element_size())
+    return IndexError_InvalidArgument;
+  if (!dynamic_cast<FlatStreamerContext<BATCH_SIZE> *>(context.get()))
+    return IndexError_Cast;
+  READ_LOCK_GUARD_DEFER(dump_mutex_, dump_lock);
+  if (!dump_lock.try_lock()) return IndexError_Unsupported;
+  return entity_->prepare_add_vector_with_id(id, query, qmeta.element_size(),
+                                             out);
 }
 
 template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
                                              const IndexQueryMeta &qmeta,
                                              uint32_t count,
-                                             Context::Pointer &context) const {
+                                             Context::Pointer &context) const
+    try {
   if (use_external_vector_) {
     if (state_ != STATE_OPENED) return IndexError_NoReady;
     return search_external(query, qmeta, count, nullptr, context);
@@ -407,12 +455,16 @@ int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
     bf_context->reset(this);
   }
 
-  if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
+  if (!bf_context->threshold_is_valid()) {
+    bf_context->release_candidates();
+    return IndexError_NoReady;
+  }
 
   if (bf_context->group_by_search()) {
     return group_by_search_impl(query, qmeta, count, context);
   }
 
+  FlatQueryContext::ResultBatch results(*bf_context, /*grouped=*/false);
   bf_context->reset_results(count);
 
   for (size_t q = 0; q < count; ++q) {
@@ -432,7 +484,13 @@ int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
     bf_context->topk_to_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
-  return 0;
+  return results.publish();
+} catch (const FlatStreamerEntity::ReadError &error) {
+  if (context) context->reset();
+  return error.status;
+} catch (const std::bad_alloc &) {
+  if (context) context->reset();
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
@@ -440,12 +498,19 @@ int FlatStreamer<BATCH_SIZE>::search_bf_by_p_keys_impl(
     const void *query, const std::vector<std::vector<uint64_t>> &p_keys,
     const IndexQueryMeta &qmeta, uint32_t count,
     Context::Pointer &context) const {
-  if (use_external_vector_) {
-    if (state_ != STATE_OPENED) return IndexError_NoReady;
-    return search_external(query, qmeta, count, &p_keys, context);
-  }
   if (state_ != STATE_OPENED) return IndexError_NoReady;
   if (count == 0 || count > p_keys.size()) return IndexError_InvalidArgument;
+  return search_bf_by_key_rows(query, p_keys.data(), qmeta, count, context);
+}
+
+template <size_t BATCH_SIZE>
+int FlatStreamer<BATCH_SIZE>::search_bf_by_key_rows(
+    const void *query, const std::vector<uint64_t> *p_keys,
+    const IndexQueryMeta &qmeta, uint32_t count,
+    Context::Pointer &context) const try {
+  if (state_ != STATE_OPENED) return IndexError_NoReady;
+  if (use_external_vector_)
+    return search_external(query, qmeta, count, p_keys, context);
   ailego_assert(query && count && !!context);
   ailego_assert(quantizer_ || metric_->is_matched(meta_, qmeta));
 
@@ -460,12 +525,16 @@ int FlatStreamer<BATCH_SIZE>::search_bf_by_p_keys_impl(
     bf_context->reset(this);
   }
 
-  if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
-
-  if (bf_context->group_by_search()) {
-    return group_by_search_p_keys_impl(query, p_keys, qmeta, count, context);
+  if (!bf_context->threshold_is_valid()) {
+    bf_context->release_candidates();
+    return IndexError_NoReady;
   }
 
+  if (bf_context->group_by_search()) {
+    return group_by_search_key_rows(query, p_keys, qmeta, count, context);
+  }
+
+  FlatQueryContext::ResultBatch results(*bf_context, /*grouped=*/false);
   bf_context->reset_results(count);
 
   for (size_t q = 0; q < count; ++q) {
@@ -485,17 +554,24 @@ int FlatStreamer<BATCH_SIZE>::search_bf_by_p_keys_impl(
     bf_context->take_topk_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
-  return 0;
+  return results.publish();
+} catch (const FlatStreamerEntity::ReadError &error) {
+  if (context) context->reset();
+  return error.status;
+} catch (const std::bad_alloc &) {
+  if (context) context->reset();
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
-int FlatStreamer<BATCH_SIZE>::search_external(
-    const void *query, const IndexQueryMeta &qmeta, uint32_t count,
-    const std::vector<std::vector<uint64_t>> *keys,
-    Context::Pointer &context) const {
+int FlatStreamer<BATCH_SIZE>::search_external(const void *query,
+                                              const IndexQueryMeta &qmeta,
+                                              uint32_t count,
+                                              const std::vector<uint64_t> *keys,
+                                              Context::Pointer &context) const
+    try {
   auto *ctx = dynamic_cast<FlatStreamerContext<BATCH_SIZE> *>(context.get());
-  if (!ctx || !query || !count || (keys && keys->size() < count) ||
-      qmeta.meta_type() != meta_.meta_type() ||
+  if (!ctx || !query || !count || qmeta.meta_type() != meta_.meta_type() ||
       qmeta.data_type() != meta_.data_type() ||
       qmeta.dimension() != meta_.dimension() ||
       qmeta.element_size() != meta_.element_size()) {
@@ -503,8 +579,15 @@ int FlatStreamer<BATCH_SIZE>::search_external(
   }
   if (ctx->magic() != magic_) ctx->reset(this);
   const auto *source = ctx->vector_source();
-  if (!source || !ctx->threshold_is_valid()) return IndexError_NoReady;
-  if (ctx->group_by_search()) return IndexError_Unsupported;
+  if (!source || !ctx->threshold_is_valid()) {
+    ctx->release_candidates();
+    return IndexError_NoReady;
+  }
+  if (ctx->group_by_search()) {
+    ctx->release_candidates();
+    return IndexError_Unsupported;
+  }
+  FlatQueryContext::ResultBatch results(*ctx, /*grouped=*/false);
   ctx->reset_results(count);
   // Bound both pointer scratch space and per-request pinned vector bytes.
   const uint32_t batch_limit = static_cast<uint32_t>(std::min<size_t>(
@@ -512,13 +595,14 @@ int FlatStreamer<BATCH_SIZE>::search_external(
       std::max<size_t>(BATCH_SIZE, read_block_size_ / meta_.element_size())));
   auto *scratch = ctx->search_scratch();
 
-  for (uint32_t q = 0; q < count; ++q) {
+  for (size_t q = 0; q < count; ++q) {
     const void *current_query =
         static_cast<const char *>(query) + q * qmeta.element_size();
     auto *heap = ctx->result_heap();
     heap->clear();
     // Destroy the outstanding lease before its cursor, including on errors.
     VectorIterator::Pointer cursor;
+    ailego::MemoryReservation batch_memory;
     VectorBatch batch;
     if (!keys) cursor = source->create_iterator();
     auto clear_batch = [&]() {
@@ -614,8 +698,13 @@ int FlatStreamer<BATCH_SIZE>::search_external(
           break;
       }
     } else {
-      std::vector<uint32_t> ids;
+      ailego::BudgetedVector<uint32_t> ids;
       ids.reserve(batch_limit);
+      auto &pointer_batch = std::get<PointerBatch>(batch);
+      ailego::ReserveVectorCapacity(pointer_batch.ids, batch_memory,
+                                    batch_limit);
+      ailego::ReserveVectorCapacity(pointer_batch.vectors, batch_memory,
+                                    batch_limit);
       auto read_batch = [&]() -> int {
         if (ids.empty()) return 0;
         if (keys) {
@@ -636,14 +725,14 @@ int FlatStreamer<BATCH_SIZE>::search_external(
         if (ids.empty()) return 0;
         clear_batch();
         auto &pointers = std::get<PointerBatch>(batch);
-        pointers.ids = ids;
+        pointers.ids.assign(ids.begin(), ids.end());
         pointers.vectors.resize(ids.size());
         source->get_vectors(ids.data(), ids.size(), pointers.vectors.data());
         int ret = consume();
         ids.clear();
         return ret;
       };
-      auto read_candidates = [&](const std::vector<uint64_t> &candidates) {
+      auto read_candidates = [&](const auto &candidates) {
         for (auto key : candidates) {
           if (key >= kInvalidNodeId) continue;
           ids.push_back(static_cast<uint32_t>(key));
@@ -655,13 +744,13 @@ int FlatStreamer<BATCH_SIZE>::search_external(
         return read_batch();
       };
       if (keys) {
-        int ret = read_candidates((*keys)[q]);
+        int ret = read_candidates(keys[q]);
         if (ret != 0) return ret;
       } else {
         // Sources without a scan cursor can use the existing random reads.
         // Fix the scan length and copy only one batch of registered IDs.
         const size_t registered_count = entity_->registered_key_count();
-        std::vector<uint64_t> registered_keys;
+        ailego::BudgetedVector<uint64_t> registered_keys;
         for (size_t offset = 0; offset < registered_count;
              offset += batch_limit) {
           entity_->get_registered_keys(
@@ -675,18 +764,17 @@ int FlatStreamer<BATCH_SIZE>::search_external(
     clear_batch();
     ctx->take_topk_result(q);
     if (ctx->fetch_vector()) {
-      // Match HNSW's borrowed random-access result contract. Scan pages have
-      // already been released, so result pointers must come from the source.
-      for (auto &doc : *ctx->mutable_result(q)) {
-        const void *vector = source->get_vector(doc.key());
-        if (!vector) return IndexError_NoExist;
-        IndexStorage::MemoryBlock block;
-        block.reset(const_cast<void *>(vector));
-        doc = IndexDocument(doc.key(), doc.score(), doc.index(), block);
-      }
+      const int ret = ctx->attach_external_vectors(q, *source);
+      if (ret != 0) return ret;
     }
   }
-  return 0;
+  return results.publish();
+} catch (const FlatStreamerEntity::ReadError &error) {
+  if (context) context->reset();
+  return error.status;
+} catch (const std::bad_alloc &) {
+  if (context) context->reset();
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
@@ -717,6 +805,7 @@ int FlatStreamer<BATCH_SIZE>::search_by_p_keys_fast(
     return IndexError_InvalidArgument;
   }
   if (flat_context->magic() != magic_) flat_context->reset(this);
+  flat_context->clear_query_results();
   return entity_->search_by_p_keys_fast(query, keys, output_ids, output_scores,
                                         topk, flat_context->search_scratch());
 }
@@ -733,7 +822,8 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return IndexError_InvalidArgument;
   }
 
-  bf_context->resize_group_results(count);
+  FlatQueryContext::ResultBatch results(*bf_context, /*grouped=*/true);
+  bf_context->reset_group_results(count);
   if (!bf_context->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
@@ -743,30 +833,46 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return bf_context->group_by()(key);
   };
 
-  auto iterator = entity_->creater_iterator();
-
+  const size_t rows_per_block = entity_->block_vector_count();
+  std::array<uint64_t, kDefaultBlockVecCount> keys;
+  if (rows_per_block == 0 || rows_per_block > keys.size()) {
+    return IndexError_InvalidFormat;
+  }
+  const size_t total = entity_->vector_count();
   for (size_t q = 0; q < count; ++q) {
     bf_context->group_topk_heaps().clear();
-    for (node_id_t id = 0; id < entity_->vector_count(); ++id) {
-      uint64_t key = entity_->key(id);
-      if (!bf_context->filter().is_valid() || !bf_context->filter()(key)) {
+    GroupCandidateCollector groups(bf_context->group_num(),
+                                   bf_context->group_topk());
+    for (size_t first = 0; first < total; first += rows_per_block) {
+      const size_t rows = std::min(rows_per_block, total - first);
+      const int status =
+          entity_->get_live_keys_in_block(first, rows, keys.data());
+      if (status != 0) return status;
+      for (size_t row = 0; row < rows; ++row) {
+        const uint64_t key = keys[row];
+        if (key == kInvalidKey ||
+            (bf_context->filter().is_valid() && bf_context->filter()(key))) {
+          continue;
+        }
         dist_t dist = 0;
         IndexStorage::MemoryBlock block;
-        if (entity_->get_vector_by_key(key, block) != 0) continue;
+        int read_ret = entity_->get_vector_by_key(key, block);
+        if (read_ret == IndexError_NoExist) continue;
+        if (read_ret != 0) throw FlatStreamerEntity::ReadError{read_ret};
         entity_->row_major_distance(query, block.data(), 1, &dist);
 
         std::string group_id = group_by(key);
-        auto &topk_heap = bf_context->group_topk_heaps()[group_id];
-        if (topk_heap.empty()) {
-          topk_heap.limit(bf_context->group_topk());
-        }
-        topk_heap.emplace(key, dist);
+        int ret = groups.add(group_id, key, dist);
+        if (ret != 0) return ret;
       }
     }
+    int ret = groups.finish_heaps(bf_context->group_topk_heaps(),
+                                  bf_context->group_topk());
+    if (ret != 0) return ret;
     bf_context->topk_to_group_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
-  return 0;
+  return results.publish();
 }
 
 template <size_t BATCH_SIZE>
@@ -776,6 +882,14 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
     Context::Pointer &context) const {
   if (use_external_vector_) return IndexError_Unsupported;
   if (count == 0 || count > p_keys.size()) return IndexError_InvalidArgument;
+  return group_by_search_key_rows(query, p_keys.data(), qmeta, count, context);
+}
+
+template <size_t BATCH_SIZE>
+int FlatStreamer<BATCH_SIZE>::group_by_search_key_rows(
+    const void *query, const std::vector<uint64_t> *p_keys,
+    const IndexQueryMeta &qmeta, uint32_t count,
+    Context::Pointer &context) const {
   FlatStreamerContext<BATCH_SIZE> *bf_context =
       dynamic_cast<FlatStreamerContext<BATCH_SIZE> *>(context.get());
   if (!bf_context) {
@@ -783,7 +897,8 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
     return IndexError_InvalidArgument;
   }
 
-  bf_context->resize_group_results(count);
+  FlatQueryContext::ResultBatch results(*bf_context, /*grouped=*/true);
+  bf_context->reset_group_results(count);
   if (!bf_context->group_by().is_valid()) {
     LOG_ERROR("Invalid group-by function");
     return IndexError_InvalidArgument;
@@ -793,30 +908,32 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
     return bf_context->group_by()(key);
   };
 
-  auto iterator = entity_->creater_iterator();
-
   for (size_t q = 0; q < count; ++q) {
     bf_context->group_topk_heaps().clear();
+    GroupCandidateCollector groups(bf_context->group_num(),
+                                   bf_context->group_topk());
     for (node_id_t idx = 0; idx < p_keys[q].size(); ++idx) {
       uint64_t key = p_keys[q][idx];
       if (!bf_context->filter().is_valid() || !bf_context->filter()(key)) {
         dist_t dist = 0;
         IndexStorage::MemoryBlock block;
-        if (entity_->get_vector_by_key(key, block) != 0) continue;
+        int read_ret = entity_->get_vector_by_key(key, block);
+        if (read_ret == IndexError_NoExist) continue;
+        if (read_ret != 0) throw FlatStreamerEntity::ReadError{read_ret};
         entity_->row_major_distance(query, block.data(), 1, &dist);
 
         std::string group_id = group_by(key);
-        auto &topk_heap = bf_context->group_topk_heaps()[group_id];
-        if (topk_heap.empty()) {
-          topk_heap.limit(bf_context->group_topk());
-        }
-        topk_heap.emplace(key, dist);
+        int ret = groups.add(group_id, key, dist);
+        if (ret != 0) return ret;
       }
     }
+    int ret = groups.finish_heaps(bf_context->group_topk_heaps(),
+                                  bf_context->group_topk());
+    if (ret != 0) return ret;
     bf_context->topk_to_group_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
-  return 0;
+  return results.publish();
 }
 
 // The direct operation is not virtual on the streamer.

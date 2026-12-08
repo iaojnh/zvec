@@ -14,8 +14,10 @@
 
 #pragma once
 
-#include <future>
+#include <atomic>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include "token_filter.h"
@@ -42,10 +44,40 @@ class TokenizerPipeline {
 };
 
 using TokenizerPipelinePtr = std::shared_ptr<TokenizerPipeline>;
-// get() performs deferred construction once on the calling thread, including
-// when readers and writers first use the same pipeline concurrently.
-using PreparedTokenizerPipeline =
-    std::shared_future<Result<TokenizerPipelinePtr>>;
+// Copies share one initialization. Cache success, so a temporary budget
+// refusal can be retried through the same indexer and configuration.
+class PreparedTokenizerPipeline {
+ public:
+  PreparedTokenizerPipeline() = default;
+  explicit PreparedTokenizerPipeline(TokenizerPipelinePtr pipeline,
+                                     std::function<Status()> initialize = {})
+      : state_(std::make_shared<State>(std::move(pipeline),
+                                       std::move(initialize))) {}
+
+  bool valid() const {
+    return static_cast<bool>(state_);
+  }
+
+  bool ready() const {
+    return state_ && state_->ready.load(std::memory_order_acquire);
+  }
+
+  Result<TokenizerPipelinePtr> get() const;
+
+ private:
+  struct State {
+    State(TokenizerPipelinePtr value, std::function<Status()> load)
+        : pipeline(std::move(value)),
+          initialize(std::move(load)),
+          ready(!initialize) {}
+
+    TokenizerPipelinePtr pipeline;
+    std::function<Status()> initialize;
+    std::mutex mutex;
+    std::atomic<bool> ready;
+  };
+  std::shared_ptr<State> state_;
+};
 
 /*! Tokenizer factory
  *  Create TokenizerPipeline based on FtsIndexParams configuration.
@@ -60,6 +92,7 @@ class TokenizerFactory {
    *  \return        Tokenizer pipeline, or a detailed error status.
    */
   static Result<TokenizerPipelinePtr> create(const FtsIndexParams &params);
+  static Status validate(const FtsIndexParams &params);
 
   // Validate the configuration and bind external resources now. The embedded
   // Jieba dictionary can wait until a caller actually needs the pipeline.
@@ -70,6 +103,8 @@ class TokenizerFactory {
   static Status create_tokenizer(const std::string &tokenizer_name,
                                  const ailego::JsonObject &extra_json,
                                  TokenizerPtr *tokenizer);
+  static Result<std::vector<TokenFilterPtr>> create_filters(
+      const FtsIndexParams &params, const ailego::JsonObject &extras);
   static TokenFilterPtr create_filter(const std::string &filter_name);
 };
 

@@ -18,6 +18,7 @@
 #include "hnsw_rabitq_context.h"
 #include "hnsw_rabitq_dist_calculator.h"
 #include "hnsw_rabitq_entity.h"
+#include "hnsw_rabitq_streamer_entity.h"
 
 namespace zvec {
 namespace core {
@@ -29,7 +30,7 @@ class HnswRabitqAlgorithm {
 
  public:
   //! Constructor
-  explicit HnswRabitqAlgorithm(HnswRabitqEntity &entity);
+  explicit HnswRabitqAlgorithm(HnswRabitqStreamerEntity &entity);
 
   //! Destructor
   ~HnswRabitqAlgorithm() = default;
@@ -38,10 +39,10 @@ class HnswRabitqAlgorithm {
   int cleanup();
 
   //! Add a node to hnsw graph
-  //! @id:     the node unique id
   //! @level:  a node will be add to graph in each level [0, level]
   //! return 0 on success, or errCode in failure
-  int add_node(node_id_t id, level_t level, HnswRabitqContext *ctx);
+  int add_node(key_t key, bool with_id, level_t level, const void *encoded,
+               HnswRabitqContext *ctx);
 
   //! Initiate HnswRabitqAlgorithm
   int init() {
@@ -77,8 +78,8 @@ class HnswRabitqAlgorithm {
 
  private:
   //! Select in upper layer to get entry point for next layer search
-  void select_entry_point(level_t level, node_id_t *entry_point,
-                          ResultRecord *dist, HnswRabitqContext *ctx) const;
+  int select_entry_point(level_t level, node_id_t *entry_point,
+                         ResultRecord *dist, HnswRabitqContext *ctx) const;
 
   //! update node id neighbors from topkHeap, and reverse link is also updated
   void add_neighbors(node_id_t id, level_t level, TopkHeap &topk_heap,
@@ -87,9 +88,9 @@ class HnswRabitqAlgorithm {
   //! Given a node id and level, search the nearest neighbors in graph
   //! Note: the nearest neighbors result keeps in topk, and entry_point and
   //! dist will be updated to current level nearest node id and distance
-  void search_neighbors(level_t level, node_id_t *entry_point,
-                        ResultRecord *dist, TopkHeap &topk,
-                        HnswRabitqContext *ctx) const;
+  int search_neighbors(level_t level, node_id_t *entry_point,
+                       ResultRecord *dist, TopkHeap &topk,
+                       HnswRabitqContext *ctx) const;
 
   //! Update the node's neighbors
   void update_neighbors(HnswRabitqAddDistCalculator &dc, node_id_t id,
@@ -114,7 +115,7 @@ class HnswRabitqAlgorithm {
   static constexpr uint32_t kLockCnt{1U << 8};
   static constexpr uint32_t kLockMask{kLockCnt - 1U};
 
-  HnswRabitqEntity &entity_;
+  HnswRabitqStreamerEntity &entity_;
   mutable std::mt19937 mt_{};
   std::vector<double> level_probas_{};
 

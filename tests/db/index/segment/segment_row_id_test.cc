@@ -23,6 +23,7 @@
 #include <arrow/record_batch.h>
 #include <gtest/gtest.h>
 #include "db/common/constants.h"
+#include "db/index/storage/parquet_memory_pool.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "segment_test_fixture.h"
 
@@ -222,6 +223,31 @@ TEST_P(SegmentTest, ScanLocalRowIDIsSegmentLocal) {
 }
 
 
+TEST_P(SegmentTest, ScanLocalRowIDUsesStorageModeBudget) {
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
+      options_, 0, 10);
+  ASSERT_NE(nullptr, segment);
+  auto reader = segment->scan({LOCAL_ROW_ID, "id"});
+  ASSERT_NE(nullptr, reader);
+
+  // LOCAL_ROW_ID is synthesized by the query, outside the column cache.
+  auto *pool = detail::GetParquetQueryMemoryPool().get();
+  const auto baseline = pool->bytes_allocated();
+  std::shared_ptr<arrow::RecordBatch> batch;
+  auto status = reader->ReadNext(&batch);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  ASSERT_NE(nullptr, batch);
+  if (options_.enable_mmap_) {
+    EXPECT_EQ(baseline, pool->bytes_allocated());
+  } else {
+    EXPECT_GE(pool->bytes_allocated(), baseline + 10 * sizeof(uint64_t));
+  }
+  batch.reset();
+  EXPECT_EQ(baseline, pool->bytes_allocated());
+}
+
+
 TEST_P(SegmentTest, ScanOnlyLocalRowIDDoesNotExposeGlobalDocID) {
   auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 100, id_map_, delete_store_, version_manager_,
@@ -274,6 +300,30 @@ TEST_P(SegmentTest, DocCountDeleteFilterWithNonZeroGlobalDocID) {
 
   EXPECT_EQ(segment->doc_count(), 10);
   EXPECT_EQ(segment->doc_count(delete_store_->make_filter()), 8);
+}
+
+
+TEST_P(SegmentTest, DeleteFilterReportsInvalidLocalRow) {
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, *schema_, 0, 100, id_map_, delete_store_, version_manager_,
+      options_, 0, 2);
+  ASSERT_NE(segment, nullptr);
+  ASSERT_TRUE(segment->Delete(100).ok());
+
+  auto filter = segment->get_filter();
+  ASSERT_NE(filter, nullptr);
+  auto deleted = filter->is_filtered_checked(0);
+  ASSERT_TRUE(deleted);
+  EXPECT_TRUE(*deleted);
+  auto live = filter->is_filtered_checked(1);
+  ASSERT_TRUE(live);
+  EXPECT_FALSE(*live);
+
+  for (uint64_t row_id : {uint64_t{2}, uint64_t{1} << 32}) {
+    auto missing = filter->is_filtered_checked(row_id);
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error().code(), StatusCode::INVALID_ARGUMENT);
+  }
 }
 
 

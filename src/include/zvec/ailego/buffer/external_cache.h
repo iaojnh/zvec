@@ -138,6 +138,18 @@ class ExternalCache : public EvictableBlockOwner {
   ExternalCache &operator=(ExternalCache &&) = delete;
 
   Value acquire(const Key &key) {
+    return acquire(key, /*wait_for_load=*/true);
+  }
+
+  // An optional caller may start a cold load when a slot is immediately
+  // available, or pin an already resident value. It never joins a flight or
+  // waits for a loader slot. The loader itself still runs synchronously.
+  Value try_acquire(const Key &key) {
+    return acquire(key, /*wait_for_load=*/false);
+  }
+
+ private:
+  Value acquire(const Key &key, bool wait_for_load) {
     {
       std::shared_lock<Mutex> lock(mutex_);
       auto iter = table_.find(key);
@@ -149,7 +161,7 @@ class ExternalCache : public EvictableBlockOwner {
       }
     }
 
-    // Join an in-flight load before attempting reclamation.
+    // Recheck for an in-flight load before attempting reclamation.
     std::unique_lock<Mutex> lock(mutex_);
     auto iter = table_.find(key);
     if (iter != table_.end()) {
@@ -158,7 +170,7 @@ class ExternalCache : public EvictableBlockOwner {
         return value;
       }
       if (iter->second.loading) {
-        return wait_for_loading(key, lock);
+        return wait_for_load ? wait_for_loading(key, lock) : Value{};
       }
     }
 
@@ -172,7 +184,7 @@ class ExternalCache : public EvictableBlockOwner {
           return value;
         }
         if (iter->second.loading) {
-          return wait_for_loading(key, lock);
+          return wait_for_load ? wait_for_loading(key, lock) : Value{};
         }
       }
       if (active_loads_ < max_concurrent_loads_) {
@@ -183,13 +195,15 @@ class ExternalCache : public EvictableBlockOwner {
           release_empty_buckets();
           // Node/key/bucket allocation rolled back. Reclamation can call
           // this cache, so neither it nor a budget wait may hold mutex_.
-          if (metadata_retries++ == kRecycleAttempts) return Value{};
+          if (!wait_for_load || metadata_retries++ == kRecycleAttempts)
+            return Value{};
           lock.unlock();
           BlockEvictionQueue::get_instance().batch_recycle(256);
           lock.lock();
           continue;
         }
       }
+      if (!wait_for_load) return Value{};
       loader_slot_cv_.wait(lock);
     }
 
@@ -200,7 +214,10 @@ class ExternalCache : public EvictableBlockOwner {
     // Load outside the cache lock, then reserve before publication.
     lock.unlock();
     // Recheck capacity after waiting for a loader slot.
-    if (!ensure_capacity()) {
+    const bool has_capacity = wait_for_load
+                                  ? ensure_capacity()
+                                  : !MemoryLimitPool::get_instance().is_full();
+    if (!has_capacity) {
       finish_loading(key);
       return Value{};
     }
@@ -293,6 +310,7 @@ class ExternalCache : public EvictableBlockOwner {
     return value;
   }
 
+ public:
   //! Number of live or in-flight cache entries.
   size_t entry_count() {
     std::shared_lock<Mutex> lock(mutex_);

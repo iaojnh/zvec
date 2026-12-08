@@ -18,6 +18,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_version.h>
+#include "merge_source_file_state.h"
 #include "utility_params.h"
 
 namespace zvec {
@@ -25,7 +26,7 @@ namespace core {
 
 /*! MMap File Storage
  */
-class MMapFileStorage : public IndexStorage {
+class MMapFileStorage : public IndexStorage, public FileBackedStorage {
  public:
   /*! Index Storage Segment
    */
@@ -342,6 +343,10 @@ class MMapFileStorage : public IndexStorage {
   //! Retrieve magic number of index
   uint32_t magic() const override {
     return mapping_.magic();
+  }
+
+  ailego::File::Identity shared_file_identity() const override {
+    return mapping_.file_identity();
   }
 
  protected:

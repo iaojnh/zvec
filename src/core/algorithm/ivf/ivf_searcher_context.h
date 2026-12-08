@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
-
+#include <map>
 #include <optional>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/heap.h>
 #include "ivf_entity.h"
 #include "ivf_utility.h"
@@ -50,11 +51,10 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   //! Retrieve mutable result with index
   IndexDocumentList *mutable_result(size_t idx) override {
-    ailego_assert_with(idx < results_.size(), "invalid idx");
-    return &results_[idx];
+    return idx < results_.size() ? &results_[idx] : nullptr;
   }
 
-  inline IndexDocumentHeap *result_heap() {
+  inline IndexCandidateHeap *result_heap() {
     return &result_heap_;
   }
 
@@ -167,7 +167,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
   }
 
   //! Retrieve Mutable Query Result By Query Index
-  IndexDocumentHeap &mutable_result_heap() {
+  IndexCandidateHeap &mutable_result_heap() {
     return result_heap_;
   }
 
@@ -180,8 +180,24 @@ class IVFSearcherContext : public IndexSearcher::Context {
   }
 
   //! Reset all the query results
+  void reset() override {
+    result_heap_.release();
+    group_heaps_.clear();
+    group_results_.clear();
+    for (auto &result : results_) {
+      result.clear();
+      if (result.capacity() > 4096) IndexDocumentList().swap(result);
+    }
+  }
+
   void reset_results(size_t qnum) {
     results_.resize(qnum);
+    if (group_count_ && group_topk_ && group_by().is_valid()) {
+      group_results_.assign(qnum, {});
+    } else {
+      group_results_.clear();
+    }
+    group_heaps_.clear();
     stats_vec_.resize(qnum);
     for (size_t i = 0; i < qnum; ++i) {
       results_[i].clear();
@@ -222,13 +238,32 @@ class IVFSearcherContext : public IndexSearcher::Context {
     return stats_vec_[idx];
   }
 
-  void topk_to_result(uint32_t idx) {
-    topk_to_result(idx, result_heap_);
+  int topk_to_result(uint32_t idx) {
+    if (group_count_ && group_topk_ && group_by().is_valid()) {
+      auto &groups = group_results_[idx];
+      for (auto &entry : group_heaps_) {
+        entry.second.sort();
+        if (!entry.second.empty()) {
+          groups.emplace_back();
+          groups.back().set_group_id(entry.first);
+          for (const auto &doc : entry.second)
+            groups.back().mutable_docs()->emplace_back(doc.key(), doc.score());
+        }
+      }
+      std::sort(groups.begin(), groups.end(), [](const auto &a, const auto &b) {
+        if (a.docs()[0].score() != b.docs()[0].score())
+          return a.docs()[0].score() < b.docs()[0].score();
+        return a.group_id() < b.group_id();
+      });
+      if (groups.size() > group_count_) groups.resize(group_count_);
+      return 0;
+    }
+    return topk_to_result(idx, result_heap_);
   }
 
-  void topk_to_result(uint32_t idx, IndexDocumentHeap &heap) {
+  int topk_to_result(uint32_t idx, IndexCandidateHeap &heap) {
     if (ailego_unlikely(heap.size() == 0)) {
-      return;
+      return 0;
     }
 
     ailego_assert_with(idx < results_.size(), "invalid idx");
@@ -244,12 +279,17 @@ class IVFSearcherContext : public IndexSearcher::Context {
       key_t key = heap[i].key();
       if (fetch_vector_) {
         IndexStorage::MemoryBlock block;
-        entity_->get_vector_by_key(key, block);
-        results_[idx].emplace_back(key, score, key, block);
+        const int ret = entity_->get_vector_by_key(key, block);
+        if (ret != 0) {
+          results_[idx].clear();
+          return ret;
+        }
+        results_[idx].emplace_back(key, score, key, std::move(block));
       } else {
         results_[idx].emplace_back(key, score);
       }
     }
+    return 0;
   }
 
  private:
@@ -263,9 +303,16 @@ class IVFSearcherContext : public IndexSearcher::Context {
   std::optional<uint32_t> query_bruteforce_threshold_;
   std::optional<uint32_t> query_nprobe_;
   IndexSearcher::Context::Pointer centroid_searcher_ctx_{};
-  IndexDocumentHeap result_heap_;
-  std::vector<IndexDocumentList> results_{};
-  std::vector<Stats> stats_vec_{};
+  IndexCandidateHeap result_heap_;
+  ailego::BudgetedVector<IndexDocumentList> results_{};
+  ailego::BudgetedVector<Stats> stats_vec_{};
+  uint32_t group_count_{0};
+  uint32_t group_topk_{0};
+  std::map<std::string, IndexCandidateHeap, std::less<std::string>,
+           ailego::BudgetedAllocator<
+               std::pair<const std::string, IndexCandidateHeap>>>
+      group_heaps_;
+  ailego::BudgetedVector<IndexGroupDocumentList> group_results_;
 
   bool fetch_vector_{false};
   uint32_t topk_{0};

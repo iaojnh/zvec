@@ -38,6 +38,20 @@ namespace core {
 
 namespace {
 
+// The reader can create its I/O context on the first miss. Look it up again
+// at scope exit because cancellation may have destroyed or replaced it.
+auto search_workspace_guard(IOContext &ctx, bool buffer_backed) {
+  return ailego::ScopeGuard::Make([&ctx, buffer_backed] {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (buffer_backed && ctx && ctx->type == ailego::IOBackendType::kIoUring)
+      ctx->ring.release_read_workspace();
+#else
+    (void)ctx;
+    (void)buffer_backed;
+#endif
+  });
+}
+
 int map_read_error(int status) {
   return status == IndexError_NoMemory ? status : IndexError_Runtime;
 }
@@ -358,6 +372,13 @@ int DiskAnnIndexer::init(DiskAnnSearcherEntity &entity,
     return ret;
   }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+  // Reserve only for a search index, after its required allocations succeed.
+  if (buffer_backed_) {
+    static_cast<BufferPoolAlignedFileReader *>(reader_.get())
+        ->prepare_search_read_reserve();
+  }
+#endif
   return 0;
 }
 
@@ -1412,6 +1433,12 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
       std::min(std::max(8u, std::min(ctx->list_size() / beam_divisor, 32u)),
                max_beam_width);
 
+  auto *bp_reader =
+      buffer_backed_ ? static_cast<BufferPoolAlignedFileReader *>(reader_.get())
+                     : nullptr;
+  const auto release_workspace = search_workspace_guard(io_ctx, buffer_backed_);
+  const size_t workspace_bytes =
+      effective_beam_width * sector_num_per_node * DiskAnnUtil::kSectorSize;
   DiskAnnReadVector<diskann_id_t> frontier;
   frontier.reserve(2 * effective_beam_width);
   std::array<bool, MAX_IO_DEPTH> frontier_filtered;
@@ -1524,14 +1551,15 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
       }
 
       io_timer.reset();
-      const bool resident =
-          buffer_backed_ &&
-          static_cast<BufferPoolAlignedFileReader *>(reader_.get())
-              ->try_submit_cached_nodes(pending, frontier_read_reqs, io_ctx,
-                                        frontier.data(), max_node_size_,
-                                        node_per_sector_);
-      const int submit_ret =
-          resident ? 0 : reader_->submit(pending, frontier_read_reqs, io_ctx);
+      int submit_ret = 0;
+      if (!bp_reader) {
+        submit_ret = reader_->submit(pending, frontier_read_reqs, io_ctx);
+      } else if (!bp_reader->try_submit_cached_nodes(
+                     pending, frontier_read_reqs, io_ctx, frontier.data(),
+                     max_node_size_, node_per_sector_)) {
+        submit_ret = bp_reader->submit_for_search(pending, frontier_read_reqs,
+                                                  io_ctx, workspace_bytes);
+      }
       stats.io_us += io_timer.micro_seconds();
       if (submit_ret != 0) {
         LOG_ERROR("cached_beam_search: submit failed, ret=%d", submit_ret);
@@ -1664,6 +1692,14 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
                                    max_node_size_, DiskAnnUtil::kSectorSize);
 
     // knn_search prepared this query's PQ table during the first stage.
+    auto *bp_reader =
+        buffer_backed_
+            ? static_cast<BufferPoolAlignedFileReader *>(reader_.get())
+            : nullptr;
+    const auto release_workspace =
+        search_workspace_guard(io_ctx, buffer_backed_);
+    const size_t workspace_bytes =
+        beam_width_ * sector_num_per_node * DiskAnnUtil::kSectorSize;
 
     uint32_t num_ios = 0;
 
@@ -1732,7 +1768,10 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
 
         io_timer.reset();
 
-        int read_ret = reader_->read(frontier_read_reqs, io_ctx);
+        const int read_ret =
+            bp_reader ? bp_reader->read_for_search(frontier_read_reqs, io_ctx,
+                                                   workspace_bytes)
+                      : reader_->read(frontier_read_reqs, io_ctx);
         stats.io_us += io_timer.micro_seconds();
         if (read_ret != 0) {
           LOG_ERROR("cached_beam_search_by_group: reader_->read failed, ret=%d",

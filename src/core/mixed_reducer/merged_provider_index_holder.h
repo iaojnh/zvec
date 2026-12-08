@@ -17,8 +17,10 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_filter.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_provider.h>
@@ -34,11 +36,13 @@ class Quantizer;
 namespace core {
 
 /*! A multi-pass holder that presents multiple source providers as one dense
- *  sequence without materializing all source vectors.
+ *  sequence. Ordinal readers fetch source rows on demand.
  */
 class MergedProviderIndexHolder final : public IndexHolder,
                                         public OrdinalAccessHolder,
                                         public StableVectorHolder {
+  class SnapshotRows;
+
  public:
   typedef std::shared_ptr<MergedProviderIndexHolder> Pointer;
 
@@ -47,21 +51,42 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // Providers are created lazily so the holder does not retain one provider
     // (and its source-specific buffers) for every source at the same time.
     IndexStreamer::Pointer owner{};
+    // A versioned provider is fixed even when the owning streamer receives
+    // writes.
+    IndexProvider::Pointer version{};
     IndexReformer::Pointer reformer{};
     std::shared_ptr<turbo::Quantizer> quantizer{};
     IndexQueryMeta provider_meta{};
     // Decode with the quantizer (preferred) or the legacy reformer.
     bool need_revert{false};
+    bool snapshot_required{false};
+    // Decoded, retained rows in merged ordinal order for a mutable source.
+    std::shared_ptr<const SnapshotRows> snapshot_rows;
 
     // Filled by init() and consumed by each merged iterator.
     uint64_t logical_id_base{0};
     size_t provider_count{0};
     size_t iterated_count{0};
-    std::vector<uint64_t> keep_bits{};
+    ailego::BudgetedVector<uint64_t> keep_bits{};
+    // Exclusive merged end. Native readers address the unfiltered iterator
+    // rank.
+    size_t output_end{0};
+    bool native_ordinals{false};
+    bool native_batches{false};
+    OrdinalAccessHolder::ReaderState::Pointer ordinal_state;
+    bool consecutive_keys{false};
+    bool positioned{false};
+    uint64_t first_position{0};
+    uint64_t first_key{0};
+    size_t key_offset{0};
+    ailego::BudgetedVector<size_t> kept_per_group{};
+    size_t iterator_rank(size_t retained_rank) const;
   };
 
   MergedProviderIndexHolder(IndexQueryMeta output_meta,
-                            std::vector<Source> sources);
+                            std::vector<Source> sources,
+                            ailego::MemoryReservation source_memory = {},
+                            bool prefer_ordinal_reads = false);
 
   //! Scan source keys once, cache the filter decisions and calculate count.
   int init(const IndexFilter &filter, std::atomic<bool> *stop_flag = nullptr);
@@ -86,6 +111,13 @@ class MergedProviderIndexHolder final : public IndexHolder,
  private:
   class Iterator;
   class OrdinalReader;
+  class OrdinalIterator;
+  struct OrdinalMap;
+
+  int prepare_ordinal_map();
+  int build_ordinal_map(OrdinalMap &map);
+  IndexHolder::Iterator::Pointer create_native_iterator(size_t begin,
+                                                        size_t end);
 
   IndexProvider::Pointer acquire_provider(size_t source_index,
                                           bool validate_planned_count);
@@ -94,11 +126,19 @@ class MergedProviderIndexHolder final : public IndexHolder,
   void set_status(int status);
 
   IndexQueryMeta output_meta_{};
+  ailego::MemoryReservation source_memory_;
   std::vector<Source> sources_{};
   size_t count_{0};
   size_t filtered_count_{0};
   bool has_filter_{false};
   bool initialized_{false};
+  bool prefer_ordinal_reads_{false};
+  bool native_iteration_{false};
+  bool native_batches_{false};
+  // Only sources without native ordinal access or consecutive keys need a map.
+  size_t key_count_{0};
+  std::mutex ordinal_mutex_;
+  std::shared_ptr<OrdinalMap> ordinal_map_;
   std::atomic<int> status_{0};
   std::atomic<bool> *stop_flag_{nullptr};
 };

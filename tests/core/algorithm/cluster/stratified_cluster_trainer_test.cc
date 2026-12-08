@@ -13,9 +13,14 @@
 // limitations under the License.
 
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_factory.h>
+#include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_trainer.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/holder_cluster.h"
@@ -220,6 +225,66 @@ TEST_F(StratifiedTrainerInputTest, UnknownSizeMaterializesActualSampleCount) {
   }
 }
 
+TEST_F(StratifiedTrainerInputTest, FailedInputNeverMountsPartialSamples) {
+  class FailingHolder : public TrainerTestHolder {
+   public:
+    explicit FailingHolder(bool fail_on_next) : fail_on_next_(fail_on_next) {}
+    IndexHolder::Iterator::Pointer create_iterator() override {
+      class FailingRow : public IndexHolder::Iterator {
+       public:
+        explicit FailingRow(bool fail_on_next) : fail_on_next_(fail_on_next) {}
+        bool is_valid() const override {
+          return status_ == 0;
+        }
+        const void *data() const override {
+          if (!fail_on_next_) {
+            status_ = IndexError_Canceled;
+            return nullptr;
+          }
+          return &value_;
+        }
+        uint64_t key() const override {
+          return 0;
+        }
+        void next() override {
+          status_ = IndexError_ReadData;
+        }
+        int status() const override {
+          return status_;
+        }
+
+       private:
+        bool fail_on_next_;
+        mutable int status_{0};
+        float value_{1.0f};
+      };
+      return std::make_unique<FailingRow>(fail_on_next_);
+    }
+
+   private:
+    bool fail_on_next_;
+  };
+
+  for (uint32_t sample_count : {0u, 4u}) {
+    for (bool fail_on_next : {false, true}) {
+      SCOPED_TRACE(sample_count);
+      SCOPED_TRACE(fail_on_next);
+      calls = {};
+      calls.holder_result = IndexError_NotImplemented;
+      auto trainer = make_trainer(sample_count);
+      auto source = std::make_shared<FailingHolder>(fail_on_next);
+      ASSERT_NE(nullptr, trainer);
+      EXPECT_EQ(fail_on_next ? IndexError_ReadData : IndexError_Canceled,
+                trainer->train(threads, source));
+      EXPECT_EQ(0u, calls.mount_calls);
+      EXPECT_EQ(0u, trainer->stats().trained_count());
+      EXPECT_EQ(0,
+                trainer->train(threads, std::make_shared<TrainerTestHolder>()));
+      EXPECT_EQ(1u, calls.mount_calls);
+    }
+  }
+}
+
 TEST_F(StratifiedTrainerInputTest, FullRatiosAvoidOverflowAndUseHolder) {
   for (float ratio : {1.0f, 2.0f, std::numeric_limits<float>::max()}) {
     SCOPED_TRACE(ratio);
@@ -252,6 +317,81 @@ TEST_F(StratifiedTrainerInputTest, InvalidRatiosDoNotConsumeInput) {
   EXPECT_EQ(0u, holder->iterator_calls);
   EXPECT_EQ(0u, calls.holder_calls);
   EXPECT_EQ(0u, calls.mount_calls);
+}
+
+TEST(StratifiedTrainerLoad, OwnsCentroidsWithoutTemporaryStorage) {
+  const std::filesystem::path root = "stratified-readonly-load";
+  std::filesystem::create_directories(root / "temp");
+  auto clean =
+      ailego::ScopeGuard::Make([&] { std::filesystem::remove_all(root); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore_budget =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  const std::string file = (root / "model").string();
+  const IndexMeta meta(IndexMeta::DT_FP32, 512);
+  std::vector<float> row(meta.dimension());
+  IndexCluster::CentroidList centroids;
+  for (size_t i = 0; i < 64; ++i) {
+    row.front() = static_cast<float>(i);
+    centroids.emplace_back(row.data(), meta.element_size());
+  }
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->init({}));
+  ASSERT_EQ(0, dumper->create(file));
+  ASSERT_EQ(0, IndexHelper::SerializeToDumper(meta, dumper.get()));
+  ASSERT_EQ(0, IndexCluster::Dump(meta, centroids, dumper));
+  ASSERT_EQ(0, dumper->close());
+
+  const std::string buffered_file = (root / "buffered-model").string();
+  {
+    auto storage = IndexFactory::CreateStorage("BufferStorage");
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(buffered_file, true));
+    ASSERT_EQ(0, IndexHelper::SerializeToStorage(meta, storage.get()));
+    IndexBundle::Pointer bundle;
+    ASSERT_EQ(0, IndexCluster::Serialize(meta, centroids, &bundle));
+    for (const auto &[name, blob] : bundle->all()) {
+      ASSERT_EQ(0, storage->append(name, blob.size()));
+      auto segment = storage->get(name);
+      ASSERT_NE(nullptr, segment);
+      ASSERT_EQ(blob.size(), segment->write(0, blob.buffer(), blob.size()));
+    }
+    ASSERT_EQ(0, storage->close());
+  }
+
+  ASSERT_TRUE(
+      ailego::FileHelper::SetTemporaryDirectory((root / "temp").string()));
+  auto restore_temp = ailego::ScopeGuard::Make(
+      [] { EXPECT_TRUE(ailego::FileHelper::SetTemporaryDirectory({})); });
+  ASSERT_TRUE(std::filesystem::remove(root / "temp"));
+  for (const char *backend : {"MMapFileReadStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(std::strcmp(backend, "BufferStorage") == 0
+                                   ? buffered_file
+                                   : file,
+                               false));
+    auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+    ASSERT_NE(nullptr, trainer);
+    ASSERT_EQ(0, trainer->load(storage));
+    ASSERT_EQ(0, storage->close());
+    auto model = trainer->indexes();
+    ASSERT_NE(nullptr, model);
+    IndexCluster::CentroidList loaded;
+    ASSERT_EQ(0, IndexCluster::Deserialize(meta, std::move(model), &loaded));
+    ASSERT_EQ(centroids.size(), loaded.size());
+    for (size_t i = 0; i < loaded.size(); ++i) {
+      ASSERT_EQ(0, loaded[i].read_feature(row.data(), meta.element_size()));
+      EXPECT_EQ(static_cast<float>(i), row.front());
+    }
+  }
 }
 
 }  // namespace

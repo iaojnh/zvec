@@ -133,9 +133,22 @@ TEST_F(MemStoreTest, ClosePropagatesFlushAndFooterFailures) {
     EXPECT_NE(std::string::npos,
               status.message().find(fail_write ? "injected write failure"
                                                : "injected footer failure"));
-    EXPECT_NE(nullptr, store_->writer_);
+    EXPECT_EQ(nullptr, store_->writer_);
+    EXPECT_EQ(0u, store_->flushed_batches_);
     EXPECT_FALSE(store_->batches_.empty());
   }
+  ASSERT_TRUE(store_->close().ok());
+  auto reopened = arrow::io::ReadableFile::Open(store_->path());
+  ASSERT_TRUE(reopened.ok()) << reopened.status();
+  auto reader = arrow::ipc::RecordBatchFileReader::Open(*reopened);
+  ASSERT_TRUE(reader.ok()) << reader.status();
+  ASSERT_EQ(1, (*reader)->num_record_batches());
+  auto batch = (*reader)->ReadRecordBatch(0);
+  ASSERT_TRUE(batch.ok()) << batch.status();
+  ASSERT_EQ(1, (*batch)->num_rows());
+  EXPECT_EQ(0u, std::static_pointer_cast<arrow::UInt64Array>(
+                    (*batch)->GetColumnByName("id"))
+                    ->Value(0));
 }
 
 // Test constructor
@@ -886,9 +899,9 @@ TEST_F(MemStoreTest, ThreadSafety) {
 
   for (int t = 0; t < num_threads; ++t) {
     futures.push_back(
-        std::async(std::launch::async, [this, t, inserts_per_thread]() {
-          for (int i = 0; i < inserts_per_thread; ++i) {
-            uint64_t doc_id = t * inserts_per_thread + i;
+        std::async(std::launch::async, [this, t, count = inserts_per_thread]() {
+          for (int i = 0; i < count; ++i) {
+            uint64_t doc_id = t * count + i;
             store_->insert(CreateDoc(doc_id));
           }
         }));

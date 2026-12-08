@@ -83,6 +83,19 @@ struct MemoryLimitPoolTestPeer {
                              ProcessRssBudget::ResidentSample sample) {
     return pool.process_rss_.publish_resident_sample(token, sample);
   }
+  // These concurrency tests intentionally exercise a delayed witness, even
+  // on systems whose production controller no longer requests one.
+  static bool configure_witness_limit(MemoryLimitPool &pool, size_t limit) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    return pool.process_rss_.configure(
+        limit, &MemoryHelper::SelfRSS, nullptr, 0,
+        +[]() -> ProcessRssBudget::ResidentSample {
+          return {MemoryHelper::SelfRSS(), 0};
+        });
+#else
+    return pool.configure_process_rss_limit(limit);
+#endif
+  }
   static bool configure_rss_reader(MemoryLimitPool &pool, size_t limit,
                                    ProcessRssBudget::Reader reader) {
     return pool.process_rss_.configure(limit, reader);
@@ -574,6 +587,41 @@ TEST_F(CacheMappingRssTest, QueueSlotsSpendTheirExistingMappingReservation) {
 }
 
 #if (defined(__linux__) && !defined(__ANDROID__)) || \
+    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+TEST_F(CacheMappingRssTest, ProcessWorkspaceFitsBesideResidentPoolPages) {
+  BudgetedMappedBuffer mapping;
+  constexpr size_t bytes = 32 * kMiB;
+  ASSERT_EQ(0, mapping.resize(bytes));
+  std::memset(mapping.data(), 0x55, bytes);
+  const auto sample = MemoryLimitPoolTestPeer::sample(true);
+  ASSERT_GE(sample.owned_resident, bytes);
+  ASSERT_TRUE(pool_.configure_process_rss_limit(sample.rss + bytes / 2));
+  auto cleanup = ScopeGuard::Make([&] {
+    MemoryLimitPoolTestPeer::stop_background(pool_);
+    pool_.configure_process_rss_limit(0);
+  });
+#if defined(__APPLE__) && TARGET_OS_OSX
+  EXPECT_GT(MemoryLimitPoolTestPeer::rss_room(pool_), 0u);
+  EXPECT_FALSE(MemoryLimitPoolTestPeer::needs_proof(pool_));
+#else
+  // A cheap RSS observation counts the mapping in both RSS and backing.
+  // Fresh ownership proof must make room even when the query pins that data.
+  ASSERT_EQ(0u, MemoryLimitPoolTestPeer::rss_room(pool_));
+#endif
+  MemoryLimitPoolTestPeer::start_background(pool_);
+  std::vector<uint8_t, ProcessRssAllocator<uint8_t>> workspace;
+  ASSERT_NO_THROW(workspace.resize(2048, 1));
+  EXPECT_EQ(1, workspace.back());
+  EXPECT_EQ(0x55, mapping.data()[bytes - 1]);
+
+  ASSERT_TRUE(pool_.configure_process_rss_limit(bytes / 2));
+  ASSERT_GT(pool_.process_rss(), bytes / 2);
+  EXPECT_THROW(workspace.reserve(workspace.capacity() + 1), std::bad_alloc);
+  EXPECT_EQ(2048u, workspace.size());
+}
+#endif
+
+#if (defined(__linux__) && !defined(__ANDROID__)) || \
     (defined(__APPLE__) && TARGET_OS_OSX)
 TEST_F(CacheMappingRssTest, PermanentNativeAllowanceKeepsQueueBackingCharged) {
   ASSERT_EXIT(
@@ -665,8 +713,13 @@ TEST_F(CacheMappingRssTest, RealMappedAllocatorsKeepTheirLiveRefaultAllowance) {
     std::memset(data, 0x55, bytes);
     ASSERT_TRUE(
         pool_.configure_process_rss_limit(MemoryHelper::SelfRSS() + 32 * kMiB));
+#if defined(__APPLE__) && TARGET_OS_OSX
+    EXPECT_FALSE(MemoryLimitPoolTestPeer::needs_proof(pool_));
+    EXPECT_EQ(0u, MemoryLimitPoolTestPeer::begin_sample(pool_).configuration);
+#else
     EXPECT_TRUE(MemoryLimitPoolTestPeer::needs_proof(pool_));
     ASSERT_TRUE(MemoryLimitPoolTestPeer::prove_residency(pool_));
+#endif
     const size_t before = MemoryLimitPoolTestPeer::rss_room(pool_);
     EXPECT_GE(before, 16 * kMiB);
     {
@@ -1080,8 +1133,8 @@ TEST_F(CacheMappingRssTest, RssWaitersPreservePrepaidNativePageCapacity) {
   for (int api = 0; api < 4; ++api) {
     for (const size_t growth : {size_t{0}, page_bytes}) {
       SCOPED_TRACE(testing::Message() << "api=" << api << " growth=" << growth);
-      ASSERT_TRUE(pool_.configure_process_rss_limit(MemoryHelper::SelfRSS() +
-                                                    96 * kMiB));
+      ASSERT_TRUE(MemoryLimitPoolTestPeer::configure_witness_limit(
+          pool_, MemoryHelper::SelfRSS() + 96 * kMiB));
       const size_t page_limit = MemoryLimitPoolTestPeer::page_limit(pool_);
       const size_t used = pool_.used();
       ASSERT_LT(pool_.available(), 64 * kMiB);
@@ -1204,8 +1257,8 @@ TEST_F(CacheMappingRssTest, RetainedWaitPinsChunkAcrossFinalSlotRetirement) {
   auto release_workspace = ScopeGuard::Make(
       [&] { EXPECT_TRUE(pool_.release_workspace_buffer(workspace)); });
   std::memset(workspace->data, 73, workspace->bytes);
-  ASSERT_TRUE(
-      pool_.configure_process_rss_limit(MemoryHelper::SelfRSS() + 32 * kMiB));
+  ASSERT_TRUE(MemoryLimitPoolTestPeer::configure_witness_limit(
+      pool_, MemoryHelper::SelfRSS() + 32 * kMiB));
   ASSERT_TRUE(MemoryLimitPoolTestPeer::prove_residency(pool_));
   RetainedBlockAllocator<uint64_t> small;
   auto *first = small.allocate(8);
@@ -1450,6 +1503,7 @@ TEST_F(CacheMappingRssTest, PermanentBackingRejectsResetAndRepeatedExclusion) {
     (defined(__APPLE__) && TARGET_OS_OSX)
 TEST_F(CacheMappingRssTest, WorkspaceTouchAndUnmapFailurePreserveAccounting) {
   constexpr size_t bytes = 4 * kMiB;
+  const auto baseline = MemoryLimitPoolTestPeer::sample();
   auto *workspace = pool_.try_acquire_workspace_buffer(bytes);
   ASSERT_NE(nullptr, workspace);
   auto release = ScopeGuard::Make([&] {
@@ -1457,8 +1511,14 @@ TEST_F(CacheMappingRssTest, WorkspaceTouchAndUnmapFailurePreserveAccounting) {
   });
   const auto untouched = MemoryLimitPoolTestPeer::sample();
   std::memset(workspace->data, 0x37, bytes / 2);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  EXPECT_EQ(baseline.owned_resident + bytes, untouched.owned_resident);
+  EXPECT_EQ(untouched.owned_resident,
+            MemoryLimitPoolTestPeer::sample().owned_resident);
+#else
   EXPECT_EQ(untouched.owned_resident + bytes / 2,
             MemoryLimitPoolTestPeer::sample().owned_resident);
+#endif
   EXPECT_EQ(MemoryLimitPoolTestPeer::sample().owned_resident,
             MemoryLimitPoolTestPeer::sample(true).owned_resident);
   const size_t committed = pool_.committed();
@@ -1478,7 +1538,7 @@ TEST_F(CacheMappingRssTest, WorkspaceTouchAndUnmapFailurePreserveAccounting) {
   workspace = nullptr;
   EXPECT_EQ(external - bytes, pool_.external_used());
   EXPECT_EQ(0u, MemoryLimitPoolTestPeer::mappings(pool_));
-  EXPECT_EQ(untouched.owned_resident,
+  EXPECT_EQ(baseline.owned_resident,
             MemoryLimitPoolTestPeer::sample().owned_resident);
 }
 
@@ -1487,6 +1547,9 @@ TEST_F(CacheMappingRssTest, RetainedMetadataWitnessTracksTouchReuseAndUnmap) {
   const size_t charge = MemoryLimitPool::retained_block_size(bytes);
   const size_t initial_metadata = pool_.metadata_used();
   const size_t initial_external = pool_.external_used();
+#if defined(__APPLE__) && TARGET_OS_OSX
+  const auto baseline = MemoryLimitPoolTestPeer::sample(true);
+#endif
   void *touched = pool_.acquire_retained_block(bytes, true);
   void *untouched = pool_.acquire_retained_block(bytes, true);
   auto release = ScopeGuard::Make([&] {
@@ -1498,7 +1561,12 @@ TEST_F(CacheMappingRssTest, RetainedMetadataWitnessTracksTouchReuseAndUnmap) {
   const auto empty = MemoryLimitPoolTestPeer::sample(true);
   std::memset(touched, 43, bytes);
   const auto full = MemoryLimitPoolTestPeer::sample(true);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  EXPECT_EQ(baseline.owned_resident + 2 * charge, empty.owned_resident);
+  EXPECT_EQ(empty.owned_resident, full.owned_resident);
+#else
   EXPECT_EQ(bytes, full.owned_resident - empty.owned_resident);
+#endif
   EXPECT_EQ(full.owned_resident,
             MemoryLimitPoolTestPeer::sample().owned_resident);
   void *address = touched;

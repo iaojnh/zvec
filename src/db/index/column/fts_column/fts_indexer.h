@@ -41,7 +41,8 @@ class FtsIndexer {
   // failure.
   static Ptr CreateAndOpen(const std::string &working_dir,
                            const FieldSchemaPtrList &fts_fields, bool create,
-                           bool read_only = false);
+                           bool read_only = false,
+                           Status *open_status = nullptr);
 
   // Get FtsColumnIndexer by field name.
   fts::FtsColumnIndexerPtr get(const std::string &field_name) const;

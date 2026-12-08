@@ -23,6 +23,7 @@ namespace zvec {
 
 namespace detail {
 
+Status ValidateFtsConfiguration(const FtsIndexParams &params);
 Result<fts::PreparedTokenizerPipeline> PrepareFtsPipeline(
     FtsIndexParams &params);
 
