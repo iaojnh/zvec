@@ -37,9 +37,9 @@ int MaterializeMergedInput(const MergedProviderIndexHolder::Pointer &source,
   auto snapshot =
       std::make_shared<MultiPassIndexHolder<DT>>(source->dimension());
   snapshot->reserve(source->count());
-  auto iter = source->create_iterator();
-  if (!iter) {
-    return source->status() != 0 ? source->status() : IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (const int ret = CreateHolderIterator(source.get(), &iter); ret != 0) {
+    return ret;
   }
   for (; iter->is_valid(); iter->next()) {
     const void *data = iter->data();
@@ -743,11 +743,12 @@ int MixedStreamerReducer::index_build(IndexHolder::Pointer target_holder) {
   if (target_builder_converter_) {
     int ret = core::IndexConverter::TrainAndTransform(target_builder_converter_,
                                                       target_holder, threads);
+    if (merged_holder_ && merged_holder_->status() != 0) {
+      return merged_holder_->status();
+    }
     if (ret != 0) {
       LOG_ERROR("Failed to convert target holder, ret=%d", ret);
-      return merged_holder_ && merged_holder_->status() != 0
-                 ? merged_holder_->status()
-                 : ret;
+      return ret;
     }
     target_holder = target_builder_converter_->result();
     if (!target_holder) {

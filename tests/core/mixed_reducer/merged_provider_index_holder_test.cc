@@ -903,9 +903,9 @@ TEST(MergedProviderIndexHolderTest, QuantizerDecodeFailuresPropagate) {
         quantizer->fail = !short_output;
         quantizer->short_output = short_output;
         iter->next();
-        const void *placeholder = iter->data();
-        ASSERT_NE(nullptr, placeholder);
-        EXPECT_EQ(placeholder, iter->data());
+        EXPECT_EQ(nullptr, iter->data());
+        EXPECT_EQ(error, iter->status());
+        EXPECT_EQ(nullptr, iter->data());
         EXPECT_FALSE(iter->is_valid());
       }
       EXPECT_EQ(error, holder.status());
@@ -939,15 +939,11 @@ TEST(MergedProviderIndexHolderTest, FailedReadKeepsRepeatedDataCallsSafe) {
   ASSERT_NE(nullptr, iter);
   ASSERT_TRUE(iter->is_valid());
   reformer->fail = true;
-  const void *data = iter->data();
-  ASSERT_NE(nullptr, data);
+  EXPECT_EQ(nullptr, iter->data());
   EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(IndexError_ReadData, iter->status());
   EXPECT_EQ(IndexError_ReadData, holder.status());
-  EXPECT_EQ(
-      std::string(holder.element_size(), 0),
-      std::string(static_cast<const char *>(data), holder.element_size()));
-  EXPECT_EQ(data, iter->data());
-  // An error remains terminal even though the current pointer stays safe.
+  EXPECT_EQ(nullptr, iter->data());
   iter->next();
   EXPECT_FALSE(iter->is_valid());
   EXPECT_EQ(nullptr, holder.create_iterator());

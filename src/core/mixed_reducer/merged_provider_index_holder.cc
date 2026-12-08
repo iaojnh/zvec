@@ -18,11 +18,35 @@
 #include <new>
 #include <utility>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_error.h>
 
 namespace zvec {
 namespace core {
+
+namespace testing {
+int &merged_iterator_create_skip() {
+  thread_local int skip = 0;
+  return skip;
+}
+
+int &merged_iterator_create_failures() {
+  thread_local int remaining = 0;
+  return remaining;
+}
+
+int &merged_iterator_read_skip() {
+  thread_local int skip = 0;
+  return skip;
+}
+
+int &merged_iterator_read_failures() {
+  thread_local int remaining = 0;
+  return remaining;
+}
+
+}  // namespace testing
 
 namespace {
 
@@ -37,6 +61,19 @@ void AppendBit(std::vector<uint64_t> *bits, size_t ordinal, bool value) {
   }
 }
 
+int DecodeRow(const MergedProviderIndexHolder::Source &source, const void *data,
+              size_t row_bytes, ailego::BudgetedStringWorkspace &scratch) {
+  scratch.reserve(row_bytes);
+  scratch.value.clear();
+  const int ret =
+      source.quantizer
+          ? source.quantizer->dequantize(data, source.provider_meta,
+                                         &scratch.value)
+          : source.reformer->revert(data, source.provider_meta, &scratch.value);
+  if (ret != 0) return ret;
+  return scratch.value.size() == row_bytes ? 0 : IndexError_Mismatch;
+}
+
 }  // namespace
 
 class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
@@ -46,51 +83,15 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   }
 
   const void *data() const override {
-    // Consumers may read one record more than once before next(). Keep the
-    // failure placeholder stable too, even though fail() invalidates us.
+    // A valid row remains readable until next(), even if a different
+    // iterator reports an error in the meantime.
     if (data_prepared_) {
       return data_;
     }
     if (!this->is_valid()) {
       return nullptr;
     }
-    if (owner_->canceled()) {
-      return this->fail(IndexError_Canceled, "Read vector canceled");
-    }
-
-    const auto &source = owner_->sources_[source_index_];
-    const void *source_data = source_iter_->data();
-    if (source_iter_->status() != 0) {
-      return this->fail(source_iter_->status(), "Failed to read source vector");
-    }
-    if (source_data == nullptr) {
-      return this->fail(IndexError_Runtime,
-                        "Source provider returned a null vector");
-    }
-
-    if (!source.need_revert) {
-      data_ = source_data;
-      data_prepared_ = true;
-      return data_;
-    }
-
-    revert_buffer_.clear();
-    int ret = source.quantizer
-                  ? source.quantizer->dequantize(
-                        source_data, source.provider_meta, &revert_buffer_)
-                  : source.reformer->revert(source_data, source.provider_meta,
-                                            &revert_buffer_);
-    if (ret != 0) {
-      return this->fail(ret, "Failed to revert source vector");
-    }
-    if (revert_buffer_.size() != owner_->element_size()) {
-      return this->fail(IndexError_Mismatch,
-                        "Reverted vector size does not match output meta");
-    }
-
-    data_ = revert_buffer_.data();
-    data_prepared_ = true;
-    return data_;
+    return prepare_data();
   }
 
   bool is_valid() const override {
@@ -98,13 +99,25 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
         !source_iter_) {
       return false;
     }
-    const bool valid = source_iter_->is_valid();
-    return this->status() == 0 && valid;
+    if (!source_iter_->is_valid() || this->status() != 0) return false;
+    if (owner_->canceled()) {
+      this->fail(IndexError_Canceled, "Read vector canceled");
+      return false;
+    }
+    return true;
   }
 
   int status() const override {
+    if (iter_status_ != 0) {
+      return iter_status_;
+    }
     if (source_iter_) {
-      owner_->set_status(source_iter_->status());
+      const int err = source_iter_->status();
+      if (err != 0) {
+        iter_status_ = err;
+        if (err != IndexError_NoMemory) owner_->set_status(err);
+        return err;
+      }
     }
     return owner_->status();
   }
@@ -122,13 +135,51 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     ++output_key_;
     data_ = nullptr;
     data_prepared_ = false;
-    revert_buffer_.clear();
+    reverted_.value.clear();
     this->seek_to_kept();
   }
 
  private:
-  void seek_to_kept() {
-    while (owner_->status() == 0 && source_index_ < owner_->sources_.size()) {
+  const void *prepare_data() const try {
+    if (owner_->canceled()) {
+      return this->fail(IndexError_Canceled, "Read vector canceled");
+    }
+    int &fail_read = testing::merged_iterator_read_failures();
+    if (fail_read > 0) {
+      int &skip_read = testing::merged_iterator_read_skip();
+      if (skip_read > 0) {
+        --skip_read;
+      } else {
+        --fail_read;
+        return this->fail(IndexError_NoMemory, "Failed to read source vector");
+      }
+    }
+
+    const auto &source = owner_->sources_[source_index_];
+    const void *source_data = source_iter_->data();
+    if (source_iter_->status() != 0) {
+      return this->fail(source_iter_->status(), "Failed to read source vector");
+    }
+    if (source_data == nullptr) {
+      return this->fail(IndexError_Runtime,
+                        "Source provider returned a null vector");
+    }
+
+    if (source.need_revert) {
+      int ret =
+          DecodeRow(source, source_data, owner_->element_size(), reverted_);
+      if (ret != 0) return this->fail(ret, "Failed to revert source vector");
+      source_data = reverted_.value.data();
+    }
+    data_ = source_data;
+    data_prepared_ = true;
+    return data_;
+  } catch (const std::bad_alloc &) {
+    return fail(IndexError_NoMemory, "Failed to allocate decoded vector");
+  }
+
+  void seek_to_kept() try {
+    while (this->status() == 0 && source_index_ < owner_->sources_.size()) {
       if (owner_->canceled()) {
         owner_->set_status(IndexError_Canceled);
         return;
@@ -137,9 +188,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
       const auto &source = owner_->sources_[source_index_];
       if (!source_iter_) {
         source_provider_ = owner_->acquire_provider(source_index_, true);
-        if (!source_provider_) {
-          return;
-        }
+        if (!source_provider_) return;
         source_iter_ = source_provider_->create_iterator();
         source_ordinal_ = 0;
         if (!source_iter_) {
@@ -185,20 +234,16 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
       source_provider_.reset();
       ++source_index_;
     }
+  } catch (const std::bad_alloc &) {
+    (void)fail(IndexError_NoMemory, "Failed to allocate source iterator");
   }
 
   const void *fail(int status, const char *message) const {
     LOG_ERROR("%s, source=%zu ordinal=%zu ret=%d", message, source_index_,
               source_ordinal_, status);
-    owner_->set_status(status);
-
-    // Existing IndexHolder consumers expect a valid pointer after data(). Give
-    // them one safe value for the current call; the shared status makes all
-    // subsequent is_valid() checks false and the reducer returns the error.
-    revert_buffer_.assign(owner_->element_size(), 0);
-    data_ = revert_buffer_.data();
-    data_prepared_ = true;
-    return data_;
+    iter_status_ = status;
+    if (status != IndexError_NoMemory) owner_->set_status(status);
+    return nullptr;
   }
 
   MergedProviderIndexHolder *owner_{nullptr};
@@ -207,9 +252,10 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   uint64_t output_key_{0};
   IndexProvider::Pointer source_provider_{};
   IndexHolder::Iterator::Pointer source_iter_{};
-  mutable std::string revert_buffer_{};
+  mutable ailego::BudgetedStringWorkspace reverted_;
   mutable const void *data_{nullptr};
   mutable bool data_prepared_{false};
+  mutable int iter_status_{0};
 };
 
 class MergedProviderIndexHolder::OrdinalReader final
@@ -329,7 +375,7 @@ class MergedProviderIndexHolder::OrdinalReader final
  private:
   int fail(int status) {
     block_ = {};
-    owner_->set_status(status);
+    if (status != IndexError_NoMemory) owner_->set_status(status);
     return status;
   }
 
@@ -342,7 +388,7 @@ class MergedProviderIndexHolder::OrdinalReader final
 };
 
 int MergedProviderIndexHolder::create_ordinal_reader(
-    OrdinalAccessHolder::Reader::Pointer *reader) {
+    OrdinalAccessHolder::Reader::Pointer *reader) try {
   if (!reader || !initialized_) {
     return IndexError_InvalidArgument;
   }
@@ -368,6 +414,8 @@ int MergedProviderIndexHolder::create_ordinal_reader(
     *reader = std::move(result);
   }
   return ret;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int MergedProviderIndexHolder::retain_stable_data(
@@ -569,11 +617,35 @@ bool MergedProviderIndexHolder::multipass() const {
   return true;
 }
 
-IndexHolder::Iterator::Pointer MergedProviderIndexHolder::create_iterator() {
-  if (!initialized_ || this->status() != 0) {
-    return IndexHolder::Iterator::Pointer();
-  }
+IndexHolder::Iterator::Pointer
+MergedProviderIndexHolder::create_iterator() try {
+  if (!initialized_ || status() != 0) return nullptr;
   return IndexHolder::Iterator::Pointer(new (std::nothrow) Iterator(this));
+} catch (const std::bad_alloc &) {
+  return nullptr;
+}
+
+int MergedProviderIndexHolder::create_sequential_iterator(
+    IndexHolder::Iterator::Pointer *iter) try {
+  if (!iter || !initialized_) return IndexError_InvalidArgument;
+  if (status() != 0) return status();
+  int &fail_create = testing::merged_iterator_create_failures();
+  if (fail_create > 0) {
+    int &skip_create = testing::merged_iterator_create_skip();
+    if (skip_create > 0) {
+      --skip_create;
+    } else {
+      --fail_create;
+      return IndexError_NoMemory;
+    }
+  }
+  IndexHolder::Iterator::Pointer result(new (std::nothrow) Iterator(this));
+  if (!result) return IndexError_NoMemory;
+  if (const int err = result->status(); err != 0) return err;
+  *iter = std::move(result);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 size_t MergedProviderIndexHolder::filtered_count() const {

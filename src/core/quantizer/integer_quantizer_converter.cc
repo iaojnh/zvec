@@ -19,6 +19,7 @@
 #include <turbo/quantizer/entropy_integer_quantizer/integer_quantizer.h>
 #include <zvec/core/framework/index_factory.h>
 #include "rotator/rotator.h"
+#include "utility/ordinal_access_holder.h"
 #include "record_quantizer.h"
 #include "../metric/metric_params.h"
 
@@ -28,7 +29,8 @@ namespace core {
 /*! Integer Quantizer Converter Holder
  */
 template <class Quantizer>
-class IntegerQuantizerConverterHolder : public IndexHolder {
+class IntegerQuantizerConverterHolder : public IndexHolder,
+                                        public SequentialIteratorHolder {
  public:
   /*! Integer Quantizer Converter Holder Iterator
    */
@@ -138,6 +140,20 @@ class IntegerQuantizerConverterHolder : public IndexHolder {
                 : IndexHolder::Iterator::Pointer();
   }
 
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
+    if (!out) return IndexError_InvalidArgument;
+    IndexHolder::Iterator::Pointer iter;
+    const int ret = CreateHolderIterator(front_.get(), &iter);
+    if (ret != 0) return ret;
+    try {
+      *out = IndexHolder::Iterator::Pointer(
+          new IntegerQuantizerConverterHolder::Iterator(this, std::move(iter)));
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
+  }
+
  private:
   //! Members
   IndexHolder::Pointer front_{};
@@ -229,53 +245,67 @@ class IntegerQuantizerConverter : public IndexConverter {
     if (holder->multipass()) {
       {
         //! step1: compute max/min value
-        auto iter = holder->create_iterator();
-        if (!iter) {
-          LOG_ERROR("Failed to create iterator of holder");
-          return IndexError_Runtime;
+        IndexHolder::Iterator::Pointer iter;
+        if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+            iter_ret != 0) {
+          LOG_ERROR("Failed to create iterator of holder, ret=%d", iter_ret);
+          return iter_ret;
         }
         float max = -std::numeric_limits<float>::max();
         float min = std::numeric_limits<float>::max();
         for (; iter->is_valid(); iter->next()) {
           const float *vec = reinterpret_cast<const float *>(iter->data());
+          if (int status = iter->status(); status != 0) return status;
+          if (!vec) return IndexError_ReadData;
           for (size_t i = 0; i < meta_.dimension(); ++i) {
             max = std::max(max, vec[i]);
             min = std::min(min, vec[i]);
           }
         }
+        if (int status = iter->status(); status != 0) return status;
         quantizer_->set_max(max);
         quantizer_->set_min(min);
 
         //! step2: feed quantizer with training data
-        iter = holder->create_iterator();
-        if (!iter) {
-          LOG_ERROR("Failed to create iterator of holder");
-          return IndexError_Runtime;
+        iter.reset();
+        if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+            iter_ret != 0) {
+          LOG_ERROR("Failed to create iterator of holder, ret=%d", iter_ret);
+          return iter_ret;
         }
+        size_t trained_count = 0;
         for (; iter->is_valid(); iter->next()) {
-          (*stats_.mutable_trained_count())++;
-          quantizer_->feed(reinterpret_cast<const float *>(iter->data()),
-                           meta_.dimension());
+          const float *vec = reinterpret_cast<const float *>(iter->data());
+          if (int status = iter->status(); status != 0) return status;
+          if (!vec) return IndexError_ReadData;
+          quantizer_->feed(vec, meta_.dimension());
+          ++trained_count;
         }
+        if (int status = iter->status(); status != 0) return status;
+        *stats_.mutable_trained_count() += trained_count;
       }
     } else {
       //! step1: compute max/min value
-      auto iter = holder->create_iterator();
-      if (!iter) {
-        LOG_ERROR("Failed to create iterator of holder");
-        return IndexError_Runtime;
+      IndexHolder::Iterator::Pointer iter;
+      if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+          iter_ret != 0) {
+        LOG_ERROR("Failed to create iterator of holder, ret=%d", iter_ret);
+        return iter_ret;
       }
       std::vector<float> features;
       float max = -std::numeric_limits<float>::max();
       float min = std::numeric_limits<float>::max();
       for (; iter->is_valid(); iter->next()) {
         const float *vec = reinterpret_cast<const float *>(iter->data());
+        if (int status = iter->status(); status != 0) return status;
+        if (!vec) return IndexError_ReadData;
         for (size_t i = 0; i < meta_.dimension(); ++i) {
           max = std::max(max, vec[i]);
           min = std::min(min, vec[i]);
           features.emplace_back(vec[i]);
         }
       }
+      if (int status = iter->status(); status != 0) return status;
       quantizer_->set_max(max);
       quantizer_->set_min(min);
 
@@ -500,7 +530,8 @@ class IntegerStreamingConverter : public IndexConverter {
 
  private:
   //! IndexHolder for IntegerStreamingConverter
-  class IntegerStreamingConverterHolder : public IndexHolder {
+  class IntegerStreamingConverterHolder : public IndexHolder,
+                                          public SequentialIteratorHolder {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -628,6 +659,22 @@ class IntegerStreamingConverter : public IndexConverter {
                         new IntegerStreamingConverterHolder::Iterator(
                             this, std::move(iter)))
                   : IndexHolder::Iterator::Pointer();
+    }
+
+    int create_sequential_iterator(
+        IndexHolder::Iterator::Pointer *out) override {
+      if (!out) return IndexError_InvalidArgument;
+      IndexHolder::Iterator::Pointer iter;
+      const int ret = CreateHolderIterator(front_.get(), &iter);
+      if (ret != 0) return ret;
+      try {
+        *out = IndexHolder::Iterator::Pointer(
+            new IntegerStreamingConverterHolder::Iterator(this,
+                                                          std::move(iter)));
+        return 0;
+      } catch (const std::bad_alloc &) {
+        return IndexError_NoMemory;
+      }
     }
 
    private:
