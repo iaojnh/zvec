@@ -13,11 +13,16 @@
 // limitations under the License.
 #include "ivf_builder.h"
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <ailego/pattern/defer.h>
+#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/ailego/utility/string_helper.h>
+#include "algorithm/cluster/centroid_trainer.h"
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/cluster/stratified_cluster_trainer.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
+#include "turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
 #include "ivf_dumper.h"
 
@@ -28,6 +33,7 @@ namespace core {
  */
 class LabelFilteredIndexHolder : public IndexHolder {
  public:
+  using ReadId = std::function<int(size_t, uint32_t *)>;
   /*! Index Holder Iterator
    */
   class Iterator : public IndexHolder::Iterator {
@@ -37,25 +43,37 @@ class LabelFilteredIndexHolder : public IndexHolder {
 
     //! Constructor
     Iterator(const IVFBuilder::RandomAccessIndexHolder::Pointer &holder,
-             const std::vector<uint32_t> *elems)
-        : holder_(holder), elems_(elems) {}
+             size_t count, ReadId read)
+        : holder_(holder), count_(count), read_(std::move(read)) {}
 
     //! Destructor
     ~Iterator() override = default;
 
     //! Retrieve pointer of data
     const void *data() const override {
-      return holder_->element((*elems_)[index_]);
+      const void *data = nullptr;
+      if (status_ == 0) {
+        uint32_t id = 0;
+        status_ = read_(index_, &id);
+        if (status_ == 0) status_ = holder_->read_element(id, &buffer_, &data);
+      }
+      return data;
     }
 
     //! Test if the iterator is valid
     bool is_valid() const override {
-      return index_ < elems_->size();
+      return status_ == 0 && index_ < count_;
+    }
+
+    int status() const override {
+      return status_;
     }
 
     //! Retrieve primary key
     uint64_t key() const override {
-      return (*elems_)[index_];
+      uint32_t id = 0;
+      if (status_ == 0) status_ = read_(index_, &id);
+      return id;
     }
 
     //! Next iterator
@@ -66,19 +84,22 @@ class LabelFilteredIndexHolder : public IndexHolder {
    private:
     //! Members
     const IVFBuilder::RandomAccessIndexHolder::Pointer holder_{nullptr};
-    const std::vector<uint32_t> *elems_{nullptr};
+    size_t count_{0};
+    ReadId read_;
     size_t index_{0};
+    mutable ailego::BudgetedString buffer_{};
+    mutable int status_{0};
   };
 
   //! Constructor
   LabelFilteredIndexHolder(
-      const IVFBuilder::RandomAccessIndexHolder::Pointer &holder,
-      const std::vector<uint32_t> &items)
-      : holder_(holder), elems_(&items) {}
+      const IVFBuilder::RandomAccessIndexHolder::Pointer &holder, size_t count,
+      ReadId read)
+      : holder_(holder), count_(count), read_(std::move(read)) {}
 
   //! Retrieve count of elements in holder (-1 indicates unknown)
   size_t count() const override {
-    return elems_->size();
+    return count_;
   }
 
   //! Retrieve dimension
@@ -104,13 +125,14 @@ class LabelFilteredIndexHolder : public IndexHolder {
   //! Create a new iterator
   IndexHolder::Iterator::Pointer create_iterator() override {
     return IndexHolder::Iterator::Pointer(
-        new LabelFilteredIndexHolder::Iterator(holder_, elems_));
+        new LabelFilteredIndexHolder::Iterator(holder_, count_, read_));
   }
 
  private:
   //! Members
   const IVFBuilder::RandomAccessIndexHolder::Pointer holder_{};
-  const std::vector<uint32_t> *elems_{};
+  size_t count_{0};
+  ReadId read_;
 };
 
 IVFBuilder::IVFBuilder() = default;
@@ -261,19 +283,22 @@ int IVFBuilder::cleanup() {
   converter_class_.clear();
   cluster_params_.clear();
 
-  labels_.clear();
+  decltype(labels_)().swap(labels_);
+  label_records_ = PagedBuildBuffer();
+  decltype(label_offsets_)().swap(label_offsets_);
+  paged_labels_ = false;
   centroid_index_.reset();
   searcher_centroid_index_.reset();
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();
+  ailego::BudgetedString().swap(read_buffer_);
   converted_meta_ = meta_;
   converter_.reset();
   quantized_meta_ = meta_;
-  quantizers_.clear();
+  decltype(quantizers_)().swap(quantizers_);
   turbo_quantizer_.reset();
 
-  error_ = false;
   err_code_ = 0;
 
   thread_count_ = 0;
@@ -289,7 +314,7 @@ int IVFBuilder::cleanup() {
 }
 
 int IVFBuilder::train(IndexThreads::Pointer threads,
-                      IndexHolder::Pointer holder) {
+                      IndexHolder::Pointer holder) try {
   LOG_INFO("Begin IVFBuilder::train with holder");
   if (state_ != INITED) {
     LOG_ERROR("IVFBuilder train failed, wrong state=%d", state_);
@@ -346,9 +371,11 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
 
   state_ = TRAINED;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
+int IVFBuilder::train(const IndexTrainer::Pointer &trainer) try {
   LOG_DEBUG("Begin IVFBuilder::train by trainer");
   ailego::ElapsedTime timer;
 
@@ -362,12 +389,20 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
     return IndexError_InvalidArgument;
   }
 
+  IndexBundle::Pointer bundle;
+  const auto *cluster_trainer =
+      dynamic_cast<const StratifiedClusterTrainer *>(trainer.get());
+  if (cluster_trainer) {
+    const int ret = cluster_trainer->serialize_indexes(&bundle);
+    ivf_check_with_msg(ret, "Failed to serialize trained centroids");
+  } else {
+    bundle = trainer->indexes();
+  }
+  const IndexMeta &meta = trainer->meta();
   IndexCluster::CentroidList centroid_list;
-  IndexBundle::Pointer boundle = trainer->indexes();
-  int ret = IndexCluster::Deserialize(trainer->meta(), boundle, &centroid_list);
+  int ret = IndexCluster::Deserialize(meta, std::move(bundle), &centroid_list);
   ivf_check_with_msg(ret, "Failed to deserialize index");
 
-  const IndexMeta &meta = trainer->meta();
   if (meta.data_type() != converted_meta_.data_type() ||
       meta.metric_name().compare(converted_meta_.metric_name()) != 0 ||
       meta.element_size() != converted_meta_.element_size()) {
@@ -386,44 +421,42 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
   if (turbo_quantizer_) {
     converted_meta_.set_quantizer(std::string(), 0, ailego::Params());
   }
-  centroid_index_ = std::make_shared<IVFCentroidIndex>();
-  if (!centroid_index_) {
-    return IndexError_NoMemory;
-  }
-  ret = centroid_index_->init(converted_meta_, params_);
+  auto centroid_index = std::make_shared<IVFCentroidIndex>();
+  ret = centroid_index->init(converted_meta_, params_);
   ivf_check_error_code(ret);
 
-  ret = centroid_index_->build(centroid_list);
+  ret = centroid_index->build(centroid_list);
   ivf_check_with_msg(ret, "Failed to build centroid index");
 
+  std::shared_ptr<IVFCentroidIndex> searcher_centroid_index;
   if (params_.has(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS)) {
-    //! Quantize the centroids for searcher
-    searcher_centroid_index_ = std::make_shared<IVFCentroidIndex>();
-    if (!searcher_centroid_index_) {
-      return IndexError_NoMemory;
-    }
+    searcher_centroid_index = std::make_shared<IVFCentroidIndex>();
     ailego::Params params;
     params_.get(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_PARAMS, &params);
-    searcher_centroid_index_->set_quantizer(
+    searcher_centroid_index->set_quantizer(
         params_.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS),
         params);
-    ret = searcher_centroid_index_->init(converted_meta_, params_);
+    ret = searcher_centroid_index->init(converted_meta_, params_);
     ivf_check_error_code(ret);
 
-    ret = searcher_centroid_index_->build(centroid_list);
+    ret = searcher_centroid_index->build(centroid_list);
     ivf_check_with_msg(ret, "Failed to build centroid index");
   }
 
+  centroid_index_ = std::move(centroid_index);
+  searcher_centroid_index_ = std::move(searcher_centroid_index);
   stats_.set_trained_costtime(timer.milli_seconds());
 
   LOG_DEBUG("End IVFBuilder::train by trainer");
 
   state_ = TRAINED;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFBuilder::build(IndexThreads::Pointer threads,
-                      IndexHolder::Pointer holder) {
+                      IndexHolder::Pointer holder) try {
   LOG_INFO("Begin IVFBuilder::build!");
 
   if (state_ != TRAINED) {
@@ -455,8 +488,10 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   source_reader_.reset();
   source_holder_.reset();
   labels_.clear();
+  label_records_ = PagedBuildBuffer();
+  label_offsets_.clear();
+  paged_labels_ = false;
   quantizers_.clear();
-  error_ = false;
   err_code_ = 0;
 
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
@@ -496,6 +531,17 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     if (!holder_) {
       return IndexError_NoMemory;
     }
+    std::string scratch =
+        params_.get_as_string(PARAM_IVF_BUILDER_BUILD_STORAGE_PATH);
+    if (scratch.empty() && ailego::MemoryLimitPool::get_instance().capacity()) {
+      ret = TemporaryBufferStorage::DefaultPrefix("zvec-ivf", &scratch);
+      if (ret != 0) return ret;
+    }
+    if (!scratch.empty() && !holder_->borrowed()) {
+      ret = holder_->enable_buffered_storage(scratch + ".vectors",
+                                             holder->count());
+      if (ret != 0) return ret;
+    }
     if (holder->count() > 0) {
       holder_->reserve(holder->count());
     }
@@ -517,12 +563,17 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       if (!data) {
         return IndexError_ReadData;
       }
-      holder_->emplace(key, data);
+      ret = holder_->emplace(key, data);
+      if (ret != 0) return ret;
     }
     if (iter->status() != 0) {
       return iter->status();
     }
-    if (holder_->count() != holder->count()) return IndexError_Mismatch;
+    if (holder_->count() != holder->count()) {
+      return IndexError_Mismatch;
+    }
+    ret = holder_->flush();
+    if (ret != 0) return ret;
     converted_holder = holder_;
   }
 
@@ -535,11 +586,36 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   }
 
   labels_.resize(centroid_index_->centroids_count());
+  paged_labels_ = ailego::MemoryLimitPool::get_instance().capacity() != 0;
+  if (paged_labels_) {
+    if (converted_holder->count() >
+        std::numeric_limits<size_t>::max() / sizeof(KeyOrderRecord))
+      return IndexError_Overflow;
+    int status = label_records_.init(
+        converted_holder->count() * sizeof(KeyOrderRecord), 64 * 1024);
+    if (status != 0) return status;
+  }
   int ret = this->build_label_index(threads.get(), converted_holder);
   ivf_check_with_msg(ret, "Failed to build index for %s",
                      IndexError::What(ret));
 
-  if (source_reader_) {
+  if (paged_labels_) {
+    ret = SortPagedRecords<KeyOrderRecord>(
+        &label_records_, [](const auto &a, const auto &b) {
+          return a.key != b.key ? a.key < b.key : a.id < b.id;
+        });
+    if (ret != 0) return ret;
+    label_offsets_.assign(labels_.size() + 1, 0);
+    for (size_t i = 0; i < converted_holder->count(); ++i) {
+      KeyOrderRecord record;
+      ret = label_records_.read(i * sizeof(record), &record, sizeof(record));
+      if (ret != 0) return ret;
+      if (record.key >= labels_.size()) return IndexError_InvalidFormat;
+      ++label_offsets_[record.key + 1];
+    }
+    for (size_t i = 1; i < label_offsets_.size(); ++i)
+      label_offsets_[i] += label_offsets_[i - 1];
+  } else if (source_reader_) {
     // Label workers finish out of order. Restore ordinal order within each
     // bucket so dump opens each source at most once per bucket, rather than
     // bouncing between providers for individual vectors.
@@ -557,9 +633,11 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
 
   state_ = BUILT;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
+int IVFBuilder::dump(const IndexDumper::Pointer &dumper) try {
   LOG_INFO("Begin IVFBuilder::dump");
 
   if (state_ != BUILT) {
@@ -594,6 +672,8 @@ int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("End IVFBuilder::dump");
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFBuilder::check_and_update_major_order(IndexMeta &meta) {
@@ -768,7 +848,14 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
   for (size_t i = 1; i <= cluster_params_.size(); ++i) {
     std::string level_params_key =
         STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i);
-    params.set(level_params_key, cluster_params_[i - 1]);
+    auto level_params = cluster_params_[i - 1];
+    const std::string scratch =
+        params_.get_as_string(PARAM_IVF_BUILDER_BUILD_STORAGE_PATH);
+    if (!scratch.empty()) {
+      level_params.set(OPTKMEANS_CLUSTER_BUFFERED_STORAGE_PATH,
+                       scratch + ".train" + std::to_string(i));
+    }
+    params.set(level_params_key, level_params);
   }
   params.set(STRATIFIED_TRAINER_CLASS_NAME, cluster_class_);
 
@@ -789,6 +876,9 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
     return IndexError_Runtime;
   }
 
+  // Keep the backing alive until every submitted task has joined, including
+  // iterator errors and allocation failures while submitting a batch.
+  ailego::BudgetedMappedBuffer vectors;
   size_t id = 0UL;
   AILEGO_DEFER([&]() {
     task_group->wait_finish();
@@ -802,14 +892,21 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
   }
   // Bound copied vectors by bytes, including queued and running batches.
   // A single vector larger than the budget is still allowed to make progress.
-  const size_t window_size =
-      std::max<size_t>(1, kLabelMemoryBudget / elem_size);
+  size_t window_size = std::min(
+      holder->count(), std::max<size_t>(1, kLabelMemoryBudget / elem_size));
+  // A large copy window is optional. Keep enough budget for the label worker
+  // when the pool can only admit a smaller batch.
+  if (ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+    while (window_size > 1 && !vectors.try_resize(window_size * elem_size)) {
+      window_size /= 2;
+    }
+  }
+  if (vectors.size() != window_size * elem_size)
+    vectors.resize_or_throw(window_size * elem_size);
   size_t window_count = 0;
-  std::shared_ptr<VectorList> vectors = std::make_shared<VectorList>();
-  ivf_assert(vectors, IndexError_NoMemory);
-  vectors->reserve(std::min(kBatchSize, window_size));
+  size_t batch_start = 0;
   for (; iter && iter->is_valid(); iter->next()) {
-    ivf_assert(!error_, err_code_);
+    if (int ret = err_code_.load()) return ret;
     if (id >= holder->count() || id >= std::numeric_limits<uint32_t>::max()) {
       return IndexError_Mismatch;
     }
@@ -820,21 +917,24 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
     if (!data) {
       return IndexError_Runtime;
     }
-    vectors->emplace_back(data, elem_size, id);
+    // Iterator data may be transient. Copy into a single reusable mapping
+    // instead of allocating and freeing a heap string for every vector.
+    std::memcpy(vectors.data() + window_count * elem_size, data, elem_size);
     id++;
     ++window_count;
-    if (vectors->size() == kBatchSize || window_count == window_size ||
+    const size_t batch_count = window_count - batch_start;
+    if (batch_count == kBatchSize || window_count == window_size ||
         id == holder->count()) {
-      auto task = ailego::Closure ::New(const_cast<IVFBuilder *>(this),
-                                        &IVFBuilder::label, vectors);
+      auto task = ailego::Closure::New(
+          this, &IVFBuilder::label, vectors.data() + batch_start * elem_size,
+          elem_size, static_cast<uint32_t>(id - batch_count), batch_count);
       task_group->submit(std::move(task));
-      vectors = std::make_shared<VectorList>();
-      ivf_assert(vectors, IndexError_NoMemory);
-      vectors->reserve(std::min(kBatchSize, window_size));
+      batch_start = window_count;
     }
     if (window_count == window_size) {
       task_group->wait_finish();
       window_count = 0;
+      batch_start = 0;
     }
     if (!(id & 0xFFFFF)) {
       LOG_INFO("Current built count:%zu", id);
@@ -851,13 +951,42 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
   return err_code_;
 }
 
+size_t IVFBuilder::label_count(size_t centroid) const {
+  return paged_labels_ ? label_offsets_[centroid + 1] - label_offsets_[centroid]
+                       : labels_[centroid].size();
+}
+
+int IVFBuilder::read_label(size_t centroid, size_t index, uint32_t *id) const {
+  if (!id || centroid >= labels_.size() || index >= label_count(centroid))
+    return IndexError_OutOfRange;
+  if (!paged_labels_) {
+    *id = labels_[centroid][index];
+    return 0;
+  }
+  KeyOrderRecord record;
+  int ret =
+      label_records_.read((label_offsets_[centroid] + index) * sizeof(record),
+                          &record, sizeof(record));
+  if (ret != 0) return ret;
+  if (record.key != centroid) return IndexError_InvalidFormat;
+  *id = record.id;
+  return 0;
+}
+
+IndexHolder::Pointer IVFBuilder::label_holder(size_t centroid) const {
+  return std::make_shared<LabelFilteredIndexHolder>(
+      holder_, label_count(centroid),
+      [this, centroid](size_t index, uint32_t *id) {
+        return read_label(centroid, index, id);
+      });
+}
+
 int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data) {
   if (source_reader_) {
     return source_reader_->read(id, key, data);
   }
-  *key = holder_->key(id);
-  *data = holder_->element(id);
-  return 0;
+  int ret = holder_->read_key(id, key);
+  return ret == 0 ? holder_->read_element(id, &read_buffer_, data) : ret;
 }
 
 int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
@@ -886,48 +1015,127 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     return IndexError_NoMemory;
   }
 
+  ret = ivf_dumper->reserve_keys(stats_.built_count());
+  ivf_check_error_code(ret);
+
   //! Dump inverted vectors
-  std::vector<uint32_t> dumped_ids;
-  std::function<void(uint32_t)> record_dumped_id = [&](uint32_t) {};
-  if (store_original_features_) {
-    dumped_ids.reserve(stats_.built_count());
-    record_dumped_id = [&](uint32_t id) { dumped_ids.emplace_back(id); };
+  PagedBuildBuffer dumped_ids;
+  size_t dumped_count = 0;
+  if (store_original_features_ && !quantizers_.empty()) {
+    ret = dumped_ids.init(stats_.built_count() * sizeof(uint32_t), 64 * 1024);
+    ivf_check_error_code(ret);
   }
+  // Read source windows in target posting order. Keep the existing pageable
+  // label records and avoid materializing another full set of ordinals.
+  constexpr size_t kMaxReadRows = 1024;
+  constexpr size_t kReadBudget = 256 * 1024;
+  const size_t row_bytes = meta_.element_size();
+  auto *batch_reader =
+      dynamic_cast<OrdinalAccessHolder::BatchReader *>(source_reader_.get());
+  ailego::BudgetedVector<char> code;
+  const auto *pq =
+      dynamic_cast<const turbo::PqInt8Quantizer *>(turbo_quantizer_.get());
+  turbo::PqInt8Quantizer::QuantizeWorkspace pq_workspace;
   if (turbo_quantizer_) {
-    std::string code(turbo_quantizer_->quantized_datapoint_vector_length(),
-                     '\0');
-    for (size_t i = 0; i < labels_.size(); ++i) {
-      for (auto id : labels_[i]) {
-        uint64_t key = 0;
-        const void *data = nullptr;
-        ret = read_vector(id, &key, &data);
-        ivf_check_error_code(ret);
-        turbo_quantizer_->quantize_data(data, &code[0]);
-        record_dumped_id(id);
-        ret = ivf_dumper->dump_inverted_vector(i, key, code.data());
-        ivf_check_error_code(ret);
+    code.resize(turbo_quantizer_->quantized_datapoint_vector_length());
+  }
+  ailego::BudgetedMappedBuffer read_workspace;
+  size_t batch_rows = 0;
+  uint64_t *batch_keys = nullptr;
+  if (batch_reader && batch_reader->supports_batch() && row_bytes != 0 &&
+      row_bytes <= kReadBudget) {
+    batch_rows =
+        std::min<size_t>({kMaxReadRows, stats_.built_count(),
+                          kReadBudget / (row_bytes + sizeof(uint64_t))});
+    while (batch_rows > 1) {
+      const size_t key_offset =
+          ailego_align(batch_rows * row_bytes, alignof(uint64_t));
+      if (read_workspace.try_resize(key_offset +
+                                    batch_rows * sizeof(uint64_t))) {
+        batch_keys =
+            reinterpret_cast<uint64_t *>(read_workspace.data() + key_offset);
+        break;
       }
+      batch_rows /= 2;
     }
-  } else if (quantizers_.size() == 0) {
-    //! No quantizer for inverted vectors
-    for (size_t i = 0; i < centroid_index_->centroids_count(); ++i) {
-      ailego_assert_with(i < labels_.size(), "Index Overflow");
-      for (size_t j = 0; j < labels_[i].size(); ++j) {
-        auto id = labels_[i][j];
-        record_dumped_id(id);
-        uint64_t key = 0;
-        const void *data = nullptr;
-        ret = read_vector(id, &key, &data);
-        ivf_check_error_code(ret);
-        ret = ivf_dumper->dump_inverted_vector(i, key, data);
-        ivf_check_error_code(ret);
+  }
+
+  std::array<KeyOrderRecord, kMaxReadRows> label_window;
+  std::array<uint32_t, kMaxReadRows> ordinals;
+  auto read_batch = [&](size_t cid, size_t first, size_t count) -> int {
+    const uint32_t *ids;
+    if (paged_labels_) {
+      const size_t offset =
+          (label_offsets_[cid] + first) * sizeof(KeyOrderRecord);
+      int status = label_records_.read(offset, label_window.data(),
+                                       count * sizeof(KeyOrderRecord));
+      if (status != 0) return status;
+      for (size_t j = 0; j < count; ++j) {
+        if (label_window[j].key != cid) return IndexError_InvalidFormat;
+        ordinals[j] = label_window[j].id;
       }
+      ids = ordinals.data();
+    } else {
+      ids = labels_[cid].data() + first;
+    }
+    return batch_reader->read_batch(count, ids, batch_keys,
+                                    read_workspace.data(), row_bytes);
+  };
+  auto visit_rows = [&](size_t cid, auto consume) -> int {
+    const size_t count = label_count(cid);
+    size_t first = 0;
+    while (first < count) {
+      if (batch_keys && count - first > 1) {
+        const size_t n = std::min(batch_rows, count - first);
+        int status = read_batch(cid, first, n);
+        if (status == 0) {
+          for (size_t j = 0; j < n; ++j) {
+            status =
+                consume(batch_keys[j], read_workspace.data() + j * row_bytes);
+            if (status != 0) return status;
+          }
+          first += n;
+          continue;
+        }
+        if (status != IndexError_NotImplemented &&
+            status != IndexError_NoMemory)
+          return status;
+        batch_keys = nullptr;
+        read_workspace.clear();
+      }
+      uint32_t id;
+      int status = read_label(cid, first, &id);
+      if (status != 0) return status;
+      uint64_t key = 0;
+      const void *data = nullptr;
+      status = read_vector(id, &key, &data);
+      if (status != 0) return status;
+      status = consume(key, data);
+      if (status != 0) return status;
+      ++first;
+    }
+    return 0;
+  };
+
+  if (turbo_quantizer_ || quantizers_.empty()) {
+    for (size_t i = 0; i < labels_.size(); ++i) {
+      ret = visit_rows(i, [&](uint64_t key, const void *data) -> int {
+        if (pq) {
+          const int status = pq->quantize_data(data, code.data(), pq_workspace);
+          if (status != 0) return status;
+          data = code.data();
+        } else if (turbo_quantizer_) {
+          turbo_quantizer_->quantize_data(data, code.data());
+          data = code.data();
+        }
+        return ivf_dumper->dump_inverted_vector(i, key, data);
+      });
+      ivf_check_error_code(ret);
     }
   } else {
     for (size_t i = 0; i < centroid_index_->centroids_count(); ++i) {
       ailego_assert_with(i < labels_.size(), "Index Overflow");
-      auto holder =
-          std::make_shared<LabelFilteredIndexHolder>(holder_, labels_[i]);
+      auto holder = label_holder(i);
       if (!holder) {
         return IndexError_NoMemory;
       }
@@ -948,8 +1156,15 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
         if (!data) {
           return IndexError_ReadData;
         }
-        record_dumped_id(id);
-        ret = ivf_dumper->dump_inverted_vector(i, holder_->key(id), data);
+        if (store_original_features_) {
+          ret = dumped_ids.write(dumped_count * sizeof(id), &id, sizeof(id));
+          ivf_check_error_code(ret);
+          ++dumped_count;
+        }
+        uint64_t key = std::numeric_limits<uint64_t>::max();
+        ret = holder_->read_key(id, &key);
+        ivf_check_error_code(ret);
+        ret = ivf_dumper->dump_inverted_vector(i, key, data);
         ivf_check_error_code(ret);
       }
       if (iter->status() != 0) {
@@ -971,18 +1186,32 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
 
   auto centroid_index =
       searcher_centroid_index_ ? searcher_centroid_index_ : centroid_index_;
-  ret = ivf_dumper->dump_centroid_index(centroid_index->data(),
-                                        centroid_index->size());
+  ret = ivf_dumper->dump_centroid_index(
+      centroid_index->size(), [&](size_t offset, void *out, size_t bytes) {
+        return centroid_index->read_dump(offset, out, bytes);
+      });
   ivf_check_with_msg(ret, "Failed to dump CentroidIndex");
 
   if (store_original_features_) {
-    for (size_t i = 0; i < dumped_ids.size(); ++i) {
-      uint64_t key = 0;
-      const void *data = nullptr;
-      ret = read_vector(dumped_ids[i], &key, &data);
-      ivf_check_error_code(ret);
-      ret = ivf_dumper->dump_original_vector(data, meta_.element_size());
-      ivf_check_error_code(ret);
+    if (turbo_quantizer_ || quantizers_.empty()) {
+      for (size_t cid = 0; cid < labels_.size(); ++cid) {
+        ret = visit_rows(cid, [&](uint64_t, const void *data) {
+          return ivf_dumper->dump_original_vector(data, row_bytes);
+        });
+        ivf_check_error_code(ret);
+      }
+    } else {
+      for (size_t i = 0; i < dumped_count; ++i) {
+        uint32_t id = 0;
+        ret = dumped_ids.read(i * sizeof(id), &id, sizeof(id));
+        ivf_check_error_code(ret);
+        uint64_t key = 0;
+        const void *data = nullptr;
+        ret = read_vector(id, &key, &data);
+        ivf_check_error_code(ret);
+        ret = ivf_dumper->dump_original_vector(data, row_bytes);
+        ivf_check_error_code(ret);
+      }
     }
   }
 
@@ -1062,26 +1291,28 @@ int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
 
   //! Train the quantizers
   auto train_data = [&](size_t i) {
-    IndexHolder::Pointer holder = holder_;
-    size_t idx = 0;
-    if (quantize_by_centroid_) {
-      holder = std::make_shared<LabelFilteredIndexHolder>(holder_, labels_[i]);
-      if (!holder && !error_.exchange(true)) {
-        err_code_ = IndexError_NoMemory;
+    try {
+      IndexHolder::Pointer holder = holder_;
+      size_t idx = 0;
+      if (quantize_by_centroid_) {
+        holder = label_holder(i);
+        if (!holder) {
+          record_error(IndexError_NoMemory);
+          return;
+        }
+        idx = i;
+      }
+      if (holder->count() == 0) {
         return;
       }
-      idx = i;
-    }
-    if (holder->count() == 0) {
-      return;
-    }
-    ret = quantizers_[idx]->train(holder);
-    if (ret != 0) {
-      LOG_ERROR("Failed to train converter %s for %s", quantizer_name.c_str(),
-                IndexError::What(ret));
-      if (!error_.exchange(true)) {
-        err_code_ = IndexError_Runtime;
+      const int status = quantizers_[idx]->train(holder);
+      if (status != 0) {
+        record_error(status);
+        LOG_ERROR("Failed to train converter %s for %s", quantizer_name.c_str(),
+                  IndexError::What(status));
       }
+    } catch (const std::bad_alloc &) {
+      record_error(IndexError_NoMemory);
     }
   };
 
@@ -1091,8 +1322,9 @@ int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
     return IndexError_Runtime;
   }
 
+  AILEGO_DEFER([&] { task_group->wait_finish(); });
   for (size_t i = 0; i < quantizers_.size(); ++i) {
-    if (error_) {
+    if (err_code_.load() != 0) {
       task_group->wait_finish();
       return err_code_;
     }
@@ -1100,6 +1332,7 @@ int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
   }
 
   task_group->wait_finish();
+  if (int status = err_code_.load()) return status;
   if (quantizers_.size() > 0) {
     quantized_meta_ = quantizers_[0]->meta();
   }

@@ -16,17 +16,22 @@
 #pragma once
 
 #include <algorithm>
+#include <exception>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <new>
 #include <string>
 #include <arrow/api.h>
 #include <arrow/compute/api.h>
 #include <arrow/filesystem/api.h>
 #include <arrow/io/file.h>
+#include <arrow/ipc/options.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/result.h>
 #include <arrow/status.h>
+#include <arrow/util/byte_size.h>
 #include <parquet/arrow/reader.h>
 #include <zvec/db/doc.h>
 #include <zvec/db/schema.h>
@@ -34,6 +39,7 @@
 #include "db/common/file_helper.h"
 #include "db/index/common/meta.h"
 #include "chunked_file_writer.h"
+#include "parquet_memory_pool.h"
 
 
 namespace zvec {
@@ -143,17 +149,18 @@ inline arrow::Status ConvertCollectionSchemaToArrowFields(
 
 template <typename BuilderType, typename ScalarType>
 inline arrow::Status ConvertScalarVectorToArray(
-    std::vector<std::shared_ptr<arrow::Scalar>> ordered_scalars,
-    std::shared_ptr<arrow::Array> *out) {
+    const std::vector<std::shared_ptr<arrow::Scalar>> &ordered_scalars,
+    std::shared_ptr<arrow::Array> *out,
+    arrow::MemoryPool *pool = arrow::default_memory_pool()) {
   std::shared_ptr<arrow::Array> arr;
-  BuilderType builder;
+  BuilderType builder(pool);
   for (const auto &scalar : ordered_scalars) {
     if (scalar == nullptr || scalar->is_valid == false) {
       ARROW_RETURN_NOT_OK(builder.AppendNull());
       continue;
     }
-    auto status =
-        builder.Append(dynamic_cast<const ScalarType &>(*scalar).value);
+    ARROW_RETURN_NOT_OK(
+        builder.Append(dynamic_cast<const ScalarType &>(*scalar).value));
   }
   ARROW_RETURN_NOT_OK(builder.Finish(&arr));
   *out = arr;
@@ -163,10 +170,10 @@ inline arrow::Status ConvertScalarVectorToArray(
 template <>
 inline arrow::Status
 ConvertScalarVectorToArray<arrow::StringBuilder, arrow::StringScalar>(
-    std::vector<std::shared_ptr<arrow::Scalar>> ordered_scalars,
-    std::shared_ptr<arrow::Array> *out) {
+    const std::vector<std::shared_ptr<arrow::Scalar>> &ordered_scalars,
+    std::shared_ptr<arrow::Array> *out, arrow::MemoryPool *pool) {
   std::shared_ptr<arrow::Array> arr;
-  arrow::StringBuilder builder;
+  arrow::StringBuilder builder(pool);
   for (const auto &scalar : ordered_scalars) {
     if (scalar == nullptr || scalar->is_valid == false) {
       ARROW_RETURN_NOT_OK(builder.AppendNull());
@@ -184,10 +191,10 @@ ConvertScalarVectorToArray<arrow::StringBuilder, arrow::StringScalar>(
 template <>
 inline arrow::Status
 ConvertScalarVectorToArray<arrow::BinaryBuilder, arrow::BinaryScalar>(
-    std::vector<std::shared_ptr<arrow::Scalar>> ordered_scalars,
-    std::shared_ptr<arrow::Array> *out) {
+    const std::vector<std::shared_ptr<arrow::Scalar>> &ordered_scalars,
+    std::shared_ptr<arrow::Array> *out, arrow::MemoryPool *pool) {
   std::shared_ptr<arrow::Array> arr;
-  arrow::BinaryBuilder builder;
+  arrow::BinaryBuilder builder(pool);
   for (const auto &scalar : ordered_scalars) {
     if (scalar == nullptr || scalar->is_valid == false) {
       ARROW_RETURN_NOT_OK(builder.AppendNull());
@@ -209,8 +216,9 @@ ConvertScalarVectorToArray<arrow::BinaryBuilder, arrow::BinaryScalar>(
 }
 
 inline arrow::Status ConvertScalarVectorToArrayByType(
-    std::vector<std::shared_ptr<arrow::Scalar>> ordered_scalars,
-    std::shared_ptr<arrow::Array> *out) {
+    const std::vector<std::shared_ptr<arrow::Scalar>> &ordered_scalars,
+    std::shared_ptr<arrow::Array> *out,
+    arrow::MemoryPool *pool = arrow::default_memory_pool()) {
   auto type = ordered_scalars.empty() ? nullptr : ordered_scalars[0]->type;
   if (type == nullptr)
     return arrow::Status::Invalid("Cannot convert empty vector to array");
@@ -219,47 +227,47 @@ inline arrow::Status ConvertScalarVectorToArrayByType(
     case arrow::Type::BINARY:
       status =
           ConvertScalarVectorToArray<arrow::BinaryBuilder, arrow::BinaryScalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::BOOL:
       status = ConvertScalarVectorToArray<arrow::BooleanBuilder,
                                           arrow::BooleanScalar>(ordered_scalars,
-                                                                out);
+                                                                out, pool);
       break;
     case arrow::Type::INT32:
       status =
           ConvertScalarVectorToArray<arrow::Int32Builder, arrow::Int32Scalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::UINT32:
       status =
           ConvertScalarVectorToArray<arrow::UInt32Builder, arrow::UInt32Scalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::INT64:
       status =
           ConvertScalarVectorToArray<arrow::Int64Builder, arrow::Int64Scalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::UINT64:
       status =
           ConvertScalarVectorToArray<arrow::UInt64Builder, arrow::UInt64Scalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::FLOAT:
       status =
           ConvertScalarVectorToArray<arrow::FloatBuilder, arrow::FloatScalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::DOUBLE:
       status =
           ConvertScalarVectorToArray<arrow::DoubleBuilder, arrow::DoubleScalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::STRING:
       status =
           ConvertScalarVectorToArray<arrow::StringBuilder, arrow::StringScalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::LIST: {
       if (ordered_scalars.empty()) {
@@ -268,12 +276,10 @@ inline arrow::Status ConvertScalarVectorToArrayByType(
       }
       auto list_type = std::static_pointer_cast<arrow::ListType>(type);
       std::unique_ptr<arrow::ArrayBuilder> value_builder;
-      ARROW_RETURN_NOT_OK(arrow::MakeBuilder(arrow::default_memory_pool(),
-                                             list_type->value_type(),
-                                             &value_builder));
+      ARROW_RETURN_NOT_OK(
+          arrow::MakeBuilder(pool, list_type->value_type(), &value_builder));
 
-      arrow::ListBuilder builder(arrow::default_memory_pool(),
-                                 std::move(value_builder), list_type);
+      arrow::ListBuilder builder(pool, std::move(value_builder), list_type);
 
       for (const auto &scalar : ordered_scalars) {
         if (scalar == nullptr || scalar->is_valid == false) {
@@ -542,8 +548,9 @@ template <typename ArrowArrayType, typename BuilderType>
 inline arrow::Status BuildArrayFromIndices(
     const std::shared_ptr<arrow::ChunkedArray> &chunked_array,
     const std::vector<std::pair<int64_t, int64_t>> &indices_in_chunked_array,
-    std::shared_ptr<arrow::Array> *out_array) {
-  BuilderType builder;
+    std::shared_ptr<arrow::Array> *out_array,
+    arrow::MemoryPool *memory_pool = arrow::default_memory_pool()) {
+  BuilderType builder(memory_pool);
   ARROW_RETURN_NOT_OK(
       builder.Reserve(static_cast<int64_t>(indices_in_chunked_array.size())));
 
@@ -573,8 +580,8 @@ inline arrow::Status
 BuildArrayFromIndices<arrow::StringArray, arrow::StringBuilder>(
     const std::shared_ptr<arrow::ChunkedArray> &chunked_array,
     const std::vector<std::pair<int64_t, int64_t>> &indices_in_chunked_array,
-    std::shared_ptr<arrow::Array> *out_array) {
-  arrow::StringBuilder builder;
+    std::shared_ptr<arrow::Array> *out_array, arrow::MemoryPool *memory_pool) {
+  arrow::StringBuilder builder(memory_pool);
   ARROW_RETURN_NOT_OK(
       builder.Reserve(static_cast<int64_t>(indices_in_chunked_array.size())));
 
@@ -619,13 +626,13 @@ inline arrow::Status BuildListArrayFromIndices(
     const std::shared_ptr<arrow::ChunkedArray> &chunked_array,
     const std::vector<std::pair<int64_t, int64_t>> &indices_in_chunked_array,
     const std::shared_ptr<arrow::ListType> &list_type,
-    std::shared_ptr<arrow::Array> *out_array) {
+    std::shared_ptr<arrow::Array> *out_array,
+    arrow::MemoryPool *memory_pool = arrow::default_memory_pool()) {
   std::unique_ptr<arrow::ArrayBuilder> value_builder;
-  ARROW_RETURN_NOT_OK(arrow::MakeBuilder(
-      arrow::default_memory_pool(), list_type->value_type(), &value_builder));
+  ARROW_RETURN_NOT_OK(
+      arrow::MakeBuilder(memory_pool, list_type->value_type(), &value_builder));
 
-  arrow::ListBuilder builder(arrow::default_memory_pool(),
-                             std::move(value_builder), list_type);
+  arrow::ListBuilder builder(memory_pool, std::move(value_builder), list_type);
   ARROW_RETURN_NOT_OK(
       builder.Reserve(static_cast<int64_t>(indices_in_chunked_array.size())));
 
@@ -659,42 +666,43 @@ inline arrow::Status BuildListArrayFromIndices(
 inline arrow::Status BuildArrayFromIndicesWithType(
     const std::shared_ptr<arrow::ChunkedArray> &chunked_array,
     const std::vector<std::pair<int64_t, int64_t>> &indices_in_table,
-    std::shared_ptr<arrow::Array> *out_array) {
+    std::shared_ptr<arrow::Array> *out_array,
+    arrow::MemoryPool *memory_pool = arrow::default_memory_pool()) {
   auto col_data_type = chunked_array->type();
   switch (col_data_type->id()) {
     case arrow::Type::STRING:
       return BuildArrayFromIndices<arrow::StringArray, arrow::StringBuilder>(
-          chunked_array, indices_in_table, out_array);
+          chunked_array, indices_in_table, out_array, memory_pool);
     case arrow::Type::INT32:
       return BuildArrayFromIndices<arrow::Int32Array, arrow::Int32Builder>(
-          chunked_array, indices_in_table, out_array);
+          chunked_array, indices_in_table, out_array, memory_pool);
     case arrow::Type::INT64:
       return BuildArrayFromIndices<arrow::Int64Array, arrow::Int64Builder>(
-          chunked_array, indices_in_table, out_array);
+          chunked_array, indices_in_table, out_array, memory_pool);
     case arrow::Type::UINT32:
       return BuildArrayFromIndices<arrow::UInt32Array, arrow::UInt32Builder>(
-          chunked_array, indices_in_table, out_array);
+          chunked_array, indices_in_table, out_array, memory_pool);
     case arrow::Type::UINT64:
       return BuildArrayFromIndices<arrow::UInt64Array, arrow::UInt64Builder>(
-          chunked_array, indices_in_table, out_array);
+          chunked_array, indices_in_table, out_array, memory_pool);
     case arrow::Type::DOUBLE:
       return BuildArrayFromIndices<arrow::DoubleArray, arrow::DoubleBuilder>(
-          chunked_array, indices_in_table, out_array);
+          chunked_array, indices_in_table, out_array, memory_pool);
     case arrow::Type::FLOAT:
       return BuildArrayFromIndices<arrow::FloatArray, arrow::FloatBuilder>(
-          chunked_array, indices_in_table, out_array);
+          chunked_array, indices_in_table, out_array, memory_pool);
     case arrow::Type::BOOL:
       return BuildArrayFromIndices<arrow::BooleanArray, arrow::BooleanBuilder>(
-          chunked_array, indices_in_table, out_array);
+          chunked_array, indices_in_table, out_array, memory_pool);
     case arrow::Type::BINARY:
       return BuildArrayFromIndices<arrow::BinaryArray, arrow::BinaryBuilder>(
-          chunked_array, indices_in_table, out_array);
+          chunked_array, indices_in_table, out_array, memory_pool);
     case arrow::Type::LIST: {
       // static_pointer_cast: switch guarantees type == LIST; avoids
       // Android RTTI divergence with Arrow static archive.
       auto list_type = std::static_pointer_cast<arrow::ListType>(col_data_type);
       return BuildListArrayFromIndices(chunked_array, indices_in_table,
-                                       list_type, out_array);
+                                       list_type, out_array, memory_pool);
     }
     default:
       return arrow::Status::NotImplemented("Unsupported element type: ",
@@ -705,18 +713,28 @@ inline arrow::Status BuildArrayFromIndicesWithType(
 inline arrow::Status CreateRandomAccessFileByUri(
     const std::string &uri,
     std::shared_ptr<arrow::io::RandomAccessFile> *out_file,
-    std::string *out_file_path) {
+    std::string *out_file_path, bool enable_mmap = true,
+    arrow::MemoryPool *memory_pool = arrow::default_memory_pool()) {
   std::string path_from_uri, file_path;
   std::shared_ptr<arrow::fs::FileSystem> fs;
-  auto maybe_fs = arrow::fs::FileSystemFromUri(uri, &path_from_uri);
+  const arrow::io::IOContext io_context(memory_pool);
+  auto maybe_fs = arrow::fs::FileSystemFromUri(uri, io_context, &path_from_uri);
 
   if (maybe_fs.ok()) {
     fs = maybe_fs.ValueOrDie();
     *out_file_path = path_from_uri;
+    // Buffer storage must not retain file-backed mappings outside its budget,
+    // even when a local file URI explicitly requests mmap. Keep URI parsing
+    // and the existing mmap caller's behavior unchanged.
+    if (!enable_mmap && fs->type_name() == "local") {
+      arrow::fs::LocalFileSystemOptions options;
+      options.use_mmap = false;
+      fs = std::make_shared<arrow::fs::LocalFileSystem>(options, io_context);
+    }
   } else {
     arrow::fs::LocalFileSystemOptions options;
-    options.use_mmap = true;
-    fs = std::make_shared<arrow::fs::LocalFileSystem>(options);
+    options.use_mmap = enable_mmap;
+    fs = std::make_shared<arrow::fs::LocalFileSystem>(options, io_context);
     if (uri.length() >= 2 && uri.substr(0, 2) == "./") {
       *out_file_path = uri.substr(2);
     } else {
@@ -757,112 +775,160 @@ inline arrow::Result<std::shared_ptr<arrow::Array>> SelectArrayByIndices(
   return arrow::compute::Take(*arr, *indices_array);
 }
 
+inline arrow::Result<std::shared_ptr<arrow::Table>> ReadProjectedParquetBlock(
+    const std::shared_ptr<arrow::io::RandomAccessFile> &file,
+    const std::vector<std::string> &columns, arrow::MemoryPool *pool) {
+  ARROW_ASSIGN_OR_RAISE(
+      auto native_reader,
+      detail::OpenBudgetedParquetReader(
+          file, parquet::ReaderProperties(detail::ParquetPagePool(pool))));
+  std::unique_ptr<parquet::arrow::FileReader> reader;
+  ARROW_RETURN_NOT_OK(parquet::arrow::FileReader::Make(
+      pool, std::move(native_reader), detail::BudgetedParquetArrowProperties(),
+      &reader));
+  std::shared_ptr<arrow::Schema> schema;
+  ARROW_RETURN_NOT_OK(reader->GetSchema(&schema));
+  std::vector<int> fields;
+  fields.reserve(columns.size());
+  for (const auto &name : columns) {
+    const auto index = schema->GetFieldIndex(name);
+    if (index < 0) {
+      return arrow::Status::Invalid("Missing projected Parquet column: ", name);
+    }
+    fields.push_back(index);
+  }
+  const auto leaves =
+      detail::ParquetLeafColumns(*reader->parquet_reader()->metadata(), fields);
+  std::shared_ptr<arrow::Table> table;
+  ARROW_RETURN_NOT_OK(reader->ReadTable(leaves, &table));
+  return table;
+}
+
+inline arrow::Result<std::shared_ptr<arrow::Table>> ReadProjectedIpcBlock(
+    const std::shared_ptr<arrow::io::RandomAccessFile> &file,
+    const std::vector<std::string> &columns) {
+  ARROW_ASSIGN_OR_RAISE(auto source,
+                        arrow::ipc::RecordBatchFileReader::Open(file));
+  auto options = arrow::ipc::IpcReadOptions::Defaults();
+  for (const auto &name : columns) {
+    const auto index = source->schema()->GetFieldIndex(name);
+    if (index < 0) {
+      return arrow::Status::Invalid("Missing projected IPC column: ", name);
+    }
+    options.included_fields.push_back(index);
+  }
+  if (options.included_fields.size() !=
+      static_cast<size_t>(source->schema()->num_fields())) {
+    ARROW_ASSIGN_OR_RAISE(
+        source, arrow::ipc::RecordBatchFileReader::Open(file, options));
+  }
+
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+  for (int i = 0; i < source->num_record_batches(); ++i) {
+    ARROW_ASSIGN_OR_RAISE(auto batch, source->ReadRecordBatch(i));
+    batches.push_back(std::move(batch));
+  }
+  return arrow::Table::FromRecordBatches(source->schema(), batches);
+}
+
 inline arrow::Result<std::shared_ptr<arrow::Table>> ReadBlocksAsTable(
     const std::vector<BlockMeta> &scalar_blocks, const std::string &base_path,
-    uint32_t collection_id, bool use_parquet) {
-  auto fs = std::make_shared<arrow::fs::LocalFileSystem>();
-  auto pool = arrow::default_memory_pool();
-
-  if (scalar_blocks.empty()) {
-    return arrow::Status::Invalid("No block metadata provided");
-  }
-
-  using ColData = std::pair<std::shared_ptr<arrow::Field>,
-                            std::shared_ptr<arrow::ChunkedArray>>;
-  std::map<uint64_t, std::map<std::string, ColData>> segments;
-  std::map<uint64_t, uint32_t> segment_doc_count;
-  std::set<uint64_t> ordered_min_ids;
+    uint32_t segment_id, bool use_parquet,
+    const std::vector<std::string> &columns) try {
+  struct RowRange {
+    uint32_t rows;
+    std::map<std::string, std::pair<std::shared_ptr<arrow::Field>,
+                                    std::shared_ptr<arrow::ChunkedArray>>>
+        columns;
+  };
+  std::map<uint64_t, RowRange> ranges;
+  auto *pool = use_parquet ? detail::GetParquetQueryMemoryPool().get()
+                           : arrow::default_memory_pool();
 
   for (const auto &block : scalar_blocks) {
-    if (block.doc_count_ == 0 || block.columns_.empty()) continue;
+    if (block.doc_count() == 0 || block.columns().empty()) continue;
 
-    uint64_t start_row = block.min_doc_id_;
-    uint32_t expected_count = block.doc_count_;
+    auto &range =
+        ranges.try_emplace(block.min_doc_id(), RowRange{block.doc_count(), {}})
+            .first->second;
+    if (range.rows != block.doc_count()) {
+      return arrow::Status::Invalid("Inconsistent rows in forward block ",
+                                    block.id());
+    }
 
-    std::string filepath = FileHelper::MakeForwardBlockPath(
-        base_path, collection_id, block.id_, use_parquet);
+    std::vector<std::string> selected;
+    for (const auto &name : columns) {
+      if (block.contain_column(name)) selected.push_back(name);
+    }
+    if (selected.empty()) continue;
 
-    try {
-      auto file_info = fs->GetFileInfo(filepath).ValueOrDie();
-      auto file = fs->OpenInputFile(file_info.path()).ValueOrDie();
-
-      std::shared_ptr<arrow::Table> table;
-
-      if (use_parquet) {
-        std::unique_ptr<parquet::arrow::FileReader> reader;
-        reader = parquet::arrow::OpenFile(file, pool).ValueOrDie();
-        ARROW_RETURN_NOT_OK(reader->ReadTable(&table));
-      } else {
-        auto reader =
-            arrow::ipc::RecordBatchFileReader::Open(file).ValueOrDie();
-
-        std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
-        for (int i = 0; i < reader->num_record_batches(); ++i) {
-          auto batch = reader->ReadRecordBatch(i).ValueOrDie();
-          batches.push_back(batch);
-        }
-
-        table = arrow::Table::FromRecordBatches(batches).ValueOrDie();
+    const auto path = FileHelper::MakeForwardBlockPath(base_path, segment_id,
+                                                       block.id(), use_parquet);
+    std::shared_ptr<arrow::io::RandomAccessFile> file;
+    std::string resolved_path;
+    ARROW_RETURN_NOT_OK(CreateRandomAccessFileByUri(
+        path, &file, &resolved_path, /*enable_mmap=*/false, pool));
+    ARROW_ASSIGN_OR_RAISE(auto table,
+                          use_parquet
+                              ? ReadProjectedParquetBlock(file, selected, pool)
+                              : ReadProjectedIpcBlock(file, selected));
+    if (table->num_rows() != range.rows) {
+      return arrow::Status::Invalid("Unexpected row count in forward block ",
+                                    block.id());
+    }
+    for (const auto &name : selected) {
+      const auto index = table->schema()->GetFieldIndex(name);
+      if (index < 0) {
+        return arrow::Status::Invalid("Missing column ", name,
+                                      " in forward block ", block.id());
       }
-
-      if (segments.find(start_row) == segments.end()) {
-        segments[start_row] = {};
-        segment_doc_count[start_row] = expected_count;
-        ordered_min_ids.insert(start_row);
-      }
-
-      for (int i = 0; i < table->num_columns(); ++i) {
-        const auto &field = table->schema()->field(i);
-        auto original_chunked_array = table->column(i);
-
-        segments[start_row][field->name()] = {field, original_chunked_array};
-      }
-    } catch (const std::exception &e) {
-      return arrow::Status::IOError("Failed to read block ",
-                                    std::to_string(block.id_), ": ", e.what());
+      range.columns[name] = {table->field(index), table->column(index)};
     }
   }
 
-  if (segments.empty()) {
+  if (ranges.empty()) {
     return arrow::Status::Invalid("No valid data blocks found");
   }
-
-  std::vector<uint64_t> sorted_starts(ordered_min_ids.begin(),
-                                      ordered_min_ids.end());
-  std::sort(sorted_starts.begin(), sorted_starts.end());
-
-  std::vector<std::shared_ptr<arrow::Table>> segment_tables;
-  for (uint64_t start_row : sorted_starts) {
-    auto &col_map = segments[start_row];
-    uint32_t count = segment_doc_count[start_row];
-
-    std::vector<std::shared_ptr<arrow::Field>> fields;
-    std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
-
-    for (const auto &kv : col_map) {
-      fields.push_back(kv.second.first);
-      columns.push_back(kv.second.second);
+  if (columns.empty()) {
+    int64_t rows = 0;
+    for (const auto &range : ranges) {
+      rows += range.second.rows;
     }
-
-    auto schema = std::make_shared<arrow::Schema>(fields);
-    std::shared_ptr<arrow::Table> table =
-        arrow::Table::Make(schema, columns, count);
-    if (!table) {
-      return arrow::Status::Invalid(
-          "Failed to create table from schema and columns");
-    }
-    segment_tables.push_back(table);
+    // ConcatenateTables derives the row count from the first column, so a
+    // constant expression needs one empty table with an explicit row count.
+    return arrow::Table::Make(arrow::schema({}), arrow::ChunkedArrayVector{},
+                              rows);
   }
-
-  ARROW_ASSIGN_OR_RAISE(auto final_table,
-                        arrow::ConcatenateTables(segment_tables));
-  return final_table;
+  std::vector<std::shared_ptr<arrow::Table>> tables;
+  tables.reserve(ranges.size());
+  for (const auto &[start_row, range] : ranges) {
+    std::vector<std::shared_ptr<arrow::Field>> fields;
+    std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays;
+    for (const auto &column : columns) {
+      auto match = range.columns.find(column);
+      if (match == range.columns.end()) {
+        return arrow::Status::Invalid("Missing forward column ", column,
+                                      " for row range ", start_row);
+      }
+      fields.push_back(match->second.first);
+      arrays.push_back(match->second.second);
+    }
+    tables.push_back(arrow::Table::Make(arrow::schema(std::move(fields)),
+                                        std::move(arrays), range.rows));
+  }
+  return arrow::ConcatenateTables(tables);
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("DDL block read budget exhausted");
+} catch (const std::exception &error) {
+  return arrow::Status::IOError("Failed to read DDL blocks: ", error.what());
 }
 
 inline arrow::Result<std::shared_ptr<arrow::Table>> EvaluateExpressionOnTable(
     const std::shared_ptr<arrow::Table> &table,
     const std::string &new_column_name, const arrow::compute::Expression &expr,
-    const std::shared_ptr<arrow::DataType> &expected_type) {
+    const std::shared_ptr<arrow::DataType> &expected_type,
+    arrow::MemoryPool *pool = arrow::default_memory_pool()) {
+  arrow::compute::ExecContext context(pool);
   arrow::compute::CastOptions cast_options;
   cast_options.to_type = expected_type;
   cast_options.allow_int_overflow = true;
@@ -870,7 +936,8 @@ inline arrow::Result<std::shared_ptr<arrow::Table>> EvaluateExpressionOnTable(
   arrow::compute::Expression cast_expr =
       arrow::compute::call("cast", {expr}, cast_options);
 
-  ARROW_ASSIGN_OR_RAISE(auto bound_expr, cast_expr.Bind(*table->schema()));
+  ARROW_ASSIGN_OR_RAISE(auto bound_expr,
+                        cast_expr.Bind(*table->schema(), &context));
 
   auto batches = arrow::TableBatchReader(*table);
   std::vector<std::shared_ptr<arrow::Array>> result_arrays;
@@ -882,13 +949,14 @@ inline arrow::Result<std::shared_ptr<arrow::Table>> EvaluateExpressionOnTable(
 
     arrow::compute::ExecBatch exec_batch(*batch);
     ARROW_ASSIGN_OR_RAISE(auto datum, arrow::compute::ExecuteScalarExpression(
-                                          bound_expr, exec_batch));
+                                          bound_expr, exec_batch, &context));
 
     if (datum.is_array()) {
       result_arrays.push_back(datum.make_array());
     } else if (datum.is_scalar()) {
-      ARROW_ASSIGN_OR_RAISE(auto arr, arrow::MakeArrayFromScalar(
-                                          *datum.scalar(), batch->num_rows()));
+      ARROW_ASSIGN_OR_RAISE(
+          auto arr,
+          arrow::MakeArrayFromScalar(*datum.scalar(), batch->num_rows(), pool));
       result_arrays.push_back(arr);
     } else {
       return arrow::Status::Invalid(
@@ -924,6 +992,9 @@ inline arrow::Status WriteColumnInBlocks(
     auto writer = ChunkedFileWriter::Open(
         path, physic_schema,
         use_parquet ? FileFormat::PARQUET : FileFormat::IPC);
+    if (!writer) {
+      return arrow::Status::IOError("Failed to open column writer: ", path);
+    }
     ARROW_RETURN_NOT_OK(writer->write(*table));
     ARROW_RETURN_NOT_OK(writer->close());
 
@@ -938,17 +1009,10 @@ inline arrow::Status WriteColumnInBlocks(
 }
 
 inline int64_t MemorySize(const arrow::RecordBatch &batch) {
-  int64_t total = 0;
-  for (int i = 0; i < batch.num_columns(); ++i) {
-    const auto &array = batch.column(i);
-    const auto &data = array->data();
-    for (const auto &buffer : data->buffers) {
-      if (buffer) {
-        total += buffer->size();
-      }
-    }
-  }
-  return total;
+  // List offsets are not the payload: include child arrays and dictionaries.
+  // Otherwise array-heavy ingestion can grow indefinitely without reaching
+  // max_buffer_size, even though scalar-string ingestion flushes correctly.
+  return arrow::util::TotalBufferSize(batch);
 }
 
 }  // namespace zvec

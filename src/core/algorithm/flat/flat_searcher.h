@@ -12,23 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
+
+#include <limits>
+#include <map>
 #include <memory>
+#include <thread>
 #include <unordered_map>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_searcher.h>
-#include "utility/legacy_read_buffer.h"
+#include "utility/immutable_segment_view.h"
 #include "flat_distance_matrix.h"
 #include "flat_index_format.h"
 
 namespace zvec {
 namespace core {
 
+template <size_t BATCH_SIZE>
+class FlatSearcherProvider;
+
 /*! Flat Searcher
  */
 template <size_t BATCH_SIZE>
 class FlatSearcher : public IndexSearcher {
  public:
+  // Internal query/iterator boundary converts metadata I/O failures into the
+  // existing error-code API. Never turn an unreadable key into a real key.
+  struct MetadataReadError {
+    int status;
+  };
   //! Destructor
   ~FlatSearcher() override = default;
 
@@ -60,16 +73,16 @@ class FlatSearcher : public IndexSearcher {
 
   //! Unload index
   int unload() override {
+    std::lock_guard<std::mutex> lock(vector_provider_mutex_);
+    legacy_readers_.reset();
     distance_matrix_ = {};
     quantizer_.reset();
     container_ = nullptr;
     measure_ = nullptr;
     legacy_quantizer_layout_ = false;
     features_segment_ = nullptr;
-    keys_block_.reset();
-    keys_ = nullptr;
-    key_id_mapping_.clear();
-    mapping_.clear();
+    keys_ = {};
+    key_id_mapping_.reset();
     return 0;
   }
 
@@ -92,6 +105,14 @@ class FlatSearcher : public IndexSearcher {
   //! Similarity search
   int search_impl(const void *query, const IndexQueryMeta &qmeta,
                   uint32_t count, Context::Pointer &context) const override;
+
+  //! Linear search by primary keys
+  int search_bf_by_keys_impl(const void *query,
+                             const std::vector<uint64_t> &keys,
+                             const IndexQueryMeta &qmeta,
+                             Context::Pointer &context) const override {
+    return search_bf_by_key_rows(query, &keys, qmeta, 1, context);
+  }
 
   //! Linear search by primary keys
   int search_bf_by_p_keys_impl(const void *query,
@@ -127,35 +148,42 @@ class FlatSearcher : public IndexSearcher {
 
   //! Create a searcher provider
   IndexProvider::Pointer create_provider() const override;
+  IndexProvider::Pointer create_provider(int &status) const;
+  std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>> create_flat_provider(
+      int &status) const;
 
   //! Retrieve magic number
   uint32_t magic() const {
     return magic_;
   }
 
-  //! Retrieve block size of data read
-  uint32_t read_block_size() const {
-    return read_block_size_;
+  // A scan window must contain a whole number of distance-kernel batches.
+  uint32_t scan_window_size() const {
+    const uint64_t batch = uint64_t{meta_.element_size()} * BATCH_SIZE;
+    if (!batch || !read_block_size_) return 0;
+    const uint64_t bytes = ((read_block_size_ - 1) / batch + 1) * batch;
+    return bytes <= std::numeric_limits<uint32_t>::max() ? bytes : 0;
   }
 
   //! Retrieve primary key via index id
   uint64_t key(size_t i) const {
-    return keys_[i];
+    uint64_t value = 0;
+    if (i >= keys_.size() / sizeof(value))
+      throw MetadataReadError{IndexError_OutOfRange};
+    const int ret = keys_.read(i * sizeof(value), &value, sizeof(value));
+    if (ret != 0) throw MetadataReadError{ret};
+    return value;
   }
 
   // Retrieve index id via primary key
   node_id_t get_id(key_t key) const {
-    auto it = key_id_mapping_.find(key);
-    if (it != key_id_mapping_.end()) {
+    if (!key_id_mapping_) return kInvalidNodeId;
+    const auto it = key_id_mapping_->find(key);
+    if (it != key_id_mapping_->end()) {
       return it->second;
     } else {
       return kInvalidNodeId;
     }
-  }
-
-  //! Retrieve primary key via index id
-  uint32_t local_index(size_t i) const {
-    return mapping_[i];
   }
 
   //! Retrieve primary key via index id
@@ -182,36 +210,90 @@ class FlatSearcher : public IndexSearcher {
     return features_segment_->clone();
   }
 
-  const void *get_vector(key_t key) const override {
-    // The provider below is temporary, so retain only independent bytes here.
-    static thread_local LegacyReadBuffer buffer;
-    IndexStorage::MemoryBlock block;
-    return get_vector(key, block) == 0
-               ? buffer.assign(block, meta_.element_size())
-               : nullptr;
+  const void *get_vector(key_t key) const override try {
+    std::lock_guard<std::mutex> lock(vector_provider_mutex_);
+    if (!container_) return nullptr;
+    if (const uint8_t *base = features_segment_->base_data()) {
+      const auto id = get_id(key);
+      const size_t stride = meta_.element_size();
+      const size_t count = features_segment_->data_size() / stride;
+      if (id >= count) return nullptr;
+      if (!column_major_order_ || id >= count - count % BATCH_SIZE)
+        return base + static_cast<size_t>(id) * stride;
+    }
+    if (!legacy_readers_) {
+      // Weak TLS references can outlive unload. Keep their control block
+      // separate so destroying the registry releases its storage and charge.
+      ailego::MemoryReservation charge;
+      charge.add_for_allocation(sizeof(LegacyReaders), [&] {
+        legacy_readers_.reset(new LegacyReaders);
+      });
+      legacy_readers_->memory.swap(charge);
+    }
+    static thread_local ThreadReader reader;
+    if (reader.owner.lock() != legacy_readers_) {
+      reader.release();
+      reader.owner = legacy_readers_;
+    }
+    std::lock_guard<std::mutex> guard(legacy_readers_->mutex);
+    auto &provider = legacy_readers_->providers[std::this_thread::get_id()];
+    if (!provider) provider = create_provider();
+    return provider ? provider->get_vector(key) : nullptr;
+  } catch (const MetadataReadError &) {
+    return nullptr;
+  } catch (const std::bad_alloc &) {
+    return nullptr;
   }
 
   int get_vector(key_t key, IndexStorage::MemoryBlock &block) const override {
-    if (!container_) {
-      block.reset();
-      return IndexError_NoReady;
-    }
-    auto provider = this->create_provider();
+    int status = 0;
+    auto provider = this->create_provider(status);
     if (!provider) {
       block.reset();
-      return IndexError_NoReady;
+      return status;
     }
     return provider->get_vector(key, block);
   }
 
  private:
+  int search_bf_by_key_rows(const void *query,
+                            const std::vector<uint64_t> *p_keys,
+                            const IndexQueryMeta &qmeta, uint32_t count,
+                            Context::Pointer &context) const;
+
   //! Validate turbo query records, preserving legacy metric assertions.
   int check_query_meta(const IndexQueryMeta &qmeta) const;
 
   //! Members
-  IndexStorage::MemoryBlock keys_block_{};
-  const uint64_t *keys_{nullptr};
-  std::unordered_map<key_t, node_id_t> key_id_mapping_;
+  mutable std::mutex vector_provider_mutex_;
+  // The searcher owns one borrowed result per calling thread. Closing the
+  // index or retiring the worker releases that thread's provider and scratch.
+  struct LegacyReaders {
+    ailego::MemoryReservation memory;
+    std::mutex mutex;
+    std::map<std::thread::id, IndexProvider::Pointer, std::less<>,
+             ailego::BudgetedAllocator<
+                 std::pair<const std::thread::id, IndexProvider::Pointer>>>
+        providers;
+  };
+  struct ThreadReader {
+    std::weak_ptr<LegacyReaders> owner;
+    void release() {
+      if (auto live = owner.lock()) {
+        std::lock_guard<std::mutex> lock(live->mutex);
+        live->providers.erase(std::this_thread::get_id());
+      }
+    }
+    ~ThreadReader() {
+      release();
+    }
+  };
+  mutable std::shared_ptr<LegacyReaders> legacy_readers_;
+  ImmutableSegmentView keys_;
+  using KeyIdMap = std::unordered_map<
+      key_t, node_id_t, std::hash<key_t>, std::equal_to<key_t>,
+      ailego::BudgetedAllocator<std::pair<const key_t, node_id_t>>>;
+  std::shared_ptr<KeyIdMap> key_id_mapping_;
   uint32_t magic_{IndexContext::GenerateMagic()};
   uint32_t read_block_size_{FLAT_DEFAULT_READ_BLOCK_SIZE};
   bool column_major_order_{false};
@@ -222,8 +304,6 @@ class FlatSearcher : public IndexSearcher {
   turbo::Quantizer::Pointer quantizer_{};
   ailego::Params params_{};
   IndexStorage::Segment::Pointer features_segment_{};
-  mutable std::vector<uint32_t> mapping_{};
-  mutable std::mutex mapping_mutex_{};
   FlatDistanceMatrix<BATCH_SIZE> distance_matrix_{};
   IndexSearcher::Stats stats_{};
 };

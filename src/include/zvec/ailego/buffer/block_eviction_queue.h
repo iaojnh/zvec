@@ -87,6 +87,8 @@ class ZVEC_AILEGO_API EvictableBlockOwner {
   }
 };
 
+class VectorPageTable;
+
 class ZVEC_AILEGO_API BlockEvictionQueue {
  public:
   static constexpr size_t kQueueCount = 3;
@@ -146,11 +148,16 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
   void set_valid(EvictableBlockOwner *owner) {
     std::unique_lock<std::shared_mutex> lock(valid_owners_mutex_);
     valid_owners_.insert(owner);
+    next_clean_reclaim_owner_ = valid_owners_.begin();
   }
 
   void set_invalid(EvictableBlockOwner *owner) {
     {
       std::unique_lock<std::shared_mutex> lock(valid_owners_mutex_);
+      if (next_clean_reclaim_owner_ != valid_owners_.end() &&
+          *next_clean_reclaim_owner_ == owner) {
+        ++next_clean_reclaim_owner_;
+      }
       valid_owners_.erase(owner);
     }
     request_dead_entry_cleanup();
@@ -202,6 +209,9 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
 
  private:
   friend class MemoryLimitPool;
+  friend class VecBufferPool;
+  void reclaim_clean_page(const VectorPageTable *requester,
+                          size_t &remaining_candidates);
   struct ProcessQueueTraits : EvictionQueueTraits {
     static void *malloc_lifetime(size_t bytes);
   };
@@ -233,6 +243,8 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
   std::vector<ProcessQueue> evict_queues_;
   size_t initial_backing_bytes_{0};
   std::unordered_set<EvictableBlockOwner *> valid_owners_;
+  decltype(valid_owners_)::iterator next_clean_reclaim_owner_{
+      valid_owners_.end()};
   std::shared_mutex valid_owners_mutex_;
   std::atomic<version_t> version_sequence_{1};
   std::array<std::atomic<size_t>, kQueueCount> approximate_queue_sizes_{};
@@ -252,6 +264,110 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
 
 class ZVEC_AILEGO_API MemoryLimitPool {
  public:
+  // Each logical read owns a lazy wait budget. Child contexts inherit
+  // cancellation without sharing the parent's elapsed wait budget.
+  class ZVEC_AILEGO_API ReadAdmissionContext {
+   public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kWaitBudget = std::chrono::milliseconds(100);
+
+    explicit ReadAdmissionContext(
+        std::shared_ptr<ReadAdmissionContext> parent = nullptr,
+        Clock::time_point deadline_limit = Clock::time_point::max());
+
+    bool cancelled() const noexcept;
+    void cancel() noexcept;
+    Clock::time_point deadline_limit() const noexcept {
+      return deadline_limit_;
+    }
+    Clock::time_point deadline() const noexcept;
+    Clock::time_point start_contention() noexcept;
+
+    // Register and unregister outside the wait mutex. Cancellation takes
+    // the same mutex before notifying, so a wake cannot race with sleeping.
+    class ZVEC_AILEGO_API WakeOnCancel {
+     public:
+      WakeOnCancel(const ReadAdmissionContext *context, std::mutex &mutex,
+                   std::condition_variable &condition);
+      ~WakeOnCancel();
+      WakeOnCancel(const WakeOnCancel &) = delete;
+      WakeOnCancel &operator=(const WakeOnCancel &) = delete;
+
+     private:
+      friend class ReadAdmissionContext;
+      const ReadAdmissionContext *context_;
+      std::mutex &mutex_;
+      std::condition_variable &condition_;
+      WakeOnCancel *next_ = nullptr;
+      WakeOnCancel *previous_ = nullptr;
+    };
+
+   private:
+    struct Waiters;
+    std::shared_ptr<ReadAdmissionContext> parent_;
+    std::shared_ptr<Waiters> waiters_;
+    const Clock::time_point deadline_limit_;
+    std::atomic<bool> cancelled_{false};
+    std::atomic<Clock::duration::rep> deadline_{
+        Clock::time_point::max().time_since_epoch().count()};
+  };
+
+  // An asynchronous reader must install the same logical read context on
+  // every worker participating in that read.
+  class ZVEC_AILEGO_API ScopedReadAdmission {
+   public:
+    explicit ScopedReadAdmission(
+        std::shared_ptr<ReadAdmissionContext> context) noexcept;
+    ~ScopedReadAdmission();
+    ScopedReadAdmission(const ScopedReadAdmission &) = delete;
+    ScopedReadAdmission &operator=(const ScopedReadAdmission &) = delete;
+
+   private:
+    std::shared_ptr<ReadAdmissionContext> previous_;
+  };
+
+  static std::shared_ptr<ReadAdmissionContext> CurrentReadAdmission() noexcept;
+  static std::chrono::steady_clock::time_point
+  CurrentAdmissionDeadline() noexcept;
+
+  // Synchronous allocation attempts in this thread still use normal native
+  // and RSS admission. On refusal they may reclaim, but never wait for
+  // capacity or a background residency proof. Install separately on each
+  // executor thread that performs an opted-in attempt.
+  class ZVEC_AILEGO_API ScopedNoAdmissionWait {
+   public:
+    ScopedNoAdmissionWait() noexcept;
+    ~ScopedNoAdmissionWait();
+    ScopedNoAdmissionWait(const ScopedNoAdmissionWait &) = delete;
+    ScopedNoAdmissionWait &operator=(const ScopedNoAdmissionWait &) = delete;
+
+    // A native/RSS admission failed in this scope or an inner scope.
+    bool denied() const noexcept {
+      return denied_;
+    }
+
+   private:
+    friend class MemoryLimitPool;
+    ScopedNoAdmissionWait *previous_;
+    bool denied_{false};
+  };
+
+  // Bound the wait for every allocation in this thread to one absolute time.
+  // Nested scopes retain the earlier deadline. Even an expired deadline
+  // allows the first real admission check.
+  class ZVEC_AILEGO_API ScopedAdmissionDeadline {
+   public:
+    explicit ScopedAdmissionDeadline(
+        std::chrono::steady_clock::time_point deadline) noexcept;
+    ~ScopedAdmissionDeadline();
+    ScopedAdmissionDeadline(const ScopedAdmissionDeadline &) = delete;
+    ScopedAdmissionDeadline &operator=(const ScopedAdmissionDeadline &) =
+        delete;
+
+   private:
+    std::chrono::steady_clock::time_point previous_;
+  };
+
   static MemoryLimitPool &get_instance() {
     // Retain process-wide state while any loaded image may reference it.
     static std::atomic<MemoryLimitPool *> instance{nullptr};
@@ -320,6 +436,12 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   bool try_reserve_process_backing(size_t bytes) {
     return process_rss_.try_reserve(bytes);
   }
+  // A required workspace may be allocated while graph pages are pinned.
+  // Under uncertain RSS pressure let maintenance verify residency and reclaim.
+  bool reserve_process_backing(size_t bytes) {
+    return try_reserve_process_backing(bytes) ||
+           recover_process_reservation(bytes);
+  }
   bool try_charge_process_backing(size_t bytes, size_t materialization,
                                   bool pending_copy);
   // For separately budgeted backing, e.g. the RocksDB cache allocator.
@@ -378,6 +500,16 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   // RSS headroom; unused planning capacity is not an allocated lazy mapping.
   bool try_charge_workspace_plan(size_t bytes);
   void release_workspace_plan(size_t bytes);
+  // A soft estimate may take currently free logical capacity. No reclaim or
+  // waiting in the caller when contention makes the estimate unavailable.
+  size_t try_reserve_available_workspace_plan(size_t estimate) {
+    std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+    const size_t bytes = std::min(estimate, native_available());
+    return bytes && try_charge_fixed_once(bytes, &external_used_size_,
+                                          Backing::kPlan, 0, nullptr)
+               ? bytes
+               : 0;
+  }
 
   //! Reserve non-evictable buffer-pool metadata capacity.
   bool try_charge_metadata(const size_t buffer_size);
@@ -450,6 +582,9 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   // Variable-sized, page-aligned cache backing. Returning a buffer releases
   // logical occupancy; idle backing remains committed until physically freed.
   struct CacheBuffer {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    ProcessRssBudget::FilledRange fill;
+#endif
     uint8_t *data{nullptr};
     size_t bytes{0};
     CacheBuffer *next{nullptr};
@@ -464,9 +599,20 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   void release_cache_buffer(CacheBuffer *buffer);
   // Mandatory workspaces share the mapping-residency directory, but never
   // optional-cache admission, idle reuse or evictable-cache accounting.
+#if defined(__APPLE__) && TARGET_OS_OSX
+  bool begin_cache_read(CacheBuffer *buffer, size_t bytes) {
+    return process_rss_.begin_fill(buffer->fill, bytes);
+  }
+  void finish_cache_read(CacheBuffer *buffer, size_t written) {
+    process_rss_.finish_fill(buffer->fill, written);
+  }
+#endif
   struct WorkspaceBuffer : CacheBuffer {};
   WorkspaceBuffer *try_acquire_workspace_buffer(size_t bytes,
                                                 bool required = true);
+  // Release the native pages after the live prefix without moving the buffer.
+  // The new size must be page-aligned and nonzero.
+  bool shrink_workspace_buffer(WorkspaceBuffer *buffer, size_t bytes);
   // Failed unmapping retains the descriptor, registration and backing debit.
   bool release_workspace_buffer(WorkspaceBuffer *buffer);
   // Reassigning an already charged mapping must preserve mandatory-workspace
@@ -474,6 +620,16 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   bool can_reuse_cache_backing() const {
     return !process_rss_.pressure() &&
            mandatory_waiters_.load(std::memory_order_relaxed) == 0;
+  }
+  bool defer_optional_cache_reclaim(size_t bytes) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    const size_t high = high_watermark(), live = used();
+    return live <= high && bytes <= high - live &&
+           process_rss_.defer_optional_reclaim();
+#else
+    (void)bytes;
+    return false;
+#endif
   }
   void request_cache_reclaim(size_t bytes);
 
@@ -487,7 +643,9 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   //! limit. This can become true below the process-wide hard cap because page
   //! storage preserves headroom for external cache consumers.
   bool is_page_full() const {
-    if (process_rss_.pressure()) return true;
+    return process_rss_.pressure() || page_capacity_full();
+  }
+  bool page_capacity_full() const {
     const size_t capacity = pool_size_.load(std::memory_order_relaxed);
     const size_t used = used_size_.load(std::memory_order_relaxed);
     if (capacity == 0) {
@@ -750,8 +908,10 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   size_t admission_shortfall(AdmissionRequest request) const;
   size_t queue_lifetime_bytes() const;
   size_t rss_allocation_limit() const;
+  bool recover_process_reservation(size_t bytes);
   template <typename Admit>
-  bool try_admit(AdmissionRequest request, Admit &&admit, bool wait);
+  bool try_admit(AdmissionRequest request, Admit &&admit, bool wait,
+                 bool reclaim_inline = true);
   size_t page_admission_limit() const {
     const size_t capacity = pool_size_.load(std::memory_order_relaxed);
     const size_t reserve = page_admission_reserve();

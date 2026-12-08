@@ -320,12 +320,15 @@ TEST_P(QueryContextOomTest, DiskAnnKeepsIdsWhenScoreNormalizationFails) {
   const auto previous_ids = ids;
   const auto previous_scores = scores;
 
-  // The reformer's normalization reserves one IndexDocument per match.
-  refused_allocation_size = topk * sizeof(core::IndexDocument);
+  // Candidate results and score normalization each allocate a document list
+  // through aligned new. Fail the second list, after the search succeeds.
+  refused_aligned_allocation = {
+      ailego::ProcessRssAllocator<core::IndexDocument>::allocation_size(topk),
+      2};
   const int status =
       index->search_internal_ids(input, query, ids.data(), scores.data());
-  const bool refused = refused_allocation_size == 0;
-  refused_allocation_size = 0;
+  const bool refused = refused_aligned_allocation.occurrence == 0;
+  refused_aligned_allocation = {};
   ASSERT_TRUE(refused);
   EXPECT_EQ(core::IndexError_NoMemory, status);
   EXPECT_EQ(previous_ids, ids);

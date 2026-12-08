@@ -618,6 +618,128 @@ TEST(DiskAnnFileReaderTest, BufferPoolPreadWhenIoContextDoesNotFit) {
   }
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+TEST(DiskAnnFileReaderTest, ReservedRingReadsColdPagesAtZeroHeadroom) {
+  namespace ailego = zvec::ailego;
+  using Budget = ailego::QueueResidentSampleTestPeer;
+  const size_t page = ailego::kVectorPageSize;
+  TemporaryFile file;
+  std::vector<uint8_t> source(2 * page + 123);
+  for (size_t i = 0; i < source.size(); ++i) source[i] = 1 + i / page;
+  ASSERT_TRUE(file.write_all(source.data(), source.size()));
+  AlignedBuffer output = make_aligned_buffer(3 * page);
+  ASSERT_NE(nullptr, output);
+  auto *dest = static_cast<uint8_t *>(output.get());
+  std::memset(dest, 0xcc, 3 * page);
+  const AlignedRead merged(0, 3 * page, dest, source.size());
+
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  auto &rss = ailego::MemoryLimitPool::get_instance();
+  const auto old_budget = pool.capacity();
+  const auto old_rss = rss.process_rss_limit();
+  const auto restore = ailego::ScopeGuard::Make([&] {
+    EXPECT_TRUE(rss.configure_process_rss_limit(old_rss));
+    EXPECT_EQ(0, pool.init(old_budget));
+  });
+  ASSERT_TRUE(rss.configure_process_rss_limit(0));
+  ASSERT_EQ(0, pool.init(4 << 20));
+  ailego::IoUringRing primary;
+  if (!primary.setup(2)) GTEST_SKIP() << "io_uring unavailable";
+  primary.set_read_workspace_size(3 * page);
+  const auto initial = rss.external_used();
+  DiskAnnReadReserve reserve;
+  ASSERT_TRUE(reserve.open());
+  const auto charged = rss.external_used();
+  EXPECT_EQ(page, charged - initial);
+  const bool running = Budget::pause_background(rss);
+  const auto resume = ailego::ScopeGuard::Make([&] {
+    EXPECT_TRUE(rss.configure_process_rss_limit(0));
+    if (running) Budget::resume_background(rss);
+  });
+  ASSERT_TRUE(Budget::configure_with_headroom(rss, 0));
+  const AlignedRead first(0, page, dest);
+  EXPECT_EQ(ailego::IoUringRing::kReadWorkspaceUnavailable,
+            primary.execute(file.fd(), &first, 1));
+  ASSERT_EQ(1u, reserve.read(file.fd(), &merged, 1));
+  EXPECT_EQ(0, std::memcmp(dest, source.data(), source.size()));
+  EXPECT_TRUE(std::all_of(dest + source.size(), dest + 3 * page,
+                          [](uint8_t value) { return value == 0; }));
+  EXPECT_EQ(charged, rss.external_used());
+  const std::array<AlignedRead, 2> bad{{first, {3 * page, page, dest + page}}};
+  EXPECT_EQ(1u, reserve.read(file.fd(), bad.data(), bad.size()));
+  reserve.close();
+  EXPECT_EQ(initial, rss.external_used());
+}
+
+TEST(DiskAnnFileReaderTest,
+     SearchReusesCompletedPlanAndBypassesAtZeroHeadroom) {
+  namespace ailego = zvec::ailego;
+  using Budget = ailego::QueueResidentSampleTestPeer;
+  const size_t page = ailego::kVectorPageSize;
+  TemporaryFile file;
+  std::vector<uint8_t> source(6 * page);
+  for (size_t i = 0; i < source.size(); ++i) source[i] = 1 + i / page;
+  ASSERT_TRUE(file.write_all(source.data(), source.size()));
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  auto &rss = ailego::MemoryLimitPool::get_instance();
+  const auto old_budget = budget.capacity();
+  const auto old_rss = rss.process_rss_limit();
+  const auto restore = ailego::ScopeGuard::Make([&] {
+    EXPECT_TRUE(rss.configure_process_rss_limit(old_rss));
+    EXPECT_EQ(0, budget.init(old_budget));
+  });
+  ASSERT_TRUE(rss.configure_process_rss_limit(0));
+  ASSERT_EQ(0, budget.init(4 << 20));
+  auto pool = std::make_shared<ailego::VecBufferPool>(file.path(), false);
+  ASSERT_EQ(0, pool->init());
+  BufferPoolAlignedFileReader reader(pool);
+  ASSERT_EQ(0, reader.open_from_pool(file.path()));
+  IoBackend backend;
+  backend.type = ailego::IOBackendType::kPread;
+  IOContext ctx = &backend;
+  AlignedBuffer output = make_aligned_buffer(3 * page);
+  ASSERT_NE(nullptr, output);
+  auto *out = static_cast<uint8_t *>(output.get());
+  std::vector<AlignedRead> requests{
+      {0, page, out}, {page, page, out + page}, {page, page, out + 2 * page}};
+  std::vector<uint32_t> completed;
+  completed.reserve(3);
+  auto read = [&](PendingBatch &batch) {
+    std::memset(out, 0, 3 * page);
+    ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 3 * page));
+    ASSERT_EQ(3, reader.get_completed(batch, ctx, 3, completed));
+    std::sort(completed.begin(), completed.end());
+    EXPECT_EQ((std::vector<uint32_t>{0, 1, 2}), completed);
+    for (const auto &req : requests)
+      EXPECT_EQ(0, std::memcmp(req.buf, source.data() + req.offset, req.len));
+  };
+  PendingBatch reuse;
+  ASSERT_NO_FATAL_FAILURE(read(reuse));
+  const auto *plan = reuse.idle_buffer.get();
+  ASSERT_NE(nullptr, plan);
+  requests[1].offset = requests[2].offset = 2 * page;
+  ASSERT_NO_FATAL_FAILURE(read(reuse));
+  EXPECT_EQ(plan, reuse.idle_buffer.get());
+
+  const auto hot = ailego::block_id_t{0};
+  ASSERT_NE(nullptr, pool->acquire_buffer(hot));
+  const auto unpin =
+      ailego::ScopeGuard::Make([&] { pool->release_pages(&hot, 1); });
+  const bool running = Budget::pause_background(rss);
+  const auto resume = ailego::ScopeGuard::Make([&] {
+    EXPECT_TRUE(rss.configure_process_rss_limit(0));
+    if (running) Budget::resume_background(rss);
+  });
+  ASSERT_TRUE(Budget::configure_with_headroom(rss, 0));
+  PendingBatch denied;
+  requests[1].offset = requests[2].offset = 4 * page;
+  const auto before = pool->stats();
+  ASSERT_NO_FATAL_FAILURE(read(denied));
+  EXPECT_FALSE(denied.idle_buffer);
+  EXPECT_EQ(page, pool->stats().bypass_bytes - before.bypass_bytes);
+}
+#endif
+
 TEST(DiskAnnFileReaderTest, BufferPoolReadBeforeOpenReturnsError) {
   TemporaryFile file;
   ASSERT_GE(file.fd(), 0);

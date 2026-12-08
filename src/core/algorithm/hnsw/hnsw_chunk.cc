@@ -87,20 +87,22 @@ int ChunkBroker::init_storage(uint32_t chunk_size) {
   size = chunk_meta_segment_->write(0UL, &chunk_meta_, sizeof(HnswChunkMeta));
   if (ailego_unlikely(size != sizeof(HnswChunkMeta))) {
     LOG_ERROR("Storage write data failed, wsize=%zu", size);
-    return IndexError_WriteData;
+    return chunk_meta_segment_->write_error();
   }
 
   return 0;
 }
 
 int ChunkBroker::load_storage(uint32_t &chunk_size) {
-  IndexStorage::MemoryBlock data_block;
-  size_t size = chunk_meta_segment_->read(0UL, data_block,
-                                          chunk_meta_segment_->data_size());
+  const size_t size = chunk_meta_segment_->data_size();
   if (size != sizeof(HnswChunkMeta)) {
-    LOG_ERROR("Invalid hnsw meta chunk, read size=%zu chunk size=%zu", size,
-              chunk_meta_segment_->data_size());
+    LOG_ERROR("Invalid hnsw meta chunk size=%zu", size);
     return IndexError_InvalidFormat;
+  }
+  IndexStorage::MemoryBlock data_block;
+  if (chunk_meta_segment_->read(0UL, data_block, size) != size) {
+    LOG_ERROR("Read hnsw meta chunk failed");
+    return chunk_meta_segment_->read_error();
   }
   std::memcpy(static_cast<void *>(&chunk_meta_), data_block.data(), size);
   if (!LoadStreamerLayout(chunk_meta_.reserved, chunk_meta_segment_->capacity(),
@@ -194,18 +196,18 @@ int ChunkBroker::flush(uint64_t checkpoint) {
   }
 
   chunk_meta_.update_time = ailego::Realtime::Seconds();
-  stats_.set_update_time(chunk_meta_.update_time);
 
   size_t size =
       chunk_meta_segment_->write(0UL, &chunk_meta_, sizeof(HnswChunkMeta));
   if (ailego_unlikely(size != sizeof(HnswChunkMeta))) {
     LOG_ERROR("Storage write data failed, wsize=%zu", size);
-    return IndexError_WriteData;
+    return chunk_meta_segment_->write_error();
   }
 
   stg_->refresh(checkpoint);
   int ret = stg_->flush();
   if (ret == 0) {
+    stats_.set_update_time(chunk_meta_.update_time);
     (*stats_.mutable_check_point()) = checkpoint;
   } else {
     LOG_ERROR("Storage flush failed for %s", IndexError::What(ret));

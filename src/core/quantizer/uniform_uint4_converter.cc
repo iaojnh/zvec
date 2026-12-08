@@ -22,6 +22,7 @@
 #include <vector>
 #include <ailego/pattern/defer.h>
 #include <core/quantizer/quantizer_params.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_param.h>
 #include <zvec/turbo/turbo.h>
@@ -104,7 +105,7 @@ float SourceValue(const void *record, IndexMeta::DataType data_type,
 }
 
 void DecodeSource(const void *record, IndexMeta::DataType data_type,
-                  size_t dimension, std::vector<float> *output) {
+                  size_t dimension, ailego::BudgetedVector<float> *output) {
   output->resize(dimension);
   for (size_t i = 0; i < dimension; ++i) {
     (*output)[i] = SourceValue(record, data_type, i);
@@ -205,9 +206,8 @@ class UniformUint4Converter : public IndexConverter {
         size_t actual_records = 0;
         for (; iter->is_valid(); iter->next(), ++actual_records) {
           const void *record = iter->data();
-          if (!record || !iter->is_valid()) {
-            return IndexError_ReadData;
-          }
+          if (int ret = iter->status()) return ret;
+          if (!record) return IndexError_ReadData;
           for (size_t d = 0; d < original_dimension_; ++d) {
             const float value = SourceValue(record, source_type, d);
             if (!std::isfinite(value)) {
@@ -223,6 +223,7 @@ class UniformUint4Converter : public IndexConverter {
             if ((key & prefix_mask) == upper.prefix) ++upper_hist[bucket];
           }
         }
+        if (int ret = iter->status()) return ret;
         if (actual_records != record_count ||
             !ChooseBucket(shift, lower_hist, &lower) ||
             !ChooseBucket(shift, upper_hist, &upper)) {
@@ -247,9 +248,8 @@ class UniformUint4Converter : public IndexConverter {
       record_count = 0;
       for (; iter->is_valid(); iter->next(), ++record_count) {
         const void *record = iter->data();
-        if (!record || !iter->is_valid()) {
-          return IndexError_ReadData;
-        }
+        if (int ret = iter->status()) return ret;
+        if (!record) return IndexError_ReadData;
         for (size_t d = 0; d < original_dimension_; ++d) {
           const float value = SourceValue(record, source_type, d);
           if (!std::isfinite(value)) return IndexError_InvalidArgument;
@@ -257,6 +257,7 @@ class UniformUint4Converter : public IndexConverter {
           maximum = std::max(maximum, value);
         }
       }
+      if (int ret = iter->status()) return ret;
       range_ = maximum - minimum_;
     }
 
@@ -373,8 +374,8 @@ class UniformUint4Converter : public IndexConverter {
       }
 
       const UniformUint4Holder *owner_{nullptr};
-      std::vector<uint8_t> buffer_{};
-      std::vector<float> decoded_{};
+      ailego::BudgetedVector<uint8_t> buffer_{};
+      ailego::BudgetedVector<float> decoded_{};
       IndexHolder::Iterator::Pointer front_{};
       int status_{0};
     };

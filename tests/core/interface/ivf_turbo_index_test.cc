@@ -15,23 +15,31 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <random>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 #include <ailego/pattern/defer.h>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/logger/logger.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_searcher.h"
+#include "tests/ailego/buffer/pool_payload_budget.h"
 #include "tests/test_util.h"
 
 namespace zvec::core_interface {
@@ -201,6 +209,164 @@ TEST_P(IVFTurboIndexTest, AddTrainSearchFetchAndReopenWithDefaultQuantizer) {
             reopened->open(path_, {StorageOptions::StorageType::kMMAP, false}));
   EXPECT_EQ(before, check_search_and_fetch(reopened.get()));
   ASSERT_EQ(0, reopened->close());
+}
+
+void MergeWithUnavailableTempDirectory(
+    Index *target, const std::vector<Index::Pointer> &sources,
+    const IndexFilter &filter, const std::string &source_path) {
+  // A source index is an existing regular file. Using it as the temp
+  // directory makes even short-lived scratch files fail at creation.
+#ifdef _WIN32
+  static constexpr char kTempEnv[] = "TMP";
+  auto set_temp = [](const char *value) {
+    return _putenv_s(kTempEnv, value ? value : "");
+  };
+#else
+  static constexpr char kTempEnv[] = "TMPDIR";
+  auto set_temp = [](const char *value) {
+    return value ? setenv(kTempEnv, value, 1) : unsetenv(kTempEnv);
+  };
+#endif
+  const char *previous = std::getenv(kTempEnv);
+  const bool had_previous = previous != nullptr;
+  const std::string saved = had_previous ? previous : "";
+  AILEGO_DEFER([&]() {
+    EXPECT_EQ(0, set_temp(had_previous ? saved.c_str() : nullptr));
+  });
+  ASSERT_EQ(0,
+            set_temp(std::filesystem::absolute(source_path).string().c_str()));
+  ASSERT_EQ(0, target->merge(sources, filter));
+}
+
+TEST(IVFBuildInput, BufferPoolMergesFilteredColumnPostingsWithoutTempFiles) {
+  using Row = std::array<ailego::Float16, 128>;
+  constexpr uint32_t kSourceRows = 193;
+  constexpr uint32_t kLists = 16;
+  const auto storage = StorageOptions::StorageType::kBufferPool;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto old_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  AILEGO_DEFER([&]() { EXPECT_EQ(0, pool.init(old_capacity)); });
+
+  const std::array<std::string, 3> paths = {"ivf_bp_filtered_src0.index",
+                                            "ivf_bp_filtered_src1.index",
+                                            "ivf_bp_filtered_target.index"};
+  for (const auto &path : paths) test_util::RemoveTestFiles(path);
+  AILEGO_DEFER([&]() {
+    for (const auto &path : paths) test_util::RemoveTestFiles(path);
+  });
+  const auto param = IVFIndexParamBuilder()
+                         .with_dimension(128)
+                         .with_data_type(DataType::DT_FP16)
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_n_list(kLists)
+                         .with_n_iters(2)
+                         .build();
+  IndexFilter filter;
+  filter.set([](uint64_t id) { return id % 7 == 1; });
+  std::vector<Index::Pointer> sources;
+  std::vector<Row> expected;
+  for (size_t source_number = 0; source_number < 2; ++source_number) {
+    auto source = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(paths[source_number], {storage, true}));
+    for (uint32_t i = 0; i < kSourceRows; ++i) {
+      // Interleave clusters in key order. Both sources contribute to the
+      // target lists, so dumping visits each source repeatedly.
+      const uint32_t key = 3 * i + 1;
+      Row row;
+      for (size_t j = 0; j < row.size(); ++j) {
+        const float centre = 4.0f * static_cast<float>(i % kLists);
+        row[j] = ailego::Float16(centre + static_cast<float>(source_number) +
+                                 static_cast<float>(i + j) / 256.0f);
+      }
+      ASSERT_EQ(0, source->add({DenseVector{row.data()}}, key));
+      if (!filter(source_number * kSourceRows + key)) expected.push_back(row);
+    }
+    ASSERT_EQ(0, source->train());
+    ASSERT_EQ(0, source->close());
+    {
+      auto stored = core::IndexFactory::CreateStorage("BufferReadStorage");
+      ASSERT_NE(nullptr, stored);
+      ASSERT_EQ(0, stored->init({}));
+      ASSERT_EQ(0, stored->open(paths[source_number], false));
+      core::IVFEntity layout;
+      ASSERT_EQ(0, layout.load(stored));
+      ASSERT_EQ(core::IndexMeta::MO_COLUMN, layout.meta().major_order());
+      ASSERT_EQ(kSourceRows, layout.vector_count());
+      ASSERT_EQ(kLists, layout.inverted_list_count());
+      ASSERT_GT(layout.block_vector_count(), 1u);
+      ASSERT_NE(0u, kSourceRows % layout.block_vector_count());
+    }
+    ASSERT_EQ(0, source->open(paths[source_number], {storage, false, true}));
+    sources.push_back(std::move(source));
+  }
+
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, target->open(paths.back(), {storage, true}));
+  ASSERT_NO_FATAL_FAILURE(MergeWithUnavailableTempDirectory(
+      target.get(), sources, filter, paths.front()));
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, target->open(paths.back(), {storage, false, true}));
+  ASSERT_EQ(expected.size(), target->get_doc_count());
+  for (uint32_t id = 0; id < expected.size(); ++id) {
+    VectorDataBuffer row;
+    ASSERT_EQ(0, target->fetch(id, &row)) << id;
+    const auto &bytes = std::get<DenseVectorBuffer>(row.vector_buffer).data;
+    ASSERT_EQ(sizeof(Row), bytes.size());
+    ASSERT_EQ(0, std::memcmp(expected[id].data(), bytes.data(), bytes.size()))
+        << id;
+  }
+}
+
+TEST_P(IVFTurboIndexTest, BufferPoolMergesPostingsWithoutOriginalRows) {
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto old_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  AILEGO_DEFER([&]() { EXPECT_EQ(0, pool.init(old_capacity)); });
+
+  auto source =
+      IndexFactory::CreateAndInitIndex(*param(std::get<0>(GetParam())));
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(path_, {bp, true}));
+  ASSERT_NO_FATAL_FAILURE(populate(source.get()));
+  ASSERT_EQ(0, source->close());
+  {
+    auto stored = core::IndexFactory::CreateStorage("BufferReadStorage");
+    ASSERT_NE(nullptr, stored);
+    ASSERT_EQ(0, stored->init({}));
+    ASSERT_EQ(0, stored->open(path_, false));
+    ASSERT_NE(nullptr, stored->get(core::IVF_TURBO_QUANTIZER_SEG_ID));
+    ASSERT_EQ(nullptr, stored->get(core::IVF_FEATURES_SEG_ID));
+  }
+  ASSERT_EQ(0, source->open(path_, {bp, false, true}));
+  // An FP32 L2 target preserves the source's decoded bytes. A cosine target
+  // would perform a second normalization during the rebuild.
+  auto output = param(QuantizerType::kNone);
+  output->metric_type = MetricType::kL2sq;
+  auto target = IndexFactory::CreateAndInitIndex(*output);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, target->open(path_ + ".merged", {bp, true}));
+  ASSERT_NO_FATAL_FAILURE(
+      MergeWithUnavailableTempDirectory(target.get(), {source}, {}, path_));
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, target->open(path_ + ".merged", {bp, false, true}));
+  ASSERT_EQ(kCount, target->get_doc_count());
+  for (uint32_t id = 0; id < kCount; ++id) {
+    VectorDataBuffer source_row, target_row;
+    ASSERT_EQ(0, source->fetch(id, &source_row));
+    ASSERT_EQ(0, target->fetch(id, &target_row));
+    const auto &decoded =
+        std::get<DenseVectorBuffer>(source_row.vector_buffer).data;
+    EXPECT_EQ(decoded_vector(id), decoded) << id;
+    EXPECT_EQ(decoded,
+              std::get<DenseVectorBuffer>(target_row.vector_buffer).data)
+        << id;
+  }
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, source->close());
 }
 
 TEST_P(IVFTurboIndexTest, MergeDecodesSourceVectorsBeforeRebuilding) {
@@ -497,6 +663,11 @@ using PqCase = std::tuple<int, bool, MetricType, bool>;
 class IVFPqTest : public testing::TestWithParam<PqCase> {
  protected:
   void SetUp() override {
+    auto &pool = ailego::PoolPayloadBudget::get_instance();
+    previous_capacity_ = pool.capacity();
+    ASSERT_EQ(0u, pool.used());
+    ASSERT_EQ(0, pool.init(64UL << 20));
+
     path_ = std::string("ivf_pq_") +
             testing::UnitTest::GetInstance()->current_test_info()->name();
     std::replace(path_.begin(), path_.end(), '/', '_');
@@ -508,6 +679,10 @@ class IVFPqTest : public testing::TestWithParam<PqCase> {
     }
   }
   void TearDown() override {
+    auto &pool = ailego::PoolPayloadBudget::get_instance();
+    EXPECT_EQ(0u, pool.used());
+    EXPECT_EQ(0, pool.init(previous_capacity_));
+
     for (const auto &suffix : {"", ".fine", ".merge"})
       test_util::RemoveTestFiles(path_ + suffix);
   }
@@ -558,6 +733,7 @@ class IVFPqTest : public testing::TestWithParam<PqCase> {
       EXPECT_FLOAT_EQ(entry.second, found->second);
     }
   }
+  size_t previous_capacity_{0};
   std::string path_;
   std::vector<std::vector<float>> vectors_;
 };
@@ -587,9 +763,15 @@ TEST_P(IVFPqTest, ScoresPersistenceCandidatesAndRefinement) {
   // The merged internal-ID API must preserve PQ/OPQ/FastScan score semantics.
   std::vector<int64_t> internal_ids(kPqCount);
   std::vector<float> internal_scores(kPqCount);
-  ASSERT_EQ(0,
-            index->search_internal_ids(query, query_param, internal_ids.data(),
-                                       internal_scores.data()));
+  // Candidate scratch is retained by the calling thread and remains charged
+  // until that thread exits. Use a worker so each case can restore its pool.
+  int internal_status = core::IndexError_Runtime;
+  std::thread worker([&] {
+    internal_status = index->search_internal_ids(
+        query, query_param, internal_ids.data(), internal_scores.data());
+  });
+  worker.join();
+  ASSERT_EQ(0, internal_status);
   for (size_t i = 0; i < all.doc_list_.size(); ++i) {
     EXPECT_EQ(all.doc_list_[i].key(), static_cast<uint64_t>(internal_ids[i]));
     EXPECT_FLOAT_EQ(all.doc_list_[i].score(), internal_scores[i]);
@@ -776,7 +958,232 @@ INSTANTIATE_TEST_SUITE_P(
                                      MetricType::kCosine),
                      testing::Bool()));
 
+TEST(IVFPqStorage, ReadOnlyOpqReopenWithUnavailableTempDirectory) {
+  const std::filesystem::path directory = "ivf_opq_readonly_test";
+  std::filesystem::create_directories(directory / "temp");
+  auto remove_files = ailego::ScopeGuard::Make([&] {
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    EXPECT_FALSE(error);
+  });
+  const std::string path = (directory / "trained.index").string();
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(0));
+  auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  constexpr uint32_t dimension = 256;
+  PqQuantizerParam pq(8, 8, true);
+  pq.opq_iter = 1;
+  pq.opq_pq_iter = 1;
+  auto config = IVFIndexParamBuilder()
+                    .with_dimension(dimension)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_n_list(4)
+                    .with_n_iters(2)
+                    .with_quantizer_param(pq)
+                    .build();
+  auto index = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  std::mt19937 random(42);
+  std::normal_distribution<float> value;
+  std::vector<float> row(dimension);
+  for (uint32_t id = 0; id < 300; ++id) {
+    for (float &component : row) component = value(random);
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, index->train());
+  auto query = IVFQueryParamBuilder().with_topk(10).with_nprobe(4).build();
+  auto search = [&](const Index::Pointer &reader) {
+    SearchResult result;
+    EXPECT_EQ(
+        0, reader->search(VectorData{DenseVector{row.data()}}, query, &result));
+    std::map<uint64_t, float> scores;
+    for (const auto &doc : result.doc_list_)
+      scores.emplace(doc.key(), doc.score());
+    return scores;
+  };
+  const auto expected = search(index);
+  ASSERT_EQ(10u, expected.size());
+  ASSERT_EQ(0, index->close());
+  index.reset();
+
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  // Rename a configured directory to make it unusable even under root.
+  ASSERT_TRUE(
+      ailego::FileHelper::SetTemporaryDirectory((directory / "temp").string()));
+  auto restore_temp = ailego::ScopeGuard::Make(
+      [] { EXPECT_TRUE(ailego::FileHelper::SetTemporaryDirectory({})); });
+  std::filesystem::rename(directory / "temp", directory / "retired");
+  std::string unavailable;
+  ASSERT_FALSE(ailego::FileHelper::GetTemporaryDirectory(&unavailable));
+  for (const auto mode : {StorageOptions::StorageType::kMMAP,
+                          StorageOptions::StorageType::kBufferPool}) {
+    index = IndexFactory::CreateAndInitIndex(*config);
+    ASSERT_NE(nullptr, index);
+    ASSERT_EQ(0, index->open(path, {mode, false, true}));
+    EXPECT_EQ(expected, search(index));
+    ASSERT_EQ(0, index->close());
+    index.reset();
+  }
+}
+
+TEST(IVFPqStorage, CentroidHandoffPreservesNoMemoryAndCanRetry) {
+  class HandoffBudget final : public ailego::Logger {
+   public:
+    explicit HandoffBudget(ailego::MemoryLimitPool &pool) : pool_(pool) {}
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (std::strcmp(format, "Begin IVFBuilder::train by trainer") == 0) {
+        const auto charge = pool_.available();
+        if (pool_.try_charge_workspace(charge)) reserved = charge;
+      }
+    }
+
+    size_t reserved{0};
+
+   private:
+    ailego::MemoryLimitPool &pool_;
+  };
+
+  const std::string path = "ivf_centroid_handoff_test.index";
+  auto remove_files =
+      ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  auto config = IVFIndexParamBuilder()
+                    .with_dimension(32)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_n_list(4)
+                    .with_n_iters(2)
+                    .build();
+  auto index = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  std::array<float, 32> row{};
+  for (uint32_t id = 0; id < 64; ++id) {
+    row.fill(static_cast<float>(id));
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  {
+    auto budget = std::make_shared<HandoffBudget>(pool);
+    auto previous_logger = ailego::LoggerBroker::Register(budget);
+    ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_DEBUG);
+    auto restore = ailego::ScopeGuard::Make([&] {
+      ailego::LoggerBroker::Register(std::move(previous_logger));
+      ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
+      if (budget->reserved != 0) pool.release_external(budget->reserved);
+    });
+    EXPECT_EQ(core::IndexError_NoMemory, index->train());
+    EXPECT_GT(budget->reserved, 0u);
+    EXPECT_FALSE(index->is_trained());
+  }
+  ASSERT_EQ(0, index->train());
+  EXPECT_TRUE(index->is_trained());
+  ASSERT_EQ(0, index->close());
+}
+
+TEST(IVFPqStorage, OpqDumpReturnsNoMemoryAndCanRetry) {
+  class DumpBudget final : public ailego::Logger {
+   public:
+    explicit DumpBudget(ailego::MemoryLimitPool &pool) : pool_(pool) {}
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (std::strcmp(format, "Begin IVFBuilder::dump") == 0)
+        triggered = pool_.configure_process_rss_limit(1);
+    }
+
+    bool triggered{false};
+
+   private:
+    ailego::MemoryLimitPool &pool_;
+  };
+
+  const std::string path = "ivf-opq-dump-budget.index";
+  test_util::RemoveTestFiles(path);
+  auto clean =
+      ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore_pool =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr uint32_t dimension = 32;
+  PqQuantizerParam pq(8, 4, true);
+  pq.opq_iter = 1;
+  pq.opq_pq_iter = 1;
+  auto config = IVFIndexParamBuilder()
+                    .with_dimension(dimension)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_n_list(4)
+                    .with_n_iters(2)
+                    .with_quantizer_param(pq)
+                    .build();
+  auto index = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  std::mt19937 random(42);
+  std::normal_distribution<float> value;
+  std::vector<float> row(dimension);
+  for (uint32_t id = 0; id < 300; ++id) {
+    for (float &component : row) component = value(random);
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  {
+    auto budget = std::make_shared<DumpBudget>(pool);
+    auto previous_logger = ailego::LoggerBroker::Register(budget);
+    ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+    auto restore = ailego::ScopeGuard::Make([&] {
+      EXPECT_TRUE(pool.configure_process_rss_limit(0));
+      ailego::LoggerBroker::Register(std::move(previous_logger));
+      ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
+    });
+    EXPECT_EQ(core::IndexError_NoMemory, index->train());
+    EXPECT_TRUE(budget->triggered);
+    EXPECT_FALSE(index->is_trained());
+  }
+  ASSERT_EQ(0, index->train());
+  ASSERT_TRUE(index->is_trained());
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, false}));
+  SearchResult result;
+  auto query = IVFQueryParamBuilder().with_topk(3).with_nprobe(4).build();
+  ASSERT_EQ(0,
+            index->search(VectorData{DenseVector{row.data()}}, query, &result));
+  EXPECT_EQ(3u, result.doc_list_.size());
+  EXPECT_EQ(0, index->close());
+}
+
 TEST(IVFPqStorage, PackedBlocksAcrossPages) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0u, pool.used());
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ailego::ScopeGuard::Make([&] {
+    EXPECT_EQ(0u, pool.used());
+    EXPECT_EQ(0, pool.init(previous));
+  });
+
   const std::string path = "ivf_pq_cross_page.index";
   struct Cleanup {
     std::string path;

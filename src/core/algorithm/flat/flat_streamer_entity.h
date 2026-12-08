@@ -15,33 +15,43 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 #include <ailego/parallel/lock.h>
 #include <ailego/utility/memory_helper.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
+#include <zvec/ailego/buffer/retained_block_allocator.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
 #include <zvec/turbo/batch_topk.h>
+#include "utility/positioned_index_iterator.h"
 #include "flat_index_format.h"
 #include "flat_utility.h"
 
 namespace zvec {
 namespace core {
 
+template <typename Snapshot>
+class MergeSourceFileState;
+
 //! Reusable request-local buffers for storage-specific Flat search paths.
 struct FlatSearchScratch {
-  std::vector<const void *> vector_ptrs{};
-  std::vector<const void *> extra_values{};
-  std::vector<uint64_t> vector_keys{};
-  std::vector<float> distances{};
-  std::vector<uint8_t> query_buffer{};
-  std::vector<uint8_t> key_presence{};
+  ailego::BudgetedVector<const void *> vector_ptrs{};
+  ailego::BudgetedVector<const void *> extra_values{};
+  ailego::BudgetedVector<uint64_t> vector_keys{};
+  ailego::BudgetedVector<float> distances{};
+  ailego::BudgetedVector<uint8_t> query_buffer{};
+  ailego::BudgetedVector<uint8_t> key_presence{};
   turbo::BatchTopK batch_topk;
 };
 
@@ -50,6 +60,23 @@ struct FlatSearchScratch {
 class FlatStreamerEntity {
  public:
   typedef std::shared_ptr<FlatStreamerEntity> Pointer;
+
+  struct ProviderDirectory {
+    ailego::MemoryReservation metadata;
+    IndexStorage::Pointer storage;
+    ailego::BudgetedVector<IndexStorage::Segment::Pointer> segments;
+    ailego::BudgetedVector<uint64_t> first_ids;
+    uint64_t generation{0}, count{0};
+    size_t block_bytes{0}, row_bytes{0}, rows_per_block{0};
+  };
+  std::unique_ptr<ProviderDirectory> prepare_provider_directory(
+      uint64_t count) const;
+  int get_directory_vectors(const uint64_t *keys, uint32_t count,
+                            std::vector<IndexStorage::MemoryBlock> &blocks,
+                            const ProviderDirectory &directory) const;
+  int get_directory_vectors(const uint64_t *keys, uint32_t count,
+                            IndexProvider::VectorBlocks &blocks,
+                            const ProviderDirectory &directory) const;
 
   //! Constructor
   explicit FlatStreamerEntity(IndexStreamer::Stats &stats);
@@ -74,7 +101,7 @@ class FlatStreamerEntity {
 
   //! Search in linear list with filter
   virtual int search(const void *query, const IndexFilter &filter,
-                     uint32_t *scan_count, IndexDocumentHeap *heap,
+                     uint32_t *scan_count, IndexCandidateHeap *heap,
                      IndexContext::Stats *context_stats,
                      FlatSearchScratch *scratch = nullptr,
                      size_t batch_size = 0) const;
@@ -83,7 +110,7 @@ class FlatStreamerEntity {
   virtual int search_by_p_keys(const void *query,
                                const std::vector<uint64_t> &p_keys,
                                const IndexFilter &filter,
-                               IndexDocumentHeap *heap,
+                               IndexCandidateHeap *heap,
                                FlatSearchScratch *scratch = nullptr,
                                size_t batch_size = 0) const;
 
@@ -97,20 +124,20 @@ class FlatStreamerEntity {
                                     FlatSearchScratch *scratch) const;
 
   //! Search in a block
-  void search_block(const void *query, const BlockLocation &bl,
-                    const BlockHeader *hd, float norm_val,
-                    IndexDocumentHeap *heap) const;
+  int search_block(const void *query, const BlockLocation &bl,
+                   const BlockHeader *hd, float norm_val,
+                   IndexCandidateHeap *heap, float *distances) const;
 
   //! Search in a block with filter
-  void search_block(const void *query, const BlockLocation &bl,
-                    const BlockHeader *hd, float norm_val,
-                    const IndexFilter &filter, const DeletionMap *deletion_map,
-                    IndexDocumentHeap *heap,
-                    IndexContext::Stats *context_stats) const;
+  int search_block(const void *query, const BlockLocation &bl,
+                   const BlockHeader *hd, float norm_val,
+                   const IndexFilter &filter, const DeletionMap *deletion_map,
+                   IndexCandidateHeap *heap, IndexContext::Stats *context_stats,
+                   float *distances) const;
 
   //! Flat Search with filter
   int search_bf(const void *query, const IndexFilter &filter,
-                IndexDocumentHeap *heap,
+                IndexCandidateHeap *heap,
                 IndexContext::Stats *context_stats) const;
 
   //! Clone the entity
@@ -118,11 +145,16 @@ class FlatStreamerEntity {
 
   //! Retrieve the total vectors in the index
   size_t vector_count() const {
-    return meta_.header.total_vector_count;
+    return published_count_.load(std::memory_order_acquire);
   }
 
   // Retain the mmap backing for data read through existing iterators.
   int retain_stable_data(std::shared_ptr<const void> *lifetime) const;
+  int create_merge_source_snapshot(IndexProvider::Pointer *provider) const;
+
+  bool uses_buffer_pool() const {
+    return storage_ && storage_->vec_buffer_pool() != nullptr;
+  }
 
   //! Retrieve the linear list count
   size_t linear_list_count() const {
@@ -158,7 +190,19 @@ class FlatStreamerEntity {
 
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
                          std::vector<IndexStorage::MemoryBlock> &blocks) const;
+  int get_vectors_by_key(const uint64_t *keys, uint32_t count,
+                         IndexProvider::VectorBlocks &blocks) const;
 
+ private:
+  template <typename Blocks>
+  int get_directory_vectors_impl(const uint64_t *keys, uint32_t count,
+                                 Blocks &blocks,
+                                 const ProviderDirectory &directory) const;
+  template <typename Blocks>
+  int get_vectors_by_key_impl(const uint64_t *keys, uint32_t count,
+                              Blocks &blocks) const;
+
+ public:
   //! Create a new iterator
   IndexProvider::Iterator::Pointer creater_iterator() const;
 
@@ -169,19 +213,27 @@ class FlatStreamerEntity {
   }
 
   void set_use_key_info_map(bool use_id_map) {
-    use_key_info_map_ = use_id_map;
+    use_key_info_map_ = use_id_map || use_external_vector_;
     LOG_DEBUG("use_key_info_map_: %d", (int)use_key_info_map_);
+  }
+
+  void set_key_layout(FlatKeyLayout layout) {
+    key_layout_ = use_key_info_map_ ? FlatKeyLayout::kGeneric : layout;
   }
 
   void set_use_external_vector(bool enabled) {
     use_external_vector_ = enabled;
+    // External IDs are compactly persisted and need membership lookup even
+    // when the caller disables the embedded direct-ID map.
+    if (enabled) use_key_info_map_ = true;
     // Persist the physical layout independently of the logical vector meta.
     meta_.header.reserved_[0] = enabled ? 1 : 0;
   }
 
   // A null keys pointer denotes consecutive IDs starting at first_key.
+  template <typename Allocator>
   void key_presence(const uint32_t *keys, size_t count, uint32_t first_key,
-                    std::vector<uint8_t> *present) const {
+                    std::vector<uint8_t, Allocator> *present) const {
     present->resize(count);
     ailego::ReadLock lock(*key_info_map_lock_);
     std::lock_guard<ailego::ReadLock> guard(lock);
@@ -191,20 +243,26 @@ class FlatStreamerEntity {
     }
   }
 
+  bool contains_key(uint64_t key) const {
+    std::shared_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
+    return key_info_map_.find(key) != key_info_map_.end();
+  }
+
   size_t registered_key_count() const {
     ailego::ReadLock lock(*key_info_map_lock_);
     std::lock_guard<ailego::ReadLock> guard(lock);
-    return id_key_vector_.size();
+    return external_keys_.size();
   }
 
   // Copy a bounded batch so source callbacks never run under the key lock.
+  template <typename Allocator>
   void get_registered_keys(size_t offset, size_t count,
-                           std::vector<uint64_t> *keys) const {
+                           std::vector<uint64_t, Allocator> *keys) const {
     ailego::ReadLock lock(*key_info_map_lock_);
     std::lock_guard<ailego::ReadLock> guard(lock);
-    offset = std::min(offset, id_key_vector_.size());
-    count = std::min(count, id_key_vector_.size() - offset);
-    auto begin = id_key_vector_.begin() + offset;
+    offset = std::min(offset, external_keys_.size());
+    count = std::min(count, external_keys_.size() - offset);
+    auto begin = external_keys_.begin() + offset;
     keys->assign(begin, begin + count);
   }
 
@@ -228,39 +286,49 @@ class FlatStreamerEntity {
     quantizer_ = quantizer;
   }
 
+  struct ReadError {
+    int status;
+  };
+
   //! Read a key without conflating a missing slot with a storage read error.
   //! A valid positional hole returns success with kInvalidKey.
   inline int get_key(uint32_t id, uint64_t *out) const {
     if (!out) {
-      return -1;
+      return IndexError_InvalidArgument;
     }
-    if (!use_key_info_map_) {
-      // Positional indexes do not rebuild the key cache on open.
-      return get_key_by_position(id, out);
+    if (id >= vector_count()) {
+      return IndexError_OutOfRange;
     }
-    if (id >= id_key_vector_.size()) {
-      return -1;
-    }
-    *out = id_key_vector_[id];
-    return 0;
+    return get_key_by_position(id, out);
   }
 
   inline uint64_t key(uint32_t id) const {
-    uint64_t out = kInvalidKey;
-    return get_key(id, &out) == 0 ? out : kInvalidKey;
+    uint64_t result = kInvalidKey;
+    if (id >= vector_count()) return kInvalidKey;
+    const int ret = get_key(id, &result);
+    if (ret != 0)
+      throw ReadError{ret == IndexError_NoMemory ? ret : IndexError_ReadData};
+    return result;
   }
+
+  // Read the live, authoritative keys of a physical block. Deleted or
+  // superseded rows and positional holes return kInvalidKey.
+  int get_live_keys_in_block(uint64_t first, size_t count,
+                             uint64_t *keys) const;
 
   inline void row_major_distance(const void *query, const void *feature,
                                  size_t fnum, float *out) const {
     const uint8_t *cur_feature = reinterpret_cast<const uint8_t *>(feature);
     if (quantizer_) {
       if (fnum > 1) {
-        std::vector<const void *> dp_list(fnum);
-        for (size_t f = 0; f < fnum; ++f) {
-          dp_list[f] = cur_feature + f * index_meta_.element_size();
+        std::array<const void *, 32> dp_list;
+        for (size_t start = 0; start < fnum; start += dp_list.size()) {
+          const size_t count = std::min(dp_list.size(), fnum - start);
+          for (size_t f = 0; f < count; ++f)
+            dp_list[f] = cur_feature + (start + f) * index_meta_.element_size();
+          quantizer_->calc_distance_dp_query_batch(
+              dp_list.data(), static_cast<int>(count), query, out + start);
         }
-        quantizer_->calc_distance_dp_query_batch(
-            dp_list.data(), static_cast<int>(fnum), query, out);
       } else {
         *out = quantizer_->calc_distance_dp_query(cur_feature, query);
       }
@@ -274,6 +342,9 @@ class FlatStreamerEntity {
 
   virtual int add_vector_with_id(const uint32_t id, const void *query,
                                  const uint32_t element_size);
+  virtual int prepare_add_vector_with_id(
+      uint32_t id, const void *query, uint32_t size,
+      std::unique_ptr<IndexStreamer::PreparedAdd> *out);
 
  protected:
   const IndexMetric::MatrixDistance &distance() const {
@@ -302,8 +373,12 @@ class FlatStreamerEntity {
 
   int get_key_by_position(uint32_t id, uint64_t *key) const;
 
+  int get_deletion_map_by_position(uint32_t id, DeletionMap &deleted) const;
+
+  bool key_selects_position(uint64_t key, uint32_t id) const;
+
   size_t id_key_count() const {
-    return id_key_vector_.size();
+    return vector_count();
   }
 
   bool use_key_info_map() const {
@@ -316,62 +391,154 @@ class FlatStreamerEntity {
   FlatStreamerEntity &operator=(const FlatStreamerEntity &) = delete;
 
  private:
+  std::shared_lock<std::shared_mutex> lock_overwrite_reads() const;
+
+  bool key_selects_location_locked(uint64_t key, uint64_t id,
+                                   const VectorLocation &location) const;
+
+  int read_block_payload(const BlockLocation &block,
+                         IndexStorage::MemoryBlock &vectors,
+                         IndexStorage::MemoryBlock &keys) const;
+
   int search_batch_rows(const void *query, const IndexFilter &filter,
-                        uint32_t *scan_count, IndexDocumentHeap *heap,
+                        uint32_t *scan_count, IndexCandidateHeap *heap,
                         IndexContext::Stats *context_stats,
                         FlatSearchScratch *scratch, size_t batch_size) const;
 
   /*! Iterator of all the linear list
    */
-  class Iterator : public IndexProvider::Iterator {
+  class Iterator : public IndexProvider::Iterator,
+                   public PositionedIndexIterator {
    public:
     //! Constructor
-    Iterator(const FlatStreamerEntity::Pointer &entity) : entity_(entity) {
-      this->read_next_block();
-    }
+    explicit Iterator(const FlatStreamerEntity::Pointer &entity);
     //! Retrieve pointer of data
     const void *data() const override {
+      if (!is_valid()) return nullptr;
+      if (buffered_) {
+        if (data_) return data_;
+        if (block_vector_index_ < window_end_ &&
+            (key_observed_ || keys_are_current())) {
+          data_ = static_cast<const char *>(row_.data()) +
+                  (block_vector_index_ - window_start_) * element_size_;
+          return data_;
+        }
+        return read_vector();
+      }
       return reinterpret_cast<const char *>(data_) +
-             block_vector_index_ * entity_->index_meta_.element_size();
+             block_vector_index_ * element_size_;
     }
     //! Test if the iterator is valid
     bool is_valid() const override {
-      return is_valid_;
+      return remaining_ != 0 && status_ == 0;
     }
+    int status() const override {
+      return status_;
+    }
+    uint64_t position() const override {
+      const uint64_t row =
+          uint64_t{block_index_} * entity_->block_vector_count() +
+          block_vector_index_;
+      return (uint64_t{segment_id_} << 32) | row;
+    }
+    int seek(uint64_t position, size_t rank) override;
     //! Retrieve primary key
     uint64_t key() const override {
-      return keys_[block_vector_index_];
+      if (!is_valid()) return kInvalidKey;
+      if (!buffered_) return keys_[block_vector_index_];
+      if (overwrite_revision_) {
+        if (!key_observed_ && !data_ && !keys_are_current()) {
+          read_key_batch();
+          if (status_ != 0) return kInvalidKey;
+        }
+        key_observed_ = true;
+      }
+      return buffered_key();
     }
     //! Next iterator
     void next() override {
+      if (!is_valid()) return;
+      if (--remaining_ == 0) {
+        if (buffered_) {
+          row_ = {};
+          data_ = nullptr;
+          window_end_ = 0;
+        }
+        return;
+      }
+      if (buffered_) {
+        consecutive_payload_ = data_ != nullptr;
+        data_ = nullptr;
+        key_observed_ = false;
+      }
       if (++block_vector_index_ == block_vector_count_) {
         ++block_index_;
         this->read_next_block();
+      } else if (buffered_ && block_vector_index_ == key_batch_end_) {
+        read_key_batch();
       }
     }
 
    private:
     //! Read next non-empty block
     void read_next_block();
+    void read_key_batch() const;
+    void fetch_key_batch() const;
+    const void *read_vector() const;
+    bool try_read_payload_window(const IndexStorage::Segment &segment,
+                                 size_t offset, size_t bytes) const;
+
+    uint64_t overwrite_revision() const {
+      return overwrite_revision_
+                 ? overwrite_revision_->load(std::memory_order_acquire)
+                 : 0;
+    }
+
+    bool keys_are_current() const {
+      return key_revision_ == overwrite_revision();
+    }
+
+    uint64_t buffered_key() const {
+      return key_batch_[block_vector_index_ - key_batch_start_];
+    }
 
     //! Members
-    std::string buffer_{};
+    static constexpr size_t kKeyBatch = 32;
     const FlatStreamerEntity::Pointer entity_;
+    const bool buffered_;
+    const size_t element_size_;
+    const std::atomic<uint64_t> *const overwrite_revision_;
     IndexStorage::MemoryBlock block_;
-    const void *data_{nullptr};
+    mutable ailego::BudgetedAlignedBuffer row_;
+    mutable const void *data_{nullptr};
+    mutable uint32_t window_start_{0};
+    mutable uint32_t window_end_{0};
+    bool consecutive_payload_{false};
+    mutable bool can_batch_payload_{true};
+    mutable bool key_observed_{false};
+    mutable uint64_t key_revision_{0};
+    mutable uint32_t key_batch_start_{0};
+    mutable uint32_t key_batch_end_{0};
+    mutable std::array<uint64_t, kKeyBatch> key_batch_;
     const uint64_t *keys_{nullptr};
     uint32_t segment_id_{1u};  // The first segment is header info
     uint32_t block_index_{0u};
     uint32_t block_vector_index_{0u};
     uint32_t block_vector_count_{0u};
-    bool is_valid_{true};
+    size_t remaining_{0};
+    mutable int status_{0};
   };
 
   //! Retrive storage segment by index
   IndexStorage::Segment::Pointer get_segment(size_t index) const {
     // Copy the shared_ptr before unlocking: append may reallocate the cache.
-    // Readers can also mutate the cache through the lazy fill below.
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    {
+      std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
+      if (index < segments_.size()) return segments_[index];
+    }
+    // Lazy fill mutates the append-only directory. Release the read lock
+    // before taking the write lock, and recheck after another writer ran.
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     for (size_t i = segments_.size(); i <= index; ++i) {
       auto segment_id =
           ailego::StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, i);
@@ -402,10 +569,24 @@ class FlatStreamerEntity {
   int load_linear_meta(IndexStorage::Pointer storage);
 
   //! Load keys to keys map
-  int load_segment_keys_to_map(BlockLocation block);
+  int load_segment_keys_to_map(BlockLocation block, uint64_t &positional_end);
 
-  //! Load keys to keys map
-  int load_segment_keys_to_vector();
+  // Positions are derived from block layout; only one prefix per segment.
+  int resolve_key_locked(uint64_t key, VectorLocation *loc,
+                         bool *copy_alias = nullptr,
+                         bool verify_position = false) const;
+  int confirm_positional_key(uint64_t key, const VectorLocation &loc,
+                             size_t key_offset) const;
+
+  bool locate_position(uint64_t id, VectorLocation *loc,
+                       size_t *key_offset = nullptr) const;
+  // Requires segments_mutex_; does not access the key map.
+  bool locate_position_locked(uint64_t id, VectorLocation *loc,
+                              size_t *key_offset = nullptr) const;
+  bool locate_row_locked(uint64_t id, VectorLocation *loc,
+                         size_t *key_offset = nullptr) const;
+
+  Pointer clone_impl(bool copy_key_map, bool propagate_oom = false) const;
 
   //! Load index from storage
   int load_storage(IndexStorage::Pointer storage);
@@ -421,9 +602,10 @@ class FlatStreamerEntity {
     if (!hd_segment) {
       return IndexError_WriteData;
     }
-    if (hd_segment->write(0, &block, sizeof(block)) != sizeof(block)) {
+    const IndexStorage::SegmentData write{0, sizeof(block), &block};
+    if (!hd_segment->write_batch(&write, 1)) {
       LOG_ERROR("Failed to write head block location");
-      return IndexError_WriteData;
+      return hd_segment->write_error();
     }
 
     return 0;
@@ -437,9 +619,15 @@ class FlatStreamerEntity {
 
   //! Add a record to a block
   int add_to_block(const BlockLocation &block, uint64_t key, const void *data,
-                   size_t size);
+                   size_t size, std::unique_lock<std::mutex> *lock = nullptr,
+                   std::unique_ptr<IndexStreamer::PreparedAdd> *out = nullptr);
+  int append_vector_with_id(uint32_t id, const void *query, uint32_t size,
+                            std::unique_lock<std::mutex> &lock,
+                            std::unique_ptr<IndexStreamer::PreparedAdd> *out);
 
  private:
+  class PreparedVectorAdd;
+
   size_t stored_vector_size() const {
     return use_external_vector_ ? 0 : index_meta_.element_size();
   }
@@ -470,6 +658,14 @@ class FlatStreamerEntity {
            vector_index * stored_vector_size();
   }
 
+  static void check_read_budget(const IndexStorage::Segment::Pointer &segment) {
+    // The legacy block helpers return a short-read marker. Preserve budget
+    // refusal before that marker becomes a generic read/format error; public
+    // streamer entry points translate bad_alloc to IndexError_NoMemory.
+    if (segment && segment->read_error() == IndexError_NoMemory)
+      throw std::bad_alloc();
+  }
+
   //! Get header block of an linear list
   int get_head_block(IndexStorage::MemoryBlock &header_block) const {
     auto hd_segment = get_segment(0);
@@ -479,6 +675,7 @@ class FlatStreamerEntity {
     if (hd_segment->read(0, header_block, sizeof(BlockLocation)) !=
         sizeof(BlockLocation)) {
       LOG_ERROR("Failed to read head block location");
+      check_read_budget(hd_segment);
       return -1;
     }
     return 0;
@@ -494,6 +691,7 @@ class FlatStreamerEntity {
     if (segment->read(off, header_block, sizeof(BlockHeader)) !=
         sizeof(BlockHeader)) {
       LOG_ERROR("Failed to read block header, off=%zu", off);
+      check_read_budget(segment);
       return -1;
     }
     return 0;
@@ -507,6 +705,7 @@ class FlatStreamerEntity {
     if (segment->read(off, deletion_map_block, sizeof(DeletionMap)) !=
         sizeof(DeletionMap)) {
       LOG_ERROR("Failed to read deletion map, off=%zu", off);
+      check_read_budget(segment);
       return -1;
     }
     return 0;
@@ -521,6 +720,7 @@ class FlatStreamerEntity {
                       block_vector_count() * sizeof(uint64_t)) !=
         block_vector_count() * sizeof(uint64_t)) {
       LOG_ERROR("Failed to read block header, off=%zu", off);
+      check_read_budget(segment);
       return -1;
     }
     return 0;
@@ -535,6 +735,7 @@ class FlatStreamerEntity {
                       block_vector_count() * index_meta_.element_size()) !=
         block_vector_count() * index_meta_.element_size()) {
       LOG_ERROR("Failed to read block header, off=%zu", off);
+      check_read_budget(segment);
       return -1;
     }
     return 0;
@@ -546,10 +747,25 @@ class FlatStreamerEntity {
   static constexpr size_t kMaxBlockId = std::numeric_limits<uint32_t>::max();
 
   //! Members
-  std::mutex mutex_{};
-  // Protects the segment cache, independently of the serialized add path.
+  class MergeSnapshotProvider;
+  using MergeSnapshotState = MergeSourceFileState<MergeSnapshotProvider>;
+  std::mutex &mutation_mutex() const;
+
+  mutable std::mutex mutex_{};
+  std::shared_ptr<MergeSnapshotState> merge_snapshot_state_;
+  // Clones share the row publication lock and the revision of cached keys.
+  struct OverwriteState {
+    std::shared_mutex mutex;
+    std::atomic<uint64_t> revision{0};
+  };
+  std::shared_ptr<OverwriteState> overwrite_state_;
+  // Protects the append-only segment directory and positional prefixes.
+  // Loaded reads share the lock; reserve, publication and lazy fill exclude
+  // other readers, independently of the serialized add path.
   // Open/close and initial loading require external lifecycle exclusion.
-  mutable std::mutex segments_mutex_{};
+  mutable ailego::SharedMutex segments_mutex_{};
+  std::atomic<uint64_t> directory_generation_{0};
+  std::atomic<uint32_t> published_count_{0};
   // Distance loops repeatedly read this metadata. Keep it off the cache line
   // written by segment-cache locking in concurrent queries.
   alignas(AILEGO_CACHE_LINE_SIZE) IndexMeta index_meta_{};
@@ -562,20 +778,92 @@ class FlatStreamerEntity {
   std::shared_ptr<zvec::turbo::Quantizer> quantizer_{};
   IndexMetric::DistanceBatchQueryPreprocessFunc batch_query_preprocess_{};
   size_t extra_values_size_{0};
-  mutable std::vector<IndexStorage::Segment::Pointer> segments_{};
+  mutable ailego::BudgetedVector<IndexStorage::Segment::Pointer> segments_{};
   IndexStreamer::Stats &stats_;
   mutable std::shared_ptr<ailego::SharedMutex> key_info_map_lock_{};
-  std::unordered_map<uint64_t, VectorLocation> key_info_map_{};
-  std::vector<VectorLocation> withid_key_info_map_{};
-  std::vector<uint32_t> withid_key_map_{};
-  std::vector<uint64_t> id_key_vector_{};
+  using KeyMap =
+      std::unordered_map<uint64_t, VectorLocation, std::hash<uint64_t>,
+                         std::equal_to<uint64_t>,
+                         ailego::RetainedBlockAllocator<
+                             std::pair<const uint64_t, VectorLocation>>>;
+  // With the full map disabled, only non-positional keys need map entries.
+  KeyMap key_info_map_{};
+  // Aliases and missing slots require checking the stored key on lookup.
+  std::atomic<bool> has_nonpositional_rows_{false};
+  // Set while loading, and then immutable until the entity is closed.
+  bool has_deleted_rows_{false};
+  // Only external sources need an ordered directory for bounded random reads.
+  // Mapped backing stays charged until the directory storage is released.
+  std::vector<uint64_t, ailego::RetainedBlockAllocator<uint64_t>>
+      external_keys_{key_info_map_.get_allocator()};
+
+  // Reserve both bucket capacity and the node before publishing vector bytes.
+  // Failed admission leaves the lookup table unchanged and releases the node.
+  KeyMap::node_type prepare_key(uint64_t key, uint64_t ordinal) {
+    if (!use_key_info_map_ && key == ordinal) return {};
+    std::unique_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
+    if (!use_key_info_map_) {
+      if (key != kInvalidKey ||
+          key_layout_ != FlatKeyLayout::kPositionalWithHoles) {
+        has_nonpositional_rows_.store(true, std::memory_order_release);
+      }
+      if (key == kInvalidKey) return {};
+    }
+    if (key_info_map_.find(key) != key_info_map_.end()) return {};
+    if (use_external_vector_ &&
+        external_keys_.size() == external_keys_.capacity())
+      external_keys_.reserve(std::max(size_t{8}, external_keys_.size() * 2));
+    // An empty libstdc++ map reports an initial bucket that has not been
+    // allocated. Reserve before transferring the first extracted node.
+    if (key_info_map_.empty() ||
+        key_info_map_.size() + 1 >
+            key_info_map_.bucket_count() * key_info_map_.max_load_factor())
+      key_info_map_.reserve(std::max(size_t{8}, key_info_map_.size() * 2));
+    // Extract under the lock so preparation never makes the key visible.
+    // Reuse the live map's buckets instead of reserving another bucket slab.
+    return key_info_map_.extract(
+        key_info_map_.emplace(key, VectorLocation{}).first);
+  }
+  void publish_key_locked(uint64_t key, const VectorLocation &loc,
+                          KeyMap::node_type pending, uint64_t ordinal) {
+    if (!use_key_info_map_ && key == ordinal) {
+      key_info_map_.erase(key);
+      return;
+    }
+    if (!use_key_info_map_ && key == kInvalidKey) return;
+    if (pending) {
+      pending.mapped() = loc;
+      key_info_map_.insert(std::move(pending));
+      // prepare_key admitted capacity before the persistent write.
+      if (use_external_vector_) external_keys_.push_back(key);
+    } else {
+      key_info_map_.find(key)->second = loc;
+    }
+  }
+
+  void publish_append(uint64_t key, const VectorLocation &loc,
+                      KeyMap::node_type pending) {
+    const uint64_t ordinal = vector_count();
+    std::unique_lock<ailego::SharedMutex> lock(*key_info_map_lock_,
+                                               std::defer_lock);
+    if (use_key_info_map_ ||
+        (key != kInvalidKey &&
+         (key != ordinal ||
+          has_nonpositional_rows_.load(std::memory_order_acquire)))) {
+      lock.lock();
+      publish_key_locked(key, loc, std::move(pending), ordinal);
+    }
+    // Readers must see the new ordinal when they can no longer find its alias.
+    published_count_.store(++meta_.header.total_vector_count,
+                           std::memory_order_release);
+  }
+
+  ailego::BudgetedVector<uint64_t> segment_first_id_{};
   bool filter_same_key_{false};
   // Linear metadata only needs rewriting after creation or vector writes.
   bool meta_dirty_{false};
   bool use_key_info_map_{true};
-  uint32_t vec_unit_size_{0};
-  uint32_t vec_cols_{0};
-  mutable std::string vec_buf_{};
+  FlatKeyLayout key_layout_{FlatKeyLayout::kGeneric};
   StreamerLinearMeta meta_{};
 };
 
@@ -592,12 +880,15 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
   int add(uint64_t key, const void *vec, size_t size) override;
   int add_vector_with_id(uint32_t id, const void *query,
                          uint32_t element_size) override;
+  int prepare_add_vector_with_id(
+      uint32_t id, const void *query, uint32_t size,
+      std::unique_ptr<IndexStreamer::PreparedAdd> *out) override;
 
   int search(const void *query, const IndexFilter &filter, uint32_t *scan_count,
-             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
+             IndexCandidateHeap *heap, IndexContext::Stats *context_stats,
              FlatSearchScratch *scratch, size_t batch_size) const override;
   int search_by_p_keys(const void *query, const std::vector<uint64_t> &p_keys,
-                       const IndexFilter &filter, IndexDocumentHeap *heap,
+                       const IndexFilter &filter, IndexCandidateHeap *heap,
                        FlatSearchScratch *scratch,
                        size_t batch_size) const override;
 
@@ -612,19 +903,15 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
   }
 
  private:
-  struct ContiguousDeleter {
-    size_t size;
-    void operator()(char *ptr) const {
-      ailego::MemoryHelper::FreeHugePage(ptr, size);
-    }
-  };
-
   struct ContiguousStorage {
-    std::shared_ptr<char> vector_memory{};
+    ailego::BudgetedMappedBuffer vector_memory;
     size_t vector_stride{0};
     size_t vector_count{0};
-    std::unordered_map<uint64_t, uint32_t> key_to_position{};
-    std::vector<uint64_t> position_to_key{};
+    std::unordered_map<
+        uint64_t, uint32_t, std::hash<uint64_t>, std::equal_to<uint64_t>,
+        ailego::BudgetedAllocator<std::pair<const uint64_t, uint32_t>>>
+        key_to_position{};
+    ailego::BudgetedVector<uint64_t> position_to_key{};
   };
 
   // Same lifetime model as HNSW/Vamana contiguous entity clones: a search
@@ -641,7 +928,7 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
                          const IndexFilter &filter, size_t batch_size,
                          FlatSearchScratch *scratch,
                          IndexContext::Stats *context_stats,
-                         IndexDocumentHeap *heap) const;
+                         IndexCandidateHeap *heap) const;
   const void *get_vector_ptr(const ContiguousStorage &storage,
                              size_t position) const;
   const void *get_vector_ptr_by_key(const ContiguousStorage &storage,

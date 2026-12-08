@@ -42,7 +42,8 @@ std::vector<T> ExtractTypedArrayValues(const ArrowArrayT *values) {
 }
 
 //! Convert a VectorDataBuffer (dense or sparse) fetched from a vector indexer
-//! into the corresponding Doc vector field.
+//! into the corresponding Doc vector field. If supplied, memory admits the
+//! destination copy before allocation and must be retained by the Doc owner.
 Status ConvertVectorDataBufferToDocField(
     const FieldSchema::Ptr &field,
     const vector_column_params::VectorDataBuffer &buf, Doc *doc);

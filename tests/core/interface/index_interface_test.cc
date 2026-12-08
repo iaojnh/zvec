@@ -13,11 +13,16 @@
 // limitations under the License.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <csignal>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -26,9 +31,14 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
+#include "tests/core/file_descriptor_limit_test_helper.h"
 #include "tests/test_util.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 #if RABITQ_SUPPORTED
@@ -36,7 +46,9 @@
 #include "zvec/core/framework/index_provider.h"
 #endif
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
+#include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_holder.h>
@@ -47,6 +59,9 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/vamana/vamana_entity.h"
 #include "algorithm/vamana/vamana_streamer.h"
+#include "mixed_reducer/mixed_reducer_params.h"
+#include "mixed_reducer/mixed_streamer_reducer.h"
+#include "utility/temporary_buffer_storage.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_factory.h"
@@ -106,7 +121,12 @@ class CountingHnswStreamer : public zvec::core::HnswStreamer {
                                                 scores);
   }
 
+  int flush(uint64_t checkpoint) override {
+    return flush_error ? flush_error : HnswStreamer::flush(checkpoint);
+  }
+
   mutable size_t candidate_search_count{0};
+  int flush_error{0};
 };
 
 class CountingHNSWIndex : public HNSWIndex {
@@ -118,6 +138,11 @@ class CountingHNSWIndex : public HNSWIndex {
   size_t candidate_search_count() const {
     return std::static_pointer_cast<CountingHnswStreamer>(streamer_)
         ->candidate_search_count;
+  }
+
+  void set_flush_error(int error) {
+    std::static_pointer_cast<CountingHnswStreamer>(streamer_)->flush_error =
+        error;
   }
 
  protected:
@@ -135,6 +160,37 @@ class CountingHNSWIndex : public HNSWIndex {
 };
 
 }  // namespace
+
+TEST(IndexInterface, FailedCloseFlushLeavesIndexOpenForRetry) {
+  constexpr uint32_t kDimension = 16;
+  const std::string path = "index_close_flush_retry.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto remove = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(path); });
+  const auto param = HNSWIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(kDimension)
+                         .build();
+  CountingHNSWIndex index;
+  ASSERT_EQ(0, index.init_for_test(*param));
+  ASSERT_EQ(0, index.open(path, {StorageOptions::StorageType::kMMAP, true}));
+  std::array<float, kDimension> row{};
+  VectorData data{DenseVector{row.data()}};
+  ASSERT_EQ(0, index.add(data, 0));
+
+  index.set_flush_error(zvec::core::IndexError_WriteData);
+  ASSERT_EQ(zvec::core::IndexError_WriteData, index.close());
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, index.fetch(0, &fetched));
+
+  index.set_flush_error(0);
+  ASSERT_EQ(0, index.close());
+  ASSERT_EQ(
+      0, index.open(path, {StorageOptions::StorageType::kMMAP, false, true}));
+  EXPECT_EQ(0, index.fetch(0, &fetched));
+  EXPECT_EQ(0, index.close());
+}
 
 TEST(IndexInterface, GraphRefineKeepsLegacyDefaultCandidateCount) {
   constexpr uint32_t kTopk = 10;
@@ -189,6 +245,83 @@ TEST(IndexInterface, IndexTypeKeepsExistingValues) {
   EXPECT_EQ(5, static_cast<int>(IndexType::kDiskAnn));
   EXPECT_EQ(6, static_cast<int>(IndexType::kVamana));
   EXPECT_EQ(7, static_cast<int>(IndexType::kIVFRabitq));
+}
+
+TEST(IndexInterface, InternalIdSearchPreservesBorrowedCandidateRestriction) {
+  ASSERT_EQ(0,
+            zvec::ailego::PoolPayloadBudget::get_instance().init(64ULL << 20));
+  const std::string path = "test_borrowed_internal_ids.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(path); });
+  auto param = FlatIndexParamBuilder()
+                   .with_dimension(32)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kL2sq)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(
+      0, index->open(path, {StorageOptions::StorageType::kBufferPool, true}));
+
+  std::array<float, 32> values{};
+  const VectorData query{DenseVector{values.data()}};
+  ASSERT_EQ(0, index->add(query, 0));
+  values.front() = 7.0F;
+  ASSERT_EQ(0, index->add(query, 7));
+  values.front() = 0.0F;
+
+  const std::vector<uint64_t> keys{7};
+  auto query_param = FlatQueryParamBuilder().with_topk(1).build();
+  query_param->bf_pks = std::make_shared<std::vector<uint64_t>>(keys);
+  int64_t owning = -1;
+  ASSERT_EQ(0,
+            index->search_internal_ids(query, query_param, &owning, nullptr));
+  EXPECT_EQ(7, owning);
+  query_param->bf_pks.reset();
+  query_param->borrowed_bf_pks = &keys;
+  int64_t borrowed = -1;
+  ASSERT_EQ(0,
+            index->search_internal_ids(query, query_param, &borrowed, nullptr));
+  EXPECT_EQ(owning, borrowed);
+  ASSERT_EQ(0, index->close());
+}
+
+TEST(IndexInterface, IvfCanCreateAfterAbandoningUntrainedIndex) {
+  constexpr uint32_t kDimension = 16;
+  const std::string abandoned = "ivf_abandoned_build.index";
+  const std::string fresh = "ivf_fresh_build.index";
+  auto remove = zvec::ailego::ScopeGuard::Make([&] {
+    zvec::test_util::RemoveTestFiles(abandoned + "*");
+    zvec::test_util::RemoveTestFiles(fresh + "*");
+  });
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(kDimension)
+                         .with_n_list(1)
+                         .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const StorageOptions create{StorageOptions::StorageType::kMMAP, true};
+  std::array<float, kDimension> row{};
+  VectorData data{DenseVector{row.data()}};
+  ASSERT_EQ(0, index->open(abandoned, create));
+  ASSERT_EQ(0, index->add(data, 7));
+  ASSERT_EQ(0, index->close());
+
+  ASSERT_EQ(0, index->open(fresh, create));
+  ASSERT_FALSE(index->is_trained());
+  EXPECT_EQ(zvec::core::IndexError_NoReady, index->open(abandoned, create));
+  ASSERT_EQ(0, index->add(data, 0));
+  ASSERT_EQ(0, index->train());
+  EXPECT_EQ(1u, index->get_doc_count());
+  ASSERT_EQ(0, index->close());
+
+  ASSERT_EQ(0, index->open(abandoned, create));
+  ASSERT_FALSE(index->is_trained());
+  ASSERT_EQ(0, index->add(data, 0));
+  ASSERT_EQ(0, index->close());
 }
 
 #if DISKANN_SUPPORTED
@@ -295,7 +428,62 @@ TEST(IndexInterface, IvfRabitqSearchIgnoresFetchVector) {
   }
 
   ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(index_name,
+                           {StorageOptions::StorageType::kMMAP, false, true}));
+  ASSERT_EQ(0, index->search(vector_data, query_param, &result));
+  ASSERT_EQ(1u, result.doc_list_.size());
+  EXPECT_EQ(0u, result.doc_list_[0].key());
+  ASSERT_EQ(0, index->close());
   zvec::test_util::RemoveTestFiles(index_name);
+}
+
+TEST(IndexInterface, IvfRabitqRetainsPendingBuildAfterRejectedMerge) {
+  constexpr uint32_t kDimension = 64;
+  using StorageType = StorageOptions::StorageType;
+  const std::string path = "ivf_rabitq_pending_build.index";
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore_budget = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  auto param = IVFRabitqIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_dimension(kDimension)
+                   .with_n_list(1)
+                   .build();
+  auto query_param = std::make_shared<IVFRabitqQueryParam>();
+  query_param->topk = 2;
+  query_param->nprobe = 1;
+  std::vector<float> vector(kDimension, 1.0f);
+  const VectorData data{DenseVector{vector.data()}};
+
+  for (auto storage : {StorageType::kMMAP, StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    zvec::test_util::RemoveTestFiles(path);
+    auto cleanup = zvec::ailego::ScopeGuard::Make(
+        [&] { zvec::test_util::RemoveTestFiles(path); });
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    ASSERT_TRUE(std::filesystem::create_directory(path));
+    ASSERT_EQ(0, index->open(path, {storage, true}));
+    ASSERT_EQ(0, index->add(data, 2));
+    ASSERT_EQ(zvec::core::IndexError_CreateFile, index->train());
+    ASSERT_EQ(zvec::core::IndexError_InvalidArgument,
+              index->merge({nullptr}, {}, {}));
+    EXPECT_EQ(zvec::core::IndexError_Runtime, index->add(data, 3));
+    ASSERT_TRUE(std::filesystem::remove(path));
+    ASSERT_EQ(0, index->train());
+    ASSERT_EQ(0, index->close());
+    ASSERT_EQ(0, index->open(path, {storage, false, true}));
+    EXPECT_EQ(1u, index->get_doc_count());
+    SearchResult result;
+    ASSERT_EQ(0, index->search(data, query_param, &result));
+    ASSERT_EQ(1u, result.doc_list_.size());
+    EXPECT_EQ(2u, result.doc_list_[0].key());
+    EXPECT_EQ(0, index->close());
+  }
 }
 #endif
 
@@ -824,7 +1012,7 @@ TEST(IndexInterface, CopyOnWrite) {
 }
 
 TEST(IndexInterface, BufferGeneral) {
-  ::zvec::ailego::PoolPayloadBudget::get_instance().init(100 * 1024 * 1024);
+  zvec::ailego::PoolPayloadBudget::get_instance().init(100 * 1024 * 1024);
   constexpr uint32_t kDimension = 64;
   const std::string index_name{"test.index"};
 
@@ -976,7 +1164,7 @@ TEST(IndexInterface, IvfBufferPoolDefersWarmupUntilReads) {
   constexpr size_t kVectorBytes = kDimension * kDocCount * sizeof(float);
   constexpr size_t kBufferBudget = 32UL * 1024UL * 1024UL;
   const std::string index_name{"test_ivf_buffer_lazy_open.index"};
-  auto &memory_pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  auto &memory_pool = zvec::ailego::PoolPayloadBudget::get_instance();
   const size_t previous_capacity = memory_pool.capacity();
   ASSERT_EQ(0u, memory_pool.used());
   auto cleanup = zvec::ailego::ScopeGuard::Make([&]() {
@@ -995,11 +1183,18 @@ TEST(IndexInterface, IvfBufferPoolDefersWarmupUntilReads) {
                    .with_n_iters(4)
                    .build();
   auto verify_lazy_reads = [&](const Index::Pointer &index) {
-    const size_t open_page_bytes = memory_pool.stats().page_used;
+    const auto cached_payload_bytes = [&]() {
+      return memory_pool.stats().page_used +
+             zvec::ailego::MemoryLimitPool::get_instance()
+                 .evictable_cache_used();
+    };
+    const size_t open_cache_bytes = cached_payload_bytes();
     ASSERT_GT(memory_pool.metadata_used(), 0u);
-    // Opening may read headers and centroids, but not all posting-list pages.
-    // The pool fits the entire index, so eviction cannot hide eager warmup.
-    ASSERT_LT(open_page_bytes, kVectorBytes / 2);
+    // Count both page and Chunk caches, excluding prepaid execution workspace.
+    // Opening may read headers and centroids, but not all posting-list
+    // payloads. The pool fits the entire index, so eviction cannot hide eager
+    // warmup.
+    ASSERT_LT(open_cache_bytes, kVectorBytes / 2);
 
     for (uint32_t id : {0U, 127U, 511U, 895U, 1023U}) {
       VectorDataBuffer fetched;
@@ -1011,7 +1206,7 @@ TEST(IndexInterface, IvfBufferPoolDefersWarmupUntilReads) {
         ASSERT_FLOAT_EQ(static_cast<float>(id), values[dim]);
       }
     }
-    EXPECT_GT(memory_pool.stats().page_used, open_page_bytes);
+    EXPECT_GT(cached_payload_bytes(), open_cache_bytes);
 
     std::vector<float> vector(kDimension, 511.0f);
     VectorData query{DenseVector{vector.data()}};
@@ -1062,11 +1257,20 @@ TEST(IndexInterface, IvfBufferPoolDefersWarmupUntilReads) {
 TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
   constexpr uint32_t kDimension = 768;
   constexpr uint32_t kDocCount = 256;
-  // Enough for VecBufferPool metadata plus only a fraction of this index's
-  // data pages, so searches exercise real cache pressure rather than the
-  // bypass-only fallback.
-  constexpr size_t kBufferBudget = 1024 * 1024;
-  const std::string index_name{"test_ivf_buffer_eviction.index"};
+  // This is a cross-thread ownership regression, not a minimum-budget test.
+  // Leave room for metadata, resident pages and four concurrent queries.
+  constexpr size_t kBufferBudget = 8 * 1024 * 1024;
+  const std::string index_name{"test_ivf_buffer_thread_lifetime.index"};
+  auto &memory_pool = zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = memory_pool.capacity();
+  Index::Pointer read_index;
+  auto cleanup = zvec::ailego::ScopeGuard::Make([&]() {
+    if (read_index) EXPECT_EQ(0, read_index->close());
+    read_index.reset();
+    zvec::test_util::RemoveTestFiles(index_name + "*");
+    EXPECT_EQ(0u, memory_pool.used());
+    EXPECT_EQ(0, memory_pool.init(previous_capacity));
+  });
   zvec::test_util::RemoveTestFiles(index_name + "*");
 
   auto param = IVFIndexParamBuilder()
@@ -1095,8 +1299,8 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
   }
 
   ASSERT_EQ(
-      0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(kBufferBudget));
-  auto read_index = IndexFactory::CreateAndInitIndex(*param);
+      0, zvec::ailego::PoolPayloadBudget::get_instance().init(kBufferBudget));
+  read_index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, read_index);
 
   // Load on a short-lived thread. Buffer-backed sub-indexes must own every
@@ -1118,8 +1322,14 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
     std::vector<float> query_vector(kDimension, static_cast<float>(id));
     VectorData query{DenseVector{query_vector.data()}};
     SearchResult result;
-    if (read_index->search(query, query_param, &result) != 0 ||
-        result.doc_list_.size() != 1 || result.doc_list_[0].key() != id) {
+    const int ret = read_index->search(query, query_param, &result);
+    if (ret != 0 || result.doc_list_.size() != 1 ||
+        result.doc_list_[0].key() != id) {
+      const auto stats = memory_pool.stats();
+      ADD_FAILURE() << "query=" << id << " error=" << ret
+                    << " metadata=" << stats.metadata_used
+                    << " external=" << stats.external_used
+                    << " pages=" << stats.page_used;
       return false;
     }
     auto vector = static_cast<const float *>(result.doc_list_[0].vector());
@@ -1144,16 +1354,15 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
     ASSERT_TRUE(ok);
   }
 
-  auto &memory_pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
   ASSERT_GT(memory_pool.metadata_used(), 0u);
   ASSERT_GT(memory_pool.used(), memory_pool.metadata_used());
+  EXPECT_LE(memory_pool.used(), kBufferBudget);
 
   ASSERT_EQ(0, read_index->close());
   read_index.reset();
   ASSERT_EQ(0u, memory_pool.metadata_used());
   ASSERT_EQ(0u, memory_pool.used());
   zvec::test_util::RemoveTestFiles(index_name + "*");
-  ASSERT_EQ(0, memory_pool.init(100 * 1024 * 1024));
 }
 
 
@@ -1285,6 +1494,301 @@ TEST(IndexInterface, DiskAnnBufferPoolSearchAcrossBudgets) {
   }
 }
 #endif  // DISKANN_SUPPORTED
+
+TEST(IndexInterface, FlatFirstQueryBudgetRefusalCanRetry) {
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(128U << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  const std::string path = "flat_first_query_budget.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto param = FlatIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_is_sparse(false)
+                   .with_dimension(4)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  float values[4]{};
+  VectorData data{DenseVector{values}};
+  auto query = FlatQueryParamBuilder().with_topk(1).build();
+  auto check = [&] {
+    SearchResult result;
+    {
+      zvec::ailego::MemoryReservation pressure;
+      pressure.add(pool.available());
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(data, query, &result));
+    }
+    EXPECT_EQ(0, index->search(data, query, &result));
+    EXPECT_TRUE(result.doc_list_.empty());
+  };
+  check();
+  std::thread worker(check);
+  worker.join();
+  ASSERT_EQ(0, index->close());
+  zvec::test_util::RemoveTestFiles(path);
+}
+
+TEST(IndexInterface, FlatFirstInternalIdsQueryBudgetRefusalCanRetry) {
+  using namespace zvec::ailego;
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  const std::string path = "flat_first_internal_ids_budget.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup =
+      ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+  auto param = FlatIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_dimension(4)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  const float values[4]{};
+  const VectorData data{DenseVector{values}};
+  ASSERT_EQ(0, index->add(data, 0));
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(
+      0, index->open(path, {StorageOptions::StorageType::kMMAP, false, true}));
+  auto query = FlatQueryParamBuilder().with_topk(1).build();
+
+  auto check = [&] {
+    int64_t id = -1;
+    {
+      MemoryReservation pressure;
+      pressure.add(pool.available());
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search_internal_ids(data, query, &id, nullptr));
+      EXPECT_EQ(-1, id);
+    }
+    ASSERT_EQ(0, index->search_internal_ids(data, query, &id, nullptr));
+    EXPECT_EQ(0, id);
+  };
+  ASSERT_NO_FATAL_FAILURE(check());
+  std::thread worker(check);
+  worker.join();
+  ASSERT_EQ(0, index->close());
+}
+
+TEST(IndexInterface, FlatFetchedVectorsTransferOwnershipUnderBudget) {
+  using namespace zvec::ailego;
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  for (bool sparse : {false, true}) {
+    SCOPED_TRACE(sparse);
+    const std::string path =
+        "flat_fetched_budget_" + std::to_string(sparse) + ".index";
+    zvec::test_util::RemoveTestFiles(path);
+    auto cleanup =
+        ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+    const uint32_t count = sparse ? 4096 : 8192;
+    auto param = FlatIndexParamBuilder()
+                     .with_metric_type(sparse ? MetricType::kInnerProduct
+                                              : MetricType::kL2sq)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(count)
+                     .with_is_sparse(sparse)
+                     .build();
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+    std::vector<float> values(count, 1.0F);
+    std::vector<uint32_t> dimensions(count);
+    std::iota(dimensions.begin(), dimensions.end(), 0);
+    VectorData data{DenseVector{values.data()}};
+    if (sparse)
+      data.vector = zvec::core_interface::SparseVector{count, dimensions.data(),
+                                                       values.data()};
+    ASSERT_EQ(0, index->add(data, 0));
+    VectorData search_data = data;
+    if (sparse)
+      search_data.vector = zvec::core_interface::SparseVector{
+          1, dimensions.data(), values.data()};
+    auto warm = FlatQueryParamBuilder().with_topk(1).build();
+    {
+      SearchResult result;
+      ASSERT_EQ(0, index->search(search_data, warm, &result));
+    }
+    std::vector<SearchResult> results;
+    for (bool grouped : {false, true}) {
+      SCOPED_TRACE(grouped);
+      auto query =
+          FlatQueryParamBuilder().with_topk(1).with_fetch_vector(true).build();
+      if (grouped) {
+        query->group_by_param = std::make_shared<GroupByParam>();
+        query->group_by_param->group_count = 1;
+        query->group_by_param->group_topk = 1;
+        query->group_by_param->group_by = [](uint64_t) { return "all"; };
+      }
+      auto &result = results.emplace_back();
+      MemoryReservation pressure;
+      const size_t room = sparse ? 72000 : 40000;
+      ASSERT_GT(pool.available(), room);
+      pressure.add(pool.available() - room);
+      ASSERT_EQ(0, index->search(search_data, query, &result));
+    }
+    ASSERT_EQ(0, index->close());
+    for (auto &result : results) {
+      const auto &docs = result.group_doc_list_.empty()
+                             ? result.doc_list_
+                             : result.group_doc_list_.front().docs();
+      ASSERT_EQ(1u, docs.size());
+      EXPECT_EQ(0u, docs[0].key());
+      auto copy = docs[0];
+      if (sparse) {
+        const auto &value = docs[0].sparse_doc();
+        EXPECT_EQ(count, value.sparse_count());
+        ASSERT_EQ(count * sizeof(float), value.sparse_values().size());
+        EXPECT_EQ(0, std::memcmp(value.sparse_values().data(), values.data(),
+                                 count * sizeof(float)));
+        EXPECT_EQ(0, std::memcmp(value.sparse_indices().data(),
+                                 dimensions.data(), count * sizeof(uint32_t)));
+        EXPECT_NE(value.sparse_values().data(),
+                  copy.sparse_doc().sparse_values().data());
+      } else {
+        ASSERT_NE(nullptr, docs[0].vector());
+        EXPECT_EQ(0, std::memcmp(docs[0].vector(), values.data(),
+                                 count * sizeof(float)));
+        EXPECT_NE(docs[0].vector(), copy.vector());
+      }
+    }
+  }
+}
+
+TEST(IndexInterface, IdleFlatSparseThreadReleasesQueryEncoding) {
+  using namespace zvec::ailego;
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  const std::string path = "flat_sparse_idle_encoding.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup =
+      ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+  auto param = FlatIndexParamBuilder()
+                   .with_metric_type(MetricType::kInnerProduct)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_is_sparse(true)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  constexpr uint32_t count = 16384;
+  std::vector<uint32_t> dims(count);
+  std::iota(dims.begin(), dims.end(), 0);
+  std::vector<float> values(count, 1.0F);
+  const VectorData row{
+      zvec::core_interface::SparseVector{1, dims.data(), values.data()}};
+  const VectorData large{
+      zvec::core_interface::SparseVector{count, dims.data(), values.data()}};
+  ASSERT_EQ(0, index->add(row, 0));
+  auto query = FlatQueryParamBuilder().with_topk(1).build();
+  auto run = [&](const VectorData &data) {
+    SearchResult result;
+    const int ret = index->search(data, query, &result);
+    if (ret == 0) {
+      EXPECT_EQ(1u, result.doc_list_.size());
+      if (!result.doc_list_.empty()) EXPECT_EQ(0u, result.doc_list_[0].key());
+    }
+    return ret;
+  };
+  ASSERT_EQ(0, run(row));
+  {
+    std::promise<void> ready, release;
+    std::promise<int> completed;
+    MemoryReservation pressure;
+    std::promise<void> start;
+    std::thread worker([&] {
+      EXPECT_EQ(0, run(row));
+      ready.set_value();
+      start.get_future().wait();
+      completed.set_value(run(large));
+      release.get_future().wait();
+    });
+    bool started = false;
+    auto join = ScopeGuard::Make([&] {
+      if (!started) start.set_value();
+      release.set_value();
+      worker.join();
+    });
+    ready.get_future().wait();
+    ASSERT_GT(pool.available(), 150000u);
+    pressure.add(pool.available() - 150000);
+    start.set_value();
+    started = true;
+    EXPECT_EQ(0, completed.get_future().get());
+    EXPECT_EQ(0, run(large));
+  }
+  ASSERT_EQ(0, index->close());
+}
+
+TEST(IndexInterface, CancelledLastMergeRowIsNotPublished) {
+  for (bool sparse : {false, true}) {
+    auto param = FlatIndexParamBuilder()
+                     .with_metric_type(MetricType::kInnerProduct)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(4)
+                     .with_is_sparse(sparse)
+                     .build();
+    auto source = IndexFactory::CreateAndInitIndex(*param);
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_TRUE(source && target);
+    const std::string input = "cancel_merge_input.index";
+    const std::string output = "cancel_merge_output.index";
+    zvec::test_util::RemoveTestFiles(input);
+    zvec::test_util::RemoveTestFiles(output);
+    ASSERT_EQ(0,
+              source->open(input, {StorageOptions::StorageType::kMMAP, true}));
+    ASSERT_EQ(0,
+              target->open(output, {StorageOptions::StorageType::kMMAP, true}));
+    float values[4]{1, 2, 3, 4};
+    uint32_t dims[]{3};
+    VectorData vector{DenseVector{values}};
+    if (sparse) vector.vector = SparseVector{1, dims, values};
+    ASSERT_EQ(0, source->add(vector, 0));
+    {
+      zvec::ailego::ThreadPool workers(1, false);
+      zvec::core::MixedStreamerReducer reducer;
+      zvec::ailego::Params params;
+      params.set(zvec::core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
+                 1);
+      ASSERT_EQ(0, reducer.init(params));
+      reducer.set_thread_pool(&workers);
+      std::atomic<bool> stop{false};
+      reducer.set_stop_flag(&stop);
+      auto target_streamer = target->index_searcher();
+      const auto &meta = target_streamer->meta();
+      ASSERT_EQ(
+          0, reducer.set_target_streamer_wiht_info(
+                 nullptr, target_streamer, nullptr, nullptr,
+                 zvec::core::IndexQueryMeta(meta.meta_type(), meta.data_type(),
+                                            meta.dimension())));
+      ASSERT_EQ(0, reducer.feed_streamer_with_reformer(source->index_searcher(),
+                                                       nullptr));
+      zvec::core::IndexFilter filter;
+      filter.set([&](uint64_t) {
+        stop.store(true);
+        return false;
+      });
+      EXPECT_EQ(zvec::core::IndexError_Canceled, reducer.reduce(filter));
+      EXPECT_EQ(zvec::core::IndexError_NoReady, reducer.dump(nullptr));
+      EXPECT_EQ(0u, target->get_doc_count());
+    }
+    EXPECT_EQ(0, source->close());
+    EXPECT_EQ(0, target->close());
+    zvec::test_util::RemoveTestFiles(input);
+    zvec::test_util::RemoveTestFiles(output);
+  }
+}
 
 TEST(IndexInterface, SparseGeneral) {
   constexpr uint32_t kSparseCount = 3;
@@ -1698,6 +2202,69 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_pair(DataType::DT_INT4, MetricType::kL2sq),
         std::make_pair(DataType::DT_INT4, MetricType::kCosine)));
 
+TEST(IndexInterface, MmapHnswToInnerProductIvfPreservesVectors) {
+  using zvec::ailego::MemoryLimitPool;
+  using zvec::ailego::ScopeGuard;
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const std::string source_path = "mmap_hnsw_mips_source.index";
+  const std::string target_path = "mmap_hnsw_mips_target.index";
+  auto cleanup = [&] {
+    zvec::test_util::RemoveTestFiles(source_path);
+    zvec::test_util::RemoveTestFiles(target_path);
+  };
+  cleanup();
+  auto cleanup_files = ScopeGuard::Make(cleanup);
+
+  constexpr uint32_t dimension = 128;
+  constexpr uint32_t count = 93;
+  auto source_param = HNSWIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(dimension)
+                          .with_m(16)
+                          .build();
+  auto target_param = IVFIndexParamBuilder()
+                          .with_metric_type(MetricType::kInnerProduct)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(dimension)
+                          .with_n_list(1)
+                          .build();
+  auto source = IndexFactory::CreateAndInitIndex(*source_param);
+  auto target = IndexFactory::CreateAndInitIndex(*target_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(
+      0, source->open(source_path, {StorageOptions::StorageType::kMMAP, true}));
+  ASSERT_EQ(
+      0, target->open(target_path, {StorageOptions::StorageType::kMMAP, true}));
+  std::array<std::array<float, dimension>, count> rows{};
+  for (uint32_t i = 0; i < count; ++i) {
+    for (size_t d = 0; d < dimension; ++d) {
+      rows[i][d] = static_cast<float>(((i + 1) * (d + 1)) % 173) * 0.01f;
+    }
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{rows[i].data()}}, i));
+  }
+  ASSERT_EQ(0, target->merge({source}, {}));
+  ASSERT_EQ(0, source->close());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, target->open(target_path,
+                            {StorageOptions::StorageType::kMMAP, false}));
+  ASSERT_EQ(count, target->get_doc_count());
+  for (uint32_t i = 0; i < count; ++i) {
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(i, &fetched));
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(sizeof(rows[i]), bytes.size());
+    std::array<float, dimension> actual;
+    std::memcpy(actual.data(), bytes.data(), bytes.size());
+    for (size_t d = 0; d < dimension; ++d)
+      EXPECT_FLOAT_EQ(rows[i][d], actual[d]);
+  }
+}
+
 TEST(IndexInterface, MergeUnquantizedFlatAndIvfSourcesWithOrdinalReads) {
   constexpr uint32_t kDim = 16;
   constexpr uint32_t kCount = 67;
@@ -1734,7 +2301,9 @@ TEST(IndexInterface, MergeUnquantizedFlatAndIvfSourcesWithOrdinalReads) {
                               kDim * sizeof(float));
       }
     }
-    if (s == 1) ASSERT_EQ(0, source->train());
+    if (s == 1) {
+      ASSERT_EQ(0, source->train());
+    }
     sources.push_back(std::move(source));
   }
   auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
@@ -2174,6 +2743,1493 @@ TEST(IndexInterface, IvfFailedMergeCanResumeDumpOrRestartWithNewInputs) {
   }
   ASSERT_EQ(0, source->close());
   zvec::test_util::RemoveTestFiles(source_path);
+}
+
+TEST(IndexInterface, DumpRetryReadsOriginalBufferPoolSourceAfterReopen) {
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64u << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+  const std::string first = "ivf_retry_bp_first.index";
+  const std::string second = "ivf_retry_bp_second.index";
+  const std::string parent = "ivf_retry_bp_blocker";
+  auto cleanup = [&] {
+    for (const auto &path : {first, second, parent})
+      zvec::test_util::RemoveTestFiles(path);
+  };
+  auto remove_files = zvec::ailego::ScopeGuard::Make([&] { cleanup(); });
+  auto flat = FlatIndexParamBuilder()
+                  .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+                  .with_metric_type(MetricType::kL2sq)
+                  .with_data_type(DataType::DT_FP32)
+                  .with_dimension(16)
+                  .build();
+  auto ivf = IVFIndexParamBuilder()
+                 .with_metric_type(MetricType::kL2sq)
+                 .with_data_type(DataType::DT_FP32)
+                 .with_dimension(16)
+                 .with_n_list(1)
+                 .build();
+  std::vector<std::pair<BaseIndexParam::Pointer, BaseIndexParam::Pointer>>
+      cases{{flat, ivf}, {ivf, ivf}};
+#if DISKANN_SUPPORTED
+  auto diskann = DiskAnnIndexParamBuilder()
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(16)
+                     .with_max_degree(8)
+                     .with_list_size(16)
+                     .with_pq_chunk_num(2)
+                     .build();
+  cases.emplace_back(flat, diskann);
+#endif
+  for (const auto &[param, output_param] : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "source=" << static_cast<int>(param->index_type)
+                 << " target=" << static_cast<int>(output_param->index_type));
+    const bool flat_source = param->index_type == IndexType::kFlat;
+    cleanup();
+    auto source = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, source);
+    for (bool original : {false, true}) {
+      auto writer =
+          original ? source : IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, writer);
+      ASSERT_EQ(0, writer->open(original ? first : second, {bp, true}));
+      for (uint32_t i = 0; i < 64; ++i) {
+        std::array<float, 16> row;
+        row.fill(float(i + (original ? 1 : 1001)));
+        ASSERT_EQ(0, writer->add(VectorData{DenseVector{row.data()}}, i));
+      }
+      if (!flat_source) ASSERT_EQ(0, writer->train());
+      if (!original) ASSERT_EQ(0, writer->close());
+    }
+
+    // Block the final file while leaving its sibling build workspaces usable.
+    ASSERT_TRUE(std::filesystem::create_directory(parent));
+    auto target = IndexFactory::CreateAndInitIndex(*output_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(parent, {bp, true}));
+    EXPECT_NE(0, target->merge({source}, {}));
+    ASSERT_EQ(0, source->close());
+    EXPECT_EQ(nullptr, source->create_index_provider());
+    ASSERT_EQ(0, source->open(second, {bp, false, true}));
+    zvec::test_util::RemoveTestFiles(parent);
+    ASSERT_EQ(0, target->train());
+
+    for (uint32_t i = 0; i < 64; ++i) {
+      for (bool original : {true, false}) {
+        std::array<float, 16> expected;
+        expected.fill(float(i + (original ? 1 : 1001)));
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, (original ? target : source)->fetch(i, &fetched));
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                              sizeof(expected)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+            << i;
+      }
+    }
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+  }
+}
+
+#if DISKANN_SUPPORTED && !defined(_WIN32)
+TEST(IndexInterface, DiskAnnDumpRetryRetainsSourceInputAfterRebuild) {
+  constexpr uint32_t kDim = 16;
+  constexpr uint32_t kCount = 64;
+  const auto mmap = StorageOptions::StorageType::kMMAP;
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  const std::string root = "diskann_retry_rebuilt_source";
+  const auto source_path = root + "/source";
+  const auto target_path = root + "/blocked";
+  zvec::test_util::RemoveTestFiles(root);
+  auto make_params = [&](QuantizerType quantizer) {
+    return DiskAnnIndexParamBuilder()
+        .with_metric_type(MetricType::kL2sq)
+        .with_data_type(DataType::DT_FP32)
+        .with_quantizer_param(QuantizerParam(quantizer))
+        .with_dimension(kDim)
+        .with_max_degree(8)
+        .with_list_size(16)
+        .with_pq_chunk_num(2)
+        .build();
+  };
+  auto target_param = make_params(QuantizerType::kNone);
+  auto source_param = make_params(QuantizerType::kFP16);
+  auto build_source = [&](uint32_t offset) {
+    auto source = IndexFactory::CreateAndInitIndex(*source_param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(source_path, {mmap, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      std::array<float, kDim> vector;
+      vector.fill(static_cast<float>(id + offset));
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{vector.data()}}, id));
+    }
+    ASSERT_EQ(0, source->train());
+    ASSERT_EQ(0, source->close());
+  };
+  for (const auto mode : {mmap, bp}) {
+    SCOPED_TRACE(mode == bp ? "buffer pool target" : "mmap target");
+    auto cleanup = zvec::ailego::ScopeGuard::Make(
+        [&] { zvec::test_util::RemoveTestFiles(root); });
+    ASSERT_NO_FATAL_FAILURE(build_source(1));
+    auto source = IndexFactory::CreateAndInitIndex(*source_param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(source_path, {mmap, false, true}));
+    ASSERT_TRUE(std::filesystem::create_directory(target_path));
+    auto target = IndexFactory::CreateAndInitIndex(*target_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(target_path, {mode, true}));
+    ASSERT_EQ(zvec::core::IndexError_CreateFile, target->merge({source}, {}));
+    EXPECT_FALSE(target->is_trained());
+    ASSERT_EQ(0, source->close());
+    // Rebuild the same file without removing it so that an old open handle
+    // can read the new bytes.
+    ASSERT_NO_FATAL_FAILURE(build_source(513));
+    ASSERT_TRUE(std::filesystem::remove(target_path));
+    ASSERT_EQ(0, target->train());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, target->open(target_path, {mode, false, true}));
+    ASSERT_EQ(kCount, target->get_doc_count());
+    for (uint32_t id = 0; id < kCount; ++id) {
+      VectorDataBuffer data;
+      ASSERT_EQ(0, target->fetch(id, &data)) << id;
+      std::array<float, kDim> expected;
+      expected.fill(static_cast<float>(id + 1));
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(data.vector_buffer).data)
+          << id;
+    }
+    ASSERT_EQ(0, target->close());
+  }
+}
+#endif
+
+TEST(IndexInterface, IvfDumpRetryUsesSnapshotOfWritableFlat) {
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64u << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  const std::string root = "ivf_retry_writable_flat";
+  const auto source_path = root + "/source";
+  const auto target_path = root + "/blocked";
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root); });
+  auto flat = FlatIndexParamBuilder()
+                  .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+                  .with_metric_type(MetricType::kL2sq)
+                  .with_data_type(DataType::DT_FP32)
+                  .with_dimension(16)
+                  .build();
+  auto ivf = IVFIndexParamBuilder()
+                 .with_metric_type(MetricType::kL2sq)
+                 .with_data_type(DataType::DT_FP32)
+                 .with_dimension(16)
+                 .with_n_list(1)
+                 .build();
+  constexpr uint32_t row_count = 8;
+  for (const auto source_type : {bp, StorageOptions::StorageType::kMMAP}) {
+    SCOPED_TRACE(static_cast<int>(source_type));
+    for (bool append : {false, true}) {
+      SCOPED_TRACE(append);
+      zvec::test_util::RemoveTestFiles(root);
+      auto source = IndexFactory::CreateAndInitIndex(*flat);
+      ASSERT_NE(nullptr, source);
+      ASSERT_EQ(0, source->open(source_path, {source_type, true}));
+      std::array<float, 16> row;
+      for (uint32_t id = 0; id < row_count; ++id) {
+        row.fill(static_cast<float>(id + 1));
+        ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+      }
+
+      Index::Pointer stable_source;
+      std::vector<Index::Pointer> sources{source};
+      IndexFilter filter;
+      if (append) {
+        stable_source = IndexFactory::CreateAndInitIndex(*ivf);
+        ASSERT_NE(nullptr, stable_source);
+        ASSERT_EQ(0, stable_source->open(root + "/stable", {bp, true}));
+        row.fill(101.0F);
+        ASSERT_EQ(0,
+                  stable_source->add(VectorData{DenseVector{row.data()}}, 0));
+        ASSERT_EQ(0, stable_source->train());
+        sources.push_back(stable_source);
+        filter.set([](uint64_t id) { return id == 0; });
+      }
+
+      ASSERT_TRUE(std::filesystem::create_directory(target_path));
+      auto target = IndexFactory::CreateAndInitIndex(*ivf);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(target_path, {bp, true}));
+      ASSERT_NE(0, target->merge(sources, filter));
+      EXPECT_FALSE(target->is_trained());
+
+      const uint32_t changed_id = append ? row_count : 2u;
+      row.fill(98.0F);
+      ASSERT_EQ(0,
+                source->add(VectorData{DenseVector{row.data()}}, changed_id));
+      row.fill(99.0F);
+      ASSERT_EQ(0,
+                source->add(VectorData{DenseVector{row.data()}}, changed_id));
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, source->fetch(changed_id, &fetched));
+      ASSERT_EQ(
+          std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      EXPECT_EQ(row_count + static_cast<uint32_t>(append),
+                source->get_doc_count());
+
+      zvec::test_util::RemoveTestFiles(target_path);
+      ASSERT_EQ(0, target->train());
+      ASSERT_EQ(0, target->close());
+      ASSERT_EQ(0, source->close());
+      if (stable_source) ASSERT_EQ(0, stable_source->close());
+
+      auto reopened = IndexFactory::CreateAndInitIndex(*ivf);
+      ASSERT_NE(nullptr, reopened);
+      ASSERT_EQ(0, reopened->open(target_path, {bp, false, true}));
+      ASSERT_EQ(row_count, reopened->get_doc_count());
+      for (uint32_t id = 0; id < row_count; ++id) {
+        row.fill(append && id == row_count - 1
+                     ? 101.0F
+                     : static_cast<float>(id + (append ? 2 : 1)));
+        ASSERT_EQ(0, reopened->fetch(id, &fetched));
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                              sizeof(row)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+            << id;
+      }
+      ASSERT_EQ(0, reopened->close());
+    }
+  }
+}
+
+TEST(IndexInterface, IvfDumpRetrySurvivesWritableFlatSameFileReopen) {
+  static constexpr uint32_t kDimension = 512;
+  constexpr uint32_t kRowCount = 32;
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  const auto mmap = StorageOptions::StorageType::kMMAP;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+  const std::string root = "ivf_retry_flat_same_file";
+  const auto source_path = root + "/source";
+  const auto target_path = root + "/blocked";
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root); });
+
+  const auto flat =
+      FlatIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(kDimension)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+          .with_use_id_map(false)
+          .build();
+  const auto ivf = IVFIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDimension)
+                       .with_n_list(1)
+                       .with_n_iters(1)
+                       .build();
+  auto row_at = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (uint32_t dim = 0; dim < kDimension; ++dim) {
+      row[dim] = static_cast<float>(2 * id + dim % 7);
+    }
+    return row;
+  };
+  for (bool reuse_source : {true, false}) {
+    SCOPED_TRACE(reuse_source);
+    zvec::test_util::RemoveTestFiles(root);
+    ASSERT_TRUE(std::filesystem::create_directories(root));
+    auto source = IndexFactory::CreateAndInitIndex(*flat);
+    auto target = IndexFactory::CreateAndInitIndex(*ivf);
+    ASSERT_NE(nullptr, source);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, source->open(source_path, {mmap, true}));
+    for (uint32_t id = 0; id < kRowCount; ++id) {
+      const auto row = row_at(id);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, source->flush());
+
+    ASSERT_TRUE(std::filesystem::create_directory(target_path));
+    ASSERT_EQ(0, target->open(target_path, {bp, true}));
+    ASSERT_EQ(zvec::core::IndexError_CreateFile, target->merge({source}, {}));
+
+    if (reuse_source) ASSERT_EQ(0, source->close());
+    auto writer =
+        reuse_source ? source : IndexFactory::CreateAndInitIndex(*flat);
+    ASSERT_NE(nullptr, writer);
+    ASSERT_EQ(0, writer->open(source_path, {mmap, false}));
+    auto updated = row_at(0);
+    updated.fill(737.0F);
+    ASSERT_EQ(0, writer->add(VectorData{DenseVector{updated.data()}}, 0));
+    ASSERT_EQ(0, writer->flush());
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, writer->fetch(0, &fetched));
+    ASSERT_EQ(std::string(reinterpret_cast<const char *>(updated.data()),
+                          sizeof(updated)),
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+
+    ASSERT_TRUE(std::filesystem::remove(target_path));
+    ASSERT_EQ(0, target->train());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, writer->close());
+    if (!reuse_source) ASSERT_EQ(0, source->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(target_path, {bp, false, true}));
+    ASSERT_EQ(kRowCount, reopened->get_doc_count());
+    for (uint32_t id = 0; id < kRowCount; ++id) {
+      const auto expected = row_at(id);
+      ASSERT_EQ(0, reopened->fetch(id, &fetched)) << id;
+      const auto &bytes =
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+      ASSERT_EQ(sizeof(expected), bytes.size()) << id;
+      EXPECT_EQ(0, std::memcmp(expected.data(), bytes.data(), sizeof(expected)))
+          << id;
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+}
+
+#if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__)
+TEST(IndexInterfaceDeathTest, IvfDumpRetrySurvivesCrossProcessFlatWrite) {
+  static constexpr uint32_t kDimension = 512;
+  constexpr uint32_t kRowCount = 32;
+  constexpr const char *kWriterFlag = "ZVEC_TEST_FLAT_RETRY_WRITER";
+  const bool is_writer = std::getenv(kWriterFlag) != nullptr;
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  const auto mmap = StorageOptions::StorageType::kMMAP;
+  const std::string root = "ivf_retry_flat_other_process";
+  const auto source_path = root + "/source";
+  const auto target_path = root + "/blocked";
+  auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
+    if (!is_writer) zvec::test_util::RemoveTestFiles(root);
+  });
+
+  const auto flat =
+      FlatIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(kDimension)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+          .with_use_id_map(false)
+          .build();
+  const auto ivf = IVFIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDimension)
+                       .with_n_list(1)
+                       .with_n_iters(1)
+                       .build();
+
+  auto row_at = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (uint32_t dim = 0; dim < kDimension; ++dim) {
+      row[dim] = static_cast<float>(2 * id + dim % 7);
+    }
+    return row;
+  };
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  auto restore = zvec::ailego::ScopeGuard::Make([&] {
+    if (!is_writer) EXPECT_EQ(0, budget.init(old_budget));
+  });
+
+  auto writer_flag = [&](bool enabled) {
+#ifdef _WIN32
+    return _putenv_s(kWriterFlag, enabled ? "1" : "");
+#else
+    return enabled ? setenv(kWriterFlag, "1", 1) : unsetenv(kWriterFlag);
+#endif
+  };
+  auto reset_writer_flag = zvec::ailego::ScopeGuard::Make([&] {
+    if (!is_writer) EXPECT_EQ(0, writer_flag(false));
+  });
+  Index::Pointer target;
+  if (!is_writer) {
+    zvec::test_util::RemoveTestFiles(root);
+    ASSERT_TRUE(std::filesystem::create_directories(target_path));
+    ASSERT_EQ(0, budget.init(64UL << 20));
+    auto source = IndexFactory::CreateAndInitIndex(*flat);
+    target = IndexFactory::CreateAndInitIndex(*ivf);
+    ASSERT_NE(nullptr, source);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, source->open(source_path, {mmap, true}));
+    for (uint32_t id = 0; id < kRowCount; ++id) {
+      const auto row = row_at(id);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, source->flush());
+    ASSERT_EQ(0, target->open(target_path, {bp, true}));
+    ASSERT_EQ(zvec::core::IndexError_CreateFile, target->merge({source}, {}));
+    ASSERT_EQ(0, source->close());
+    ASSERT_EQ(0, writer_flag(true));
+  }
+
+  // Re-exec the test binary so the writer has no inherited snapshot registry.
+  const auto old_death_style = testing::GTEST_FLAG(death_test_style);
+  testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  auto restore_death_style = zvec::ailego::ScopeGuard::Make(
+      [&] { testing::GTEST_FLAG(death_test_style) = old_death_style; });
+  auto updated = row_at(0);
+  updated.fill(737.0F);
+  ASSERT_EXIT(
+      ([&] {
+        auto writer = IndexFactory::CreateAndInitIndex(*flat);
+        if (!writer || writer->open(source_path, {mmap, false}) != 0) {
+          std::_Exit(1);
+        }
+        if (writer->add(VectorData{DenseVector{updated.data()}}, 0) != 0) {
+          std::_Exit(2);
+        }
+        std::_Exit(writer->close() == 0 ? 0 : 3);
+      }()),
+      testing::ExitedWithCode(0), "");
+
+  EXPECT_EQ(zvec::core::IndexError_CreateFile, target->train());
+  ASSERT_TRUE(std::filesystem::remove(target_path));
+  ASSERT_EQ(0, target->train());
+  ASSERT_EQ(0, target->close());
+
+  VectorDataBuffer fetched;
+  auto current = IndexFactory::CreateAndInitIndex(*flat);
+  ASSERT_NE(nullptr, current);
+  ASSERT_EQ(0, current->open(source_path, {mmap, false, true}));
+  ASSERT_EQ(0, current->fetch(0, &fetched));
+  ASSERT_EQ(std::string(reinterpret_cast<const char *>(updated.data()),
+                        sizeof(updated)),
+            std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  ASSERT_EQ(0, current->close());
+
+  auto reopened = IndexFactory::CreateAndInitIndex(*ivf);
+  ASSERT_NE(nullptr, reopened);
+  ASSERT_EQ(0, reopened->open(target_path, {bp, false, true}));
+  ASSERT_EQ(kRowCount, reopened->get_doc_count());
+  for (uint32_t id = 0; id < kRowCount; ++id) {
+    const auto expected = row_at(id);
+    ASSERT_EQ(0, reopened->fetch(id, &fetched)) << id;
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(sizeof(expected), bytes.size()) << id;
+    EXPECT_EQ(0, std::memcmp(expected.data(), bytes.data(), sizeof(expected)))
+        << id;
+  }
+  ASSERT_EQ(0, reopened->close());
+
+  const auto abandoned_path = root + "/abandoned";
+  ASSERT_TRUE(std::filesystem::create_directory(abandoned_path));
+  auto abandoned = IndexFactory::CreateAndInitIndex(*ivf);
+  ASSERT_NE(nullptr, abandoned);
+  ASSERT_EQ(0, current->open(source_path, {mmap, false, true}));
+  ASSERT_EQ(0, abandoned->open(abandoned_path, {bp, true}));
+  ASSERT_EQ(zvec::core::IndexError_CreateFile, abandoned->merge({current}, {}));
+  ASSERT_EQ(0, abandoned->close());
+  ASSERT_EQ(0, current->close());
+  EXPECT_EQ(3, std::distance(std::filesystem::directory_iterator(root),
+                             std::filesystem::directory_iterator{}));
+}
+#endif
+
+#if GTEST_HAS_DEATH_TEST && \
+    (defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__)))
+namespace {
+
+template <uint32_t kDimension = 512>
+void CheckIvfMergeRetriesAfterShortWrite(const std::string &root,
+                                         uint32_t row_count, size_t headroom,
+                                         bool through_symlink,
+                                         bool protect_parent = false) {
+  constexpr size_t kBudget = 96UL << 20;
+  constexpr rlim_t kWriteLimit = 4096;
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  const auto mmap = StorageOptions::StorageType::kMMAP;
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root); });
+
+  const auto run = [&] {
+    zvec::test_util::RemoveTestFiles(root);
+    ASSERT_TRUE(std::filesystem::create_directory(root));
+    const auto output_parent = protect_parent ? root + "/output" : root;
+    if (protect_parent) {
+      ASSERT_TRUE(std::filesystem::create_directory(output_parent));
+    }
+    const auto target_path = output_parent + "/target";
+    const std::filesystem::path link_destination = "target-data";
+    const auto output_path =
+        through_symlink ? std::filesystem::path(root) / link_destination
+                        : std::filesystem::path(target_path);
+    if (through_symlink || protect_parent) {
+      std::ofstream referent(output_path);
+      ASSERT_TRUE(referent.good());
+      referent.close();
+    }
+    if (through_symlink) {
+      std::filesystem::create_symlink(link_destination, target_path);
+    }
+    const auto check_pending_output = [&] {
+      if (through_symlink) {
+        EXPECT_TRUE(std::filesystem::is_symlink(target_path));
+        EXPECT_EQ(link_destination, std::filesystem::read_symlink(target_path));
+      }
+      if (protect_parent) {
+        EXPECT_EQ(kWriteLimit, std::filesystem::file_size(output_path));
+      } else {
+        EXPECT_FALSE(std::filesystem::exists(output_path));
+      }
+    };
+    const auto flat = FlatIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(kDimension)
+                          .with_use_id_map(false)
+                          .build();
+    const auto ivf = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(kDimension)
+                         .with_n_list(1)
+                         .with_n_iters(1)
+                         .build();
+    auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+    ASSERT_EQ(0, budget.init(kBudget));
+    auto source = IndexFactory::CreateAndInitIndex(*flat);
+    auto target = IndexFactory::CreateAndInitIndex(*ivf);
+    ASSERT_NE(nullptr, source);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, source->open(root + "/source", {mmap, true}));
+    auto row_at = [](uint32_t id) {
+      std::array<float, kDimension> row;
+      for (uint32_t i = 0; i < kDimension; ++i) {
+        row[i] = static_cast<float>(2 * id + i % 7);
+      }
+      return row;
+    };
+    for (uint32_t id = 0; id < row_count; ++id) {
+      const auto row = row_at(id);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, source->flush());
+    ASSERT_EQ(0, target->open(target_path, {bp, true}));
+    const size_t reserve = headroom ? budget.capacity() - headroom : 0;
+    if (reserve) ASSERT_TRUE(budget.try_charge_workspace(reserve));
+    auto release = zvec::ailego::ScopeGuard::Make([&] {
+      if (reserve) budget.release_external(reserve);
+    });
+    using std::filesystem::perm_options;
+    using std::filesystem::perms;
+    auto restore_permissions = zvec::ailego::ScopeGuard::Make([&] {
+      if (protect_parent) {
+        std::filesystem::permissions(output_parent, perms::owner_write,
+                                     perm_options::add);
+      }
+    });
+    {
+      const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+      ASSERT_NE(SIG_ERR, old_handler);
+      auto restore_signal = zvec::ailego::ScopeGuard::Make(
+          [&] { std::signal(SIGXFSZ, old_handler); });
+      struct rlimit original_limit {};
+      ASSERT_EQ(0, getrlimit(RLIMIT_FSIZE, &original_limit));
+      struct rlimit limit = original_limit;
+      limit.rlim_cur = kWriteLimit;
+      auto restore_limit = zvec::ailego::ScopeGuard::Make(
+          [&] { EXPECT_EQ(0, setrlimit(RLIMIT_FSIZE, &original_limit)); });
+      // Arm the process-wide limit at IVF dump entry, after BP training and
+      // list assignment have finished using their private workspace files.
+      class DumpLimit final : public zvec::ailego::Logger {
+       public:
+        DumpLimit(const struct rlimit &limit, std::string protected_parent)
+            : limit_(limit), protected_parent_(std::move(protected_parent)) {}
+        int init(const zvec::ailego::Params &) override {
+          return 0;
+        }
+        int cleanup() override {
+          return 0;
+        }
+        void log(int, const char *, int, const char *format, va_list) override {
+          if (std::strcmp(format, "Begin IVFBuilder::dump") == 0) {
+            if (!protected_parent_.empty()) {
+              std::filesystem::permissions(
+                  protected_parent_, std::filesystem::perms::owner_write,
+                  std::filesystem::perm_options::remove, permissions_error);
+            }
+            result = setrlimit(RLIMIT_FSIZE, &limit_);
+          }
+        }
+        std::error_code permissions_error;
+        int result{-1};
+
+       private:
+        struct rlimit limit_;
+        std::string protected_parent_;
+      };
+      auto fault = std::make_shared<DumpLimit>(
+          limit, protect_parent ? output_parent : std::string{});
+      auto previous = zvec::ailego::LoggerBroker::Register(fault);
+      zvec::ailego::LoggerBroker::SetLevel(zvec::ailego::Logger::LEVEL_INFO);
+      auto restore_logger = zvec::ailego::ScopeGuard::Make([&] {
+        zvec::ailego::LoggerBroker::Register(std::move(previous));
+        zvec::ailego::LoggerBroker::SetLevel(zvec::ailego::Logger::LEVEL_WARN);
+      });
+      ASSERT_EQ(zvec::core::IndexError_WriteData, target->merge({source}, {}));
+      ASSERT_FALSE(fault->permissions_error);
+      ASSERT_EQ(0, fault->result);
+      check_pending_output();
+      ASSERT_EQ(zvec::core::IndexError_WriteData, target->train());
+      check_pending_output();
+    }
+    ASSERT_FALSE(target->is_trained());
+    auto updated = row_at(0);
+    updated.fill(737.0F);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{updated.data()}}, 0));
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, source->fetch(0, &fetched));
+    ASSERT_EQ(std::string(reinterpret_cast<const char *>(updated.data()),
+                          sizeof(updated)),
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    if (protect_parent) {
+      // Refuse to write to another file published at the same destination.
+      std::filesystem::permissions(output_parent, perms::owner_write,
+                                   perm_options::add);
+      const auto saved_path = output_parent + "/partial";
+      std::filesystem::rename(output_path, saved_path);
+      const std::string replacement = "replacement";
+      std::ofstream(output_path) << replacement;
+      EXPECT_EQ(zvec::core::IndexError_CreateFile, target->train());
+      EXPECT_EQ(replacement, ReadIndexBytesForTest(output_path.string()));
+      ASSERT_TRUE(std::filesystem::remove(output_path));
+      std::filesystem::rename(saved_path, output_path);
+      std::filesystem::permissions(output_parent, perms::owner_write,
+                                   perm_options::remove);
+    }
+    ASSERT_EQ(0, target->train());
+    if (protect_parent) {
+      std::filesystem::permissions(output_parent, perms::owner_write,
+                                   perm_options::add);
+    }
+    if (through_symlink) {
+      ASSERT_TRUE(std::filesystem::is_symlink(target_path));
+      ASSERT_EQ(link_destination, std::filesystem::read_symlink(target_path));
+      ASSERT_TRUE(std::filesystem::equivalent(target_path, output_path));
+    }
+    if (headroom) ASSERT_GT(std::filesystem::file_size(output_path), headroom);
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(target_path, {bp, false, true}));
+    ASSERT_EQ(row_count, reopened->get_doc_count());
+    for (uint32_t id = 0; id < row_count; ++id) {
+      const auto expected = row_at(id);
+      ASSERT_EQ(0, reopened->fetch(id, &fetched)) << id;
+      const auto &bytes =
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+      ASSERT_EQ(sizeof(expected), bytes.size()) << id;
+      ASSERT_EQ(0, std::memcmp(expected.data(), bytes.data(), sizeof(expected)))
+          << id;
+    }
+    ASSERT_EQ(0, reopened->close());
+    EXPECT_EQ(through_symlink ? 3 : 2,
+              std::distance(std::filesystem::directory_iterator(root),
+                            std::filesystem::directory_iterator{}));
+    std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+  };
+  // The file-size limit and signal disposition are process-wide.
+  ASSERT_EXIT(run(), testing::ExitedWithCode(0), "");
+}
+}  // namespace
+
+TEST(IndexInterfaceDeathTest, IvfMergeRetriesAfterShortWrite) {
+  CheckIvfMergeRetriesAfterShortWrite("ivf_merge_retry_short_write", 32,
+                                      /*headroom=*/0,
+                                      /*through_symlink=*/false);
+}
+
+TEST(IndexInterfaceDeathTest, IvfMergeRetriesAfterShortWriteBelowOutputSize) {
+  // Keep the key table below its paging threshold so the fault targets only
+  // the final IVF file. The vectors still exceed the available budget.
+  CheckIvfMergeRetriesAfterShortWrite<2048>(
+      "ivf_merge_retry_short_write_budget", 2049, /*headroom=*/14UL << 20,
+      /*through_symlink=*/false);
+}
+
+TEST(IndexInterfaceDeathTest, IvfMergeRetriesAfterShortWriteThroughSymlink) {
+  CheckIvfMergeRetriesAfterShortWrite("ivf_merge_retry_short_write_symlink", 32,
+                                      /*headroom=*/0, /*through_symlink=*/true);
+}
+
+TEST(IndexInterfaceDeathTest, IvfMergeRetriesWithUnremovablePartialFile) {
+  if (geteuid() == 0) GTEST_SKIP() << "Requires directory permissions";
+  CheckIvfMergeRetriesAfterShortWrite("ivf_merge_retry_unremovable", 32,
+                                      /*headroom=*/0, /*through_symlink=*/false,
+                                      /*protect_parent=*/true);
+}
+#endif
+
+TEST(IndexInterface, IvfMergeFromWritableFlatFitsBelowSourceSize) {
+  static constexpr uint32_t kDimension = 512;
+  constexpr uint32_t kRowCount = 8193;
+  constexpr uint32_t kSparseStride = 31;
+  constexpr size_t kBudget = 96UL << 20;
+  constexpr size_t kHeadroom = 14UL << 20;
+  constexpr size_t kReserved = kBudget - kHeadroom;
+  static_assert(kHeadroom < size_t{kRowCount} * kDimension * sizeof(float));
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(kBudget));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  const std::string root = "ivf_merge_writable_flat_under_budget";
+  const auto source_path = root + "/source";
+  const auto target_path = root + "/target";
+  zvec::test_util::RemoveTestFiles(root);
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root); });
+  const auto flat = FlatIndexParamBuilder()
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_data_type(DataType::DT_FP32)
+                        .with_dimension(kDimension)
+                        .build();
+  const auto ivf = IVFIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDimension)
+                       .with_n_list(1)
+                       .build();
+  auto row_at = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (uint32_t dim = 0; dim < kDimension; ++dim) {
+      row[dim] = static_cast<float>(2 * id + dim % 7);
+    }
+    return row;
+  };
+  for (const auto source_type : {bp, StorageOptions::StorageType::kMMAP}) {
+    SCOPED_TRACE(static_cast<int>(source_type));
+    zvec::test_util::RemoveTestFiles(source_path);
+    auto source = IndexFactory::CreateAndInitIndex(*flat);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(source_path, {source_type, true}));
+    for (uint32_t id = 0; id < kRowCount; ++id) {
+      const auto row = row_at(id);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, source->flush());
+    ASSERT_EQ(kRowCount, source->get_doc_count());
+
+    // Even after reclaiming cached pages, the workspace reservation leaves less
+    // headroom than the retained vectors occupy when every row is kept.
+    ASSERT_TRUE(budget.try_charge_workspace(kReserved));
+    auto release = zvec::ailego::ScopeGuard::Make(
+        [&] { budget.release_external(kReserved); });
+    enum class FilterCase { kEmpty, kKeepAll, kSparse };
+    for (auto mode :
+         {FilterCase::kEmpty, FilterCase::kKeepAll, FilterCase::kSparse}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      zvec::test_util::RemoveTestFiles(target_path);
+      std::array<unsigned int, kRowCount> predicate_calls{};
+      const uint32_t stride = mode == FilterCase::kSparse ? kSparseStride : 1;
+      IndexFilter filter;
+      if (mode != FilterCase::kEmpty) {
+        filter.set([&](uint64_t id) {
+          if (id >= kRowCount) {
+            ADD_FAILURE() << "Unexpected source key " << id;
+            return true;
+          }
+          ++predicate_calls[id];
+          return id % stride != 0;
+        });
+      }
+      auto target = IndexFactory::CreateAndInitIndex(*ivf);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(target_path, {bp, true}));
+      ASSERT_EQ(0, target->merge({source}, filter));
+      if (mode != FilterCase::kEmpty) {
+        for (uint32_t id = 0; id < kRowCount; ++id) {
+          ASSERT_EQ(1u, predicate_calls[id]) << id;
+        }
+      }
+      EXPECT_LE(budget.used(), budget.capacity());
+      ASSERT_EQ(0, target->close());
+
+      auto reopened = IndexFactory::CreateAndInitIndex(*ivf);
+      ASSERT_NE(nullptr, reopened);
+      ASSERT_EQ(0, reopened->open(target_path, {bp, false, true}));
+      const uint32_t expected_count = 1 + (kRowCount - 1) / stride;
+      ASSERT_EQ(expected_count, reopened->get_doc_count());
+      for (uint32_t ordinal = 0; ordinal < expected_count; ++ordinal) {
+        const auto row = row_at(ordinal * stride);
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, reopened->fetch(ordinal, &fetched)) << ordinal;
+        const auto &bytes =
+            std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+        ASSERT_EQ(sizeof(row), bytes.size());
+        EXPECT_EQ(0, std::memcmp(row.data(), bytes.data(), sizeof(row)))
+            << ordinal;
+      }
+      ASSERT_EQ(0, reopened->close());
+    }
+    ASSERT_EQ(0, source->close());
+  }
+}
+
+namespace {
+
+void CheckIvfMergeFromWritableGraphFitsBelowSourceSize(
+    const BaseIndexParam &source_param, const std::string &root,
+    StorageOptions::StorageType source_storage) {
+  static constexpr uint32_t kDimension = 512;
+  constexpr uint32_t kRowCount = 8193;
+  constexpr size_t kBudget = 96UL << 20;
+  constexpr size_t kHeadroom = 14UL << 20;
+  constexpr size_t kReserved = kBudget - kHeadroom;
+  static_assert(kHeadroom < size_t{kRowCount} * kDimension * sizeof(float));
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(kBudget));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+  const auto source_path = root + "/source";
+  const auto target_path = root + "/target";
+  zvec::test_util::RemoveTestFiles(root);
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root); });
+  ASSERT_TRUE(std::filesystem::create_directories(root));
+
+  const auto ivf = IVFIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDimension)
+                       .with_n_list(1)
+                       .with_n_iters(1)
+                       .build();
+  auto row_at = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (uint32_t dim = 0; dim < kDimension; ++dim) {
+      row[dim] = static_cast<float>(2 * id + dim % 7);
+    }
+    return row;
+  };
+
+  auto source = IndexFactory::CreateAndInitIndex(source_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(source_path, {source_storage, true}));
+  for (uint32_t id = 0; id < kRowCount; ++id) {
+    const auto row = row_at(id);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, source->flush());
+  ASSERT_EQ(kRowCount, source->get_doc_count());
+
+  for (bool retry_dump : {false, true}) {
+    SCOPED_TRACE(retry_dump);
+    zvec::test_util::RemoveTestFiles(target_path);
+    if (retry_dump) ASSERT_TRUE(std::filesystem::create_directory(target_path));
+    auto target = IndexFactory::CreateAndInitIndex(*ivf);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(target_path, {bp, true}));
+    ASSERT_TRUE(budget.try_charge_workspace(kReserved));
+    auto release = zvec::ailego::ScopeGuard::Make(
+        [&] { budget.release_external(kReserved); });
+
+    if (retry_dump) {
+      ASSERT_EQ(zvec::core::IndexError_CreateFile, target->merge({source}, {}));
+      auto updated = row_at(0);
+      updated.fill(737.0F);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{updated.data()}}, 0));
+      ASSERT_EQ(
+          0, source->add(VectorData{DenseVector{updated.data()}}, kRowCount));
+      ASSERT_EQ(kRowCount + 1, source->get_doc_count());
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, source->fetch(0, &fetched));
+      ASSERT_EQ(std::string(reinterpret_cast<const char *>(updated.data()),
+                            sizeof(updated)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      ASSERT_TRUE(std::filesystem::remove(target_path));
+      ASSERT_EQ(0, target->train());
+    } else {
+      ASSERT_EQ(0, target->merge({source}, {}));
+    }
+    ASSERT_EQ(0, target->close());
+    EXPECT_EQ(2, std::distance(std::filesystem::directory_iterator(root),
+                               std::filesystem::directory_iterator{}));
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(target_path, {bp, false, true}));
+    ASSERT_EQ(kRowCount, reopened->get_doc_count());
+    for (uint32_t id = 0; id < kRowCount; ++id) {
+      const auto expected = row_at(id);
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(id, &fetched)) << id;
+      const auto &bytes =
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+      ASSERT_EQ(sizeof(expected), bytes.size()) << id;
+      EXPECT_EQ(0, std::memcmp(expected.data(), bytes.data(), sizeof(expected)))
+          << id;
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+  ASSERT_EQ(0, source->close());
+}
+
+}  // namespace
+
+TEST(IndexInterface, IvfMergeFromWritableHnswFitsBelowSourceSize) {
+  const auto hnsw = HNSWIndexParamBuilder()
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_data_type(DataType::DT_FP32)
+                        .with_dimension(512)
+                        .with_m(4)
+                        .with_ef_construction(12)
+                        .build();
+  CheckIvfMergeFromWritableGraphFitsBelowSourceSize(
+      *hnsw, "ivf_merge_writable_hnsw_under_budget",
+      StorageOptions::StorageType::kMMAP);
+}
+
+TEST(IndexInterface, IvfMergeFromWritableVamanaFitsBelowSourceSize) {
+  const auto vamana = VamanaIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(512)
+                          .with_max_degree(8)
+                          .with_search_list_size(12)
+                          .build();
+  for (const auto storage : {StorageOptions::StorageType::kMMAP,
+                             StorageOptions::StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    CheckIvfMergeFromWritableGraphFitsBelowSourceSize(
+        *vamana, "ivf_merge_writable_vamana_under_budget", storage);
+    ASSERT_FALSE(HasFatalFailure());
+  }
+}
+
+TEST(IndexInterface, ClosingAfterChangingDirectoryDiscardsInput) {
+  namespace fs = std::filesystem;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore_budget = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const auto original = fs::current_path();
+  const auto root = original / "ivf_close_relative_input";
+  const auto input_dir = root / "input";
+  const auto other_dir = root / "other";
+  fs::remove_all(root);
+  auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
+    std::error_code error;
+    fs::current_path(original, error);
+    EXPECT_FALSE(error);
+    fs::remove_all(root, error);
+    EXPECT_FALSE(error);
+  });
+  ASSERT_TRUE(fs::create_directories(input_dir));
+  ASSERT_TRUE(fs::create_directory(other_dir));
+  fs::current_path(input_dir);
+
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(4)
+                         .with_n_list(1)
+                         .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  ASSERT_EQ(0, index->open("output", {bp, true}));
+  const std::array<float, 4> row{1, 2, 3, 4};
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, 0));
+  ASSERT_FALSE(fs::is_empty(input_dir));
+
+  fs::current_path(other_dir);
+  ASSERT_EQ(0, index->close());
+  EXPECT_TRUE(fs::is_empty(input_dir));
+}
+
+#if !defined(_WIN32)
+TEST(IndexInterface, ClosingAfterRenamingOutputParentDiscardsInput) {
+  namespace fs = std::filesystem;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore_budget = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const fs::path root = "ivf_close_moved_input";
+  zvec::test_util::RemoveTestFiles(root.string());
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root.string()); });
+  const auto input_directory = root / "input";
+  const auto moved_directory = root / "moved";
+  ASSERT_TRUE(fs::create_directories(input_directory));
+
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(4)
+                         .with_n_list(1)
+                         .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  const auto path = zvec::ailego::FileHelper::PathToUtf8(input_directory / "index");
+  ASSERT_EQ(0, index->open(path, {bp, true}));
+  const std::array<float, 4> row{1.0F, 2.0F, 3.0F, 4.0F};
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, 0));
+  ASSERT_FALSE(fs::is_empty(input_directory));
+  const auto scratch_name =
+      fs::directory_iterator(input_directory)->path().filename();
+
+  fs::rename(input_directory, moved_directory);
+  const auto unrelated_directory = input_directory / scratch_name;
+  ASSERT_TRUE(fs::create_directories(unrelated_directory));
+
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, index->fetch(0, &fetched));
+  EXPECT_EQ(
+      std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+      std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  ASSERT_EQ(0, index->close());
+  EXPECT_TRUE(fs::is_empty(moved_directory));
+  EXPECT_TRUE(fs::is_directory(unrelated_directory));
+}
+
+TEST(IndexInterface, ScratchCleanupPreservesReplacementDirectory) {
+  namespace ailego = zvec::ailego;
+  namespace core = zvec::core;
+  namespace fs = std::filesystem;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const fs::path root = "scratch_cleanup_replacement_directory";
+  zvec::test_util::RemoveTestFiles(root.string());
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root.string()); });
+
+  for (bool with_file : {false, true}) {
+    SCOPED_TRACE(with_file);
+    const auto parent = root / (with_file ? "populated" : "empty");
+    core::TemporaryBufferStorage::Pointer scratch;
+    ASSERT_EQ(0,
+              core::TemporaryBufferStorage::CreateEmpty(
+                  ailego::FileHelper::PathToUtf8(parent / "index"), &scratch));
+    ASSERT_FALSE(fs::is_empty(parent));
+    const auto original = fs::directory_iterator(parent)->path();
+    const auto moved = parent / "moved";
+    fs::rename(original, moved);
+    ASSERT_TRUE(fs::create_directory(original));
+    const auto replacement = original / "data";
+    if (with_file) {
+      ASSERT_TRUE((std::ofstream(replacement) << "replacement").good());
+    }
+
+    scratch.reset();
+    EXPECT_TRUE(fs::is_empty(moved));
+    ASSERT_TRUE(fs::is_directory(original));
+    if (with_file) {
+      EXPECT_EQ("replacement", ReadIndexBytesForTest(replacement.string()));
+    }
+  }
+}
+
+TEST(IndexInterface, ScratchCleanupPreservesReplacementFile) {
+  namespace ailego = zvec::ailego;
+  namespace core = zvec::core;
+  namespace fs = std::filesystem;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const fs::path root = "scratch_cleanup_replacement_file";
+  zvec::test_util::RemoveTestFiles(root.string());
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root.string()); });
+
+  core::TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, core::TemporaryBufferStorage::CreateEmpty(
+                   ailego::FileHelper::PathToUtf8(root / "index"), &scratch));
+  ASSERT_FALSE(fs::is_empty(root));
+  const auto original = fs::directory_iterator(root)->path() / "data";
+  const auto moved = original.parent_path() / "moved";
+  fs::rename(original, moved);
+  ASSERT_TRUE((std::ofstream(original) << "replacement").good());
+
+  scratch.reset();
+  EXPECT_EQ("replacement", ReadIndexBytesForTest(original.string()));
+  EXPECT_TRUE(fs::is_regular_file(moved));
+}
+#endif
+
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+TEST(IndexInterface, ScratchFallsBackWhenOutputPathIsNearLimit) {
+  namespace ailego = zvec::ailego;
+  namespace fs = std::filesystem;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const auto directory = fs::absolute("ivf_scratch_near_path_limit");
+  zvec::test_util::RemoveTestFiles(directory.string());
+  auto cleanup = ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(directory.string()); });
+  ASSERT_TRUE(fs::create_directory(directory));
+  auto output_parent = directory / "output";
+  const auto scratch_directory = directory / "scratch";
+  ASSERT_TRUE(fs::create_directory(output_parent));
+  ASSERT_TRUE(fs::create_directory(scratch_directory));
+  const long path_max = ::pathconf(output_parent.c_str(), _PC_PATH_MAX);
+  ASSERT_GT(path_max, 8);
+  const size_t parent_length = static_cast<size_t>(path_max) - 8;
+  ASSERT_LE(output_parent.native().size() + 2, parent_length);
+  while (output_parent.native().size() < parent_length) {
+    const size_t remaining = parent_length - output_parent.native().size();
+    size_t component_length = std::min(remaining, size_t{128});
+    if (remaining - component_length == 1) --component_length;
+    output_parent /= std::string(component_length - 1, 'x');
+    ASSERT_TRUE(fs::create_directory(output_parent));
+  }
+
+  const auto output = output_parent / "index";
+  const auto path = ailego::FileHelper::PathToUtf8(output);
+  ASSERT_TRUE(std::ofstream(output).good());
+  ASSERT_TRUE(fs::remove(output));
+  EXPECT_TRUE(fs::is_empty(output_parent));
+
+  const char *previous_tmpdir = std::getenv("TMPDIR");
+  const bool had_tmpdir = previous_tmpdir != nullptr;
+  const std::string saved_tmpdir = had_tmpdir ? previous_tmpdir : "";
+  const auto restore_tmpdir = ailego::ScopeGuard::Make([&] {
+    EXPECT_EQ(0, had_tmpdir ? setenv("TMPDIR", saved_tmpdir.c_str(), 1)
+                            : unsetenv("TMPDIR"));
+  });
+  ASSERT_EQ(0, setenv("TMPDIR", scratch_directory.c_str(), 1));
+
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(4)
+                         .with_n_list(1)
+                         .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {bp, true}));
+  const std::array<float, 4> row{1.0F, 2.0F, 3.0F, 4.0F};
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, 0));
+  EXPECT_TRUE(fs::is_empty(output_parent));
+  EXPECT_FALSE(fs::is_empty(scratch_directory));
+  ASSERT_EQ(0, index->train());
+  ASSERT_EQ(0, index->close());
+  EXPECT_TRUE(fs::is_empty(scratch_directory));
+  ASSERT_EQ(0, index->open(path, {bp, false, true}));
+  EXPECT_EQ(1u, index->get_doc_count());
+  ASSERT_EQ(0, index->close());
+}
+#endif
+
+TEST(IndexInterface, CountsDistinctBufferedAddsDuringWrites) {
+  namespace ailego = zvec::ailego;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+
+  const std::filesystem::path root = "ivf_buffered_count_during_writes";
+  zvec::test_util::RemoveTestFiles(root.string());
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root.string()); });
+  ASSERT_TRUE(std::filesystem::create_directory(root));
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(4)
+                         .with_n_list(1)
+                         .build();
+  const auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const auto path = ailego::FileHelper::PathToUtf8(root / "index");
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  ASSERT_EQ(0, index->open(path, {bp, true}));
+
+  constexpr uint32_t kCount = 512;
+  std::promise<void> reader_started;
+  std::atomic<bool> writer_finished{false};
+  bool counts_are_monotonic = true;
+  {
+    std::thread reader([&] {
+      uint32_t previous = index->get_doc_count();
+      reader_started.set_value();
+      do {
+        const uint32_t count = index->get_doc_count();
+        counts_are_monotonic &= previous <= count && count <= kCount;
+        previous = count;
+      } while (!writer_finished.load(std::memory_order_acquire));
+    });
+    const auto join_reader = ailego::ScopeGuard::Make([&] {
+      writer_finished.store(true, std::memory_order_release);
+      reader.join();
+    });
+    reader_started.get_future().wait();
+
+    const std::array<float, 4> row{1.0F, 2.0F, 3.0F, 4.0F};
+    const VectorData vector{DenseVector{row.data()}};
+    for (uint32_t key = 0; key < kCount; ++key) {
+      ASSERT_EQ(0, index->add(vector, key));
+      ASSERT_EQ(0, index->add(vector, key));
+    }
+  }
+
+  EXPECT_TRUE(counts_are_monotonic);
+  EXPECT_EQ(kCount, index->get_doc_count());
+  ASSERT_EQ(0, index->close());
+}
+
+TEST(IndexInterface, FailedMergeRetainsAcceptedInputUntilRetryPublishes) {
+  namespace ailego = zvec::ailego;
+  namespace core = zvec::core;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto prior_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prior_budget)); });
+  const std::filesystem::path directory_ = "ivf_merge_retains_direct_input";
+  zvec::test_util::RemoveTestFiles(directory_.string());
+  auto cleanup = ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(directory_.string()); });
+  ASSERT_TRUE(std::filesystem::create_directory(directory_));
+  constexpr uint32_t kDimension = 64;
+  constexpr uint32_t kSourceCount = 8;
+  constexpr uint32_t kDirectId = 100;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+
+  auto source_param = FlatIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(kDimension)
+                          .build();
+  auto source = IndexFactory::CreateAndInitIndex(*source_param);
+  ASSERT_NE(nullptr, source);
+  const auto source_path =
+      ailego::FileHelper::PathToUtf8(directory_ / "source");
+  ASSERT_EQ(0, source->open(source_path, {bp, true}));
+  std::array<float, kDimension> row;
+  for (uint32_t id = 0; id < kSourceCount; ++id) {
+    row.fill(static_cast<float>(id + 1));
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, source->close());
+  ASSERT_EQ(0, source->open(source_path, {bp, false, true}));
+
+  const auto target_path = directory_ / "target";
+  std::vector<BaseIndexParam::Pointer> params{
+      IVFIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(kDimension)
+          .with_n_list(1)
+          .build()};
+#if RABITQ_SUPPORTED
+  params.push_back(IVFRabitqIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDimension)
+                       .with_n_list(1)
+                       .build());
+#endif
+  for (const auto &param : params) {
+    SCOPED_TRACE(static_cast<int>(param->index_type));
+    const bool supports_fetch = param->index_type == IndexType::kIVF;
+    // A directory at the output path blocks publication, while the input
+    // scratch directory can still be created alongside it.
+    ASSERT_TRUE(std::filesystem::create_directory(target_path));
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                              {bp, true}));
+    row.fill(99.0F);
+    ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, kDirectId));
+    ASSERT_EQ(1u, target->get_doc_count());
+    EXPECT_EQ(core::IndexError_CreateFile, target->merge({source}, {}));
+    EXPECT_FALSE(target->is_trained());
+    EXPECT_EQ(1u, target->get_doc_count());
+    VectorDataBuffer fetched;
+    if (supports_fetch) {
+      const int ret = target->fetch(kDirectId, &fetched);
+      EXPECT_EQ(0, ret);
+      if (ret == 0) {
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                              sizeof(row)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      }
+    }
+
+    ASSERT_TRUE(std::filesystem::remove(target_path));
+    ASSERT_EQ(0, target->train());
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(kSourceCount, target->get_doc_count());
+    if (supports_fetch) {
+      for (uint32_t id = 0; id < kSourceCount; ++id) {
+        row.fill(static_cast<float>(id + 1));
+        ASSERT_EQ(0, target->fetch(id, &fetched));
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                              sizeof(row)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      }
+    }
+    EXPECT_EQ(2, std::distance(std::filesystem::directory_iterator(directory_),
+                               std::filesystem::directory_iterator{}));
+    ASSERT_EQ(0, target->close());
+    ASSERT_TRUE(std::filesystem::remove(target_path));
+  }
+  ASSERT_EQ(0, source->close());
+}
+TEST(IndexInterface, IvfCloseAndReopenUsesNewSessionForLaterMerge) {
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64u << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  const std::string root = "ivf_direct_reopen";
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root); });
+  BaseIndexParam::Pointer ivf = IVFIndexParamBuilder()
+                                    .with_metric_type(MetricType::kL2sq)
+                                    .with_data_type(DataType::DT_FP32)
+                                    .with_dimension(16)
+                                    .with_n_list(1)
+                                    .build();
+  BaseIndexParam::Pointer flat =
+      FlatIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(16)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+          .build();
+  BaseIndexParam::Pointer uniform =
+      IVFIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(16)
+          .with_n_list(1)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kUniformUint8))
+          .build();
+  const auto first = root + "/first";
+  const auto second = root + "/second";
+  auto row = [](bool original, uint32_t id) {
+    std::array<float, 16> values;
+    values.fill(static_cast<float>(original ? 1 + id : 1000 + 170 * id));
+    return values;
+  };
+  auto check_rows = [&](const Index::Pointer &index, bool original) {
+    ASSERT_EQ(4u, index->get_doc_count());
+    for (uint32_t id = 0; id < 4; ++id) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, index->fetch(id, &fetched));
+      const auto expected = row(original, id);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+          << "original=" << original << " id=" << id;
+    }
+  };
+  for (const auto &source_param : {ivf, flat, uniform}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "type=" << static_cast<int>(source_param->index_type)
+                 << " uniform=" << (source_param == uniform));
+    zvec::test_util::RemoveTestFiles(root);
+    Index::Pointer source;
+    for (bool original : {true, false}) {
+      const auto &path = original ? first : second;
+      auto writer = IndexFactory::CreateAndInitIndex(*source_param);
+      ASSERT_NE(nullptr, writer);
+      ASSERT_EQ(0, writer->open(path, {bp, true}));
+      auto input = writer;
+      if (source_param == uniform) {
+        // The two training sets produce different persisted scale/bias values.
+        input = IndexFactory::CreateAndInitIndex(*flat);
+        ASSERT_NE(nullptr, input);
+        ASSERT_EQ(0, input->open(path + ".flat", {bp, true}));
+      }
+      for (uint32_t id = 0; id < 4; ++id) {
+        auto values = row(original, id);
+        ASSERT_EQ(0, input->add(VectorData{DenseVector{values.data()}}, id));
+      }
+      if (source_param == uniform) {
+        ASSERT_EQ(0, writer->merge({input}, {}));
+        ASSERT_EQ(0, input->close());
+      } else if (source_param == ivf) {
+        ASSERT_EQ(0, writer->train());
+      }
+      check_rows(writer, original);
+      if (original) {
+        source = writer;
+      } else {
+        ASSERT_EQ(0, writer->close());
+      }
+    }
+
+    const auto blocker_path = root + "/blocked";
+    ASSERT_TRUE(std::filesystem::create_directory(blocker_path));
+    auto first_target = IndexFactory::CreateAndInitIndex(*ivf);
+    auto second_target = IndexFactory::CreateAndInitIndex(*ivf);
+    ASSERT_NE(nullptr, source);
+    ASSERT_NE(nullptr, first_target);
+    ASSERT_NE(nullptr, second_target);
+    ASSERT_EQ(0, first_target->open(blocker_path, {bp, true}));
+    ASSERT_NE(0, first_target->merge({source}, {}));
+
+    ASSERT_EQ(zvec::core::IndexError_NoReady,
+              source->open(second, {bp, false, true}));
+    check_rows(source, true);
+    ASSERT_EQ(0, source->close());
+    ASSERT_EQ(0, source->open(second, {bp, false, true}));
+    check_rows(source, false);
+    ASSERT_EQ(0, second_target->open(root + "/output", {bp, true}));
+    ASSERT_EQ(0, second_target->merge({source}, {}));
+    ASSERT_EQ(0, source->close());
+    zvec::test_util::RemoveTestFiles(blocker_path);
+    ASSERT_EQ(0, first_target->train());
+
+    check_rows(first_target, true);
+    check_rows(second_target, false);
+    ASSERT_EQ(0, first_target->close());
+    ASSERT_EQ(0, second_target->close());
+  }
 }
 
 TEST(IndexInterface, IvfReleasesBuildStateAndPreservesStoredVectors) {
@@ -2806,7 +4862,9 @@ TEST(IndexInterface, FlatCandidateHandoffPreservesModesAndContextReuse) {
       EXPECT_EQ(i, actual.doc_list_[i].key());
     }
   }
-  for (int mode : {0, 1, 2, 3, 4, 5, 0}) {
+  const std::vector<uint64_t> borrowed_keys{9, 7, 5, 3, 1, 999};
+  const std::vector<uint64_t> empty_keys;
+  for (int mode : {0, 1, 2, 3, 4, 5, 6, 7, 0}) {
     SCOPED_TRACE(mode);
     auto make_param = [&](uint32_t topk) {
       auto param = FlatQueryParamBuilder().with_topk(topk).build();
@@ -2821,6 +4879,8 @@ TEST(IndexInterface, FlatCandidateHandoffPreservesModesAndContextReuse) {
         param->filter->set([](uint64_t key) { return key >= 4; });
       }
       if (mode == 5) param->radius = 1.0f;
+      if (mode == 6) param->borrowed_bf_pks = &borrowed_keys;
+      if (mode == 7) param->borrowed_bf_pks = &empty_keys;
       return param;
     };
     auto candidate_param = make_param(6);
@@ -4415,7 +6475,7 @@ TEST(IndexInterface, HNSWRabitqGeneral) {
 // yields a working build -> close -> reopen-for-search pipeline. This guards
 // the interface -> streamer param binding introduced for contiguous memory
 // mode.
-TEST(IndexInterface, ContiguousMemoryEndToEnd) {
+static void CheckContiguousMemoryEndToEnd() {
   constexpr uint32_t kDimension = 32;
   constexpr uint32_t kNumDocs = 1200;
   static constexpr int kTopk = 10;
@@ -4570,6 +6630,13 @@ class TestVectorSource : public zvec::core::VectorSource {
   const float *base_;
   uint32_t dim_;
 };
+
+TEST(IndexInterface, ContiguousMemoryEndToEnd) {
+  // Release retained candidate capacity before later tests reconfigure the
+  // process pool. Closing an index alone intentionally does not release it.
+  std::thread worker(CheckContiguousMemoryEndToEnd);
+  worker.join();
+}
 
 TEST(IndexInterface, ExternalVectorEndToEnd) {
   constexpr uint32_t kDimension = 64;
@@ -4965,7 +7032,9 @@ TEST(IndexInterface, BufferPoolOpenPreservesCreationAndMemoryErrors) {
   zvec::test_util::RemoveTestFiles(path);
   auto remove = zvec::ailego::ScopeGuard::Make(
       [&]() { zvec::test_util::RemoveTestFiles(path); });
-  auto &pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  // This test constrains payload space; persistent eviction queue metadata
+  // must remain funded before the intended index-open admission failure.
+  auto &pool = zvec::ailego::PoolPayloadBudget::get_instance();
   const size_t previous_capacity = pool.capacity();
   auto restore = zvec::ailego::ScopeGuard::Make(
       [&]() { EXPECT_EQ(0, pool.init(previous_capacity)); });
@@ -4998,6 +7067,134 @@ TEST(IndexInterface, BufferPoolOpenPreservesCreationAndMemoryErrors) {
             index->open(path, {StorageOptions::StorageType::kBufferPool, false,
                                false}));
 }
+
+TEST(IndexInterface, FailedCreationDiscardsOnlyTheNewIndex) {
+  class FaultingIndex : public FlatIndex {
+   public:
+    using FlatIndex::init;
+    bool refuse{true};
+    bool candidate_is_published{false};
+    std::string replacement;
+    std::string index_path;
+
+   protected:
+    int prepare_streamer_open(const StorageOptions &) override {
+      if (!refuse) return 0;
+      candidate_is_published = zvec::ailego::File::IsExist(index_path);
+      constexpr char meta_segment[] = "flat.linear_meta";
+      if (storage_->has(meta_segment)) return zvec::core::IndexError_NoMemory;
+      const int ret = storage_->append(meta_segment, 4096);
+      if (ret != 0) return ret;
+      if (!replacement.empty()) {
+        if (!zvec::ailego::File::Rename(replacement, index_path)) {
+          return zvec::core::IndexError_Runtime;
+        }
+      }
+      return zvec::core::IndexError_NoMemory;
+    }
+  };
+
+  auto &pool = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto previous_capacity = pool.capacity();
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const auto param = FlatIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(16)
+                         .with_is_sparse(false)
+                         .build();
+  for (const auto &type : {StorageOptions::StorageType::kBufferPool,
+                           StorageOptions::StorageType::kMMAP}) {
+    const std::string path =
+        "failed_index_creation_" + std::to_string(static_cast<int>(type));
+    zvec::test_util::RemoveTestFiles(path);
+    auto remove = zvec::ailego::ScopeGuard::Make(
+        [&] { zvec::test_util::RemoveTestFiles(path); });
+    FaultingIndex index;
+    index.index_path = path;
+    ASSERT_EQ(0, index.init(*param));
+    ASSERT_EQ(zvec::core::IndexError_NoMemory, index.open(path, {type, true}));
+    if (zvec::ailego::StagedPath::supported())
+      EXPECT_FALSE(index.candidate_is_published);
+    EXPECT_FALSE(zvec::ailego::File::IsExist(path));
+
+    index.refuse = false;
+    ASSERT_EQ(0, index.open(path, {type, true}));
+    ASSERT_EQ(0, index.close());
+    index.refuse = true;
+    EXPECT_EQ(zvec::core::IndexError_NoMemory, index.open(path, {type, true}));
+    EXPECT_TRUE(zvec::ailego::File::IsExist(path));
+    index.refuse = false;
+    ASSERT_EQ(0, index.open(path, {type, false}));
+    EXPECT_EQ(0, index.close());
+#if !defined(_WIN32)
+    // An atomic replacement can occur while POSIX file descriptors are live.
+    ASSERT_TRUE(zvec::ailego::File::Delete(path));
+    index.replacement = path + ".replacement";
+    auto remove_replacement = zvec::ailego::ScopeGuard::Make(
+        [&] { zvec::test_util::RemoveTestFiles(index.replacement); });
+    {
+      std::ofstream replacement(index.replacement);
+      replacement << "replacement";
+      ASSERT_TRUE(replacement.good());
+    }
+    index.refuse = true;
+    EXPECT_EQ(zvec::core::IndexError_NoMemory, index.open(path, {type, true}));
+#if defined(__APPLE__) || defined(__linux__)
+    EXPECT_FALSE(index.candidate_is_published);
+#endif
+    std::ifstream replacement(path);
+    std::string content;
+    replacement >> content;
+    EXPECT_EQ("replacement", content);
+#endif
+  }
+}
+
+#if defined(__APPLE__)
+// On Apple platforms each pool needs two descriptors for its I/O channels.
+// Linux may also retain an io_uring descriptor per pool.
+TEST(IndexInterface,
+     BufferPoolOpensTwoWritableIndexesWithFourSpareDescriptors) {
+  const std::string root = "buffer_pool_open_descriptor_budget";
+  zvec::test_util::RemoveTestPath(root);
+  const auto remove = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestPath(root); });
+  auto &pool = zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  const auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+  ASSERT_EQ(0, pool.init(64UL << 20));
+
+  constexpr uint32_t kDimension = 16;
+  const auto param = FlatIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(kDimension)
+                         .with_is_sparse(false)
+                         .build();
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  const std::array paths{root + "/first/index", root + "/second/index"};
+  std::array<Index::Pointer, paths.size()> indexes;
+  for (size_t i = 0; i < paths.size(); ++i) {
+    indexes[i] = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, indexes[i]);
+    ASSERT_EQ(0, indexes[i]->open(paths[i], {bp, true, false}));
+    ASSERT_EQ(0, indexes[i]->close());
+  }
+
+  zvec::test_util::WithSpareFileDescriptors<4>([&] {
+    for (size_t i = 0; i < paths.size(); ++i) {
+      EXPECT_EQ(0, indexes[i]->open(paths[i], {bp, false, false}));
+    }
+  });
+  for (const auto &index : indexes) {
+    ASSERT_EQ(0, index->close());
+  }
+}
+#endif
 
 TEST(IndexInterface, BuilderSetsAllBaseFields) {
   auto param =
@@ -5624,4 +7821,63 @@ TEST(IndexInterface, NativeFp16CandidateBatchAroundTwelveIsExact) {
     ASSERT_EQ(0, index->close());
     zvec::test_util::RemoveTestFiles(path);
   }
+}
+
+TEST(IndexInterface, SparseQueryModesReturnNoMemoryAndCanRetry) {
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(128U << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  std::vector<float> values(4096, 1.0f);
+  std::vector<uint32_t> dims(values.size());
+  for (uint32_t i = 0; i < dims.size(); ++i) dims[i] = i << 16;
+  const VectorData row{SparseVector{1, dims.data(), values.data()}};
+  const VectorData query{SparseVector{static_cast<uint32_t>(dims.size()),
+                                      dims.data(), values.data()}};
+
+  auto check = [&](const BaseIndexParam &param,
+                   const BaseIndexQueryParam::Pointer &options) {
+    SCOPED_TRACE(static_cast<int>(param.index_type));
+    const std::string path = "sparse_query_budget.index";
+    zvec::test_util::RemoveTestFiles(path);
+    auto index = IndexFactory::CreateAndInitIndex(param);
+    ASSERT_TRUE(index);
+    ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+    ASSERT_EQ(0, index->add(row, 0));
+    SearchResult result;
+    ASSERT_EQ(0, index->search(row, options, &result));
+    {
+      zvec::ailego::MemoryReservation pressure;
+      ASSERT_GT(pool.available(), 1024u);
+      pressure.add(pool.available() - 1024);
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(query, options, &result));
+      options->is_linear = true;
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(query, options, &result));
+      options->bf_pks = std::make_shared<std::vector<uint64_t>>(1, 0);
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(query, options, &result));
+    }
+    options->is_linear = false;
+    options->bf_pks.reset();
+    ASSERT_EQ(0, index->search(query, options, &result));
+    ASSERT_EQ(1u, result.doc_list_.size());
+    EXPECT_EQ(0u, result.doc_list_[0].key());
+    ASSERT_EQ(0, index->close());
+    zvec::test_util::RemoveTestFiles(path);
+  };
+  check(*FlatIndexParamBuilder()
+             .with_metric_type(MetricType::kInnerProduct)
+             .with_data_type(DataType::DT_FP32)
+             .with_is_sparse(true)
+             .build(),
+        FlatQueryParamBuilder().with_topk(1).build());
+  check(*HNSWIndexParamBuilder()
+             .with_metric_type(MetricType::kInnerProduct)
+             .with_data_type(DataType::DT_FP32)
+             .with_is_sparse(true)
+             .build(),
+        HNSWQueryParamBuilder().with_topk(1).build());
 }

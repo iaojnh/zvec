@@ -371,7 +371,6 @@ TEST(DiskAnnBufferPoolFileReaderTest,
             0);
   EXPECT_EQ(pool->stats().miss, 3u);
 
-  pool->page_table_.force_evict_all_loaded();
   std::free(output);
 }
 
@@ -452,7 +451,6 @@ TEST(DiskAnnBufferPoolFileReaderTest,
             0);
 
   pool->page_table_.release_block(0);
-  pool->page_table_.force_evict_all_loaded();
   EXPECT_EQ(destroy_io_ctx(unused), 0);
   std::free(output);
 }
@@ -515,7 +513,7 @@ class DiskAnnLargeFileReuseTest : public testing::TestWithParam<bool> {
       ASSERT_NE(pool->acquire_buffer(0, 1), nullptr);
       const ailego::block_id_t seed = 0;
       pool->release_pages(&seed, 1);
-      pool->page_table_.force_evict_all_loaded();
+      (void)pool->page_table_.force_evict_block(seed);
       ASSERT_TRUE(pool->has_evicted());
     }
     BufferPoolAlignedFileReader reader(pool);
@@ -524,10 +522,8 @@ class DiskAnnLargeFileReuseTest : public testing::TestWithParam<bool> {
     ASSERT_EQ(::posix_memalign(&output, page_size, 3 * page_size), 0);
     auto cleanup = ailego::ScopeGuard::Make([&] { std::free(output); });
     IOContext ctx{};
-    auto io_cleanup = ailego::ScopeGuard::Make([&] {
-      reader.release_io_ctx(ctx);
-      pool->page_table_.force_evict_all_loaded();
-    });
+    auto io_cleanup =
+        ailego::ScopeGuard::Make([&] { reader.release_io_ctx(ctx); });
     std::vector<AlignedRead> requests;
     for (size_t i = 0; i < 3; ++i)
       requests.emplace_back(ids[i] * page_size, page_size,
@@ -587,7 +583,7 @@ TEST(DiskAnnLinuxAioTest, CoalescedBypassCountsOneIoRequest) {
   ASSERT_NE(pool->acquire_buffer(0, 1), nullptr);
   const ailego::block_id_t seed = 0;
   pool->release_pages(&seed, 1);
-  pool->page_table_.force_evict_all_loaded();
+  (void)pool->page_table_.force_evict_block(seed);
   ASSERT_TRUE(pool->has_evicted());
 
   void *output = nullptr;
@@ -820,15 +816,14 @@ TEST(DiskAnnLinuxAioTest, FailedCancellationKeepsChargedStagingIsolated) {
   ASSERT_GE(file.fd(), 0);
   ASSERT_EQ(static_cast<ssize_t>(source.size()),
             ::pwrite(file.fd(), source.data(), source.size(), 0));
-  auto output =
-      std::unique_ptr<void, decltype(&std::free)>(allocate_aligned(source.size()),
-                                                 &std::free);
+  auto output = std::unique_ptr<void, decltype(&std::free)>(
+      allocate_aligned(source.size()), &std::free);
   ASSERT_NE(nullptr, output);
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   const size_t previous = pool.capacity();
   ASSERT_EQ(0, pool.init(4 * 1024 * 1024));
-  const auto restore = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const size_t baseline = pool.external_used();
 
   {
@@ -879,16 +874,15 @@ TEST(DiskAnnLinuxAioTest, FailedRingCompletionRetriesUndeliveredReads) {
             ::pwrite(file.fd(), source.data(), source.size(), 0));
   constexpr uint64_t kTailSize = 127;
   ASSERT_EQ(0, ::ftruncate(file.fd(), 2 * kBlockSize + kTailSize));
-  auto output =
-      std::unique_ptr<void, decltype(&std::free)>(allocate_aligned(source.size()),
-                                                 &std::free);
+  auto output = std::unique_ptr<void, decltype(&std::free)>(
+      allocate_aligned(source.size()), &std::free);
   ASSERT_NE(nullptr, output);
 
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   const auto old_capacity = pool.capacity();
   ASSERT_EQ(0, pool.init(4 * 1024 * 1024));
-  const auto restore = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(old_capacity)); });
+  const auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(old_capacity)); });
   const size_t before = pool.external_used();
   IoBackend backend;
   backend.type = ailego::IOBackendType::kIoUring;
@@ -918,6 +912,51 @@ TEST(DiskAnnLinuxAioTest, FailedRingCompletionRetriesUndeliveredReads) {
   EXPECT_TRUE(std::all_of(bytes + 2 * kBlockSize + kTailSize,
                           bytes + 3 * kBlockSize,
                           [](uint8_t value) { return value == 0; }));
+}
+
+TEST(DiskAnnLinuxAioTest, BufferPlanRetriesOnlyUnreportedRingReads) {
+  const size_t page = ailego::kVectorPageSize;
+  TemporaryFile file;
+  ASSERT_GE(file.fd(), 0);
+  std::vector<uint8_t> source(5 * page);
+  for (size_t i = 0; i < source.size(); ++i) source[i] = 1 + i / page;
+  ASSERT_EQ(static_cast<ssize_t>(source.size()),
+            ::pwrite(file.fd(), source.data(), source.size(), 0));
+
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto old_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(4UL << 20));
+  const auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_capacity)); });
+  auto pool = std::make_shared<ailego::VecBufferPool>(file.path(), false);
+  ASSERT_EQ(0, pool->init());
+  BufferPoolAlignedFileReader reader(pool);
+  ASSERT_EQ(0, reader.open_from_pool(file.path()));
+  IoBackend backend;
+  backend.type = ailego::IOBackendType::kIoUring;
+  ailego::IoUringStagingTestPeer ring(backend.ring, file.fd());
+  IOContext ctx = &backend;
+  std::unique_ptr<void, decltype(&std::free)> storage(
+      allocate_aligned(3 * page), &std::free);
+  ASSERT_NE(nullptr, storage);
+  auto *out = static_cast<uint8_t *>(storage.get());
+  PendingBatch batch;
+  {
+    std::vector<AlignedRead> requests{{0, page, out},
+                                      {2 * page, page, out + page},
+                                      {4 * page, page, out + 2 * page}};
+    ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 3 * page));
+    ASSERT_TRUE(batch.has_async_requests());
+  }
+  std::vector<uint32_t> completed;
+  ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
+  EXPECT_EQ((std::vector<uint32_t>{1}), completed);
+  ASSERT_EQ(2, reader.get_completed(batch, ctx, 1, completed));
+  EXPECT_EQ((std::vector<uint32_t>{0, 2}), completed);
+  EXPECT_EQ(0, std::memcmp(out, source.data(), page));
+  EXPECT_TRUE(std::all_of(out + page, out + 2 * page,
+                          [](uint8_t value) { return value == 0x37; }));
+  EXPECT_EQ(0, std::memcmp(out + 2 * page, source.data() + 4 * page, page));
 }
 
 TEST(DiskAnnLinuxAioTest, DrainsPartialSubmissionBeforePreadFallback) {

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
-
+#include <atomic>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -20,16 +20,20 @@
 #include <ailego/parallel/lock.h>
 #include <ailego/utility/memory_helper.h>
 #include <sparsehash/dense_hash_map>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/core/framework/index_framework.h>
 #include "algorithm/hnsw/hnsw_chunk.h"
 #include "algorithm/hnsw/hnsw_entity.h"  // MmapMemoryBlock, BufferPoolMemoryBlock, NeighborsT
+#include "utility/merge_source_file_state.h"
+#include "utility/staged_graph_writes.h"
 #include "vamana_entity.h"
 #include "vamana_params.h"
 
 namespace zvec {
 namespace core {
 
+class ChunkMergeSnapshot;
 
 // Storage mode for VamanaStreamerEntity
 enum class VamanaStorageMode { kMmap = 0, kBufferPool = 1, kContiguous = 2 };
@@ -44,6 +48,19 @@ class VamanaStreamerEntity : public VamanaEntity {
  public:
   // Virtual interface implementation
   int cleanup() override;
+
+  bool failed_build() const {
+    return failed_build_.load();
+  }
+  void mark_failed_build() {
+    std::lock_guard<std::mutex> lock(mutation_mutex());
+    mark_failed_build_unlocked();
+  }
+  void mark_failed_build_unlocked() {
+    failed_build_.store(true);
+    mutable_header()->graph.options |= kGraphBuildFailed;
+    broker_->mark_dirty();
+  }
   const VamanaEntity::Pointer clone() const override;
   key_t get_key(node_id_t id) const override;
   const void *get_vector(node_id_t id) const override;
@@ -58,12 +75,24 @@ class VamanaStreamerEntity : public VamanaEntity {
   const Neighbors get_neighbors(node_id_t id) const override;
 
   int add_vector(key_t key, const void *vec, node_id_t *id) override;
+  int append_vector(key_t key, const void *vec, node_id_t *id,
+                    const StagedGraphWrites::Build &build,
+                    node_id_t requested = kInvalidNodeId);
+  int stage_neighbors(
+      node_id_t id, const std::vector<std::pair<node_id_t, dist_t>> &neighbors,
+      StagedGraphWrites *staged);
+  int stage_neighbor(node_id_t id, uint32_t size, node_id_t neighbor_id,
+                     StagedGraphWrites *staged);
+  int stage_neighbor_dist(node_id_t id, uint32_t idx, dist_t dist,
+                          StagedGraphWrites *staged);
+  int stage_neighbor_dists(
+      node_id_t id, const std::vector<std::pair<node_id_t, dist_t>> &neighbors,
+      StagedGraphWrites *staged);
   int add_vector_with_id(node_id_t id, const void *vec) override;
   int update_neighbors(
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
-  void add_neighbor(node_id_t id, uint32_t size,
-                    node_id_t neighbor_id) override;
+  int add_neighbor(node_id_t id, uint32_t size, node_id_t neighbor_id) override;
   int dump(const IndexDumper::Pointer &dumper) override;
   void update_entry_point(node_id_t ep) override;
 
@@ -81,7 +110,7 @@ class VamanaStreamerEntity : public VamanaEntity {
   void update_neighbor_dists(
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
-  void set_neighbor_dist(node_id_t id, uint32_t idx, dist_t dist) override;
+  int set_neighbor_dist(node_id_t id, uint32_t idx, dist_t dist) override;
 
   virtual VamanaStorageMode storage_mode() const {
     return VamanaStorageMode::kMmap;
@@ -108,6 +137,9 @@ class VamanaStreamerEntity : public VamanaEntity {
     }
     return IndexError_InvalidArgument;
   }
+
+  int create_merge_source_snapshot(const IndexMeta &meta,
+                                   IndexProvider::Pointer *provider) const;
 
   int init(size_t max_doc_cnt);
   int flush(uint64_t checkpoint);
@@ -167,6 +199,11 @@ class VamanaStreamerEntity : public VamanaEntity {
     return get_extra_values_from_vector(vector);
   }
 
+  // The caller must exclude vector replacement for the complete scope.
+  // All views are scoped; cold/oversized requests leave no pins and fall back.
+  bool try_read_resident_vectors(const node_id_t *ids, uint32_t count,
+                                 class ResidentReadScope &scope) const;
+
   template <typename MemBlock>
   inline key_t get_key_typed(node_id_t id) const;
 
@@ -177,7 +214,9 @@ class VamanaStreamerEntity : public VamanaEntity {
 
  protected:
   template <class Key, class T>
-  using HashMap = google::dense_hash_map<Key, T, std::hash<Key>>;
+  using HashMap = google::dense_hash_map<
+      Key, T, std::hash<Key>, std::equal_to<Key>,
+      ailego::BudgetedAllocator<std::pair<const Key, T>>>;
   template <class Key, class T>
   using HashMapPointer = std::shared_ptr<HashMap<Key, T>>;
 
@@ -187,7 +226,7 @@ class VamanaStreamerEntity : public VamanaEntity {
                        bool get_vector_enabled, bool use_key_info_map,
                        std::shared_ptr<ailego::SharedMutex> &keys_map_lock,
                        const HashMapPointer<key_t, node_id_t> &keys_map,
-                       std::vector<Chunk::Pointer> &&node_chunks,
+                       ailego::BudgetedVector<Chunk::Pointer> &&node_chunks,
                        const ChunkBroker::Pointer &broker)
       : stats_(stats),
         chunk_size_(chunk_size),
@@ -208,7 +247,7 @@ class VamanaStreamerEntity : public VamanaEntity {
   //! Protected by node_chunks_mutex_ to synchronize with add_vector's
   //! emplace_back during concurrent build.
   void sync_chunks(ChunkBroker::ChunkType type, size_t idx,
-                   std::vector<Chunk::Pointer> *chunks) const {
+                   ailego::BudgetedVector<Chunk::Pointer> *chunks) const {
     if (ailego_likely(idx < chunks->size())) {
       return;
     }
@@ -309,14 +348,15 @@ class VamanaStreamerEntity : public VamanaEntity {
     size_t size = header_chunk->write(0UL, &header(), header_size());
     if (ailego_unlikely(size != header_size())) {
       LOG_ERROR("Write header chunk failed");
-      return IndexError_WriteData;
+      return header_chunk->write_error();
     }
     return 0;
   }
 
  protected:
   IndexStreamer::Stats &stats_;
-  std::mutex mutex_{};
+  std::atomic<bool> failed_build_{false};
+  mutable std::mutex mutex_{};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};
   uint32_t node_index_mask_bits_{0U};
@@ -334,10 +374,16 @@ class VamanaStreamerEntity : public VamanaEntity {
   //! Protects node_chunks_ against concurrent emplace_back from add_vector
   //! (writer) and sync_chunks from greedy_search (reader threads during build).
   mutable std::mutex node_chunks_mutex_{};
-  mutable std::vector<Chunk::Pointer> node_chunks_{};
+  mutable ailego::BudgetedVector<Chunk::Pointer> node_chunks_{};
 
  private:
-  mutable std::vector<Chunk::Pointer> dist_chunks_{};
+  using MergeFileState = MergeSourceFileState<ChunkMergeSnapshot>;
+  std::mutex &mutation_mutex() const {
+    return merge_file_state_ ? merge_file_state_->mutex : mutex_;
+  }
+  std::shared_ptr<MergeFileState> merge_file_state_;
+
+  mutable ailego::BudgetedVector<Chunk::Pointer> dist_chunks_{};
   bool dist_loaded_{false};
   uint32_t dist_entry_size_{0};  // max_degree * sizeof(dist_t)
 };
@@ -358,7 +404,7 @@ VamanaStreamerEntity::get_neighbors_typed<MmapMemoryBlock>(node_id_t id) const {
   size_t ret = node_chunks_[chunk_idx]->read(offset, ptr, neighbor_size_);
   if (ailego_unlikely(ret != neighbor_size_)) {
     LOG_ERROR("Read neighbor header failed, ret=%zu", ret);
-    return NeighborsT<MmapMemoryBlock>();
+    throw GraphStorageError{node_chunks_[chunk_idx]->read_error()};
   }
   MmapMemoryBlock block(const_cast<void *>(ptr.data()));
   return NeighborsT<MmapMemoryBlock>(std::move(block));
@@ -378,7 +424,7 @@ VamanaStreamerEntity::get_neighbors_typed<BufferPoolMemoryBlock>(
       node_chunks_[chunk_idx]->read_borrowed(offset, mem_block, neighbor_size_);
   if (ailego_unlikely(ret != neighbor_size_)) {
     LOG_ERROR("Read neighbor header failed, ret=%zu", ret);
-    return NeighborsT<BufferPoolMemoryBlock>();
+    throw GraphStorageError{node_chunks_[chunk_idx]->read_error()};
   }
   return NeighborsT<BufferPoolMemoryBlock>(std::move(mem_block));
 }
@@ -395,7 +441,7 @@ inline int VamanaStreamerEntity::get_vector_typed<MmapMemoryBlock>(
     size_t ret = node_chunks_[loc.first]->read(loc.second, ptr, vector_size());
     if (ailego_unlikely(ret != vector_size())) {
       LOG_ERROR("Read vector failed, ret=%zu", ret);
-      return IndexError_ReadData;
+      return node_chunks_[loc.first]->read_error();
     }
     vec_blocks[i].reset(const_cast<void *>(ptr.data()));
   }
@@ -407,17 +453,60 @@ inline int VamanaStreamerEntity::get_vector_typed<BufferPoolMemoryBlock>(
     const node_id_t *ids, uint32_t count,
     std::vector<BufferPoolMemoryBlock> &vec_blocks) const {
   vec_blocks.resize(count);
+  if (count == 0) {
+    return 0;
+  }
+
+  const auto first_loc = get_vector_chunk_loc(ids[0]);
+  ailego_assert_with(first_loc.first < node_chunks_.size(),
+                     "invalid chunk idx");
+  ailego_assert_with(
+      first_loc.second < node_chunks_[first_loc.first]->data_size(),
+      "invalid chunk offset");
+  if (!node_chunks_[first_loc.first]->prefer_borrowed_batch_for(
+          vector_size())) {
+    const size_t read_size = vector_size();
+    for (auto i = 0U; i < count; ++i) {
+      auto loc = get_vector_chunk_loc(ids[i]);
+      ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+      ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
+                         "invalid chunk offset");
+      IndexStorage::MemoryBlock mem_block;
+      const size_t ret = node_chunks_[loc.first]->read_borrowed(
+          loc.second, mem_block, read_size);
+      if (ailego_unlikely(ret != read_size)) {
+        LOG_ERROR("Read vector failed, offset=%u, read size=%zu, ret=%zu",
+                  loc.second, read_size, ret);
+        return node_chunks_[loc.first]->read_error();
+      }
+      vec_blocks[i] = std::move(mem_block);
+    }
+    return 0;
+  }
+
+  // Keep common request batches on the stack. Vamana node ids span many
+  // storage chunks, so the batch deliberately crosses Segment boundaries;
+  // BufferStorage can then deduplicate misses and submit cold pages together.
+  constexpr size_t kInlineReads = 128;
+  IndexStorage::Segment::BorrowedRead inline_reads[kInlineReads];
+  ailego::BudgetedVector<IndexStorage::Segment::BorrowedRead> overflow_reads;
+  if (count > kInlineReads) overflow_reads.resize(count);
+  auto *batch_reads =
+      count > kInlineReads ? overflow_reads.data() : inline_reads;
+  const size_t read_size = vector_size();
   for (auto i = 0U; i < count; ++i) {
     auto loc = get_vector_chunk_loc(ids[i]);
     ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
-    IndexStorage::MemoryBlock mem_block;
-    size_t ret = node_chunks_[loc.first]->read_borrowed(loc.second, mem_block,
-                                                        vector_size());
-    if (ailego_unlikely(ret != vector_size())) {
-      LOG_ERROR("Read vector failed, ret=%zu", ret);
-      return IndexError_ReadData;
-    }
-    vec_blocks[i] = std::move(mem_block);
+    ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
+                       "invalid chunk offset");
+    batch_reads[i] = IndexStorage::Segment::BorrowedRead(
+        node_chunks_[loc.first].get(), loc.second, read_size, &vec_blocks[i]);
+  }
+  if (ailego_unlikely(
+          !batch_reads[0].segment->read_borrowed_batch(batch_reads, count))) {
+    LOG_ERROR("Batch read vectors failed, count=%u, read size=%zu", count,
+              read_size);
+    return batch_reads[0].segment->read_error();
   }
   return 0;
 }
@@ -463,6 +552,11 @@ class VamanaMmapStreamerEntity : public VamanaStreamerEntity {
   using TypedNeighbors = NeighborsT<MmapMemoryBlock>;
 
   using VamanaStreamerEntity::VamanaStreamerEntity;
+
+  int cleanup() override {
+    decltype(node_chunk_bases_)().swap(node_chunk_bases_);
+    return VamanaStreamerEntity::cleanup();
+  }
 
   VamanaStorageMode storage_mode() const override {
     return VamanaStorageMode::kMmap;
@@ -551,7 +645,7 @@ class VamanaMmapStreamerEntity : public VamanaStreamerEntity {
   }
 
   mutable std::mutex chunk_bases_mutex_{};
-  mutable std::vector<const char *> node_chunk_bases_{};
+  mutable ailego::BudgetedVector<const char *> node_chunk_bases_{};
 };
 
 // --- Typed entity subclass for buffer pool mode ---
@@ -600,6 +694,11 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
   const VamanaEntity::Pointer clone() const override;
 
   ~VamanaContiguousStreamerEntity() override = default;
+
+  int cleanup() override {
+    degrade_to_mmap();
+    return VamanaMmapStreamerEntity::cleanup();
+  }
 
   // Build contiguous memory from chunks after open.
   int build_contiguous_memory();
@@ -658,8 +757,7 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
 
-  void add_neighbor(node_id_t id, uint32_t size,
-                    node_id_t neighbor_id) override;
+  int add_neighbor(node_id_t id, uint32_t size, node_id_t neighbor_id) override;
 
   ailego_force_inline TypedNeighbors get_neighbors_typed(node_id_t id) const {
     if (ailego_likely(graph_base_ != nullptr && id < graph_capacity_)) {
@@ -732,16 +830,6 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
   }
 
  protected:
-  //! Custom deleter for contiguous memory allocated via
-  //! MemoryHelper::AllocateHugePage. `size` is the (already huge-page-aligned)
-  //! length passed at allocation time, required by the mmap/munmap path.
-  struct ContiguousDeleter {
-    size_t size;
-    void operator()(char *ptr) const {
-      ailego::MemoryHelper::FreeHugePage(ptr, size);
-    }
-  };
-
   //! Flat vector array: vector bodies stored with per-vector stride
   //! padded up to kVectorAlignment to keep each vector's starting
   //! address cache-line aligned. Base is page-aligned by the allocator.
@@ -767,7 +855,7 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
   static constexpr size_t kVectorAlignment = AILEGO_CACHE_LINE_SIZE;
 
  private:
-  static char *allocate_contiguous(size_t size);
+  static std::shared_ptr<char> allocate_budgeted_contiguous(size_t size);
 
   ailego_force_inline const char *packed_graph_row(node_id_t id) const {
     return graph_base_ + static_cast<size_t>(id) * graph_stride_;

@@ -22,10 +22,15 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/norm/norm_matrix.h>
 #include <zvec/ailego/container/vector.h>
+#include "algorithm/hnsw_sparse/hnsw_sparse_context.h"
+#include "algorithm/hnsw_sparse/hnsw_sparse_index_provider.h"
+#include "algorithm/hnsw_sparse/hnsw_sparse_streamer_entity.h"
 #include "tests/test_util.h"
+#include "../graph_write_fault.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
 #pragma GCC diagnostic push
@@ -38,6 +43,83 @@ using namespace zvec::ailego;
 
 namespace zvec {
 namespace core {
+
+class SparseGraphInsert : public ::testing::TestWithParam<const char *> {};
+
+TEST_P(SparseGraphInsert, ReverseEdgeWriteFailureDoesNotPublish) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore_pool =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  for (const bool explicit_id : {false, true}) {
+    SCOPED_TRACE(explicit_id);
+    const std::string path = "sparse-graph-insert-fault.index";
+    test_util::RemoveTestFiles(path);
+    auto remove =
+        ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+    auto backing = IndexFactory::CreateStorage(GetParam());
+    ASSERT_NE(nullptr, backing);
+    auto storage =
+        std::make_shared<test::GraphWriteFault>(backing, "HnswT3S", 2, 4);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, true));
+
+    auto streamer = IndexFactory::CreateStreamer("HnswSparseStreamer");
+    IndexMeta meta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+    meta.set_metric("InnerProductSparse", 0, Params{});
+    Params params;
+    params.set(PARAM_HNSW_SPARSE_STREAMER_GET_VECTOR_ENABLE, true);
+    ASSERT_EQ(0, streamer->init(meta, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    IndexQueryMeta query(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+    const uint32_t dimensions[] = {1, 3};
+    const float first[] = {1, 2}, second[] = {2, 3};
+
+    auto add = [&](uint32_t id, const float *vector) {
+      return explicit_id ? streamer->add_with_id_impl(id, 2, dimensions, vector,
+                                                      query, context)
+                         : streamer->add_impl(id + 101, 2, dimensions, vector,
+                                              query, context);
+    };
+    auto keys = [&] {
+      std::vector<uint64_t> result;
+      auto provider = streamer->create_sparse_provider();
+      auto iter = provider->create_iterator();
+      for (; iter->is_valid(); iter->next()) result.push_back(iter->key());
+      EXPECT_EQ(result.size(), provider->count());
+      return result;
+    };
+    const uint64_t first_key = explicit_id ? 0 : 101;
+    ASSERT_EQ(0, add(0, first));
+    auto node_segment = backing->get("HnswT3S0");
+    ASSERT_NE(nullptr, node_segment);
+    const auto graph_bytes = [&] {
+      std::vector<char> bytes(node_segment->data_size());
+      EXPECT_EQ(bytes.size(),
+                node_segment->fetch(0, bytes.data(), bytes.size()));
+      return bytes;
+    };
+    const auto previous_graph = graph_bytes();
+    ASSERT_FALSE(previous_graph.empty());
+    storage->armed = true;
+    EXPECT_EQ(IndexError_WriteData, add(1, second));
+    EXPECT_EQ(1u, storage->hits);
+    EXPECT_EQ(std::vector<uint64_t>({first_key}), keys());
+    EXPECT_EQ(previous_graph, graph_bytes());
+    storage->armed = false;
+    ASSERT_EQ(0, add(1, second));
+    EXPECT_EQ(std::vector<uint64_t>({first_key, first_key + 1}), keys());
+    context.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(StorageBackends, SparseGraphInsert,
+                         ::testing::Values("MMapFileStorage", "BufferStorage"));
 
 constexpr size_t static sparse_dim_count = 16;
 
@@ -97,6 +179,96 @@ void HnswSparseStreamerTest::SetUp() {
 
 void HnswSparseStreamerTest::TearDown() {
   zvec::test_util::RemoveTestPath(dir_);
+}
+
+TEST_F(HnswSparseStreamerTest, FetchResultsPropagateSparsePayloadReadErrors) {
+  class FaultingPayloadEntity : public HnswSparseStreamerEntity {
+   public:
+    using HnswSparseStreamerEntity::HnswSparseStreamerEntity;
+
+    int get_sparse_data(uint64_t offset, uint32_t length,
+                        IndexStorage::MemoryBlock &block) const override {
+      if (fail_reads) return IndexError_NoMemory;
+      return HnswSparseStreamerEntity::get_sparse_data(offset, length, block);
+    }
+
+    bool fail_reads{false};
+  };
+
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(dir_ + "PayloadReadFailure", true));
+  IndexStreamer::Stats stats;
+  auto entity = std::make_shared<FaultingPayloadEntity>(stats);
+  entity->set_sparse_unit_size(sizeof(float));
+  entity->set_sparse_meta_size(HnswSparseEntity::kSparseMetaSize);
+  entity->set_l0_neighbor_cnt(4);
+  entity->set_upper_neighbor_cnt(4);
+  entity->set_scaling_factor(4);
+  ASSERT_EQ(0, entity->init(8UL * 1024 * 1024, 4));
+  ASSERT_EQ(0, entity->open(storage, false));
+  const uint32_t coordinate = 7;
+  const float value = 2.f;
+  std::string sparse;
+  SparseUtility::TransSparseFormat(1, &coordinate, &value, sizeof(value),
+                                   sparse);
+  node_id_t id;
+  ASSERT_EQ(0, entity->add_vector(0, 42, sparse, 1, &id));
+  ASSERT_EQ(0U, id);
+
+  auto metric = IndexFactory::CreateMetric("InnerProductSparse");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(*index_meta_ptr_, Params()));
+  for (bool grouped : {false, true}) {
+    SCOPED_TRACE(grouped);
+    HnswSparseContext ctx(metric, entity);
+    ctx.set_fetch_vector(true);
+    ctx.set_topk(1);
+    if (grouped) ctx.set_group_params(1, 1);
+    ctx.resize_results(1);
+    if (grouped) {
+      auto &heap = ctx.group_topk_heaps()["group"];
+      heap.limit(1);
+      heap.emplace(id, 0.f);
+    } else {
+      ctx.topk_heap().emplace(id, 0.f);
+    }
+
+    entity->fail_reads = true;
+    try {
+      ctx.topk_to_result();
+      ADD_FAILURE() << "Expected the payload read error";
+    } catch (const GraphStorageError &error) {
+      EXPECT_EQ(IndexError_NoMemory, error.code);
+    }
+
+    entity->fail_reads = false;
+    ctx.topk_to_result();
+    const auto &docs = grouped ? ctx.group_result()[0].docs() : ctx.result();
+    ASSERT_EQ(1U, docs.size());
+    EXPECT_EQ(42U, docs[0].key());
+    EXPECT_EQ(1U, docs[0].sparse_doc().sparse_count());
+  }
+  HnswSparseIndexProvider provider(*index_meta_ptr_, entity, "test");
+  entity->fail_reads = true;
+  auto failed = provider.create_iterator();
+  ASSERT_NE(nullptr, failed);
+  EXPECT_FALSE(failed->is_valid());
+  EXPECT_EQ(IndexError_NoMemory, failed->status());
+
+  entity->fail_reads = false;
+  auto iterator = provider.create_iterator();
+  ASSERT_NE(nullptr, iterator);
+  ASSERT_TRUE(iterator->is_valid());
+  EXPECT_EQ(42U, iterator->key());
+  EXPECT_EQ(1U, iterator->sparse_count());
+  iterator->next();
+  EXPECT_FALSE(iterator->is_valid());
+  EXPECT_EQ(0, iterator->status());
+
+  ASSERT_EQ(0, entity->close());
+  ASSERT_EQ(0, storage->close());
 }
 
 TEST_F(HnswSparseStreamerTest, TestGeneral) {
