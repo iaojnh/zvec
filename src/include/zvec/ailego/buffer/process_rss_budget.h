@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <bitset>
@@ -19,7 +23,8 @@ namespace zvec::ailego {
 // A second admission signal alongside allocation accounting. RSS includes
 // caller-owned memory and allocator retention; it is never added to used().
 // Sampling and uninstrumented allocations make this a soft process target.
-// Each observation charges process usage + live backing - that observation's
+// The macOS footprint controller adds outstanding commitments to the larger
+// of RSS and footprint. Other readers project process usage + live backing -
 // owned residency, plus pending work and independent copy/refault exposure.
 // A new process-only observation cannot renew an older ownership witness.
 class ProcessRssBudget {
@@ -230,6 +235,10 @@ class ProcessRssBudget {
       return MappingProjection::ForReuse(bytes, projected, creation);
     }
 
+#if defined(__APPLE__) && TARGET_OS_OSX
+    uint64_t fill_epoch_{};
+    std::bitset<PageCount> recent_fills_;
+#endif
     SamplePages rss_;
     SamplePages native_;
   };
@@ -256,6 +265,104 @@ class ProcessRssBudget {
     update_available(BudgetUpdate::kObservation);
   }
 
+  struct ProcessSample {
+    size_t rss{}, footprint{};
+    size_t measured() const {
+      return std::max(rss, footprint);
+    }
+  };
+  using ProcessReader = ProcessSample (*)();
+
+  // A mapping owner serializes writes and retirement of its prefix. recent
+  // counts completions still absent from the most recent successful sample.
+  struct FilledRange {
+    size_t bytes{}, recent{}, displaced{};
+    uint64_t epoch{};
+  };
+
+  bool begin_fill(FilledRange &range, size_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const size_t overlap = std::min(bytes, range.bytes);
+    const size_t suffix = range.bytes - overlap;
+    // A mixed-age range does not locate its recent bytes within the prefix.
+    // Remove only the part that cannot possibly lie in the untouched suffix.
+    const size_t recent = range.epoch == fill_epoch_ ? range.recent : 0;
+    const size_t debit = recent - std::min(recent, suffix);
+    if (process_reader_ &&
+        (admission_paused() || overlap - debit > available()))
+      return false;
+    range = {suffix, recent - debit, overlap, fill_epoch_};
+    filled_live_ -= overlap;
+    completed_unobserved_ -= debit;
+    update_available();
+    return true;
+  }
+
+  void finish_fill(FilledRange &range, size_t written) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Even a failed refill leaves the old mapped prefix owned. Reclassify
+    // its overlap as newly completed until sampled again.
+    const size_t bytes = std::max(range.displaced, written);
+    range.displaced = 0;
+    range.recent = (range.epoch == fill_epoch_ ? range.recent : 0) + bytes;
+    range.epoch = fill_epoch_;
+    range.bytes += bytes;
+    filled_live_ += bytes;
+    completed_unobserved_ += bytes;
+    update_available();
+  }
+
+  void retire_fill(FilledRange &range, size_t remaining = 0) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    assert(!range.displaced);
+    const size_t kept = std::min(remaining, range.bytes);
+    const size_t recent = range.epoch == fill_epoch_ ? range.recent : 0;
+    filled_live_ -= range.bytes - kept;
+    completed_unobserved_ -= recent - std::min(kept, recent);
+    range = {kept, std::min(kept, recent), 0, fill_epoch_};
+    update_available();
+  }
+
+  bool uses_footprint() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return process_reader_ != nullptr;
+  }
+
+  struct ReclaimObservation {
+    uint64_t configuration{};
+    size_t measured{};
+  };
+  ReclaimObservation before_eviction() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!process_reader_) return {};
+    const bool sampled = sample_process_locked();
+    return {resident_configuration_, sampled ? process_sample_.measured() : 0};
+  }
+
+  // Call only for a batch that actually evicted buffers.
+  void after_eviction(ReclaimObservation before) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!process_reader_ || before.configuration != resident_configuration_)
+      return;
+    if (!sample_process_locked() || !before.measured) return;
+    if (!at_reclaim_watermark() ||
+        process_sample_.measured() < before.measured) {
+      stalled_batches_ = 0;
+      retry_eviction_at_ = {};
+    } else if (++stalled_batches_ >= 2) {
+      retry_eviction_at_ = last_attempt_ + std::chrono::milliseconds(20);
+      stalled_batches_ = 0;
+    }
+  }
+
+  bool defer_optional_reclaim() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return process_reader_ && pressure() &&
+           external_pressure_ == PressureLevel::kNormal &&
+           (sample_failed_ || !at_reclaim_watermark() ||
+            std::chrono::steady_clock::now() < retry_eviction_at_);
+  }
+
   static size_t headroom(size_t limit) {
     if (!limit) return 0;
     return std::min(std::max(size_t{1}, limit / 8),
@@ -265,15 +372,19 @@ class ProcessRssBudget {
   bool configure(size_t limit, Reader reader,
                  NativeReader native_reader = nullptr,
                  size_t permanent_backing = 0,
-                 ResidentReader resident_reader = nullptr) {
+                 ResidentReader resident_reader = nullptr,
+                 ProcessReader process_reader = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (permanent_backing &&
         (!limit || this->limit() ||
          permanent_backing_.load(std::memory_order_relaxed) != 0 ||
-         permanent_backing > backing_))
+         permanent_backing > backing_ - filled_live_))
       return false;
+    const auto process =
+        limit && process_reader ? process_reader() : ProcessSample{};
     const auto resident =
-        limit && resident_reader
+        process_reader ? ResidentSample{process.rss, 0}
+        : limit && resident_reader
             ? resident_reader()
             : ResidentSample{limit && reader ? reader() : 0, 0};
     const size_t rss = resident.rss;
@@ -283,6 +394,16 @@ class ProcessRssBudget {
     // Permanent image/stack allowances are outside the ownership provider's
     // mapping directory. Keep their measured RSS, but remove their lifetime
     // quota here. A provider must not report them as owned_resident.
+    process_reader_ = limit ? process_reader : nullptr;
+    process_sample_ = process;
+    last_attempt_ = std::chrono::steady_clock::now();
+    sample_failed_ = false;
+    retry_eviction_at_ = {};
+    stalled_batches_ = 0;
+    if (process_reader_) {
+      ++fill_epoch_;
+      completed_unobserved_ = 0;
+    }
     backing_ -= permanent_backing;
     if (permanent_backing) {
       permanent_backing_.store(permanent_backing, std::memory_order_relaxed);
@@ -376,6 +497,15 @@ class ProcessRssBudget {
   void commit_reusable_page(size_t bytes, ReusablePages<PageCount> &pages,
                             size_t slot) {
     std::lock_guard<std::mutex> lock(mutex_);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    if (pages.fill_epoch_ != fill_epoch_) {
+      pages.recent_fills_.reset();
+      pages.fill_epoch_ = fill_epoch_;
+    }
+    pages.recent_fills_.set(slot);
+    filled_live_ += bytes;
+    completed_unobserved_ += bytes;
+#endif
     pages.record(slot, finish_reservation_locked(bytes, true),
                  /*new_backing=*/true);
   }
@@ -435,6 +565,12 @@ class ProcessRssBudget {
   void release_reusable_page(size_t bytes, ReusablePages<PageCount> &pages,
                              size_t slot) {
     std::lock_guard<std::mutex> lock(mutex_);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    filled_live_ -= bytes;
+    if (pages.fill_epoch_ == fill_epoch_ && pages.recent_fills_.test(slot))
+      completed_unobserved_ -= bytes;
+    pages.recent_fills_.reset(slot);
+#endif
     release_mapping_locked(bytes, pages.take(slot, bytes), /*discarded=*/true);
   }
 
@@ -444,10 +580,13 @@ class ProcessRssBudget {
     refresh_locked(force);
   }
 
-  void refresh_after_reclaim(size_t required_room) {
+  void refresh_after_reclaim(std::optional<size_t> required_room) {
     if (!limit()) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    refresh_locked(true, required_room);
+    if (process_reader_)
+      sample_process_locked();
+    else
+      refresh_locked(true, required_room);
   }
 
   // Native ownership scans may run without the budget mutex. Their provider
@@ -456,7 +595,7 @@ class ProcessRssBudget {
   // when an address is unmapped and reused during the scan.
   ResidentSampleToken begin_resident_sample() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!limit() || !reader_ || native_reader_ ||
+    if (process_reader_ || !limit() || !reader_ || native_reader_ ||
         resident_retired_bytes_ == std::numeric_limits<size_t>::max())
       return {};
     // An abandoned scan cannot defer observations indefinitely. Refresh
@@ -663,6 +802,45 @@ class ProcessRssBudget {
   }
 
  private:
+  bool at_reclaim_watermark() const {
+    return process_sample_.measured() >= limit() - headroom(limit()) / 2;
+  }
+
+  bool sample_process_locked() {
+    last_attempt_ = std::chrono::steady_clock::now();
+    const auto sample = process_reader_();
+    sample_failed_ = !sample.rss;
+    record_sample_result(!sample_failed_, rss_sample_failures_);
+    if (sample_failed_) {
+      update_available();
+      return false;
+    }
+    if (native_reader_) {
+      NativeSample native;
+      const bool valid = native_reader_(&native);
+      record_sample_result(valid, native_sample_failures_);
+      if (valid) publish_native(native);
+    }
+    process_sample_ = sample;
+    ++fill_epoch_;
+    completed_unobserved_ = 0;
+    recovery_sample_pending_ = false;
+    if (!at_reclaim_watermark()) {
+      retry_eviction_at_ = {};
+      stalled_batches_ = 0;
+    }
+    publish(sample.rss);
+    return true;
+  }
+
+  ProcessReader process_reader_{nullptr};
+  ProcessSample process_sample_{};
+  uint64_t fill_epoch_{1};
+  size_t filled_live_{0}, completed_unobserved_{0};
+  unsigned stalled_batches_{0};
+  bool sample_failed_{false};
+  std::chrono::steady_clock::time_point last_attempt_{}, retry_eviction_at_{};
+
   enum class BudgetUpdate { kAccounting, kObservation, kRelease };
 
   struct ReaderMargin {
@@ -787,7 +965,7 @@ class ProcessRssBudget {
   }
 
   bool admission_paused() const {
-    return external_pressure_ == PressureLevel::kCritical ||
+    return sample_failed_ || external_pressure_ == PressureLevel::kCritical ||
            recovery_sample_pending_ ||
            rss_sample_failures_ == kMaxSampleFailures ||
            native_sample_failures_ == kMaxSampleFailures;
@@ -947,6 +1125,13 @@ class ProcessRssBudget {
                       std::optional<size_t> required_room = std::nullopt) {
     if (!limit()) return;
     const auto now = std::chrono::steady_clock::now();
+    if (process_reader_) {
+      const auto period =
+          force || (pressure() && completed_unobserved_) ? 2 : 20;
+      if (now - last_attempt_ >= std::chrono::milliseconds(period))
+        sample_process_locked();
+      return;
+    }
     if (!force && now - sampled_at_ < std::chrono::milliseconds(20)) {
       return;
     }
@@ -1096,6 +1281,19 @@ class ProcessRssBudget {
 
   size_t projected_usage(const Estimate &estimate, size_t materialized,
                          size_t new_backing) const {
+    if (process_reader_ && &estimate == &estimate_) {
+      assert(filled_live_ <= backing_);
+      const size_t lazy = backing_ - filled_live_;
+      const size_t copies = materialized - std::min(materialized, new_backing);
+      return add_saturated(
+          process_sample_.measured(),
+          add_saturated(
+              lazy,
+              add_saturated(
+                  completed_unobserved_,
+                  add_saturated(copies, add_saturated(pending_materializations_,
+                                                      pending_allocations_)))));
+    }
     // Only current-epoch OS births prove the lifetime and materialization
     // debits refer to the same bytes. Reuse/copy work belongs to independent
     // exposure and cannot hide behind a different owner's lazy allowance.

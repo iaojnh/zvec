@@ -27,6 +27,7 @@ namespace zvec::core_interface {
 // concurrently once prepared, but input must not change during a build.
 class BufferedInput final : public core::IndexHolder,
                             public core::OrdinalAccessHolder,
+                            public core::SequentialIteratorHolder,
                             public std::enable_shared_from_this<BufferedInput> {
  public:
   BufferedInput(core::IndexQueryMeta meta, std::string prefix);

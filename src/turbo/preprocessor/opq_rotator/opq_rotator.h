@@ -16,12 +16,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 // Rooted at src/ so this header stays includable from the PQ quantizer headers,
 // which are themselves included from outside the turbo include root.
 #include <turbo/preprocessor/preprocessor.h>
+#include <turbo/serialization.h>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
+#include "core/utility/paged_build_buffer.h"
 
 namespace zvec {
 namespace turbo {
@@ -36,15 +40,21 @@ class OpqRotator : public Preprocessor {
   //! Matrix is initialized with a random orthogonal matrix (seeded), so
   //! apply() is valid even before the first fit().
   static Pointer create(int dim, uint64_t seed = 42);
+  static int create_for_training(int dim, Pointer *out, uint64_t seed = 42);
 
   //! Restore a saved matrix without generating a random one first.
   //! Returns nullptr if the serialized rotator is invalid.
   static Pointer from_serialized(const void *data, size_t len);
+  static int from_serialized(const void *data, size_t len, Pointer *out);
 
   //! \p x      original-space training matrix, num x dim, packed.
   //! \p x_hat  codebook reconstruction of the same vectors in the ROTATED
   //!           space, num x dim, packed.
   int fit(const float *x, const float *x_hat, size_t num);
+  using ReadPairs = std::function<int(size_t, size_t, float *, float *)>;
+  // Fetch bounded row pairs. With a pool, covariance, Jacobi SVD workspaces
+  // and the resulting rotation are pageable as well as the training samples.
+  int fit_rows(size_t num, const ReadPairs &read);
 
   // -- Preprocessor interface ------------------------------------------------
 
@@ -56,6 +66,8 @@ class OpqRotator : public Preprocessor {
   }
 
   void apply(const float *in, float *out) const override;
+  int apply(const float *in, float *out,
+            ailego::BudgetedVector<float> &row) const;
   void apply_inverse(const float *in, float *out) const override;
 
   //! No-op: OPQ cannot be trained from data alone, see the overload below.
@@ -66,6 +78,13 @@ class OpqRotator : public Preprocessor {
   void train(const void *data, void *ctx, size_t num, size_t stride) override;
 
   int serialize(std::string *out) const override;
+  size_t serialized_size() const;
+  int serialize_to(const SerializationSink &sink) const;
+  int serialize(std::string *out, ailego::MemoryReservation *owner) const {
+    return SerializeString(
+        serialized_size(),
+        [this](const auto &sink) { return serialize_to(sink); }, out, owner);
+  }
   int deserialize(const void *data, size_t len) override;
 
   RotateType rotate_type() const {
@@ -79,7 +98,8 @@ class OpqRotator : public Preprocessor {
 
   //! Rotation matrix R, row-major dim x dim: apply() = R * in,
   //! apply_inverse() = R^T * in.
-  std::vector<float> matrix_;
+  ailego::BudgetedVector<float> matrix_;
+  std::unique_ptr<core::PagedBuildBuffer> paged_matrix_;
 
   RotatorKernels kernels_{};
 };

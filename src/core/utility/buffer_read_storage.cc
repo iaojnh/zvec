@@ -840,15 +840,14 @@ class BufferReadStorage : public IndexStorage {
     return buffer_pool_;
   }
 
-  bool automatic_warmup_enabled() const override {
-    return warmup_mode_ == BUFFER_READ_STORAGE_WARMUP_AUTO;
-  }
-
   //! Path of the opened index file (diagnostics / backend consistency).
   std::string file_path() const override {
     return file_path_;
   }
 
+  bool automatic_warmup_enabled() const override {
+    return warmup_mode_ == BUFFER_READ_STORAGE_WARMUP_AUTO;
+  }
 
  private:
   bool checksum_validation_{false};

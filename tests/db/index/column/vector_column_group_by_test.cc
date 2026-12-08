@@ -83,11 +83,12 @@ class CapturingVectorColumnIndexer : public VectorColumnIndexer {
       reference_indexer = query_params.refiner_param->reference_indexer;
     }
     IndexResults::Ptr result = std::make_shared<VectorIndexResults>(
-        false, core::IndexDocumentList{}, std::vector<std::string>{},
+        false, std::move(docs), std::vector<std::string>{},
         std::vector<std::string>{});
     return result;
   }
 
+  core::IndexDocumentList docs;
   bool search_called{false};
   float refiner_scale_factor{0.0f};
   VectorColumnIndexer::Ptr reference_indexer;
@@ -371,6 +372,35 @@ TEST_F(GroupByIndexerTest, CombinedSortsGroupsBeforeTruncating) {
   ASSERT_TRUE(block1->close().ok());
   zvec::test_util::RemoveTestFiles(block0_path);
   zvec::test_util::RemoveTestFiles(block1_path);
+}
+
+TEST_F(GroupByIndexerTest, SingleBlockRanksOwnedDocumentsInPlace) {
+  auto block = std::make_shared<CapturingVectorColumnIndexer>();
+  auto params = std::make_shared<FlatIndexParams>(MetricType::IP);
+  FieldSchema schema("test", DataType::VECTOR_FP32, 1, false, params);
+  SegmentMeta segment;
+  CombinedVectorColumnIndexer combined(
+      {block}, {}, schema, segment,
+      {BlockMeta(0, BlockType::VECTOR_INDEX, 0, 2, 3, {"test"})},
+      MetricType::IP);
+  block->docs.emplace_back(2, 5.0f);
+  block->docs.emplace_back(0, 1.0f);
+  block->docs.emplace_back(1, 5.0f);
+  const auto *backing = block->docs.data();
+  vector_column_params::QueryParams query;
+  query.topk = 2;
+  const float value = 1.0f;
+  auto found = combined.search(
+      vector_column_params::VectorData{
+          vector_column_params::DenseVector{&value}},
+      query);
+  ASSERT_TRUE(found.has_value());
+  auto *result = dynamic_cast<VectorIndexResults *>(found.value().get());
+  ASSERT_NE(nullptr, result);
+  EXPECT_EQ(backing, result->docs().data());
+  ASSERT_EQ(2u, result->count());
+  EXPECT_EQ(1u, result->docs()[0].key());
+  EXPECT_EQ(2u, result->docs()[1].key());
 }
 
 TEST_F(GroupByIndexerTest, CombinedSupportsIvfRabitqRefiner) {

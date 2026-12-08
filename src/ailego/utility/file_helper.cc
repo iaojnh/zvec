@@ -18,6 +18,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <zvec/ailego/utility/file_helper.h>
@@ -53,6 +55,29 @@ namespace fs = std::filesystem;
 
 namespace zvec {
 namespace ailego {
+
+namespace file_helper_detail {
+
+struct TemporaryDirectoryState {
+  std::mutex mutex;
+  fs::path path;
+};
+
+inline TemporaryDirectoryState &TemporaryDirectory() {
+  // Keep the setting shared by components that link the static library.
+  static std::atomic<TemporaryDirectoryState *> instance{nullptr};
+  auto *state = instance.load(std::memory_order_acquire);
+  if (state) return *state;
+  auto candidate = std::make_unique<TemporaryDirectoryState>();
+  if (!instance.compare_exchange_strong(state, candidate.get(),
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+    return *state;
+  }
+  return *candidate.release();
+}
+
+}  // namespace file_helper_detail
 
 namespace {
 
@@ -285,13 +310,13 @@ bool FileHelper::GetSelfPath(std::string *path) {
 bool FileHelper::GetFilePath(NativeHandle handle, std::string *path) {
 #if defined(_WIN32) || defined(_WIN64)
   DWORD need = GetFinalPathNameByHandleW(static_cast<HANDLE>(handle), nullptr,
-                                         0, FILE_NAME_OPENED);
+                                         0, FILE_NAME_NORMALIZED);
   if (need == 0) {
     return false;
   }
   std::wstring wbuf(static_cast<size_t>(need) + 1, L'\0');
   DWORD got = GetFinalPathNameByHandleW(
-      static_cast<HANDLE>(handle), wbuf.data(), need + 1, FILE_NAME_OPENED);
+      static_cast<HANDLE>(handle), wbuf.data(), need + 1, FILE_NAME_NORMALIZED);
   if (got == 0 || got > need) {
     return false;
   }
@@ -303,6 +328,7 @@ bool FileHelper::GetFilePath(NativeHandle handle, std::string *path) {
   char src[32];
   snprintf(src, sizeof(src), "/proc/self/fd/%d", handle);
   ssize_t len = readlink(src, buf, PATH_MAX);
+  if (len == PATH_MAX) return false;
 #else
   char buf[PATH_MAX];
   size_t len = 0;
@@ -330,6 +356,53 @@ bool FileHelper::GetWorkingDirectory(std::string *path) {
   }
   *path = PathToUtf8(cwd);
   return !path->empty();
+}
+
+bool FileHelper::SetTemporaryDirectory(const std::string &path) {
+  ClearFsError();
+  fs::path resolved;
+  if (!path.empty()) {
+    if (path.find('\0') != std::string::npos) {
+      SetFsError(std::make_error_code(std::errc::invalid_argument));
+      return false;
+    }
+    std::error_code error;
+    resolved = fs::canonical(PathFromUtf8(path), error);
+    if (!error && !fs::is_directory(resolved, error) && !error)
+      error = std::make_error_code(std::errc::not_a_directory);
+    if (error) {
+      SetFsError(error);
+      return false;
+    }
+  }
+  auto &state = file_helper_detail::TemporaryDirectory();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.path = std::move(resolved);
+  return true;
+}
+
+bool FileHelper::GetTemporaryDirectory(std::string *path) {
+  ClearFsError();
+  if (!path) {
+    SetFsError(std::make_error_code(std::errc::invalid_argument));
+    return false;
+  }
+  fs::path directory;
+  {
+    auto &state = file_helper_detail::TemporaryDirectory();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    directory = state.path;
+  }
+  std::error_code error;
+  if (directory.empty()) directory = fs::temp_directory_path(error);
+  if (!error && !fs::is_directory(directory, error) && !error)
+    error = std::make_error_code(std::errc::not_a_directory);
+  if (error) {
+    SetFsError(error);
+    return false;
+  }
+  *path = PathToUtf8(directory);
+  return true;
 }
 
 bool FileHelper::GetFileSize(const char *path, size_t *psz) {
@@ -374,7 +447,6 @@ StagedPath::~StagedPath() {
   try {
     FileHelper::RemoveDirectory(directory_.c_str());
   } catch (...) {
-    // This path is private. Cleanup failure cannot remove a published file.
   }
 }
 
@@ -477,6 +549,11 @@ bool CreatePrivateStagingDirectory(const fs::path &parent,
 }  // namespace
 
 bool StagedPath::prepare(const std::string &destination) {
+  return prepare(destination, false);
+}
+
+bool StagedPath::prepare(const std::string &destination,
+                         bool defer_parent_creation) {
   ClearFsError();
   if (!directory_.empty() || !supported()) return false;
   std::error_code absolute_error;
@@ -496,7 +573,23 @@ bool StagedPath::prepare(const std::string &destination) {
   }
   auto parent = target.parent_path();
   if (parent.empty()) parent = ".";
-  if (!MakePathImpl(parent)) return false;
+  if (defer_parent_creation) {
+    std::error_code error;
+    while (!fs::is_directory(parent, error)) {
+      // Walk only past blocked or absent path components. An inaccessible
+      // directory must not cause output to be staged in a different location.
+      if (error && error != std::errc::no_such_file_or_directory &&
+          error != std::errc::not_a_directory) {
+        SetFsError(error);
+        return false;
+      }
+      const auto ancestor = parent.parent_path();
+      if (ancestor.empty() || ancestor == parent) return false;
+      parent = ancestor;
+    }
+  } else if (!MakePathImpl(parent)) {
+    return false;
+  }
   std::string destination_utf8 = FileHelper::PathToUtf8(target);
   if (!CreatePrivateStagingDirectory(parent, &directory_, &path_
 #if defined(_WIN32) || defined(_WIN64)
@@ -506,6 +599,7 @@ bool StagedPath::prepare(const std::string &destination) {
                                      )) {
     return false;
   }
+  defer_parent_creation_ = defer_parent_creation;
   destination_.swap(destination_utf8);
   return true;
 }
@@ -513,6 +607,10 @@ bool StagedPath::prepare(const std::string &destination) {
 bool StagedPath::publish() {
   ClearFsError();
   if (path_.empty() || destination_.empty()) return false;
+  if (defer_parent_creation_ &&
+      !MakePathImpl(FileHelper::PathFromUtf8(destination_).parent_path())) {
+    return false;
+  }
 #if defined(_WIN32) || defined(_WIN64)
   const auto source = FileHelper::PathFromUtf8(path_);
   const auto target = FileHelper::PathFromUtf8(destination_);

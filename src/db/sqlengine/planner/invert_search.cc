@@ -80,7 +80,8 @@ CompareOp InvertSearch::query_nodeop2search_op(QueryNodeOp op) {
 }
 
 Result<InvertedSearchResult::Ptr> InvertSearch::exec_invert_cond_node(
-    const QueryNode *invert_cond) {
+    const QueryNode *invert_cond) try {
+  const auto keep = [](InvertedSearchResult::Ptr result) { return result; };
   auto term_node = invert_cond->right();
 
   // get search oper
@@ -128,14 +129,14 @@ Result<InvertedSearchResult::Ptr> InvertSearch::exec_invert_cond_node(
       return tl::make_unexpected(
           Status::InvalidArgument("invert column reader search null failed."));
     }
-    return invert_res;
+    return keep(std::move(invert_res));
   } else if (oper == CompareOp::IS_NOT_NULL) {
     auto invert_res = invert_reader->search_non_null();
     if (!invert_res) {
       return tl::make_unexpected(Status::InvalidArgument(
           "invert column reader search not null failed."));
     }
-    return invert_res;
+    return keep(std::move(invert_res));
   } else if (oper == CompareOp::CONTAIN_ALL || oper == CompareOp::CONTAIN_ANY) {
     // NOTE: IN is handled as CONTAIN_ANY
     QueryListNode::Ptr list_node =
@@ -150,7 +151,7 @@ Result<InvertedSearchResult::Ptr> InvertSearch::exec_invert_cond_node(
       return tl::make_unexpected(Status::InvalidArgument(
           "invert column reader multi_search failed. op:", int(oper)));
     }
-    return invert_res;
+    return keep(std::move(invert_res));
   } else if (!is_array_length) {
     auto invert_term = term_node->text();
     auto invert_res = invert_reader->search(invert_term, oper);
@@ -159,7 +160,7 @@ Result<InvertedSearchResult::Ptr> InvertSearch::exec_invert_cond_node(
           "invert column reader search failed. term:", invert_term.c_str(),
           " op:", invert_cond->op_name().c_str()));
     }
-    return invert_res;
+    return keep(std::move(invert_res));
   } else {
     auto invert_term = term_node->text();
     uint32_t len = *(reinterpret_cast<const uint32_t *>(invert_term.data()));
@@ -169,8 +170,12 @@ Result<InvertedSearchResult::Ptr> InvertSearch::exec_invert_cond_node(
           "invert column reader search failed. term:", invert_term.c_str(),
           " op:", invert_cond->op_name().c_str()));
     }
-    return invert_res;
+    return keep(std::move(invert_res));
   }
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient shared budget for scalar "
+                                    "posting decode and bitmap operations"));
 }
 
 

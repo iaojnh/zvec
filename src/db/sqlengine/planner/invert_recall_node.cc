@@ -14,7 +14,10 @@
 
 #include "db/sqlengine/planner/invert_recall_node.h"
 #include <arrow/api.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/logger/logger.h>
+#include "db/common/parquet_read_status.h"
+#include "db/index/segment/segment_fetch_internal.h"
 #include "db/sqlengine/planner/invert_search.h"
 
 namespace cp = arrow::compute;
@@ -31,8 +34,8 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
       auto invert_ret = self->prepare();
       if (!invert_ret) {
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("prepare invert failed:",
-                                          invert_ret.error().c_str()));
+            detail::ArrowReadStatus(invert_ret.error(),
+                                    "prepare invert failed:"));
       }
       state.invert_result_ = invert_ret.value();
       state.iter_ = state.invert_result_->create_iterator();
@@ -45,13 +48,25 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
     }
 
     // collect a batch
+    ailego::MemoryReservation indices_memory;
     std::vector<int> indices;
-    indices.reserve(self->batch_size_);
+    try {
+      ailego::ReserveVectorCapacity(indices, indices_memory, self->batch_size_);
+    } catch (const std::bad_alloc &) {
+      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+          arrow::Status::OutOfMemory("Invert recall row batch exceeds budget"));
+    }
     for (int i = 0; state.iter_->valid() && i < self->batch_size_;
          state.iter_->next()) {
-      if (self->seg_filter_ &&
-          self->seg_filter_->is_filtered(state.iter_->doc_id())) {
-        continue;
+      if (self->seg_filter_) {
+        auto result =
+            self->seg_filter_->is_filtered_checked(state.iter_->doc_id());
+        if (!result) {
+          const auto &error = result.error();
+          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+              detail::ArrowReadStatus(error));
+        }
+        if (*result) continue;
       }
       i++;
       indices.push_back(state.iter_->doc_id());
@@ -62,16 +77,17 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
           std::nullopt);
     }
 
-    auto table = self->segment_->fetch(self->fetched_columns_, indices);
-    if (!table) {
+    auto table =
+        internal::fetch_table(*self->segment_, self->fetched_columns_, indices);
+    if (!table.ok()) {
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::UnknownError("fetch table failed"));
+          table.status());
     }
-    auto batch = table->CombineChunksToBatch();
+    auto batch =
+        (*table)->CombineChunksToBatch(self->segment_->query_memory_pool());
     if (!batch.ok()) {
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::ExecutionError("combine chunks to batch failed:",
-                                        batch.status().ToString()));
+          batch.status());
     }
     cp::ExecBatch exec_batch(*batch.ValueUnsafe());
     return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(

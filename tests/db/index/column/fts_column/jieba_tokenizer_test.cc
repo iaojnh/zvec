@@ -292,8 +292,7 @@ TEST_F(JiebaEmbeddedTokenizerTest, PrepareDefersEmbeddedDictionary) {
   params.tokenizer_name = "jieba";
   auto prepared = zvec::fts::TokenizerFactory::prepare(params);
   ASSERT_TRUE(prepared.has_value());
-  EXPECT_EQ(prepared->wait_for(std::chrono::seconds(0)),
-            std::future_status::deferred);
+  EXPECT_FALSE(prepared->ready());
 
   // A later environment change must not redirect the prepared tokenizer.
   ASSERT_EQ(set_dict_env((temp_dir_ / "missing").string().c_str()), 0);
@@ -308,8 +307,29 @@ TEST_F(JiebaEmbeddedTokenizerTest, PrepareDefersEmbeddedDictionary) {
   for (auto &thread : threads) {
     thread.join();
   }
-  EXPECT_EQ(prepared->wait_for(std::chrono::seconds(0)),
-            std::future_status::ready);
+  EXPECT_TRUE(prepared->ready());
+}
+
+TEST(PreparedTokenizerPipelineTest, RefusalCanBeRetriedThroughASecondHandle) {
+  namespace fts = zvec::fts;
+  auto pipeline = std::make_shared<fts::TokenizerPipeline>(
+      nullptr, std::vector<fts::TokenFilterPtr>{});
+  bool admitted = false;
+  fts::PreparedTokenizerPipeline prepared(pipeline, [&] {
+    return admitted ? zvec::Status::OK()
+                    : zvec::Status(zvec::StatusCode::RESOURCE_EXHAUSTED,
+                                   "Injected dictionary budget refusal");
+  });
+  auto writer = prepared;
+  auto refused = writer.get();
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(zvec::StatusCode::RESOURCE_EXHAUSTED, refused.error().code());
+  EXPECT_FALSE(prepared.ready());
+  admitted = true;
+  auto retried = prepared.get();
+  ASSERT_TRUE(retried.has_value());
+  EXPECT_EQ(pipeline, *retried);
+  EXPECT_TRUE(writer.ready());
 }
 
 TEST_F(JiebaEmbeddedTokenizerTest, PrepareBindsExternalDictionaryImmediately) {

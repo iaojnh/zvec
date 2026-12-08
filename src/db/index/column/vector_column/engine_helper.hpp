@@ -14,8 +14,10 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_param_builders.h>
@@ -31,24 +33,114 @@
 namespace zvec {
 // TODO: rename file extension
 class ProximaEngineHelper {
+  // Cosine Flat stores FP32 coordinates followed by a norm. Cosine training
+  // and graph distances are invariant to that norm, so expose only the
+  // coordinates without copying the dataset. Keep iteration and block access
+  // delegated to the source to preserve its stride, errors and pin lifetimes.
+  class CosineCoordinateProvider final : public core::IndexProvider {
+   public:
+    explicit CosineCoordinateProvider(core::IndexProvider::Pointer source)
+        : source_(std::move(source)) {}
+
+    size_t count() const override {
+      return source_->count();
+    }
+    size_t dimension() const override {
+      return source_->dimension();
+    }
+    core::IndexMeta::DataType data_type() const override {
+      return source_->data_type();
+    }
+    size_t element_size() const override {
+      return dimension() * sizeof(float);
+    }
+    bool multipass() const override {
+      return source_->multipass();
+    }
+    Iterator::Pointer create_iterator() override {
+      return source_->create_iterator();
+    }
+    const void *get_vector(uint64_t key) const override {
+      return source_->get_vector(key);
+    }
+    int get_vector(uint64_t key,
+                   core::IndexStorage::MemoryBlock &block) const override {
+      return source_->get_vector(key, block);
+    }
+    int get_vectors(
+        const uint64_t *keys, uint32_t count,
+        std::vector<core::IndexStorage::MemoryBlock> &blocks) const override {
+      return source_->get_vectors(keys, count, blocks);
+    }
+    int get_vectors(const uint64_t *keys, uint32_t count,
+                    VectorBlocks &blocks) const override {
+      return source_->get_vectors(keys, count, blocks);
+    }
+    const std::string &owner_class() const override {
+      return source_->owner_class();
+    }
+
+   private:
+    core::IndexProvider::Pointer source_;
+  };
+
  public:
+  static Status index_status(int code, const char *operation) {
+    if (code == 0) return Status::OK();
+    return Status(code == core::IndexError_NoMemory
+                      ? StatusCode::RESOURCE_EXHAUSTED
+                      : StatusCode::INTERNAL_ERROR,
+                  ailego::StringHelper::Concat(operation, ": ",
+                                               core::IndexError::What(code)));
+  }
+
+  class SearchFilter {
+   public:
+    explicit SearchFilter(const IndexFilter *filter) {
+      if (!filter) return;
+      engine_filter_ = std::make_shared<core_interface::IndexFilter>();
+      engine_filter_->set([this, filter](uint64_t id) {
+        if (failed_.load(std::memory_order_relaxed)) return true;
+        auto result = filter->is_filtered_checked(id);
+        if (result) return *result;
+        std::call_once(first_error_, [&] {
+          status_ = std::move(result.error());
+          failed_.store(true, std::memory_order_relaxed);
+        });
+        return true;
+      });
+    }
+
+    const std::shared_ptr<core_interface::IndexFilter> &engine_filter() const {
+      return engine_filter_;
+    }
+
+    // Read after the synchronous core search has joined any workers.
+    const Status &status() const {
+      return status_;
+    }
+
+   private:
+    std::shared_ptr<core_interface::IndexFilter> engine_filter_;
+    std::atomic<bool> failed_{false};
+    std::once_flag first_error_;
+    Status status_;
+  };
+
   static Result<vector_column_params::VectorDataBuffer>
   move_from_engine_vector_buffer(
-      const core_interface::VectorDataBuffer &&vector_data_buffer,
-      bool is_sparse) {
+      core_interface::VectorDataBuffer &&vector_data_buffer, bool is_sparse) {
     if (is_sparse) {
-      auto sparse_vector_buffer = std::get<core_interface::SparseVectorBuffer>(
+      auto &sparse_vector_buffer = std::get<core_interface::SparseVectorBuffer>(
           vector_data_buffer.vector_buffer);
       return vector_column_params::VectorDataBuffer{
-          vector_column_params::SparseVectorBuffer{
-              std::move(sparse_vector_buffer.indices),
-              std::move(sparse_vector_buffer.values)}};
+          vector_column_params::SparseVectorBuffer(
+              std::move(sparse_vector_buffer))};
     }
-    auto dense_vector_buffer = std::get<core_interface::DenseVectorBuffer>(
+    auto &dense_vector_buffer = std::get<core_interface::DenseVectorBuffer>(
         vector_data_buffer.vector_buffer);
     return vector_column_params::VectorDataBuffer{
-        vector_column_params::DenseVectorBuffer{
-            std::move(dense_vector_buffer.data)}};
+        std::move(dense_vector_buffer)};
   }
 
   static Result<vector_column_params::VectorData> convert_from_engine_vector(
@@ -115,10 +207,8 @@ class ProximaEngineHelper {
             query_params->type(), query_params, &engine_query_param, nullptr);
         if (!status.ok()) return status;
       }
-      if (filter) {
-        engine_query_param.filter =
-            ProximaEngineHelper::convert_to_engine_filter(filter);
-      }
+      SearchFilter search_filter(filter);
+      engine_query_param.filter = search_filter.engine_filter();
       core_interface::RefinerParam refiner;
       if (reference_indexer) {
         refiner.scale_factor_ = query_params->scale_factor();
@@ -138,9 +228,9 @@ class ProximaEngineHelper {
         // Public Query must retain the general refiner's selection at tied
         // cutoffs. Sorting the compact results cannot recover an omitted ID.
         core_interface::SearchResult result;
-        if (index->search(vector_data, params, &result) != 0) {
-          return Status::InternalError("Failed to search vector");
-        }
+        const int error = index->search(vector_data, params, &result);
+        if (!search_filter.status().ok()) return search_filter.status();
+        if (error != 0) return index_status(error, "Failed to search vector");
         const size_t count = std::min<size_t>(topk, result.doc_list_.size());
         for (size_t i = 0; i < count; ++i) {
           output_ids[i] = static_cast<int64_t>(result.doc_list_[i].key());
@@ -151,11 +241,12 @@ class ProximaEngineHelper {
           std::fill(output_scores + count, output_scores + topk,
                     std::numeric_limits<float>::quiet_NaN());
         }
-      } else if (index->search_internal_ids(vector_data, params, output_ids,
-                                            output_scores) != 0) {
-        return Status::InternalError("Failed to search vector");
+        return Status::OK();
       }
-      return Status::OK();
+      const int error = index->search_internal_ids(vector_data, params,
+                                                   output_ids, output_scores);
+      if (!search_filter.status().ok()) return search_filter.status();
+      return index_status(error, "Failed to search vector");
     };
     switch (indexer.field_schema_.index_type()) {
       case IndexType::FLAT:
@@ -202,11 +293,6 @@ class ProximaEngineHelper {
     auto engine_query_param = std::make_shared<EngineQueryParamType>();
     engine_query_param->topk = db_query_params.topk;
     engine_query_param->fetch_vector = db_query_params.fetch_vector;
-
-    if (db_query_params.filter) {
-      engine_query_param->filter =
-          convert_to_engine_filter(db_query_params.filter);
-    }
 
     if (db_query_params.query_params) {
       auto status = update_engine_query_param(

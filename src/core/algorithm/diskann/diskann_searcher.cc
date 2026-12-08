@@ -146,11 +146,9 @@ int DiskAnnSearcher::load(IndexStorage::Pointer storage,
   }
   auto quantizer = DiskAnnUtil::create_quantizer_from_meta_buffer(
       quantizer_meta_buffer.bytes, meta_,
-      static_cast<uint32_t>(entity_.pq_chunk_num()),
-      entity_.legacy_pq_layout());
-  if (!quantizer) {
-    return IndexError_NoExist;
-  }
+      static_cast<uint32_t>(entity_.pq_chunk_num()), entity_.legacy_pq_layout(),
+      &ret);
+  if (!quantizer) return ret;
 
   diskann_indexer_ = std::make_shared<DiskAnnIndexer>(meta_);
 

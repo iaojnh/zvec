@@ -13,12 +13,55 @@
 // limitations under the License.
 #include "vector_column_indexer.h"
 #include <zvec/ailego/pattern/expected.hpp>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/db/status.h>
+#include "core/algorithm/flat/flat_utility.h"
 #include "engine_helper.hpp"
 
 
 namespace zvec {
+
+namespace {
+class ReusableIvfResults final : public VectorIndexResults {
+ public:
+  ReusableIvfResults(core_interface::SearchResult &result,
+                     core_interface::Index::DocumentBufferReturn target)
+      : VectorIndexResults(false, std::move(result.doc_list_),
+                           std::move(result.reverted_vector_list_),
+                           std::move(result.reverted_sparse_values_list_),
+                           result.take_reverted_memory()),
+        target_(std::move(target)) {}
+  ~ReusableIvfResults() override {
+    target_.recycle(docs());
+  }
+
+ private:
+  core_interface::Index::DocumentBufferReturn target_;
+};
+}  // namespace
+
+VectorColumnIndexer::Ptr VectorColumnIndexer::CreateForCollection(
+    const std::string &index_file_path, const FieldSchema &field_schema) {
+  auto indexer =
+      std::make_shared<VectorColumnIndexer>(index_file_path, field_schema);
+  // Collection writes each present vector at its document ordinal.
+  indexer->collection_positional_keys_ =
+      field_schema.is_dense_vector() &&
+      field_schema.index_type() == IndexType::FLAT;
+  return indexer;
+}
+
+VectorColumnIndexer::~VectorColumnIndexer() noexcept {
+  if (!close_on_release_) return;
+  try {
+    if (index->close() != 0)
+      LOG_ERROR("Failed to close vector index [%s]", index_file_path_.c_str());
+  } catch (...) {
+    // Engine cleanup or a logging callback can throw. The index smart pointer
+    // still releases the engine and storage as its members unwind.
+  }
+}
 
 Status VectorColumnIndexer::open(
     const vector_column_params::ReadOptions &read_options) {
@@ -35,16 +78,24 @@ Status VectorColumnIndexer::open(
 }
 
 Status VectorColumnIndexer::create_proxima_index(
-    const vector_column_params::ReadOptions &read_options) {
+    const vector_column_params::ReadOptions &read_options) try {
   auto index_param_result =
       ProximaEngineHelper::convert_to_engine_index_param(field_schema_);
   if (!index_param_result.has_value()) {
     return Status::InvalidArgument(index_param_result.error().message());
   }
   auto &index_param = index_param_result.value();
+  if (collection_positional_keys_) {
+    const auto layout = field_schema_.nullable()
+                            ? core::FlatKeyLayout::kPositionalWithHoles
+                            : core::FlatKeyLayout::kDensePositional;
+    index_param->params.set(core::PARAM_FLAT_KEY_LAYOUT,
+                            static_cast<uint32_t>(layout));
+  }
 
-  index = core_interface::IndexFactory::CreateAndInitIndex(*index_param);
-  if (index == nullptr) {
+  auto candidate =
+      core_interface::IndexFactory::CreateAndInitIndex(*index_param);
+  if (!candidate) {
     return Status::InternalError("Failed to create index");
   }
 
@@ -53,13 +104,17 @@ Status VectorColumnIndexer::create_proxima_index(
           ? core_interface::StorageOptions::StorageType::kMMAP
           : core_interface::StorageOptions::StorageType::kBufferPool;
 
-  if (0 != index->open(this->index_file_path(),
-                       {storage_type, read_options.create_new,
-                        read_options.read_only})) {
-    return Status::InternalError("Failed to open index");
-  }
-
+  const int ret = candidate->open(
+      index_file_path_,
+      {storage_type, read_options.create_new, read_options.read_only});
+  if (ret != 0)
+    return ProximaEngineHelper::index_status(ret, "Failed to open index");
+  index = std::move(candidate);
+  close_on_release_ = true;
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return ProximaEngineHelper::index_status(core::IndexError_NoMemory,
+                                           "Failed to open index");
 }
 
 Status VectorColumnIndexer::flush() {
@@ -67,10 +122,8 @@ Status VectorColumnIndexer::flush() {
     return Status::InvalidArgument("Index not opened");
   }
 
-  if (0 != index->flush()) {
-    return Status::InternalError("Failed to flush index");
-  }
-  return Status::OK();
+  return ProximaEngineHelper::index_status(index->flush(),
+                                           "Failed to flush index");
 }
 
 
@@ -78,10 +131,11 @@ Status VectorColumnIndexer::close() {
   if (index == nullptr) {
     return Status::InvalidArgument("Index not opened");
   }
+  close_on_release_ = false;
 
-  if (0 != index->close()) {
-    return Status::InternalError("Failed to close index");
-  }
+  const int ret = index->close();
+  if (ret != 0)
+    return ProximaEngineHelper::index_status(ret, "Failed to close index");
   index.reset();
   return Status::OK();
 }
@@ -91,9 +145,8 @@ Status VectorColumnIndexer::destroy() {
     return Status::InvalidArgument("Index not opened");
   }
 
-  if (close() != Status::OK()) {
-    return Status::InternalError("Failed to close index");
-  }
+  auto status = close();
+  if (!status.ok()) return status;
   if (!ailego::File::RemovePath(index_file_path_)) {
     return Status::InternalError("Failed to remove index file");
   }
@@ -125,12 +178,10 @@ Status VectorColumnIndexer::merge(
   if (engine_filter == nullptr) {
     return Status::InvalidArgument("Failed to convert filter");
   }
-  if (0 !=
+  const int ret =
       index->merge(engine_indexers, *engine_filter,
-                   {merge_options.write_concurrency, merge_options.pool})) {
-    return Status::InternalError("Failed to merge index");
-  }
-  return Status::OK();
+                   {merge_options.write_concurrency, merge_options.pool});
+  return ProximaEngineHelper::index_status(ret, "Failed to merge index");
 }
 
 Status VectorColumnIndexer::insert(
@@ -141,10 +192,21 @@ Status VectorColumnIndexer::insert(
 
   auto engine_vector_data =
       ProximaEngineHelper::convert_to_engine_vector(vector_data, is_sparse_);
-  if (0 != index->add(engine_vector_data.value(), doc_id)) {
-    return Status::InternalError("Failed to add vector to index");
-  }
-  return Status::OK();
+  if (!engine_vector_data) return engine_vector_data.error();
+  return ProximaEngineHelper::index_status(
+      index->add(*engine_vector_data, doc_id), "Failed to add vector to index");
+}
+
+Status VectorColumnIndexer::prepare_insert(
+    const vector_column_params::VectorData &vector_data, uint32_t doc_id,
+    std::unique_ptr<PreparedAdd> *out) {
+  if (!index) return Status::InvalidArgument("Index not opened");
+  auto engine_vector_data =
+      ProximaEngineHelper::convert_to_engine_vector(vector_data, is_sparse_);
+  if (!engine_vector_data) return engine_vector_data.error();
+  return ProximaEngineHelper::index_status(
+      index->prepare_add(*engine_vector_data, doc_id, out),
+      "Failed to prepare vector insert");
 }
 
 Result<vector_column_params::VectorDataBuffer> VectorColumnIndexer::fetch(
@@ -155,9 +217,10 @@ Result<vector_column_params::VectorDataBuffer> VectorColumnIndexer::fetch(
 
   auto vector_data_buffer = core_interface::VectorDataBuffer();
 
-  if (0 != index->fetch(doc_id, &vector_data_buffer)) {
-    return tl::make_unexpected(
-        Status::InternalError("Failed to fetch vector from index"));
+  const int fetch_error = index->fetch(doc_id, &vector_data_buffer);
+  if (fetch_error != 0) {
+    return tl::make_unexpected(ProximaEngineHelper::index_status(
+        fetch_error, "Failed to fetch vector from index"));
   }
   return ProximaEngineHelper::move_from_engine_vector_buffer(
              std::move(vector_data_buffer), is_sparse_)
@@ -181,21 +244,26 @@ Result<IndexResults::Ptr> VectorColumnIndexer::search(
     return tl::make_unexpected(engine_query_param_result.error());
   }
   auto &engine_query_param = engine_query_param_result.value();
+  ProximaEngineHelper::SearchFilter filter(query_params.filter);
+  engine_query_param->filter = filter.engine_filter();
   if (query_params.bf_pks.size() > 1) {
     LOG_ERROR("bf_pks size > 1 is not supported");
     return tl::make_unexpected(
         Status::InvalidArgument("bf_pks size > 1 is not supported"));
+  } else if (query_params.bf_pks_view) {
+    engine_query_param->borrowed_bf_pks = query_params.bf_pks_view;
   } else if (query_params.bf_pks.size() == 1) {
-    auto &bf_pks = query_params.bf_pks[0];
-    engine_query_param->bf_pks =
-        std::make_shared<std::vector<uint64_t>>(std::move(bf_pks));
+    engine_query_param->borrowed_bf_pks = &query_params.bf_pks[0];
   } else {
     engine_query_param->bf_pks = nullptr;
   }
-  if (0 != index->search(engine_vector_data.value(),
-                         std::move(engine_query_param), &search_result)) {
-    return tl::make_unexpected(
-        Status::InternalError("Failed to search vector"));
+  const int search_error =
+      index->search(engine_vector_data.value(), std::move(engine_query_param),
+                    &search_result);
+  if (!filter.status().ok()) return tl::make_unexpected(filter.status());
+  if (search_error != 0) {
+    return tl::make_unexpected(ProximaEngineHelper::index_status(
+        search_error, "Failed to search vector"));
   }
 
   // Return grouped results when group_by is active
@@ -203,14 +271,22 @@ Result<IndexResults::Ptr> VectorColumnIndexer::search(
     auto result = std::make_shared<GroupVectorIndexResults>(
         std::move(search_result.group_doc_list_),
         std::move(search_result.group_reverted_vector_list_),
-        std::move(search_result.group_reverted_sparse_values_list_));
+        std::move(search_result.group_reverted_sparse_values_list_),
+        search_result.take_reverted_memory());
     return result;
   }
 
+  if (!is_sparse_ && field_schema_.index_type() == IndexType::IVF) {
+    auto target = index->document_buffer_return(search_result.doc_list_);
+    if (target)
+      return std::make_shared<ReusableIvfResults>(search_result,
+                                                  std::move(target));
+  }
   auto result = std::make_shared<VectorIndexResults>(
       is_sparse_, std::move(search_result.doc_list_),
       std::move(search_result.reverted_vector_list_),
-      std::move(search_result.reverted_sparse_values_list_));
+      std::move(search_result.reverted_sparse_values_list_),
+      search_result.take_reverted_memory());
   return result;
 }
 

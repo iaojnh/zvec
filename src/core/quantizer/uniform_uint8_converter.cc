@@ -20,6 +20,7 @@
 #include <vector>
 #include <ailego/pattern/defer.h>
 #include <core/quantizer/quantizer_params.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_param.h>
 #include "utility/ordinal_access_holder.h"
@@ -131,6 +132,7 @@ class UniformUint8Converter : public IndexConverter {
       }
       ++trained_count;
     }
+    if (int ret = iterator->status()) return ret;
 
     if (const int ret = iterator->status(); ret != 0) return ret;
 
@@ -283,7 +285,7 @@ class UniformUint8Converter : public IndexConverter {
       }
 
       const UniformUint8Holder *owner_;
-      std::vector<int8_t> buffer_;
+      ailego::BudgetedVector<int8_t> buffer_;
       IndexHolder::Iterator::Pointer iterator_;
       int status_{0};
     };

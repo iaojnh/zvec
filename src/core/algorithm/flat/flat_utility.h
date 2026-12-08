@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <cstdint>
 #include <mutex>
 #include <ailego/utility/matrix_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
@@ -42,8 +43,17 @@ static const std::string PARAM_FLAT_BATCH_SIZE("proxima.flat.batch_size");
 static const std::string PARAM_FLAT_READ_BLOCK_SIZE(
     "proxima.flat.read_block_size");
 static const std::string PARAM_FLAT_USE_ID_MAP("proxima.flat.use_id_map");
+// Runtime-only layout contract supplied by Collection.
+enum class FlatKeyLayout : uint32_t {
+  kGeneric,
+  kDensePositional,
+  kPositionalWithHoles,
+};
+static const std::string PARAM_FLAT_KEY_LAYOUT("proxima.flat.key_layout");
 static const std::string PARAM_FLAT_USE_CONTIGUOUS_MEMORY(
     "proxima.flat.use_contiguous_memory");
+static const std::string PARAM_FLAT_PAGED_KEY_SORT(
+    "proxima.flat.paged_key_sort");
 
 //! Determines if a number is equal to two to the power of n.
 template <size_t K>
@@ -106,14 +116,16 @@ static inline void Transpose(size_t align_size, const void *src, size_t m,
 }
 
 //! Transpose queries
-template <size_t K>
+template <size_t K, typename Buffer>
 void TransposeQueries(const void *query, const IndexQueryMeta &qmeta,
-                      size_t query_count, std::string *out) {
+                      size_t query_count, Buffer *out) {
   if constexpr (K <= 1) {
     ailego_assert(query_count == 1);
     (void)query_count;
-    out->append(reinterpret_cast<const char *>(query) + out->size(),
-                qmeta.element_size());
+    const size_t offset = out->size();
+    out->resize(offset + qmeta.element_size());
+    memcpy(out->data() + offset, static_cast<const char *>(query) + offset,
+           qmeta.element_size());
   } else {
     ailego_assert_with(IsEqualPowerofTwo<K>::value,
                        "K must be equal to two to the power of n.");

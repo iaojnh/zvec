@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <new>
 #include <random>
@@ -28,6 +29,9 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #include <gtest/gtest.h>
 #include <turbo/quantizer/fp32_quantizer/fp32_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
@@ -39,6 +43,7 @@
 #include <zvec/core/interface/index_param_builders.h>
 #include "algorithm/hnsw/hnsw_algorithm.h"
 #include "algorithm/hnsw/hnsw_build_dumper.h"
+#include "algorithm/hnsw/hnsw_bulk_builder.h"
 #include "algorithm/hnsw/hnsw_context.h"
 #include "algorithm/hnsw/hnsw_params.h"
 #include "algorithm/hnsw/hnsw_streamer.h"
@@ -70,6 +75,36 @@ void *operator new(std::size_t size) {
   }
   if (void *ptr = std::malloc(size ? size : 1)) return ptr;
   throw std::bad_alloc();
+}
+
+void *operator new(std::size_t size, std::align_val_t alignment) {
+  if ((bulk_alloc_test::countdown && --bulk_alloc_test::countdown == 0) ||
+      (bulk_alloc_test::should_fail && bulk_alloc_test::should_fail())) {
+    bulk_alloc_test::should_fail = nullptr;
+    throw std::bad_alloc();
+  }
+  const size_t align = std::max(static_cast<size_t>(alignment), sizeof(void *));
+#if defined(_WIN32)
+  if (void *ptr = _aligned_malloc(size ? size : 1, align)) return ptr;
+#else
+  void *ptr = nullptr;
+  if (posix_memalign(&ptr, align, size ? size : 1) == 0) return ptr;
+#endif
+  throw std::bad_alloc();
+}
+
+void operator delete(void *ptr, std::align_val_t) noexcept {
+  if (ptr && bulk_alloc_test::on_delete) bulk_alloc_test::on_delete(ptr);
+#if defined(_WIN32)
+  _aligned_free(ptr);
+#else
+  std::free(ptr);
+#endif
+}
+
+void operator delete(void *ptr, std::size_t,
+                     std::align_val_t alignment) noexcept {
+  ::operator delete(ptr, alignment);
 }
 
 void operator delete(void *ptr) noexcept {
@@ -1151,7 +1186,8 @@ TEST(HnswBulkMergeDeathTest, AllocationFailureReleasesLevelPromotionLock) {
       try {
         // The first allocation grows level_topk after acquiring the
         // promotion lock, inside the real insertion implementation.
-        algorithm.add_node(1, 1, contexts[0].get());
+        failed = algorithm.add_node(1, 1, contexts[0].get()) ==
+                 core::IndexError_NoMemory;
       } catch (const std::bad_alloc &) {
         failed = true;
       }
@@ -1456,13 +1492,21 @@ TEST(HnswBulkMergeTest, FailedQueueAllocationLeavesPoolReusable) {
 }
 
 class HnswBulkMergeTest
-    : public testing::TestWithParam<std::tuple<MetricType, bool, bool>> {};
+    : public testing::TestWithParam<std::tuple<MetricType, bool, bool, bool>> {
+};
 
 TEST_P(HnswBulkMergeTest, FilteredMixedSourcesReopenAndAppend) {
-  const auto &[metric, graph_source, read_only_source] = GetParam();
+  auto &memory = zvec::ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = memory.capacity();
+  ASSERT_EQ(0, memory.init(2UL << 30));
+  auto restore_capacity = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, memory.init(previous_capacity)); });
+  const auto &[metric, graph_source, read_only_source, buffer_target] =
+      GetParam();
   const std::string prefix =
       "hnsw_bulk_" + std::to_string(static_cast<int>(metric)) + "_" +
-      std::to_string(graph_source) + "_" + std::to_string(read_only_source);
+      std::to_string(graph_source) + "_" + std::to_string(read_only_source) +
+      "_" + std::to_string(buffer_target);
   const std::string source_path = prefix + "_source.index";
   const std::string tail_path = prefix + "_tail.index";
   const std::string target_path = prefix + "_target.index";
@@ -1526,9 +1570,11 @@ TEST_P(HnswBulkMergeTest, FilteredMixedSourcesReopenAndAppend) {
   provider.reset();
   EXPECT_TRUE(std::equal(saved.begin(), saved.end(), first));
 
+  const auto target_storage = buffer_target
+                                  ? StorageOptions::StorageType::kBufferPool
+                                  : StorageOptions::StorageType::kMMAP;
   auto target = IndexFactory::CreateAndInitIndex(*graph_param);
-  ASSERT_EQ(
-      0, target->open(target_path, {StorageOptions::StorageType::kMMAP, true}));
+  ASSERT_EQ(0, target->open(target_path, {target_storage, true}));
   std::vector<uint32_t> calls(vectors.size(), 0);
   IndexFilter filter;
   filter.set([&](uint64_t key) {
@@ -1573,8 +1619,7 @@ TEST_P(HnswBulkMergeTest, FilteredMixedSourcesReopenAndAppend) {
   ASSERT_NO_FATAL_FAILURE(check(false));
   ASSERT_EQ(0, target->close());
   target = IndexFactory::CreateAndInitIndex(*graph_param);
-  ASSERT_EQ(0, target->open(target_path,
-                            {StorageOptions::StorageType::kMMAP, false}));
+  ASSERT_EQ(0, target->open(target_path, {target_storage, false}));
   ASSERT_NO_FATAL_FAILURE(check(true));
   const uint32_t appended_id = kept.size();
   ASSERT_EQ(0, target->add({DenseVector{vectors[1].data()}}, appended_id));
@@ -1611,7 +1656,72 @@ INSTANTIATE_TEST_SUITE_P(
     StableSources, HnswBulkMergeTest,
     testing::Combine(testing::Values(MetricType::kL2sq, MetricType::kCosine,
                                      MetricType::kInnerProduct),
-                     testing::Bool(), testing::Bool()));
+                     testing::Bool(), testing::Bool(), testing::Bool()));
+
+TEST(HnswBulkMergeTest, BufferPoolBudgetAdmissionPrecedesFilterAndFallsBack) {
+  auto &memory = zvec::ailego::MemoryLimitPool::get_instance();
+  const size_t previous = memory.capacity();
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, memory.init(previous)); });
+  for (const auto &[capacity, buffer_source] :
+       {std::pair<size_t, bool>{16UL << 20, false},
+        std::pair<size_t, bool>{2UL << 30, false},
+        std::pair<size_t, bool>{2UL << 30, true}}) {
+    ASSERT_EQ(0, memory.init(capacity));
+    const std::string source_path = "bulk_bp_budget_source.index";
+    const std::string target_path = "bulk_bp_budget_target.index";
+    zvec::test_util::RemoveTestFiles(source_path + "*");
+    zvec::test_util::RemoveTestFiles(target_path + "*");
+    auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
+      zvec::test_util::RemoveTestFiles(source_path + "*");
+      zvec::test_util::RemoveTestFiles(target_path + "*");
+    });
+    auto flat = FlatIndexParamBuilder()
+                    .with_data_type(DataType::DT_FP32)
+                    .with_dimension(kDimension)
+                    .with_metric_type(MetricType::kL2sq)
+                    .build();
+    auto source = IndexFactory::CreateAndInitIndex(*flat);
+    auto target = IndexFactory::CreateAndInitIndex(
+        *MakeParam(MetricType::kL2sq, QuantizerType::kNone));
+    ASSERT_EQ(0, source->open(
+                     source_path,
+                     {buffer_source ? StorageOptions::StorageType::kBufferPool
+                                    : StorageOptions::StorageType::kMMAP,
+                      true}));
+    auto vectors = RandomVectors(512);
+    for (size_t i = 0; i < vectors.size(); ++i)
+      ASSERT_EQ(0, source->add({DenseVector{vectors[i].data()}}, i));
+    ASSERT_EQ(0, source->flush());
+    ASSERT_EQ(0,
+              target->open(target_path,
+                           {StorageOptions::StorageType::kBufferPool, true}));
+    BulkContextState state{2, false};
+    size_t filter_calls = 0;
+    IndexFilter filter;
+    filter.set([&](uint64_t) {
+      ++filter_calls;
+      return false;
+    });
+    {
+      ScopedBulkStreamerFactory factory(state);
+      ASSERT_EQ(0, target->merge({source}, filter, {2, nullptr}));
+    }
+    EXPECT_EQ(vectors.size(), filter_calls);
+    EXPECT_EQ(vectors.size(), target->get_doc_count());
+    EXPECT_EQ(capacity == (16UL << 20) || buffer_source ? 0U : 2U,
+              state.context_calls.load());
+    EXPECT_EQ(capacity == (16UL << 20) || buffer_source ? 0U : vectors.size(),
+              state.adds.load());
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(511, &fetched));
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(kDimension * sizeof(float), bytes.size());
+    EXPECT_EQ(0, std::memcmp(bytes.data(), vectors[511].data(), bytes.size()));
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+  }
+}
 
 TEST(HnswBulkMergeTest, EmptyFilterAndCrashResidueKeepTargetUsable) {
   const std::string source_path = "hnsw_bulk_empty_source.index";
@@ -2225,6 +2335,7 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
                    storage, merged->index_searcher()->meta(), &quantizer));
   std::string code(quantizer->quantized_datapoint_vector_length(), '\0');
   for (uint32_t id : {0U, 11U, 299U, 300U}) {
+    SCOPED_TRACE(id);
     VectorDataBuffer source, actual;
     ASSERT_EQ(0, index->fetch(id, &source));
     const auto &decoded =
@@ -2234,7 +2345,31 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
     ASSERT_EQ(0, quantizer->dequantize(code.data(), core::IndexQueryMeta(),
                                        &expected));
     ASSERT_EQ(0, merged->fetch(id, &actual));
-    EXPECT_EQ(expected, std::get<DenseVectorBuffer>(actual.vector_buffer).data);
+    const auto &reconstructed =
+        std::get<DenseVectorBuffer>(actual.vector_buffer).data;
+    if (!rotate) {
+      EXPECT_EQ(expected, reconstructed);
+      continue;
+    }
+
+    // The live paged OPQ model and the restored resident model can use
+    // different inverse-rotation kernels. Check the code exactly and allow
+    // floating-point rounding in the reconstructed vector.
+    core::IndexStorage::MemoryBlock stored;
+    ASSERT_EQ(0, merged->index_searcher()->get_vector(id, stored));
+    ASSERT_NE(nullptr, stored.data());
+    EXPECT_EQ(0, std::memcmp(stored.data(), code.data(), code.size()));
+    std::array<float, kDimension> expected_values, actual_values;
+    ASSERT_EQ(sizeof(expected_values), expected.size());
+    ASSERT_EQ(sizeof(actual_values), reconstructed.size());
+    std::memcpy(expected_values.data(), expected.data(), expected.size());
+    std::memcpy(actual_values.data(), reconstructed.data(),
+                reconstructed.size());
+    for (size_t d = 0; d < kDimension; ++d) {
+      EXPECT_NEAR(expected_values[d], actual_values[d],
+                  1e-6f * std::max(1.0f, std::abs(expected_values[d])))
+          << "dimension=" << d;
+    }
   }
   ASSERT_EQ(0, storage->close());
   ASSERT_EQ(0, merged->close());

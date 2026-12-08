@@ -14,10 +14,10 @@
 
 #include <memory>
 #include <string>
-#include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
+#include "ailego/pattern/defer.h"
 #include "algorithm/flat/flat_index_format.h"
 #include "algorithm/flat/flat_streamer_context.h"
 #include "algorithm/flat/flat_utility.h"
@@ -143,6 +143,10 @@ ailego::Params MakeTurboQuantizerParams(const QuantizerParam &quantizer_param,
 
 }  // namespace
 
+BaseIndexParam::Pointer FlatIndex::get_param() const {
+  return std::make_shared<FlatIndexParam>(param_);
+}
+
 int FlatIndex::bind_vector_source(const core::VectorSource &source,
                                   core::IndexContext::Pointer &context) {
   if (!param_.use_external_vector) return core::IndexError_Unsupported;
@@ -155,12 +159,13 @@ int FlatIndex::bind_vector_source(const core::VectorSource &source,
 }
 
 int FlatIndex::add_with_source(const VectorData &vector, uint32_t doc_id,
-                               const core::VectorSource &source) {
+                               const core::VectorSource &source) try {
   if (!is_open_) return core::IndexError_NoReady;
   if (is_read_only_) return core::IndexError_Runtime;
   const auto *dense = std::get_if<DenseVector>(&vector.vector);
   if (!dense || !dense->data) return core::IndexError_InvalidArgument;
-  auto &context = acquire_context();
+  auto &context = acquire_context(true);
+  AILEGO_DEFER([&] { release_context(); });
   if (!context) return core::IndexError_Runtime;
   FlatSourceScope scope{context};
   int ret = bind_vector_source(source, context);
@@ -168,91 +173,30 @@ int FlatIndex::add_with_source(const VectorData &vector, uint32_t doc_id,
   // External Flat stores only IDs. Its raw FP32 layout needs no conversion.
   return streamer_->add_with_id_impl(doc_id, dense->data, input_vector_meta_,
                                      context);
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int FlatIndex::search_with_source(
     const VectorData &query, const BaseIndexQueryParam::Pointer &search_param,
-    const core::VectorSource &source, SearchResult *result) {
+    const core::VectorSource &source, SearchResult *result) try {
   if (!is_open_) return core::IndexError_NoReady;
   if (!search_param || !result) return core::IndexError_InvalidArgument;
   *result = SearchResult{};
-  auto &context = acquire_context();
+  auto &context = acquire_context(true);
+  AILEGO_DEFER([&] { release_context(); });
   if (!context) return core::IndexError_Runtime;
   FlatSourceScope scope{context};
   int ret = bind_vector_source(source, context);
   return ret == 0 ? Index::search(query, search_param, result) : ret;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int FlatIndex::open(const std::string &file_path,
                     StorageOptions storage_options) try {
-  if (storage_options.read_only && storage_options.create_new) {
-    LOG_ERROR("Cannot create storage for a read-only index");
-    return core::IndexError_Runtime;
-  }
-  if (storage_options.type != StorageOptions::StorageType::kMMAP &&
-      storage_options.type != StorageOptions::StorageType::kBufferPool) {
-    LOG_ERROR("Unsupported storage type");
-    return core::IndexError_Unsupported;
-  }
-  if (const int flush_ret = flush_if_reopening_same_file(file_path);
-      flush_ret != 0) {
-    return flush_ret;
-  }
-  std::shared_ptr<std::atomic<bool>> next_session;
-  if (const int session_ret = allocate_open_session(&next_session);
-      session_ret != 0) {
-    return session_ret;
-  }
-
-  // Copy all allocating metadata before moving storage_ or any live handle so
-  // an allocation failure leaves the active reader completely intact.
-  ailego::Params saved_proxima_params(proxima_index_params_);
-  core::IndexMeta saved_proxima_meta(proxima_index_meta_);
-  const FlatIndexParam configured(param_);
-
-  // Isolate candidate pipeline objects when reopening a live reader so any
-  // failure in quantizer/streamer/storage/reformer setup leaves the existing
-  // reader and open session intact.
-  auto saved_storage = std::move(storage_);
-  auto saved_streamer = streamer_;
-  auto saved_reformer = reformer_;
-  auto saved_converter = converter_;
-  auto saved_metric = metric_;
-  auto saved_turbo_quantizer = turbo_quantizer_;
-  auto saved_input_meta = input_vector_meta_;
-  auto saved_streamer_meta = streamer_vector_meta_;
-  const bool saved_pending_quantizer_training = pending_quantizer_training_;
-  const size_t saved_context_index = context_index_;
-  const bool saved_is_open = is_open_;
-  const bool saved_is_read_only = is_read_only_;
-  const bool saved_is_trained = is_trained_;
-  bool committed = false;
-  AILEGO_DEFER([&] {
-    if (committed) return;
-    storage_ = std::move(saved_storage);
-    streamer_ = std::move(saved_streamer);
-    reformer_ = std::move(saved_reformer);
-    converter_ = std::move(saved_converter);
-    metric_ = std::move(saved_metric);
-    turbo_quantizer_ = std::move(saved_turbo_quantizer);
-    proxima_index_params_ = std::move(saved_proxima_params);
-    proxima_index_meta_ = std::move(saved_proxima_meta);
-    input_vector_meta_ = saved_input_meta;
-    streamer_vector_meta_ = saved_streamer_meta;
-    pending_quantizer_training_ = saved_pending_quantizer_training;
-    context_index_ = saved_context_index;
-    is_open_ = saved_is_open;
-    is_read_only_ = saved_is_read_only;
-    is_trained_ = saved_is_trained;
-  });
-
-  if (saved_is_open) {
-    is_open_ = false;
-    int ret = reset_build_pipeline(configured);
-    if (ret != 0) {
-      return ret;
-    }
-  }
+  if (is_open_) return core::IndexError_NoReady;
+  if (int ret = restore_merge_source(param_); ret != 0) return ret;
   // Restore the persisted encoding while keeping the configured structural
   // meta for the streamer's open-time compatibility checks.
   if (turbo_quantizer_ != nullptr) {
@@ -282,24 +226,24 @@ int FlatIndex::open(const std::string &file_path,
         // opened an older file with a different storage precision.
         quantizer_params = persisted_meta.quantizer_params();
       }
+      const bool buffered_training =
+          storage_options.create_new &&
+          storage_options.type == StorageOptions::StorageType::kBufferPool &&
+          ailego::MemoryLimitPool::get_instance().capacity() != 0;
+      quantizer_params.set("buffered_training", buffered_training);
       int ret =
           create_and_init_turbo_quantizer(quantizer_name, quantizer_params);
       if (ret != 0) {
         return ret;
       }
+      turbo_quantizer_->set_buffered_training(buffered_training);
       ret = create_and_init_streamer(param_);
       if (ret != 0) {
         return ret;
       }
     }
   }
-  int ret = Index::open_with_session(file_path, storage_options,
-                                     std::move(next_session));
-  if (ret != 0) {
-    return ret;
-  }
-  committed = true;
-  return 0;
+  return Index::open(file_path, storage_options);
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -443,6 +387,13 @@ int FlatIndex::create_and_init_streamer(const BaseIndexParam &param) {
                             param_.use_external_vector);
   proxima_index_params_.set(core::PARAM_FLAT_USE_CONTIGUOUS_MEMORY,
                             param_.use_contiguous_memory);
+  uint32_t key_layout = 0;
+  if (!is_sparse_ &&
+      param_.params.get(core::PARAM_FLAT_KEY_LAYOUT, &key_layout)) {
+    proxima_index_params_.set(core::PARAM_FLAT_KEY_LAYOUT, key_layout);
+  } else {
+    proxima_index_params_.erase(core::PARAM_FLAT_KEY_LAYOUT);
+  }
   if (is_sparse_) {
     streamer_ = core::IndexFactory::CreateStreamer("FlatSparseStreamer");
   } else {

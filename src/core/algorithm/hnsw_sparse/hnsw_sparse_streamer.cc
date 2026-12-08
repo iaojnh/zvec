@@ -16,6 +16,7 @@
 #include <ailego/internal/cpu_features.h>
 #include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
+#include "utility/group_candidate_collector.h"
 #include "hnsw_sparse_algorithm.h"
 #include "hnsw_sparse_context.h"
 #include "hnsw_sparse_dist_calculator.h"
@@ -33,7 +34,7 @@ HnswSparseStreamer::~HnswSparseStreamer() {
 }
 
 int HnswSparseStreamer::init(const IndexMeta &imeta,
-                             const ailego::Params &params) {
+                             const ailego::Params &params) try {
   meta_ = imeta;
   meta_.set_streamer("HnswSparseStreamer", HnswSparseEntity::kRevision, params);
 
@@ -66,6 +67,7 @@ int HnswSparseStreamer::init(const IndexMeta &imeta,
 
   params.get(PARAM_HNSW_SPARSE_STREAMER_CHUNK_SIZE, &chunk_size_);
   params.get(PARAM_HNSW_SPARSE_STREAMER_FILTER_SAME_KEY, &filter_same_key_);
+  params.get(PARAM_HNSW_SPARSE_STREAMER_USE_ID_MAP, &use_key_info_map_);
   params.get(PARAM_HNSW_SPARSE_STREAMER_GET_VECTOR_ENABLE,
              &get_vector_enabled_);
   params.get(PARAM_HNSW_SPARSE_STREAMER_MIN_NEIGHBOR_COUNT, &min_neighbor_cnt_);
@@ -177,6 +179,7 @@ int HnswSparseStreamer::init(const IndexMeta &imeta,
   entity_.set_chunk_size(chunk_size_);
   entity_.set_filter_same_key(filter_same_key_);
   entity_.set_get_vector(get_vector_enabled_);
+  entity_.set_use_key_info_map(use_key_info_map_);
   entity_.set_min_neighbor_cnt(min_neighbor_cnt_);
 
   entity_.set_sparse_meta_size(HnswSparseEntity::kSparseMetaSize);
@@ -212,9 +215,13 @@ int HnswSparseStreamer::init(const IndexMeta &imeta,
   state_ = STATE_INITED;
 
   return 0;
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int HnswSparseStreamer::cleanup() {
+int HnswSparseStreamer::cleanup() try {
   if (state_ == STATE_OPENED) {
     const int ret = this->close();
     if (ret != 0) return ret;
@@ -222,6 +229,14 @@ int HnswSparseStreamer::cleanup() {
 
   LOG_INFO("HnswSparseStreamer cleanup");
 
+  return abort_open();
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+int HnswSparseStreamer::abort_open() try {
   meta_.clear();
   metric_.reset();
   stats_.clear();
@@ -249,6 +264,7 @@ int HnswSparseStreamer::cleanup() {
   check_crc_enabled_ = false;
   filter_same_key_ = false;
   get_vector_enabled_ = false;
+  use_key_info_map_ = true;
 
   sparse_neighbor_ratio_ = HnswSparseEntity::kDefaultSparseNeighborRatio;
   sparse_neighbor_cnt_ = 0UL;
@@ -256,9 +272,13 @@ int HnswSparseStreamer::cleanup() {
   upper_sparse_neighbor_cnt_ = 0UL;
 
   return 0;
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int HnswSparseStreamer::open(IndexStorage::Pointer stg) {
+int HnswSparseStreamer::open(IndexStorage::Pointer stg) try {
   LOG_INFO("HnswSparseStreamer open");
 
   if (ailego_unlikely(state_ != STATE_INITED)) {
@@ -320,9 +340,13 @@ int HnswSparseStreamer::open(IndexStorage::Pointer stg) {
   magic_ = IndexContext::GenerateMagic();
 
   return 0;
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int HnswSparseStreamer::close() {
+int HnswSparseStreamer::close() try {
   LOG_INFO("HnswSparseStreamer close");
 
   meta_.set_metric(metric_->name(), 0, metric_->params());
@@ -338,17 +362,28 @@ int HnswSparseStreamer::close() {
   state_ = STATE_INITED;
 
   return 0;
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int HnswSparseStreamer::flush(uint64_t checkpoint) {
+int HnswSparseStreamer::flush(uint64_t checkpoint) try {
+  if (entity_.failed_build()) return IndexError_NoReady;
   LOG_INFO("HnswSparseStreamer flush checkpoint=%zu", (size_t)checkpoint);
 
   meta_.set_metric(metric_->name(), 0, metric_->params());
-  entity_.set_index_meta(meta_);
+  const int ret = entity_.set_index_meta(meta_);
+  if (ret != 0) return ret;
   return entity_.flush(checkpoint);
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int HnswSparseStreamer::dump(const IndexDumper::Pointer &dumper) {
+int HnswSparseStreamer::dump(const IndexDumper::Pointer &dumper) try {
+  if (entity_.failed_build()) return IndexError_NoReady;
   LOG_INFO("HnswSparseStreamer dump");
 
   shared_mutex_.lock();
@@ -363,44 +398,56 @@ int HnswSparseStreamer::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
   return entity_.dump(dumper);
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 IndexStreamer::Context::Pointer HnswSparseStreamer::create_context() const {
+  Context::Pointer context;
+  create_context_with_status(context);
+  return context;
+}
+
+int HnswSparseStreamer::create_context_with_status(
+    Context::Pointer &context) const {
+  context.reset();
   if (ailego_unlikely(state_ != STATE_OPENED)) {
     LOG_ERROR("Create context failed, open storage first!");
-    return Context::Pointer();
+    return IndexError_NoReady;
   }
 
   HnswSparseEntity::Pointer entity = entity_.clone();
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("CreateContext clone init failed");
-    return Context::Pointer();
+    return IndexError_Runtime;
   }
-  HnswSparseContext *ctx =
-      new (std::nothrow) HnswSparseContext(metric_, entity);
+  auto ctx = std::unique_ptr<HnswSparseContext>(
+      new (std::nothrow) HnswSparseContext(metric_, entity));
   if (ailego_unlikely(ctx == nullptr)) {
     LOG_ERROR("Failed to new HnswSparseContext");
-    return Context::Pointer();
+    return IndexError_NoMemory;
   }
   ctx->set_ef(ef_);
   ctx->set_max_scan_limit(max_scan_limit_);
   ctx->set_min_scan_limit(min_scan_limit_);
   ctx->set_max_scan_ratio(max_scan_ratio_);
   ctx->set_filter_mode(bf_enabled_ ? VisitFilter::BloomFilter
-                                   : VisitFilter::ByteMap);
+                                   : VisitFilter::EpochBitMap);
   ctx->set_filter_negative_probability(bf_negative_prob_);
   ctx->set_magic(magic_);
   ctx->set_force_padding_topk(force_padding_topk_enabled_);
   ctx->set_bruteforce_threshold(bruteforce_threshold_);
 
-  if (ailego_unlikely(ctx->init(HnswSparseContext::kSparseStreamerContext)) !=
-      0) {
+  const int ret = ctx->init(HnswSparseContext::kSparseStreamerContext);
+  if (ailego_unlikely(ret != 0)) {
     LOG_ERROR("Init HnswSparseContext failed");
-    delete ctx;
-    return Context::Pointer();
+    return ret;
   }
 
-  return Context::Pointer(ctx);
+  context = std::move(ctx);
+  return 0;
 }
 
 IndexStreamer::SparseProvider::Pointer
@@ -416,7 +463,7 @@ HnswSparseStreamer::create_sparse_provider() const {
       new HnswSparseIndexProvider(meta_, entity, "HnswSparseStreamer"));
 }
 
-int HnswSparseStreamer::update_context(HnswSparseContext *ctx) const {
+int HnswSparseStreamer::update_context(HnswSparseContext *ctx) const try {
   const HnswSparseEntity::Pointer entity = entity_.clone();
   if (!entity) {
     LOG_ERROR("Failed to clone search context entity");
@@ -428,102 +475,39 @@ int HnswSparseStreamer::update_context(HnswSparseContext *ctx) const {
   ctx->set_bruteforce_threshold(bruteforce_threshold_);
   return ctx->update_context(HnswSparseContext::kSparseStreamerContext, meta_,
                              metric_, entity, magic_);
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Add a vector with id  into index with sparse inputs
-int HnswSparseStreamer::add_with_id_impl(uint32_t id,
-                                         const uint32_t sparse_count,
+int HnswSparseStreamer::add_with_id_impl(uint32_t id, uint32_t sparse_count,
                                          const uint32_t *sparse_indices,
                                          const void *sparse_query,
                                          const IndexQueryMeta &qmeta,
                                          Context::Pointer &context) {
-  int ret = check_params(qmeta);
-  if (ailego_unlikely(ret != 0)) {
-    return ret;
-  }
-
-  if (ailego_unlikely(sparse_count > HnswSparseEntity::kSparseMaxDimSize)) {
-    LOG_WARN(
-        "Failed to add sparse vector: number of non-zero elements (%u) exceeds "
-        "maximum allowed (%u), id=%u",
-        sparse_count, HnswSparseEntity::kSparseMaxDimSize, id);
-    return IndexError_InvalidValue;
-  }
-
-  HnswSparseContext *ctx = dynamic_cast<HnswSparseContext *>(context.get());
-  ailego_do_if_false(ctx) {
-    LOG_ERROR("Cast context to HnswSparseContext failed");
-    return IndexError_Cast;
-  }
-  if (ctx->magic() != magic_) {
-    //! context is created by another searcher or streamer
-    ret = update_context(ctx);
-    if (ret != 0) {
-      return ret;
-    }
-  }
-
-  if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
-    if (entity_.doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed [%s]", entity_.doc_cnt(),
-                PARAM_HNSW_SPARSE_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed [%s]", entity_.doc_cnt(),
-               PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
-  }
-  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
-    LOG_ERROR("Cannot add vector while dumping index");
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Unsupported;
-  }
-  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
-
-  ctx->clear();
-  ctx->update_dist_caculator_distance(add_distance_);
-
-  std::string sparse_query_buffer;
-  SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_query,
-                                   entity_.sparse_unit_size(),
-                                   sparse_query_buffer);
-
-  ctx->reset_query(sparse_query_buffer.data());
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
-
-  level_t level = alg_->get_random_level();
-  ret =
-      entity_.add_vector_with_id(level, id, sparse_query_buffer, sparse_count);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw streamer add vector failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  ret = alg_->add_node(id, level, ctx);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw stramer add node failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  if (ailego_unlikely(ctx->error())) {
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Runtime;
-  }
-  (*stats_.mutable_added_count())++;
-
-  return 0;
+  if (id == kInvalidNodeId) return IndexError_InvalidArgument;
+  return insert_vector(id, id, sparse_count, sparse_indices, sparse_query,
+                       qmeta, context);
 }
 
 //! Add a vector into index with sparse inputs
-int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
+int HnswSparseStreamer::add_impl(uint64_t pkey, uint32_t sparse_count,
                                  const uint32_t *sparse_indices,
                                  const void *sparse_query,
                                  const IndexQueryMeta &qmeta,
                                  Context::Pointer &context) {
+  return insert_vector(pkey, kInvalidNodeId, sparse_count, sparse_indices,
+                       sparse_query, qmeta, context);
+}
+
+int HnswSparseStreamer::insert_vector(uint64_t pkey, node_id_t requested,
+                                      uint32_t sparse_count,
+                                      const uint32_t *sparse_indices,
+                                      const void *sparse_query,
+                                      const IndexQueryMeta &qmeta,
+                                      Context::Pointer &context) try {
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -550,6 +534,16 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
     }
   }
 
+  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
+    LOG_ERROR("Cannot add vector while dumping index");
+    (*stats_.mutable_discarded_count())++;
+    return IndexError_Unsupported;
+  }
+  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
+
+  std::lock_guard<std::mutex> insert_lock(insert_mutex_);
+  if (entity_.failed_build()) return IndexError_NoReady;
+
   if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
     if (entity_.doc_cnt() >= docs_hard_limit_) {
       LOG_ERROR("Current docs %u exceed [%s]", entity_.doc_cnt(),
@@ -562,63 +556,61 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
                PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
     }
   }
-  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
-    LOG_ERROR("Cannot add vector while dumping index");
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Unsupported;
-  }
-  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
-
   ctx->clear();
   ctx->update_dist_caculator_distance(add_distance_);
 
   std::string sparse_query_buffer;
-  SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_query,
-                                   entity_.sparse_unit_size(),
-                                   sparse_query_buffer);
+  ret = SparseUtility::EncodeSparseRow(sparse_count, sparse_indices,
+                                       sparse_query, entity_.sparse_unit_size(),
+                                       sparse_query_buffer);
+  if (ret != 0) return ret;
 
   ctx->reset_query(sparse_query_buffer.data());
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
+  if (!ctx->check_need_adjuct_ctx(entity_.doc_cnt()))
+    return IndexError_NoMemory;
 
   level_t level = alg_->get_random_level();
   node_id_t id;
-  ret = entity_.add_vector(level, pkey, sparse_query_buffer, sparse_count, &id);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw streamer add vector failed");
+  ret = entity_.append_vector(
+      level, pkey, sparse_query_buffer, sparse_count, &id,
+      [&](node_id_t node, StagedGraphWrites &staged) {
+        return alg_->add_node(node, level, ctx, &staged);
+      },
+      requested);
+  if (ret != 0) {
     (*stats_.mutable_discarded_count())++;
     return ret;
-  }
-
-  ret = alg_->add_node(id, level, ctx);
-  if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw stramer add node failed");
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  if (ailego_unlikely(ctx->error())) {
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Runtime;
   }
   (*stats_.mutable_added_count())++;
 
   return 0;
+} catch (const GraphStorageError &error) {
+  (*stats_.mutable_discarded_count())++;
+  return error.code;
+} catch (const std::bad_alloc &) {
+  (*stats_.mutable_discarded_count())++;
+  return IndexError_NoMemory;
 }
 
 //! Similarity search with sparse inputs
 int HnswSparseStreamer::search_impl(
     const uint32_t sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const IndexQueryMeta &qmeta,
-    IndexStreamer::Context::Pointer &context) const {
+    IndexStreamer::Context::Pointer &context) const try {
+  if (entity_.failed_build()) return IndexError_NoReady;
   return search_impl(&sparse_count, sparse_indices, sparse_query, qmeta, 1,
                      context);
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Similarity search with sparse inputs
 int HnswSparseStreamer::search_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const IndexQueryMeta &qmeta, uint32_t count,
-    IndexStreamer::Context::Pointer &context) const {
+    IndexStreamer::Context::Pointer &context) const try {
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -643,22 +635,33 @@ int HnswSparseStreamer::search_impl(
   }
 
   ctx->clear();
+  bool complete = false;
+  AILEGO_DEFER([&] {
+    if (!complete) ctx->clear();
+  });
   ctx->update_dist_caculator_distance(search_distance_);
   ctx->resize_results(count);
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
+  if (!ctx->check_need_adjuct_ctx(entity_.doc_cnt()))
+    return IndexError_NoMemory;
 
   const uint32_t *sparse_indices_tmp = sparse_indices;
   const void *sparse_query_tmp = sparse_query;
 
   for (size_t q = 0; q < count; ++q) {
-    std::string sparse_query_buffer;
-    std::string sparse_query_filtered_buffer;
+    ailego::BudgetedStringWorkspace sparse_query_workspace;
+    auto &sparse_query_buffer = sparse_query_workspace.value;
+    ailego::BudgetedStringWorkspace sparse_filtered_workspace;
+    auto &sparse_query_filtered_buffer = sparse_filtered_workspace.value;
+
+    sparse_query_workspace.reserve(8 + size_t(sparse_count[q]) *
+                                           (10 + entity_.sparse_unit_size()));
 
     SparseUtility::TransSparseFormat(
         sparse_count[q], sparse_indices_tmp, sparse_query_tmp,
         entity_.sparse_unit_size(), sparse_query_buffer);
 
     if (query_filtering_enabled_) {
+      sparse_filtered_workspace.reserve(sparse_query_buffer.capacity());
       if (!SparseUtility::FilterSparseQuery(
               sparse_count[q], sparse_indices_tmp, sparse_query_tmp,
               qmeta.data_type(), entity_.sparse_unit_size(),
@@ -680,6 +683,7 @@ int HnswSparseStreamer::search_impl(
     }
 
     if (query_filtering_enabled_) {
+      sparse_filtered_workspace.reserve(sparse_query_buffer.capacity());
       ctx->reset_query(sparse_query_buffer.data());
       ctx->recal_topk_dist();
     }
@@ -695,23 +699,31 @@ int HnswSparseStreamer::search_impl(
     return IndexError_Runtime;
   }
 
+  complete = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Similarity search with sparse inputs
 int HnswSparseStreamer::search_bf_impl(
     const uint32_t sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const IndexQueryMeta &qmeta,
-    IndexStreamer::Context::Pointer &context) const {
+    IndexStreamer::Context::Pointer &context) const try {
+  if (entity_.failed_build()) return IndexError_NoReady;
   return search_bf_impl(&sparse_count, sparse_indices, sparse_query, qmeta, 1,
                         context);
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Similarity search with sparse inputs
 int HnswSparseStreamer::search_bf_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const IndexQueryMeta &qmeta, uint32_t count,
-    IndexStreamer::Context::Pointer &context) const {
+    IndexStreamer::Context::Pointer &context) const try {
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -731,6 +743,10 @@ int HnswSparseStreamer::search_bf_impl(
   }
 
   ctx->clear();
+  bool complete = false;
+  AILEGO_DEFER([&] {
+    if (!complete) ctx->clear();
+  });
   ctx->update_dist_caculator_distance(search_distance_);
   ctx->resize_results(count);
 
@@ -748,13 +764,17 @@ int HnswSparseStreamer::search_bf_impl(
     };
 
     for (size_t q = 0; q < count; ++q) {
-      std::string sparse_query_buffer;
+      ailego::BudgetedStringWorkspace sparse_query_workspace;
+      auto &sparse_query_buffer = sparse_query_workspace.value;
+      sparse_query_workspace.reserve(8 + size_t(sparse_count[q]) *
+                                             (10 + entity_.sparse_unit_size()));
       SparseUtility::TransSparseFormat(
           sparse_count[q], sparse_indices_tmp, sparse_query_tmp,
           entity_.sparse_unit_size(), sparse_query_buffer);
 
       ctx->reset_query(sparse_query_buffer.data());
       ctx->group_topk_heaps().clear();
+      GroupCandidateCollector groups(ctx->group_num(), ctx->group_topk());
 
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
         if (entity_.get_key(id) == kInvalidKey) {
@@ -766,13 +786,14 @@ int HnswSparseStreamer::search_bf_impl(
 
           std::string group_id = group_by(id);
 
-          auto &topk_heap = ctx->group_topk_heaps()[group_id];
-          if (topk_heap.empty()) {
-            topk_heap.limit(ctx->group_topk());
-          }
-          topk_heap.emplace(id, dist);
+          if (int group_ret = groups.add(group_id, id, dist); group_ret != 0)
+            return group_ret;
         }
       }
+      if (int group_ret =
+              groups.finish_heaps(ctx->group_topk_heaps(), ctx->group_topk());
+          group_ret != 0)
+        return group_ret;
       ctx->topk_to_result(q);
 
       sparse_indices_tmp += sparse_count[q];
@@ -784,7 +805,10 @@ int HnswSparseStreamer::search_bf_impl(
     auto &topk = ctx->topk_heap();
 
     for (size_t q = 0; q < count; ++q) {
-      std::string sparse_query_buffer;
+      ailego::BudgetedStringWorkspace sparse_query_workspace;
+      auto &sparse_query_buffer = sparse_query_workspace.value;
+      sparse_query_workspace.reserve(8 + size_t(sparse_count[q]) *
+                                             (10 + entity_.sparse_unit_size()));
       SparseUtility::TransSparseFormat(
           sparse_count[q], sparse_indices_tmp, sparse_query_tmp,
           entity_.sparse_unit_size(), sparse_query_buffer);
@@ -813,16 +837,24 @@ int HnswSparseStreamer::search_bf_impl(
     }
   }
 
+  complete = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Linear search by primary keys
 int HnswSparseStreamer::search_bf_by_p_keys_impl(
     const uint32_t sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const std::vector<std::vector<uint64_t>> &p_keys,
-    const IndexQueryMeta &qmeta, ContextPointer &context) const {
+    const IndexQueryMeta &qmeta, ContextPointer &context) const try {
+  if (entity_.failed_build()) return IndexError_NoReady;
   return search_bf_by_p_keys_impl(&sparse_count, sparse_indices, sparse_query,
                                   p_keys, qmeta, 1, context);
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Linear search by primary keys with sparse inputs
@@ -831,6 +863,16 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
     const void *sparse_query, const std::vector<std::vector<uint64_t>> &p_keys,
     const IndexQueryMeta &qmeta, uint32_t count,
     Context::Pointer &context) const {
+  return search_bf_key_batch(sparse_count, sparse_indices, sparse_query, p_keys,
+                             qmeta, count, context);
+}
+
+int HnswSparseStreamer::search_bf_key_batch(
+    const uint32_t *sparse_count, const uint32_t *sparse_indices,
+    const void *sparse_query, IndexKeyBatchView p_keys,
+    const IndexQueryMeta &qmeta, uint32_t count,
+    Context::Pointer &context) const try {
+  if (entity_.failed_build()) return IndexError_NoReady;
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -855,6 +897,10 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
   }
 
   ctx->clear();
+  bool complete = false;
+  AILEGO_DEFER([&] {
+    if (!complete) ctx->clear();
+  });
   ctx->update_dist_caculator_distance(search_distance_);
   ctx->resize_results(count);
 
@@ -872,13 +918,17 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
     };
 
     for (size_t q = 0; q < count; ++q) {
-      std::string sparse_query_buffer;
+      ailego::BudgetedStringWorkspace sparse_query_workspace;
+      auto &sparse_query_buffer = sparse_query_workspace.value;
+      sparse_query_workspace.reserve(8 + size_t(sparse_count[q]) *
+                                             (10 + entity_.sparse_unit_size()));
       SparseUtility::TransSparseFormat(
           sparse_count[q], sparse_indices_tmp, sparse_query_tmp,
           entity_.sparse_unit_size(), sparse_query_buffer);
 
       ctx->reset_query(sparse_query_buffer.data());
       ctx->group_topk_heaps().clear();
+      GroupCandidateCollector groups(ctx->group_num(), ctx->group_topk());
 
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
@@ -889,14 +939,15 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
 
             std::string group_id = group_by(id);
 
-            auto &topk_heap = ctx->group_topk_heaps()[group_id];
-            if (topk_heap.empty()) {
-              topk_heap.limit(ctx->group_topk());
-            }
-            topk_heap.emplace(id, dist);
+            if (int group_ret = groups.add(group_id, id, dist); group_ret != 0)
+              return group_ret;
           }
         }
       }
+      if (int group_ret =
+              groups.finish_heaps(ctx->group_topk_heaps(), ctx->group_topk());
+          group_ret != 0)
+        return group_ret;
       ctx->topk_to_result(q);
 
       sparse_indices_tmp += sparse_count[q];
@@ -908,7 +959,10 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
     auto &topk = ctx->topk_heap();
 
     for (size_t q = 0; q < count; ++q) {
-      std::string sparse_query_buffer;
+      ailego::BudgetedStringWorkspace sparse_query_workspace;
+      auto &sparse_query_buffer = sparse_query_workspace.value;
+      sparse_query_workspace.reserve(8 + size_t(sparse_count[q]) *
+                                             (10 + entity_.sparse_unit_size()));
       SparseUtility::TransSparseFormat(
           sparse_count[q], sparse_indices_tmp, sparse_query_tmp,
           entity_.sparse_unit_size(), sparse_query_buffer);
@@ -937,7 +991,12 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
     return IndexError_Runtime;
   }
 
+  complete = true;
   return 0;
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 void HnswSparseStreamer::print_debug_info() {

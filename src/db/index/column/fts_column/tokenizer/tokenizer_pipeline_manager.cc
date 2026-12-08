@@ -45,14 +45,17 @@ std::string TokenizerPipelineManager::make_key(const FtsIndexParams &params) {
 // ============================================================
 
 TokenizerPipelinePtr TokenizerPipelineManager::acquire(
-    const FtsIndexParams &params) {
+    const FtsIndexParams &params, Status *status) {
+  if (status) *status = Status::OK();
   auto prepared = prepare(params);
   if (!prepared) {
+    if (status) *status = prepared.error();
     return nullptr;
   }
-  const auto &pipeline = prepared->get();
+  auto pipeline = prepared->get();
   if (!pipeline) {
     release(params);
+    if (status) *status = pipeline.error();
     return nullptr;
   }
   return *pipeline;

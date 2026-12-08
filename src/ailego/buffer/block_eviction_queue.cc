@@ -26,6 +26,7 @@
 #include <ailego/utility/memory_helper.h>
 #include <ailego/utility/mobile_memory.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 
@@ -33,7 +34,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include <Windows.h>
+#include <psapi.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -58,6 +60,24 @@ namespace zvec {
 namespace ailego {
 
 namespace {
+#if defined(__APPLE__) && TARGET_OS_OSX
+// Raw mapping consumers have no completion callback. Touch only fresh
+// private pages before handing them out; gaps in slabs stay lazy and charged.
+void touch_fresh_pages(void *data, size_t bytes) {
+  auto *fresh = static_cast<volatile unsigned char *>(data);
+  const size_t page = MemoryHelper::PageSize();
+  for (size_t i = 0; i < bytes; i += page) fresh[i] = 0;
+}
+#endif
+
+using AdmissionClock = std::chrono::steady_clock;
+thread_local MemoryLimitPool::ScopedNoAdmissionWait *no_admission_wait =
+    nullptr;
+thread_local AdmissionClock::time_point admission_deadline =
+    AdmissionClock::time_point::max();
+thread_local bool no_wait_reclaim_active = false;
+thread_local std::shared_ptr<MemoryLimitPool::ReadAdmissionContext>
+    read_admission_context;
 
 constexpr size_t kMinimumPageBytes = 4096UL;
 constexpr size_t kSlabBytes = MemoryLimitPool::slab_size();
@@ -176,6 +196,118 @@ bool discard_slab_page(char *page, size_t page_size) {
 
 }  // namespace
 
+struct MemoryLimitPool::ReadAdmissionContext::Waiters {
+  std::mutex mutex;
+  WakeOnCancel *head = nullptr;
+};
+
+MemoryLimitPool::ReadAdmissionContext::ReadAdmissionContext(
+    std::shared_ptr<ReadAdmissionContext> parent,
+    Clock::time_point deadline_limit)
+    : parent_(std::move(parent)),
+      waiters_(parent_ ? parent_->waiters_ : std::make_shared<Waiters>()),
+      deadline_limit_(parent_
+                          ? std::min(deadline_limit, parent_->deadline_limit_)
+                          : deadline_limit) {}
+
+bool MemoryLimitPool::ReadAdmissionContext::cancelled() const noexcept {
+  for (auto *context = this; context; context = context->parent_.get()) {
+    if (context->cancelled_.load(std::memory_order_acquire)) return true;
+  }
+  return false;
+}
+
+void MemoryLimitPool::ReadAdmissionContext::cancel() noexcept {
+  if (cancelled_.exchange(true, std::memory_order_acq_rel)) return;
+  std::lock_guard registrations(waiters_->mutex);
+  for (auto *waiter = waiters_->head; waiter; waiter = waiter->next_) {
+    if (!waiter->context_->cancelled()) continue;
+    std::lock_guard waiting(waiter->mutex_);
+    waiter->condition_.notify_all();
+  }
+}
+
+MemoryLimitPool::ReadAdmissionContext::Clock::time_point
+MemoryLimitPool::ReadAdmissionContext::deadline() const noexcept {
+  const auto deadline =
+      Clock::duration(deadline_.load(std::memory_order_relaxed));
+  return std::min(deadline_limit_, Clock::time_point(deadline));
+}
+
+MemoryLimitPool::ReadAdmissionContext::Clock::time_point
+MemoryLimitPool::ReadAdmissionContext::start_contention() noexcept {
+  const auto deadline = Clock::now() + kWaitBudget;
+  auto expected = Clock::time_point::max().time_since_epoch().count();
+  deadline_.compare_exchange_strong(
+      expected, deadline.time_since_epoch().count(), std::memory_order_relaxed);
+  return this->deadline();
+}
+
+MemoryLimitPool::ReadAdmissionContext::WakeOnCancel::WakeOnCancel(
+    const ReadAdmissionContext *context, std::mutex &mutex,
+    std::condition_variable &condition)
+    : context_(context), mutex_(mutex), condition_(condition) {
+  if (!context_) return;
+  auto &waiters = *context_->waiters_;
+  std::lock_guard registrations(waiters.mutex);
+  next_ = waiters.head;
+  if (next_) next_->previous_ = this;
+  waiters.head = this;
+}
+
+MemoryLimitPool::ReadAdmissionContext::WakeOnCancel::~WakeOnCancel() {
+  if (!context_) return;
+  auto &waiters = *context_->waiters_;
+  std::lock_guard registrations(waiters.mutex);
+  if (previous_) {
+    previous_->next_ = next_;
+  } else {
+    waiters.head = next_;
+  }
+  if (next_) next_->previous_ = previous_;
+}
+
+MemoryLimitPool::ScopedReadAdmission::ScopedReadAdmission(
+    std::shared_ptr<ReadAdmissionContext> context) noexcept
+    : previous_(read_admission_context) {
+  if (context) read_admission_context = std::move(context);
+}
+
+MemoryLimitPool::ScopedReadAdmission::~ScopedReadAdmission() {
+  read_admission_context = std::move(previous_);
+}
+
+std::shared_ptr<MemoryLimitPool::ReadAdmissionContext>
+MemoryLimitPool::CurrentReadAdmission() noexcept {
+  return read_admission_context;
+}
+
+std::chrono::steady_clock::time_point
+MemoryLimitPool::CurrentAdmissionDeadline() noexcept {
+  return read_admission_context
+             ? std::min(admission_deadline, read_admission_context->deadline())
+             : admission_deadline;
+}
+
+MemoryLimitPool::ScopedNoAdmissionWait::ScopedNoAdmissionWait() noexcept
+    : previous_(no_admission_wait) {
+  no_admission_wait = this;
+}
+
+MemoryLimitPool::ScopedNoAdmissionWait::~ScopedNoAdmissionWait() {
+  no_admission_wait = previous_;
+}
+
+MemoryLimitPool::ScopedAdmissionDeadline::ScopedAdmissionDeadline(
+    AdmissionClock::time_point deadline) noexcept
+    : previous_(admission_deadline) {
+  admission_deadline = std::min(previous_, deadline);
+}
+
+MemoryLimitPool::ScopedAdmissionDeadline::~ScopedAdmissionDeadline() {
+  admission_deadline = previous_;
+}
+
 struct alignas(std::max_align_t) MemoryLimitPool::QueueAllocationHeader {
   size_t bytes{0};
   union {
@@ -185,6 +317,10 @@ struct alignas(std::max_align_t) MemoryLimitPool::QueueAllocationHeader {
 };
 
 struct MemoryLimitPool::QueueResidentMapping {
+#if defined(__APPLE__) && TARGET_OS_OSX
+  size_t touched{};
+  ProcessRssBudget::FilledRange fill;
+#endif
   QueueResidentMapping *previous{nullptr};
   QueueResidentMapping *next{nullptr};
   void *data{nullptr};
@@ -284,7 +420,14 @@ bool MemoryLimitPool::unmap_queue_mapping(QueueResidentMapping *mapping) {
   auto *next = mapping->next;
   // The directory node is inside this mapping. Save its links before unmap,
   // and retain both registration and charge if the OS refuses the unmap.
+#if defined(__APPLE__) && TARGET_OS_OSX
+  auto fill = mapping->fill;
+#endif
   if (!unmap_queue_memory(mapping->data, mapping->bytes)) return false;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  process_rss_.retire_fill(fill);
+#endif
+
   if (previous)
     previous->next = next;
   else
@@ -377,6 +520,18 @@ void *MemoryLimitPool::allocate_queue_memory(size_t bytes, bool lifetime) {
     if (header) {
       slab->free_head = header->next_free;
     } else {
+#if defined(__APPLE__) && TARGET_OS_OSX
+      // Hand out populated slots, but keep the remainder of the slab lazy.
+      auto &mapping = slab->mapping;
+      const size_t end = (slab->next_unused + total + page - 1) / page * page;
+      if (end > mapping.touched) {
+        const size_t start = std::max(page, mapping.touched);
+        touch_fresh_pages(reinterpret_cast<char *>(slab) + start, end - start);
+        if (charged)
+          process_rss_.finish_fill(mapping.fill, end - mapping.touched);
+        mapping.touched = end;
+      }
+#endif
       header = new (reinterpret_cast<char *>(slab) + slab->next_unused)
           QueueAllocationHeader{};
       slab->next_unused += total;
@@ -406,9 +561,16 @@ void *MemoryLimitPool::allocate_queue_memory(size_t bytes, bool lifetime) {
     rollback(region_bytes);
     return nullptr;
   }
+#if defined(__APPLE__) && TARGET_OS_OSX
+  touch_fresh_pages(raw, region_bytes);
+#endif
   auto *mapping = new (raw) QueueMappingHeader{};
   if (charged)
     mapping->stamp = process_rss_.finish_reservation(region_bytes, true);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  mapping->mapping.touched = region_bytes;
+  if (charged) process_rss_.finish_fill(mapping->mapping.fill, region_bytes);
+#endif
   register_queue_mapping(&mapping->mapping, raw, region_bytes);
   auto *header = &mapping->allocation;
   header->bytes = region_bytes;
@@ -497,12 +659,23 @@ struct MemoryLimitPool::ReclaimableSlab {
     const size_t bytes = reservation_size;
     const size_t page = page_size;
     const auto projection = header_projection;
+#if defined(__APPLE__) && TARGET_OS_OSX
+    auto fill = header_fill;
+#endif
     this->~ReclaimableSlab();
-    if (unmap_queue_memory(base, bytes)) return true;
+    if (unmap_queue_memory(base, bytes)) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+      pool->process_rss_.retire_fill(fill);
+#endif
+      return true;
+    }
 
     // The pages were discarded before teardown. Restore an empty slab so
     // the old pool can keep using its charged header and address range.
     auto *restored = new (this) ReclaimableSlab(pool, base, bytes, page);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    restored->header_fill = fill;
+#endif
     restored->next = following;
     restored->header_projection = projection;
     LOG_ERROR("MemoryLimitPool: failed to unmap an empty slab");
@@ -522,6 +695,9 @@ struct MemoryLimitPool::ReclaimableSlab {
   size_t committed_pages{0};
   uint16_t reclaimed_pages[kMaxSlabDataPages]{};
   ProcessRssBudget::ReusablePages<kMaxSlabDataPages> projections;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  ProcessRssBudget::FilledRange header_fill;
+#endif
   ProcessRssBudget::MaterializationStamp header_projection{};
 };
 
@@ -531,15 +707,24 @@ struct MemoryLimitPool::RetainedBlock {
   // the logical owner without growing the existing 64-byte prefix.
   size_t size_and_metadata;
   ProcessRssBudget::MaterializationStamp projection;
-  ProcessRssBudget::MaterializationStamp creation;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  uint64_t filled_epoch{};
+#else
+  ProcessRssBudget::MaterializationStamp creation{projection};
+#endif
   RetainedBlock *mapped_prev{nullptr};
   RetainedBlock *mapped_next{nullptr};
 
   RetainedBlock(size_t bytes, bool metadata,
                 ProcessRssBudget::MaterializationStamp stamp)
-      : size_and_metadata(bytes | size_t{metadata}),
-        projection(stamp),
-        creation(stamp) {}
+      : size_and_metadata(bytes | size_t{metadata}), projection(stamp) {}
+  ProcessRssBudget::MaterializationStamp creation_stamp() const {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    return projection;  // Reuse never changes a mapping's birth stamp.
+#else
+    return creation;
+#endif
+  }
   size_t bytes() const {
     return size_and_metadata & ~size_t{1};
   }
@@ -754,20 +939,26 @@ ProcessRssBudget::ResidentSample MemoryLimitPool::read_slab_resident_sample() {
 ProcessRssBudget::ResidentSample
 MemoryLimitPool::read_background_resident_sample() {
 #if (defined(__linux__) && !defined(__ANDROID__)) || \
-    (defined(__APPLE__) && TARGET_OS_OSX)
+    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+  // A large working-set scan can outlast the 100 ms publication window.
+  // Stop gathering evidence early enough to publish the verified subset.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(70);
+  const auto scan_time_left = [&] {
+    return std::chrono::steady_clock::now() < deadline;
+  };
   // Copy addresses and charged-page masks under short mapping locks. Native
   // queries use values only, never descriptors that an allocator may retire.
   // The budget token separately removes all retirement/cancellation credit.
   const int saved_errno = errno;
   auto restore_errno = ScopeGuard::Make([&] { errno = saved_errno; });
   auto &pool = get_instance();
-  const size_t page = static_cast<size_t>(::getpagesize());
+  const size_t page = MemoryHelper::PageSize();
   if (page < kMinimumPageBytes || page > kSlabBytes || kSlabBytes % page)
     return {MemoryHelper::SelfRSS(), 0};
   const size_t before = MemoryHelper::SelfRSS();
   if (!before) return {};
-  // A fixed 32 KiB Linux / 16 KiB Mach buffer amortizes queries of large
-  // registered workspaces without allocating on the pressure path.
+  // Batch native page queries without allocating on the pressure path.
   constexpr size_t kQueryPages = 4096;
 #if defined(__linux__)
   const int fd = ::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
@@ -776,6 +967,8 @@ MemoryLimitPool::read_background_resident_sample() {
   std::array<uint64_t, kQueryPages> entries;
   constexpr uint64_t present = (uint64_t{1} << 63) | (uint64_t{1} << 56);
   constexpr uint64_t excluded = 0;
+#elif defined(_WIN32)
+  std::array<PSAPI_WORKING_SET_EX_INFORMATION, kQueryPages> entries{};
 #else
   std::array<int, kQueryPages> entries;
   constexpr int present = VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_DIRTY;
@@ -791,7 +984,7 @@ MemoryLimitPool::read_background_resident_sample() {
             bytes > std::numeric_limits<uintptr_t>::max() - address)
           return size_t{0};
         size_t resident = 0;
-        for (size_t offset = 0; offset < bytes;) {
+        for (size_t offset = 0; offset < bytes && scan_time_left();) {
           const size_t count =
               std::min((bytes - offset) / page, entries.size());
 #if defined(__linux__)
@@ -811,6 +1004,14 @@ MemoryLimitPool::read_background_resident_sample() {
             if (got <= 0) return size_t{0};
             done += static_cast<size_t>(got);
           }
+#elif defined(_WIN32)
+          for (size_t i = 0; i < count; ++i)
+            entries[i].VirtualAddress =
+                reinterpret_cast<void *>(address + offset + i * page);
+          const auto length = static_cast<DWORD>(count * sizeof(entries[0]));
+          if (!::QueryWorkingSetEx(::GetCurrentProcess(), entries.data(),
+                                   length))
+            return size_t{0};
 #else
           mach_vm_size_t returned = count;
           if (::mach_vm_page_range_query(
@@ -820,10 +1021,17 @@ MemoryLimitPool::read_background_resident_sample() {
               returned != count)
             return size_t{0};
 #endif
-          for (size_t i = 0; i < count; ++i)
-            if ((!charged || (*charged)[(offset + i * page) / logical_page]) &&
-                (entries[i] & present) == present && !(entries[i] & excluded))
+          for (size_t i = 0; i < count; ++i) {
+            if (charged && !(*charged)[(offset + i * page) / logical_page])
+              continue;
+#if defined(_WIN32)
+            const auto &attributes = entries[i].VirtualAttributes;
+            if (attributes.Valid && !attributes.Shared) resident += page;
+#else
+            if ((entries[i] & present) == present && !(entries[i] & excluded))
               resident += page;
+#endif
+          }
           offset += count * page;
         }
         return resident;
@@ -840,7 +1048,7 @@ MemoryLimitPool::read_background_resident_sample() {
   // discards payloads but keeps their header/list nodes alive. Follow the
   // initial list once instead of searching the whole list for each address.
   // Concurrently prepended slabs supply no credit in this conservative scan.
-  while (next_slab) {
+  while (next_slab && scan_time_left()) {
     uintptr_t address = 0;
     size_t logical_page = 0, bytes = 0;
     std::array<bool, kMaxSlabDataPages + 1> charged{};
@@ -884,21 +1092,22 @@ MemoryLimitPool::read_background_resident_sample() {
     std::unique_lock<std::mutex> lock(pool.cache_mapping_mutex_,
                                       std::try_to_lock);
     if (lock)
-      for (auto *mapping = pool.cache_mappings_; mapping;
+      for (auto *mapping = pool.cache_mappings_; mapping && scan_time_left();
            mapping = mapping->mapped_next)
         ++mappings_left;
   }
-  while (mappings_left != 0) {
+  while (mappings_left != 0 && scan_time_left()) {
     size_t count = 0;
     {
       std::unique_lock<std::mutex> lock(pool.cache_mapping_mutex_,
                                         std::try_to_lock);
       if (!lock) break;
       auto *mapping = pool.cache_mappings_;
-      while (mapping && reinterpret_cast<uintptr_t>(mapping->data) < cursor)
+      while (mapping && reinterpret_cast<uintptr_t>(mapping->data) < cursor &&
+             scan_time_left())
         mapping = mapping->mapped_next;
-      for (size_t copied = 0;
-           mapping && mappings_left && copied < ranges.size();
+      for (size_t copied = 0; mapping && mappings_left &&
+                              copied < ranges.size() && scan_time_left();
            ++copied, --mappings_left) {
         const auto address = reinterpret_cast<uintptr_t>(mapping->data);
         if (mapping->bytes > std::numeric_limits<uintptr_t>::max() - address)
@@ -924,19 +1133,21 @@ MemoryLimitPool::read_background_resident_sample() {
   {
     std::unique_lock<std::mutex> lock(pool.retained_mutex_, std::try_to_lock);
     if (lock)
-      for (auto *block = pool.retained_mappings_; block;
+      for (auto *block = pool.retained_mappings_; block && scan_time_left();
            block = block->mapped_next)
         ++retained_left;
   }
-  while (retained_left != 0) {
+  while (retained_left != 0 && scan_time_left()) {
     size_t count = 0;
     {
       std::unique_lock<std::mutex> lock(pool.retained_mutex_, std::try_to_lock);
       if (!lock) break;
       auto *block = pool.retained_mappings_;
-      while (block && reinterpret_cast<uintptr_t>(block) < cursor)
+      while (block && reinterpret_cast<uintptr_t>(block) < cursor &&
+             scan_time_left())
         block = block->mapped_next;
-      for (size_t copied = 0; block && retained_left && copied < ranges.size();
+      for (size_t copied = 0;
+           block && retained_left && copied < ranges.size() && scan_time_left();
            ++copied, --retained_left) {
         const uintptr_t address = reinterpret_cast<uintptr_t>(block);
         const size_t bytes = block->bytes();
@@ -961,20 +1172,22 @@ MemoryLimitPool::read_background_resident_sample() {
     std::unique_lock<std::mutex> lock(pool.queue_memory_mutex_,
                                       std::try_to_lock);
     if (lock)
-      for (auto *mapping = pool.queue_mappings_; mapping;
+      for (auto *mapping = pool.queue_mappings_; mapping && scan_time_left();
            mapping = mapping->next)
         ++queue_left;
   }
-  while (queue_left != 0) {
+  while (queue_left != 0 && scan_time_left()) {
     size_t count = 0;
     {
       std::unique_lock<std::mutex> lock(pool.queue_memory_mutex_,
                                         std::try_to_lock);
       if (!lock) break;
       auto *mapping = pool.queue_mappings_;
-      while (mapping && reinterpret_cast<uintptr_t>(mapping->data) < cursor)
+      while (mapping && reinterpret_cast<uintptr_t>(mapping->data) < cursor &&
+             scan_time_left())
         mapping = mapping->next;
-      for (size_t copied = 0; mapping && queue_left && copied < ranges.size();
+      for (size_t copied = 0;
+           mapping && queue_left && copied < ranges.size() && scan_time_left();
            ++copied, --queue_left) {
         const auto address = reinterpret_cast<uintptr_t>(mapping->data);
         if (mapping->bytes > std::numeric_limits<uintptr_t>::max() - address)
@@ -1022,12 +1235,19 @@ void MemoryLimitPool::register_retained_mapping(RetainedBlock *block) {
 bool MemoryLimitPool::unmap_retained_mapping(RetainedBlock *block) {
   auto *previous = block->mapped_prev;
   auto *next = block->mapped_next;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  ProcessRssBudget::FilledRange fill{block->bytes(), block->bytes(), 0,
+                                     block->filled_epoch};
+#endif
 #if defined(_WIN32)
   const bool unmapped = ::VirtualFree(block, 0, MEM_RELEASE) != 0;
 #else
   const bool unmapped = ::munmap(block, block->bytes()) == 0;
 #endif
   if (!unmapped) return false;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  process_rss_.retire_fill(fill);
+#endif
   if (previous)
     previous->mapped_next = next;
   else
@@ -1091,7 +1311,15 @@ void *MemoryLimitPool::acquire_retained_block(size_t bytes, bool metadata) {
     return nullptr;
   }
   const auto projection = process_rss_.finish_reservation(charge, true);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  touch_fresh_pages(raw, charge);
+#endif
   auto *block = new (raw) RetainedBlock(charge, metadata, projection);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  ProcessRssBudget::FilledRange fill;
+  process_rss_.finish_fill(fill, charge);
+  block->filled_epoch = fill.epoch;
+#endif
   retained_block_bytes_.fetch_add(charge, std::memory_order_relaxed);
   register_retained_mapping(block);
   return reinterpret_cast<char *>(block) + kRetainedBlockHeaderBytes;
@@ -1122,7 +1350,7 @@ void MemoryLimitPool::release_retained_block(void *data) {
     std::lock_guard<std::mutex> lock(retained_mutex_);
     const size_t bytes = block->bytes();
     const auto projection = ProcessRssBudget::MappingProjection::ForReuse(
-        bytes, block->projection, block->creation);
+        bytes, block->projection, block->creation_stamp());
     auto *counter =
         block->metadata() ? &metadata_used_size_ : &external_used_size_;
     // Retained mappings share the idle reserve with free data pages. Returning
@@ -1162,7 +1390,7 @@ size_t MemoryLimitPool::trim_retained_blocks(size_t bytes_needed) {
     auto *next = block->next;
     const size_t bytes = block->bytes();
     const auto projection = ProcessRssBudget::MappingProjection::ForReuse(
-        bytes, block->projection, block->creation);
+        bytes, block->projection, block->creation_stamp());
     const bool unmapped = unmap_retained_mapping(block);
     if (!unmapped) {
       // A failed OS release must not create reusable budget.
@@ -1363,6 +1591,31 @@ size_t BlockEvictionQueue::batch_recycle(size_t count) {
 
 size_t BlockEvictionQueue::batch_recycle(size_t count, bool age_protected) {
   return batch_recycle_impl(count, count, age_protected);
+}
+
+void BlockEvictionQueue::reclaim_clean_page(const VectorPageTable *requester,
+                                            size_t &remaining_candidates) {
+  if (remaining_candidates == 0) return;
+  // Protect the owner and advance the scan without waiting on another pass.
+  std::unique_lock<std::shared_mutex> lock(valid_owners_mutex_,
+                                           std::try_to_lock);
+  if (!lock) return;
+
+  // Sample only page tables. The ordinary queue can also contain decoded
+  // columns and other caches with their own locks and eviction callbacks.
+  for (size_t i = 0; i < valid_owners_.size() && remaining_candidates; ++i) {
+    if (next_clean_reclaim_owner_ == valid_owners_.end()) {
+      next_clean_reclaim_owner_ = valid_owners_.begin();
+    }
+    auto *owner = *next_clean_reclaim_owner_++;
+    --remaining_candidates;
+    auto *pages = dynamic_cast<VectorPageTable *>(owner);
+    if (pages && pages != requester &&
+        pages->try_reclaim_clean_page(remaining_candidates,
+                                      &pages->next_clean_reclaim_page_)) {
+      return;
+    }
+  }
 }
 
 size_t BlockEvictionQueue::reclaim_for_allocation(size_t bytes) {
@@ -1797,6 +2050,9 @@ MemoryLimitPool::PageAllocation MemoryLimitPool::acquire_slab_buffer(
       }
       return nullptr;
     }
+#if defined(__APPLE__) && TARGET_OS_OSX
+    *static_cast<volatile char *>(page) = 0;
+#endif
     ++slab->committed_pages;
     process_rss_.commit_reusable_page(slab->page_size, slab->projections,
                                       page_index - 1);
@@ -1848,6 +2104,9 @@ MemoryLimitPool::PageAllocation MemoryLimitPool::acquire_slab_buffer(
   ReclaimableSlab *slab = new (mapping.base) ReclaimableSlab(
       this, mapping.reservation_base, mapping.reservation_size, page_size);
   slab->header_projection = process_rss_.finish_reservation(page_size, true);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  process_rss_.finish_fill(slab->header_fill, page_size);
+#endif
   slab->next = slabs_;
   slabs_ = slab;
   allocation_slab_ = slab;
@@ -1988,9 +2247,24 @@ bool MemoryLimitPool::configure_process_rss_limit(size_t bytes,
     return {MemoryHelper::SelfRSS(), 0};
   };
 #endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+  auto process_reader = +[]() -> ProcessRssBudget::ProcessSample {
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (::task_info(::mach_task_self(), TASK_VM_INFO,
+                    reinterpret_cast<task_info_t>(&info),
+                    &count) != KERN_SUCCESS ||
+        count < TASK_VM_INFO_REV1_COUNT)
+      return {};
+    return {size_t(info.resident_size), size_t(info.phys_footprint)};
+  };
+  resident_reader = nullptr;
+#else
+  ProcessRssBudget::ProcessReader process_reader = nullptr;
+#endif
   const bool configured = process_rss_.configure(
       bytes, &MemoryHelper::SelfRSS, NativeApplicationMemoryReader(),
-      permanent_backing, resident_reader);
+      permanent_backing, resident_reader, process_reader);
   bg_cv_.notify_one();
   return configured;
 }
@@ -2112,9 +2386,16 @@ int MemoryLimitPool::init(size_t pool_size) {
       retained_block_bytes_.load(std::memory_order_relaxed) != 0) {
     return -1;
   }
+  auto retire_queue_charge = [this](size_t charge) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    for (auto *m = queue_mappings_; m; m = m->next)
+      process_rss_.retire_fill(m->fill);
+#endif
+    release_metadata(charge);
+  };
   const size_t old_charge = queue_charged_size_.exchange(0);
   if (old_charge != 0) {
-    release_metadata(old_charge);
+    retire_queue_charge(old_charge);
   }
   pool_size_.store(0, std::memory_order_relaxed);
   process_rss_.configure(0, nullptr);
@@ -2126,6 +2407,10 @@ int MemoryLimitPool::init(size_t pool_size) {
     used_size_.fetch_add(queue_bytes, std::memory_order_relaxed);
     committed_size_.fetch_add(queue_bytes, std::memory_order_relaxed);
     process_rss_.account(queue_bytes);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    for (auto *m = queue_mappings_; m; m = m->next)
+      process_rss_.finish_fill(m->fill, m->touched);
+#endif
   }
   initialized_.store(true, std::memory_order_release);
   queue_lock.unlock();
@@ -2136,14 +2421,14 @@ int MemoryLimitPool::init(size_t pool_size) {
       start_background_evictor();
     } catch (const std::exception &e) {
       std::lock_guard<std::mutex> lock(queue_memory_mutex_);
-      release_metadata(queue_charged_size_.exchange(0));
+      retire_queue_charge(queue_charged_size_.exchange(0));
       pool_size_.store(0, std::memory_order_relaxed);
       initialized_.store(false, std::memory_order_release);
       LOG_ERROR("Failed to start the shared-cache evictor: %s", e.what());
       return -1;
     } catch (...) {
       std::lock_guard<std::mutex> lock(queue_memory_mutex_);
-      release_metadata(queue_charged_size_.exchange(0));
+      retire_queue_charge(queue_charged_size_.exchange(0));
       pool_size_.store(0, std::memory_order_relaxed);
       initialized_.store(false, std::memory_order_release);
       LOG_ERROR(
@@ -2192,8 +2477,8 @@ void MemoryLimitPool::background_evict_loop() {
   bool reclaim_to_low = false;
   auto last_process_reclaim = std::chrono::steady_clock::time_point{};
 #if (defined(__linux__) && !defined(__ANDROID__)) || \
-    (defined(__APPLE__) && TARGET_OS_OSX)
-#if defined(__linux__)
+    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32)
   // This proves overlap, rather than observing RSS or admitting allocations.
   // Foreground RSS checks keep their 20 ms cadence; retirement-driven pressure
   // still requests an immediate proof. Avoid page-table walks on a steady
@@ -2205,6 +2490,9 @@ void MemoryLimitPool::background_evict_loop() {
   auto last_owned_sample = std::chrono::steady_clock::time_point{};
   uint64_t confirmed_generation = 0;
   const auto refresh_owned_sample = [&] {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    if (process_rss_.uses_footprint()) return;
+#endif
     const auto generation = process_rss_.resident_generation();
     // A mandatory waiter can exhaust the conservative overlap projection
     // while measured RSS remains below its limit but inside hysteresis.
@@ -2235,7 +2523,9 @@ void MemoryLimitPool::background_evict_loop() {
     // watermarks. Keep the background queue progressing at that boundary,
     // but do not reclaim when only non-evictable fixed reservations remain.
     return used_size_.load(std::memory_order_relaxed) > fixed_used() &&
-           (is_page_full() || process_rss_.pressure());
+           (page_capacity_full() ||
+            (process_rss_.pressure() &&
+             !defer_optional_cache_reclaim(page_buffer_size())));
   };
   while (bg_running_.load()) {
     {
@@ -2254,15 +2544,22 @@ void MemoryLimitPool::background_evict_loop() {
     const size_t requested =
         cache_reclaim_requested_.exchange(0, std::memory_order_relaxed);
     process_rss_.refresh();
-#if (defined(__linux__) && !defined(__ANDROID__)) || \
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32) || \
     (defined(__APPLE__) && TARGET_OS_OSX)
     refresh_owned_sample();
 #endif
-    if (requested && (used() > low_watermark() || process_rss_.pressure())) {
+    if (requested && !defer_optional_cache_reclaim(requested) &&
+        (used() > low_watermark() || process_rss_.pressure())) {
       reclaim_to_low = true;
+#if defined(__APPLE__) && TARGET_OS_OSX
+      const auto before = process_rss_.before_eviction();
+#endif
       const size_t n =
           BlockEvictionQueue::get_instance().reclaim_for_allocation(requested);
       bg_evicted_buffers_.fetch_add(n, std::memory_order_relaxed);
+#if defined(__APPLE__) && TARGET_OS_OSX
+      if (n) process_rss_.after_eviction(before);
+#endif
     }
     if (process_rss_.limit()) capacity_cv_.notify_all();
     const auto now = std::chrono::steady_clock::now();
@@ -2272,8 +2569,12 @@ void MemoryLimitPool::background_evict_loop() {
       // RocksDB has a separate cache budget. Retire its unpinned entries too,
       // including when vector pages cannot make further reclamation progress.
       reclaim_process_cache([&] {
+#if defined(__APPLE__) && TARGET_OS_OSX
+        process_rss_.refresh_after_reclaim(std::nullopt);
+#else
         process_rss_.refresh(true);
-#if (defined(__linux__) && !defined(__ANDROID__)) || \
+#endif
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32) || \
     (defined(__APPLE__) && TARGET_OS_OSX)
         refresh_owned_sample();
 #endif
@@ -2314,6 +2615,9 @@ void MemoryLimitPool::background_evict_loop() {
           std::max(page_buffer_size(), used - std::min(used, low));
       const size_t pages =
           std::min<size_t>(64, (bytes - 1) / page_buffer_size() + 1);
+#if defined(__APPLE__) && TARGET_OS_OSX
+      const auto before = process_rss_.before_eviction();
+#endif
       size_t n =
           evictable_cache_used() != 0
               ? BlockEvictionQueue::get_instance().reclaim_for_allocation(
@@ -2331,12 +2635,17 @@ void MemoryLimitPool::background_evict_loop() {
       bg_evicted_buffers_.fetch_add(n, std::memory_order_relaxed);
       if (process_rss_.pressure()) {
         trim_idle_buffers();
+#if !defined(__APPLE__) || !TARGET_OS_OSX
         process_rss_.refresh(true);
-#if (defined(__linux__) && !defined(__ANDROID__)) || \
+#endif
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32) || \
     (defined(__APPLE__) && TARGET_OS_OSX)
         refresh_owned_sample();
 #endif
       }
+#if defined(__APPLE__) && TARGET_OS_OSX
+      process_rss_.after_eviction(before);
+#endif
     }
     if (used_size_.load() <= low && !page_admission_pressure())
       reclaim_to_low = false;
@@ -2442,49 +2751,70 @@ bool MemoryLimitPool::wait_for_available(const size_t buffer_size,
 bool MemoryLimitPool::wait_for_available(size_t buffer_size,
                                          std::chrono::milliseconds timeout,
                                          bool required) {
+  const auto context = read_admission_context;
+  const auto stopped = [&] { return context && context->cancelled(); };
+  if (stopped()) return false;
   if (buffer_size == 0) return true;
+  const auto ready = [this, buffer_size, required] {
+    const size_t capacity = pool_size_.load(std::memory_order_relaxed);
+    const size_t used = used_size_.load(std::memory_order_relaxed);
+    if (capacity < used || buffer_size > capacity - used) {
+      return false;
+    }
+    if (buffer_size > process_rss_.available()) return false;
+    if (!required && process_rss_.pressure()) return false;
+    // A page can be denied below the total capacity: unconsumed external
+    // cache headroom is not available to page admission. Use the same
+    // page-limit predicate as eviction instead of turning backpressure
+    // into immediate successful waits while pages still cannot fit.
+    if (!is_cacheable_buffer_size(buffer_size)) return true;
+    const size_t limit = page_admission_limit();
+    if (used >= limit || buffer_size > limit - used) return false;
+    for (const auto &shard : free_shards_)
+      if (shard.count.load(std::memory_order_relaxed) != 0) return true;
+    const size_t committed = committed_size_.load(std::memory_order_relaxed);
+    const size_t fixed = fixed_used();
+    const size_t backed = committed > fixed ? committed - fixed : 0;
+    const size_t slots_per_slab = slab_size() / buffer_size - 1;
+    const size_t slabs = slab_count_.load(std::memory_order_relaxed);
+    // A full slab needs another resident header as well as the payload.
+    // Otherwise an apparent one-page allowance causes immediate waits
+    // to spin out before the dirty-writeback worker can run. Outstanding
+    // non-page backing only makes this hint conservative; allocation is
+    // retried after a timeout, without taking allocator locks under CV.
+    const bool has_slot =
+        slabs != 0 && backed / buffer_size / slabs < slots_per_slab;
+    const size_t extra = has_slot ? 0 : buffer_size;
+    return committed <= capacity && buffer_size <= capacity - committed &&
+           extra <= capacity - committed - buffer_size &&
+           extra <= capacity - used - buffer_size;
+  };
+  if (no_admission_wait) return ready();
+  if (context && timeout > std::chrono::milliseconds::zero()) {
+    if (ready()) return true;
+    context->start_contention();
+  }
+  auto wait_end = CurrentAdmissionDeadline();
+  const bool scoped = wait_end != AdmissionClock::time_point::max();
+  if (scoped) {
+    const auto now = AdmissionClock::now();
+    if (wait_end <= now || timeout <= std::chrono::milliseconds::zero())
+      return ready();
+    if (timeout < std::chrono::ceil<std::chrono::milliseconds>(wait_end - now))
+      wait_end = now + timeout;
+  }
   capacity_waits_.fetch_add(1, std::memory_order_relaxed);
+  ReadAdmissionContext::WakeOnCancel wake(context.get(), capacity_mutex_,
+                                          capacity_cv_);
   std::unique_lock<std::mutex> lock(capacity_mutex_);
+  const auto ready_or_stopped = [&] { return stopped() || ready(); };
   const bool available =
-      capacity_cv_.wait_for(lock, timeout, [this, buffer_size, required] {
-        const size_t capacity = pool_size_.load(std::memory_order_relaxed);
-        const size_t used = used_size_.load(std::memory_order_relaxed);
-        if (capacity < used || buffer_size > capacity - used) {
-          return false;
-        }
-        if (buffer_size > process_rss_.available()) return false;
-        if (!required && process_rss_.pressure()) return false;
-        // A page can be denied below the total capacity: unconsumed external
-        // cache headroom is not available to page admission. Use the same
-        // page-limit predicate as eviction instead of turning backpressure
-        // into immediate successful waits while pages still cannot fit.
-        if (!is_cacheable_buffer_size(buffer_size)) return true;
-        const size_t limit = page_admission_limit();
-        if (used >= limit || buffer_size > limit - used) return false;
-        for (const auto &shard : free_shards_)
-          if (shard.count.load(std::memory_order_relaxed) != 0) return true;
-        const size_t committed =
-            committed_size_.load(std::memory_order_relaxed);
-        const size_t fixed = fixed_used();
-        const size_t backed = committed > fixed ? committed - fixed : 0;
-        const size_t slots_per_slab = slab_size() / buffer_size - 1;
-        const size_t slabs = slab_count_.load(std::memory_order_relaxed);
-        // A full slab needs another resident header as well as the payload.
-        // Otherwise an apparent one-page allowance causes immediate waits
-        // to spin out before the dirty-writeback worker can run. Outstanding
-        // non-page backing only makes this hint conservative; allocation is
-        // retried after a timeout, without taking allocator locks under CV.
-        const bool has_slot =
-            slabs != 0 && backed / buffer_size / slabs < slots_per_slab;
-        const size_t extra = has_slot ? 0 : buffer_size;
-        return committed <= capacity && buffer_size <= capacity - committed &&
-               extra <= capacity - committed - buffer_size &&
-               extra <= capacity - used - buffer_size;
-      });
+      scoped ? capacity_cv_.wait_until(lock, wait_end, ready_or_stopped)
+             : capacity_cv_.wait_for(lock, timeout, ready_or_stopped);
   if (!available) {
     capacity_wait_timeouts_.fetch_add(1, std::memory_order_relaxed);
   }
-  return available;
+  return available && !stopped();
 }
 
 bool MemoryLimitPool::try_charge_external(const size_t buffer_size) {
@@ -2501,6 +2831,18 @@ bool MemoryLimitPool::try_charge_workspace(size_t buffer_size,
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   return try_charge_fixed_with_wait(buffer_size, &external_used_size_,
                                     Backing::kLive, materialization);
+}
+
+bool MemoryLimitPool::recover_process_reservation(size_t bytes) {
+  if (!process_rss_.has_resident_uncertainty() ||
+      !bg_running_.load(std::memory_order_acquire))
+    return process_rss_.available() >= bytes && process_rss_.try_reserve(bytes);
+  std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+  const auto admit = [&](AdmissionDenials *denials) {
+    return process_rss_.try_reserve(bytes, denials ? &denials->rss : nullptr,
+                                    denials ? &denials->rss_watch : nullptr);
+  };
+  return try_admit({0, bytes}, admit, true, /*reclaim_inline=*/false);
 }
 
 bool MemoryLimitPool::try_charge_process_backing(size_t bytes,
@@ -2720,11 +3062,15 @@ size_t MemoryLimitPool::admission_shortfall(AdmissionRequest request) const {
 
 template <typename Admit>
 bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
-                                bool wait) {
+                                bool wait, bool reclaim_inline) {
   using Clock = std::chrono::steady_clock;
   using std::chrono::milliseconds;
   const bool reuse = request.native_bytes == 0 && request.rss_bytes == 0;
   const bool required = wait;
+  auto *no_wait = no_admission_wait;
+  const auto context = read_admission_context;
+  const auto stopped = [&] { return context && context->cancelled(); };
+  if (stopped()) return false;
   AdmissionDenials denials(request.native_bytes, request.rss_bytes,
                            process_rss_);
   auto unregister_native = ScopeGuard::Make([&] {
@@ -2735,9 +3081,11 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
            request.rss_bytes > rss_allocation_limit();
   };
   const auto try_once = [&] {
+    if (stopped()) return false;
     denials.reset_attempt();
-    const bool admitted = admit(wait ? &denials : nullptr);
-    if (admitted || !wait) return admitted;
+    const bool observe_denial = wait && !no_wait;
+    const bool admitted = admit(observe_denial ? &denials : nullptr);
+    if (admitted || !observe_denial) return admitted;
     if (!denials.rss && request.rss_bytes && !impossible()) {
       const auto rss =
           process_rss_.observe_denial(request.rss_bytes, denials.rss_watch);
@@ -2748,9 +3096,62 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
   // The deadline bounds waiting and starting another reclaim pass. A
   // synchronous reclaim already in progress can finish after the deadline.
   if (try_once()) return true;
+  if (stopped()) return false;
+  if (no_wait) {
+    const auto decline = [no_wait] {
+      for (auto *scope = no_wait; scope; scope = scope->previous_) {
+        scope->denied_ = true;
+      }
+      return false;
+    };
+    const auto time_left = [&] {
+      const auto deadline = CurrentAdmissionDeadline();
+      return !stopped() &&
+             (deadline == Clock::time_point::max() || Clock::now() < deadline);
+    };
+    // A reclaimer's own speculative allocation does not belong to the
+    // foreground attempt or decide whether that caller should retry.
+    if (no_wait_reclaim_active) return false;
+    if (impossible() || !time_left()) return decline();
+    no_wait_reclaim_active = true;
+    auto finish_recovery =
+        ScopeGuard::Make([] { no_wait_reclaim_active = false; });
+    const auto refresh = [&] {
+      if (request.rss_bytes || reuse)
+        process_rss_.refresh_after_reclaim(request.rss_bytes);
+    };
+
+    // First discard idle backing. If this is insufficient, give evictable
+    // owners one normal bounded pass, without joining capacity waiters.
+    size_t shortfall = admission_shortfall(request);
+    if (shortfall) trim_free_buffers(shortfall);
+    refresh();
+    if (time_left() && try_once()) return true;
+    shortfall = admission_shortfall(request);
+    if (reclaim_inline && shortfall) {
+      bool maintenance;
+      {
+        std::lock_guard<std::mutex> lock(bg_identity_mutex_);
+        maintenance = bg_identity_ == std::this_thread::get_id();
+      }
+      if (!maintenance && time_left() &&
+          BlockEvictionQueue::get_instance().reclaim_for_allocation(
+              shortfall)) {
+        trim_free_buffers(admission_shortfall(request));
+        refresh();
+        if (time_left() && try_once()) return true;
+      }
+    }
+    bg_cv_.notify_one();
+    high_watermark_hits_.fetch_add(1, std::memory_order_relaxed);
+    return decline();
+  }
+  if (wait && context && !impossible()) context->start_contention();
   const auto denied_at = Clock::now();
-  const auto first_wait_end = denied_at + milliseconds(100);
-  const auto deadline = denied_at + std::chrono::seconds(5);
+  const auto deadline =
+      std::min(CurrentAdmissionDeadline(), denied_at + std::chrono::seconds(5));
+  if (deadline <= denied_at) return false;
+  const auto first_wait_end = std::min(deadline, denied_at + milliseconds(100));
   const auto retry = [&] { return Clock::now() < deadline && try_once(); };
   // Maintenance can release idle backing and prove residency itself, but
   // cannot wait for its own worker or recursively invoke eviction owners.
@@ -2801,20 +3202,18 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
   };
   const auto refresh_after_reclaim = [&] {
     if (!request.rss_bytes && !reuse) return;
-    if (required)
-      process_rss_.refresh_after_reclaim(request.rss_bytes);
-    else
-      process_rss_.refresh(true);
+    process_rss_.refresh_after_reclaim(
+        required ? std::optional<size_t>(request.rss_bytes) : std::nullopt);
   };
 
   // Close the race between the first denial and publishing priority.
   if (wait && retry()) return true;
   size_t previous_shortfall = std::numeric_limits<size_t>::max();
-  while (Clock::now() < deadline) {
+  while (!stopped() && Clock::now() < deadline) {
     const size_t shortfall = admission_shortfall(request);
     // Retry inline only after useful reclamation. A failed combined RSS gate
     // must never retry merely because either component would fit by itself.
-    if (shortfall && shortfall < previous_shortfall) {
+    if (reclaim_inline && shortfall && shortfall < previous_shortfall) {
       previous_shortfall = shortfall;
       if (trim_free_buffers(shortfall) != 0) {
         refresh_after_reclaim();
@@ -2843,19 +3242,22 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
         break;
       }
     }
-    if (!wait || Clock::now() >= deadline || impossible()) break;
+    if (!wait || stopped() || Clock::now() >= deadline || impossible()) break;
     // Recovery at the gate that just refused admission can require a new
     // sample, even if the cached headroom has not increased yet.
     const auto room = room_for_request();
     capacity_waits_.fetch_add(1, std::memory_order_relaxed);
     {
+      ReadAdmissionContext::WakeOnCancel wake(context.get(), capacity_mutex_,
+                                              capacity_cv_);
       std::unique_lock<std::mutex> lock(capacity_mutex_);
       const auto now = Clock::now();
       const auto poll_until =
           now < first_wait_end ? first_wait_end : now + milliseconds(100);
       const bool progress =
           capacity_cv_.wait_until(lock, std::min(deadline, poll_until), [&] {
-            if (denials.used.changed_since_attempt(
+            if (stopped() ||
+                denials.used.changed_since_attempt(
                     used_release_generation_.load(std::memory_order_acquire)) ||
                 denials.committed.changed_since_attempt(
                     committed_release_generation_.load(
@@ -2870,6 +3272,7 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
       if (!progress)
         capacity_wait_timeouts_.fetch_add(1, std::memory_order_relaxed);
     }
+    if (stopped()) return false;
     // The final timed wait can end before an unannounced RSS drop has been
     // sampled. Retry once after every wake without starting another wait.
     if (try_once()) return true;
@@ -3085,7 +3488,9 @@ void MemoryLimitPool::release_unmapped_cache(
 }
 
 void MemoryLimitPool::request_cache_reclaim(size_t bytes) {
-  if (!bytes || evictable_cache_used() == 0) return;
+  if (!bytes || evictable_cache_used() == 0 ||
+      defer_optional_cache_reclaim(bytes))
+    return;
   size_t previous = cache_reclaim_requested_.load(std::memory_order_relaxed);
   while (previous < bytes && !cache_reclaim_requested_.compare_exchange_weak(
                                  previous, bytes, std::memory_order_relaxed)) {
@@ -3112,7 +3517,7 @@ void MemoryLimitPool::register_cache_mapping(CacheBuffer *buffer) {
 }
 
 bool MemoryLimitPool::unmap_cache_mapping(CacheBuffer *buffer) {
-  std::lock_guard<std::mutex> lock(cache_mapping_mutex_);
+  std::unique_lock<std::mutex> lock(cache_mapping_mutex_);
   if (!File::TryMemoryUnmap(buffer->data, buffer->bytes)) return false;
   if (buffer->mapped_prev)
     buffer->mapped_prev->mapped_next = buffer->mapped_next;
@@ -3121,6 +3526,10 @@ bool MemoryLimitPool::unmap_cache_mapping(CacheBuffer *buffer) {
   if (buffer->mapped_next)
     buffer->mapped_next->mapped_prev = buffer->mapped_prev;
   buffer->mapped_prev = buffer->mapped_next = nullptr;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  lock.unlock();
+  process_rss_.retire_fill(buffer->fill);
+#endif
   return true;
 }
 
@@ -3145,11 +3554,41 @@ MemoryLimitPool::WorkspaceBuffer *MemoryLimitPool::try_acquire_workspace_buffer(
   }
   buffer->bytes = bytes;
   buffer->stamp = pending.commit_mapping();
+#if defined(__APPLE__) && TARGET_OS_OSX
+  touch_fresh_pages(buffer->data, bytes);
+  process_rss_.finish_fill(buffer->fill, bytes);
+#endif
+
   metadata.commit();
   // A mapping can witness residency only after its pending debit commits.
   // The existing sampler counts private resident pages, not virtual capacity.
   register_cache_mapping(buffer);
   return buffer;
+}
+
+bool MemoryLimitPool::shrink_workspace_buffer(WorkspaceBuffer *buffer,
+                                              size_t bytes) {
+  if (!buffer || !bytes || bytes > buffer->bytes ||
+      bytes % MemoryHelper::PageSize() != 0) {
+    return false;
+  }
+  const size_t released = buffer->bytes - bytes;
+  if (!released) return true;
+  {
+    std::lock_guard<std::mutex> lock(cache_mapping_mutex_);
+    auto *tail = buffer->data + bytes;
+#if defined(_WIN32)
+    if (!::VirtualFree(tail, released, MEM_DECOMMIT)) return false;
+#else
+    if (!File::TryMemoryUnmap(tail, released)) return false;
+#endif
+    buffer->bytes = bytes;
+  }
+#if defined(__APPLE__) && TARGET_OS_OSX
+  process_rss_.retire_fill(buffer->fill, bytes);
+#endif
+  release_unmapped_external(released, buffer->stamp);
+  return true;
 }
 
 bool MemoryLimitPool::release_workspace_buffer(WorkspaceBuffer *buffer) {
