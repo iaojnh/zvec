@@ -25,6 +25,7 @@
 #include <zvec/db/index_params.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/type.h>
+#include "db/common/managed_arrow.h"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
@@ -68,34 +69,42 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
   auto state_ptr = std::make_shared<State>(shared_from_this());
   return [state_ptr = std::move(state_ptr)]() mutable
          -> arrow::Future<std::optional<cp::ExecBatch>> {
-    auto &state = *state_ptr;
-    if (!state.iter_) {
-      auto vector_ret = state.self_->prepare();
-      if (!vector_ret) {
-        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("prepare vector failed:",
-                                          vector_ret.error().c_str()));
+    try {
+      auto &state = *state_ptr;
+      if (!state.iter_) {
+        auto vector_ret = state.self_->prepare();
+        if (!vector_ret) {
+          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+              detail::ArrowReadStatus(vector_ret.error(),
+                                      "prepare vector failed:"));
+        }
+        state.vector_result_ = vector_ret.value();
+        state.iter_ = state.vector_result_->create_iterator();
       }
-      state.vector_result_ = vector_ret.value();
-      state.iter_ = state.vector_result_->create_iterator();
-    }
 
-    // check if there is any data
-    if (!state.iter_->valid()) {
-      // return empty optional to indicate end
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          std::nullopt);
-    }
+      // check if there is any data
+      if (!state.iter_->valid()) {
+        // return empty optional to indicate end
+        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+            std::nullopt);
+      }
 
-    auto record_batch = state.collect_batch();
-    if (!record_batch.ok()) {
+      auto record_batch = state.collect_batch();
+      if (!record_batch.ok()) {
+        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+            record_batch.status());
+      }
+      cp::ExecBatch exec_batch(*record_batch.ValueOrDie());
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::ExecutionError("collect batch failed:",
-                                        record_batch.status().ToString()));
+          std::move(exec_batch));
+    } catch (const detail::ParquetOpenError &error) {
+      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+          detail::ArrowReadStatus(error.status()));
+    } catch (const std::bad_alloc &error) {
+      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+          detail::ArrowReadAllocationError(error,
+                                           "Query result allocation refused"));
     }
-    cp::ExecBatch exec_batch(*record_batch.ValueOrDie());
-    return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-        std::move(exec_batch));
   };
 }
 
@@ -218,8 +227,9 @@ VectorRecallNode::State::collect_batch() {
   // collect a batch
   std::vector<int> indices;
   indices.reserve(self_->batch_size_);
-  arrow::FloatBuilder builder;
-  arrow::StringBuilder group_id_builder;
+  auto *pool = self_->segment_->query_memory_pool();
+  arrow::FloatBuilder builder(pool);
+  arrow::StringBuilder group_id_builder(pool);
   for (int i = 0; iter_->valid() && i < self_->batch_size_;
        i++, iter_->next()) {
     indices.push_back(iter_->doc_id());
@@ -232,15 +242,13 @@ VectorRecallNode::State::collect_batch() {
   if (!table) {
     return arrow::Status::ExecutionError("fetch table failed");
   }
-  auto batch = table->CombineChunksToBatch();
+  auto batch = table->CombineChunksToBatch(pool);
   if (!batch.ok()) {
-    return arrow::Status::ExecutionError("combine chunks to batch failed:",
-                                         batch.status().ToString());
+    return batch.status();
   }
   auto score_array = builder.Finish();
   if (!score_array.ok()) {
-    return arrow::Status::ExecutionError("finish builder failed:",
-                                         score_array.status().ToString());
+    return score_array.status();
   }
   auto record_batch = std::move(batch.ValueUnsafe());
   ARROW_ASSIGN_OR_RAISE(
@@ -259,8 +267,8 @@ VectorRecallNode::State::collect_batch() {
             *self_->segment_, field.field_name, indices);
       }
       if (!array_res) {
-        return arrow::Status::ExecutionError("fetch vector failed:",
-                                             array_res.error().c_str());
+        return detail::ArrowReadStatus(array_res.error(),
+                                       "fetch vector failed: ");
       }
       ARROW_ASSIGN_OR_RAISE(
           record_batch,
@@ -272,8 +280,7 @@ VectorRecallNode::State::collect_batch() {
   if (self_->query_info_->group_by()) {
     auto group_id_array = group_id_builder.Finish();
     if (!group_id_array.ok()) {
-      return arrow::Status::ExecutionError("finish group id builder failed:",
-                                           group_id_array.status().ToString());
+      return group_id_array.status();
     }
     ARROW_ASSIGN_OR_RAISE(
         record_batch,

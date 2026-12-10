@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "zvec/db/config.h"
+#include <limits>
 #include <gtest/gtest.h>
 #include "zvec/db/status.h"
 
@@ -47,6 +48,7 @@ TEST_F(ConfigTest, InitializeWithDefaultConfig) {
 
   // Verify default values
   ASSERT_GT(GlobalConfig::Instance().memory_limit_bytes(), 0);
+  ASSERT_EQ(GlobalConfig::Instance().process_rss_limit_bytes(), 0u);
   ASSERT_EQ(GlobalConfig::Instance().log_level(),
             GlobalConfig::LogLevel::kWarn);
   ASSERT_EQ(GlobalConfig::Instance().log_type(), "ConsoleLogger");
@@ -126,6 +128,14 @@ TEST_F(ConfigTest, ValidateConfigWithInvalidMemoryLimit) {
   ASSERT_FALSE(status.ok());
   ASSERT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
   ASSERT_NE(status.message().find("memory_limit_bytes must be greater than"),
+            std::string::npos);
+
+  GlobalConfig::ConfigData rss_config;
+  rss_config.process_rss_limit_bytes = std::numeric_limits<uint64_t>::max();
+  status = config_instance.validate(rss_config);
+  ASSERT_FALSE(status.ok());
+  ASSERT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  ASSERT_NE(status.message().find("process_rss_limit_bytes must be less than"),
             std::string::npos);
 }
 

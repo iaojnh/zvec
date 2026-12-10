@@ -13,11 +13,13 @@
 // limitations under the License.
 
 #include "db/sqlengine/planner/segment_node.h"
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <arrow/record_batch.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
+#include "db/common/managed_arrow.h"
 
 namespace zvec::sqlengine {
 
@@ -27,30 +29,39 @@ arrow::AsyncGenerator<std::optional<arrow::compute::ExecBatch>>
 SegmentNode::gen() {
   return [self = shared_from_this()]()
              -> arrow::Future<std::optional<arrow::compute::ExecBatch>> {
-    if (!self->prepared_.exchange(true)) {
+    if (self->thread_pool_ && !self->prepared_.exchange(true)) {
       auto status = self->prepare();
       if (!status.ok()) {
-        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("prepare segment node failed:",
-                                          status.c_str()));
+        return detail::ArrowReadStatus(status, "prepare segment node failed: ");
       }
     }
     // process backward
     std::shared_ptr<arrow::RecordBatch> batch;
-    while (!self->readers_.empty()) {
+    while (!self->readers_.empty() && self->remaining_rows_ != 0) {
       auto &back = self->readers_.back();
+      if (!back) {
+        auto reader = self->segment_plans_.back()->execute_to_reader();
+        if (!reader)
+          return detail::ArrowReadStatus(reader.error(),
+                                         "prepare segment node failed: ");
+        back = std::move(*reader);
+      }
       auto status = back->ReadNext(&batch);
       if (!status.ok()) {
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("read next batch failed:",
-                                          status.ToString()));
+            status);
       }
       if (batch == nullptr) {
         LOG_DEBUG("batch finished: %p", back.get());
         self->readers_.pop_back();
+        self->segment_plans_.pop_back();
         continue;
       }
       LOG_INFO("Segment batch: %p %s", back.get(), batch->ToString().c_str());
+      if (self->remaining_rows_) {
+        *self->remaining_rows_ -=
+            std::min(*self->remaining_rows_, batch->num_rows());
+      }
       cp::ExecBatch exec_batch(*batch);
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
           std::move(exec_batch));
@@ -67,8 +78,8 @@ Status SegmentNode::prepare() {
   std::vector<Result<std::unique_ptr<arrow::RecordBatchReader>>> results;
   results.resize(segment_plans_.size());
   for (size_t i = 0; i < segment_plans_.size(); i++) {
-    auto &plan = segment_plans_[i];
-    group->execute([&, i]() { results[i] = plan->execute_to_reader(); });
+    group->execute(
+        [&, i] { results[i] = segment_plans_[i]->execute_to_reader(); });
   }
   group->wait_finish();
   for (size_t i = 0; i < segment_plans_.size(); i++) {

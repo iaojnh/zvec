@@ -16,6 +16,7 @@
 #include <arrow/api.h>
 #include <zvec/db/doc_iterator.h>
 #include "db/common/constants.h"
+#include "db/common/managed_arrow.h"
 #include "db/doc_iterator_internal.h"
 #include "db/index/common/doc_field_converter.h"
 #include "db/index/segment/filtering_reader.h"
@@ -143,7 +144,7 @@ void DocIterator::close() {
   impl_.reset();
 }
 
-Result<Doc::Ptr> DocIterator::next() {
+Result<Doc::Ptr> DocIterator::next() try {
   if (!impl_) {
     return tl::make_unexpected(Status::InternalError("Iterator is closed"));
   }
@@ -186,8 +187,7 @@ Result<Doc::Ptr> DocIterator::next() {
         std::shared_ptr<arrow::RecordBatch> batch;
         auto status = impl_->current_reader->ReadNext(&batch);
         if (!status.ok()) {
-          impl_->error =
-              Status::InternalError("ReadNext failed: ", status.ToString());
+          impl_->error = detail::ArrowQueryError(status);
           return tl::make_unexpected(impl_->error);
         }
         if (batch && batch->num_rows() > 0) {
@@ -225,6 +225,15 @@ Result<Doc::Ptr> DocIterator::next() {
   }
 
   return impl_->batch_docs[impl_->current_row++];
+} catch (const detail::ParquetOpenError &error) {
+  auto status = error.status();
+  if (impl_) impl_->error = status;
+  return tl::make_unexpected(std::move(status));
+} catch (const std::bad_alloc &error) {
+  auto status = detail::ReadAllocationError(
+      error, "Insufficient memory to read the next document");
+  if (impl_) impl_->error = status;
+  return tl::make_unexpected(std::move(status));
 }
 
 }  // namespace zvec

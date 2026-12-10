@@ -44,6 +44,10 @@ class CombinedRecordBatchReader;
 
 class Segment {
  public:
+  virtual bool uses_buffer_storage() const {
+    return false;
+  }
+  arrow::MemoryPool *query_memory_pool() const;
   using Ptr = std::shared_ptr<Segment>;
 
   // How one query reads forward columns. A null view selects locked
@@ -65,6 +69,10 @@ class Segment {
   // `with_deletion` also requests deletion_filter.
   virtual arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) = 0;
+
+  static Result<Ptr> StageColumnChange(const Ptr &source);
+  static Status PrepareColumnCommit(const Ptr &staged);
+  static void CommitColumnChange(const Ptr &staged) noexcept;
 
   static Result<Ptr> CreateAndOpen(const std::string &path,
                                    const CollectionSchema &schema,
@@ -237,8 +245,17 @@ class Segment {
 
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;
+  static Status FlushForClose(const Ptr &segment);
 
   virtual Status dump() = 0;
+
+  virtual bool sealed() const {
+    return false;
+  }
+
+  virtual bool writable() const {
+    return !sealed();
+  }
 
   // Drops the writing forward block under the exclusive segment lock. Callers
   // must use this instead of meta()->remove_writing_forward_block(): readers

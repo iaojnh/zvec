@@ -86,6 +86,8 @@ class ZVEC_API GlobalConfig : public ailego::Singleton<GlobalConfig> {
   // Configuration data structure
   struct ConfigData {
     uint64_t memory_limit_bytes;
+    // Process-wide RSS admission is opt-in at the DB layer. 0 disables it.
+    uint64_t process_rss_limit_bytes;
 
     // log
     std::shared_ptr<LogConfig> log_config;
@@ -115,6 +117,10 @@ class ZVEC_API GlobalConfig : public ailego::Singleton<GlobalConfig> {
 
   // Read-only accessors
   uint64_t memory_limit_bytes() const noexcept;
+
+  uint64_t process_rss_limit_bytes() const noexcept {
+    return config_.process_rss_limit_bytes;
+  }
 
   const LogConfig &log_config() const noexcept {
     return *config_.log_config;

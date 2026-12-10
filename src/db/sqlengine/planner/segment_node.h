@@ -29,14 +29,17 @@ namespace zvec::sqlengine {
 class SegmentNode : public std::enable_shared_from_this<SegmentNode> {
  public:
   SegmentNode(std::vector<PlanInfo::Ptr> segment_plans,
-              ailego::ThreadPool *thread_pool)
+              ailego::ThreadPool *thread_pool,
+              std::optional<int64_t> row_limit = std::nullopt)
       : segment_plans_(std::move(segment_plans)),
+        schema_(segment_plans_.front()->schema()),
         thread_pool_(thread_pool),
+        remaining_rows_(row_limit),
         readers_(segment_plans_.size()) {}
 
   //! get schema
   std::shared_ptr<arrow::Schema> schema() const {
-    return segment_plans_[0]->schema();
+    return schema_;
   }
 
   arrow::AsyncGenerator<std::optional<arrow::compute::ExecBatch>> gen();
@@ -46,7 +49,10 @@ class SegmentNode : public std::enable_shared_from_this<SegmentNode> {
 
  private:
   std::vector<PlanInfo::Ptr> segment_plans_;
+  std::shared_ptr<arrow::Schema> schema_;
+  // With no pool, open each child when the consumer reaches it.
   ailego::ThreadPool *thread_pool_;
+  std::optional<int64_t> remaining_rows_;
 
   std::vector<std::unique_ptr<arrow::RecordBatchReader>> readers_;
   std::atomic_bool prepared_{false};

@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <roaring.hh>
+#include <ailego/pattern/scope_guard.h>
 #include <arrow/compute/api_vector.h>
 #include <arrow/type_fwd.h>
 #include <zvec/ailego/logger/logger.h>
@@ -27,6 +28,7 @@
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
+#include "db/common/managed_arrow.h"
 #include "db/common/rocksdb_context.h"
 #include "db/common/typedef.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
@@ -117,6 +119,19 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
     return Status::InternalError("Create directory failed: %s",
                                  output_segment_path.c_str());
   }
+  // Own the temporary segment directory from creation so any early return or
+  // exception cleans it up instead of accumulating orphan temp outputs.
+  bool keep_output_dir = false;
+  auto cleanup_output_dir = ailego::ScopeGuard::Make([&]() {
+    if (keep_output_dir) {
+      return;
+    }
+    try {
+      FileHelper::RemoveDirectory(output_segment_path);
+    } catch (...) {
+      // Never allow cleanup to throw out of a ScopeGuard destructor.
+    }
+  });
 
   std::function<BlockID()> block_id_generator =
       [block_id = BlockID{0}]() mutable { return block_id++; };
@@ -134,7 +149,6 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   CHECK_RETURN_STATUS(s);
 
   if (doc_count == 0) {
-    FileHelper::RemoveDirectory(output_segment_path);
     return Status::OK();
   }
 
@@ -167,6 +181,7 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   }
   new_segment_meta->set_indexed_vector_fields(indexed_vector_fields);
   task.output_segment_meta_ = new_segment_meta;
+  keep_output_dir = true;
 
   return Status::OK();
 }
@@ -235,8 +250,7 @@ Status SegmentHelper::ReduceScalar(
     while (true) {
       auto batch = reader->Next();
       if (!batch.ok()) {
-        return Status::InternalError("reader next failed: ",
-                                     batch.status().message());
+        return detail::ArrowQueryError(batch.status());
       }
 
       auto batch_value = batch.ValueOrDie();
@@ -252,8 +266,7 @@ Status SegmentHelper::ReduceScalar(
           FilterRecordBatch(batch_value, filter, row_id_offset, &filtered_batch,
                             delete_row_id_bitmap, min_doc_id, max_doc_id);
       if (!as.ok()) {
-        return Status::InternalError("filter record batch failed: ",
-                                     as.message());
+        return detail::ArrowQueryError(as);
       }
 
       row_id_offset += batch_value->num_rows();
@@ -265,7 +278,7 @@ Status SegmentHelper::ReduceScalar(
       // forward
       as = forward_writer->insert_batch(filtered_batch);
       if (!as.ok()) {
-        return Status::InternalError("writer insert failed: ", as.message());
+        return detail::ArrowQueryError(as);
       }
 
       // invert index
@@ -286,7 +299,7 @@ Status SegmentHelper::ReduceScalar(
   // flush forward
   auto as = forward_writer->finalize();
   if (!as.ok()) {
-    return Status::InternalError("writer finalize failed: ", as.message());
+    return detail::ArrowQueryError(as);
   }
 
   BlockMeta forward_meta;

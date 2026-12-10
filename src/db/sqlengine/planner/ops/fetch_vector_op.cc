@@ -14,21 +14,38 @@
 
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
 #include <arrow/status.h>
+#include "db/common/managed_arrow.h"
 #include "db/index/column/vector_column/combined_vector_column_indexer.h"
 #include "db/sqlengine/common/util.h"
 
 namespace zvec::sqlengine {
 
-#define CHECK_ARROW_STATUS(msg, status)                                        \
-  if (!status.ok()) {                                                          \
-    return tl::make_unexpected(Status::InternalError(msg, status.ToString())); \
+namespace {
+
+Status BuilderStatusError(const char *msg, const arrow::Status &status) {
+  if (status.IsOutOfMemory() || detail::IsReadInvalidArgument(status)) {
+    return detail::ArrowQueryError(status);
   }
+  return Status::InternalError(msg, status.ToString());
+}
+
+}  // namespace
+
+#define CHECK_ARROW_STATUS(msg, status)                 \
+  do {                                                  \
+    const auto arrow_status = (status);                 \
+    if (!arrow_status.ok()) {                           \
+      return tl::make_unexpected(                       \
+          BuilderStatusError((msg), arrow_status));     \
+    }                                                   \
+  } while (false)
 
 template <typename Iter>
 Result<std::shared_ptr<arrow::Array>> fetch_dense_vector_helper(
-    const CombinedVectorColumnIndexer *indexer, Iter begin, Iter end) {
+    const CombinedVectorColumnIndexer *indexer, Iter begin, Iter end,
+    arrow::MemoryPool *pool) {
   size_t count = std::distance(begin, end);
-  arrow::BinaryBuilder vector_builder;
+  arrow::BinaryBuilder vector_builder(pool);
   CHECK_ARROW_STATUS("Reserve vector builder failed:",
                      vector_builder.Reserve(count));
   for (Iter i = begin; i != end; ++i) {
@@ -47,8 +64,8 @@ Result<std::shared_ptr<arrow::Array>> fetch_dense_vector_helper(
   }
   auto vector_array_ret = vector_builder.Finish();
   if (!vector_array_ret.ok()) {
-    return tl::make_unexpected(Status::InternalError(
-        "finish vector builder failed:", vector_array_ret.status().ToString()));
+    return tl::make_unexpected(BuilderStatusError(
+        "finish vector builder failed:", vector_array_ret.status()));
   }
   return vector_array_ret.MoveValueUnsafe();
 }
@@ -61,21 +78,23 @@ Result<std::shared_ptr<arrow::Array>> FetchVectorOp::fetch_dense_vector(
     return tl::make_unexpected(
         Status::InvalidArgument("vector index not found:", vector_name));
   }
-  return fetch_dense_vector_helper(indexer.get(), rows.begin(), rows.end());
+  return fetch_dense_vector_helper(indexer.get(), rows.begin(), rows.end(),
+                                   segment.query_memory_pool());
 }
 
 
 template <typename Iter>
 Result<std::shared_ptr<arrow::Array>> fetch_sparse_vector_helper(
-    const CombinedVectorColumnIndexer *indexer, Iter begin, Iter end) {
+    const CombinedVectorColumnIndexer *indexer, Iter begin, Iter end,
+    arrow::MemoryPool *pool) {
   size_t count = std::distance(begin, end);
   std::unique_ptr<arrow::StructBuilder> sparse_builder;
   arrow::BinaryBuilder *sparse_index_builder = nullptr;
   arrow::BinaryBuilder *sparse_value_builder = nullptr;
-  auto array_builder = arrow::MakeBuilder(Util::sparse_type());
+  auto array_builder = arrow::MakeBuilder(Util::sparse_type(), pool);
   if (!array_builder.ok()) {
-    return tl::make_unexpected(Status::InternalError(
-        "make builder failed:", array_builder.status().ToString()));
+    return tl::make_unexpected(
+        BuilderStatusError("make builder failed:", array_builder.status()));
   }
   sparse_builder.reset(dynamic_cast<arrow::StructBuilder *>(
       array_builder.ValueUnsafe().release()));
@@ -108,8 +127,8 @@ Result<std::shared_ptr<arrow::Array>> fetch_sparse_vector_helper(
 
   auto vector_array_ret = sparse_builder->Finish();
   if (!vector_array_ret.ok()) {
-    return tl::make_unexpected(Status::InternalError(
-        "finish vector builder failed:", vector_array_ret.status().ToString()));
+    return tl::make_unexpected(BuilderStatusError(
+        "finish vector builder failed:", vector_array_ret.status()));
   }
   return vector_array_ret.MoveValueUnsafe();
 }
@@ -122,7 +141,8 @@ Result<std::shared_ptr<arrow::Array>> FetchVectorOp::fetch_sparse_vector(
     return tl::make_unexpected(
         Status::InvalidArgument("vector index not found:", vector_name));
   }
-  return fetch_sparse_vector_helper(indexer.get(), rows.begin(), rows.end());
+  return fetch_sparse_vector_helper(indexer.get(), rows.begin(), rows.end(),
+                                    segment.query_memory_pool());
 }
 
 std::unique_ptr<cp::FunctionOptions> FetchVectorOp::FunctionOptionsType::Copy(
@@ -138,18 +158,18 @@ arrow::Status FetchVectorOp::FetchVectorFunction(cp::KernelContext *ctx,
     return arrow::Status::ExecutionError("indexer is null");
   }
 
+  auto *pool = ctx->memory_pool();
   auto row_span = batch[0].array.GetSpan<uint64_t>(1, batch.length);
   Result<std::shared_ptr<arrow::Array>> res;
   if (state->args.is_dense) {
     res = fetch_dense_vector_helper(state->args.indexer.get(), row_span.begin(),
-                                    row_span.end());
+                                    row_span.end(), pool);
   } else {
     res = fetch_sparse_vector_helper(state->args.indexer.get(),
-                                     row_span.begin(), row_span.end());
+                                     row_span.begin(), row_span.end(), pool);
   }
   if (!res) {
-    return arrow::Status::ExecutionError("fetch vector failed:",
-                                         res.error().c_str());
+    return detail::ArrowReadStatus(res.error(), "fetch vector failed: ");
   }
 
   out->value = std::move(res.value()->data());
