@@ -25,6 +25,7 @@
 #include <parquet/arrow/reader.h>
 #include <zvec/db/status.h>
 #include "base_forward_store.h"
+#include "parquet_buffer_pool.h"
 
 namespace zvec {
 
@@ -75,6 +76,15 @@ class BufferPoolForwardStore
     return nullptr;
   }
 
+  /// Resolve a column name and store-local row index to its Parquet column
+  /// index, row group ID, and row-group-local offset without acquiring a pin.
+  bool locate_parquet_cell(const std::string &column, int row, int *col_idx,
+                           int *rg_id, int64_t *local_in_rg) const;
+
+  /// Acquire a pinned Parquet column chunk for the given column and row group.
+  ParquetBufferContextHandle acquire_parquet_chunk(int col_idx,
+                                                   int rg_id) const;
+
  private:
   /// Validate that the requested columns exist in the schema
   /// \param columns The list of column names to validate
@@ -90,12 +100,12 @@ class BufferPoolForwardStore
   /// Find which row group contains a given row
   /// \param row The row index to locate
   /// \return The row group ID containing the row
-  int find_row_group_for_row(int64_t row);
+  int find_row_group_for_row(int64_t row) const;
 
   /// Get the row offset for a given row group
   /// \param rg_id The row group ID
   /// \return The row offset of the row group, or -1 on error
-  int64_t get_row_group_offset(int rg_id);
+  int64_t get_row_group_offset(int rg_id) const;
 
  private:
   /// Physical schema of the file

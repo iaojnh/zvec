@@ -14,7 +14,9 @@
 
 #include "db/sqlengine/planner/vector_recall_node.h"
 #include <cstdint>
+#include <exception>
 #include <memory>
+#include <new>
 #include <string>
 #include <arrow/array/builder_binary.h>
 #include <arrow/result.h>
@@ -65,37 +67,54 @@ VectorRecallNode::VectorRecallNode(Segment::Ptr segment,
 }
 
 arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
+  using Batch = std::optional<cp::ExecBatch>;
   auto state_ptr = std::make_shared<State>(shared_from_this());
-  return [state_ptr = std::move(state_ptr)]() mutable
-         -> arrow::Future<std::optional<cp::ExecBatch>> {
-    auto &state = *state_ptr;
-    if (!state.iter_) {
-      auto vector_ret = state.self_->prepare();
-      if (!vector_ret) {
-        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("prepare vector failed:",
-                                          vector_ret.error().c_str()));
+  auto oom_fallback = arrow::Future<Batch>::MakeFinished(
+      arrow::Status::OutOfMemory("Vector recall allocation failed"));
+  auto exec_fallback = arrow::Future<Batch>::MakeFinished(
+      arrow::Status::ExecutionError("Vector recall execution failed"));
+  return [state_ptr = std::move(state_ptr),
+          oom_fallback = std::move(oom_fallback),
+          exec_fallback =
+              std::move(exec_fallback)]() mutable -> arrow::Future<Batch> {
+    try {
+      auto &state = *state_ptr;
+      if (!state.iter_) {
+        auto vector_ret = state.self_->prepare();
+        if (!vector_ret) {
+          return arrow::Future<Batch>::MakeFinished(
+              arrow::Status::ExecutionError("prepare vector failed:",
+                                            vector_ret.error().c_str()));
+        }
+        state.vector_result_ = vector_ret.value();
+        state.iter_ = state.vector_result_->create_iterator();
       }
-      state.vector_result_ = vector_ret.value();
-      state.iter_ = state.vector_result_->create_iterator();
-    }
 
-    // check if there is any data
-    if (!state.iter_->valid()) {
-      // return empty optional to indicate end
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          std::nullopt);
-    }
+      // check if there is any data
+      if (!state.iter_->valid()) {
+        // return empty optional to indicate end
+        return arrow::Future<Batch>::MakeFinished(std::nullopt);
+      }
 
-    auto record_batch = state.collect_batch();
-    if (!record_batch.ok()) {
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::ExecutionError("collect batch failed:",
-                                        record_batch.status().ToString()));
+      auto record_batch = state.collect_batch();
+      if (!record_batch.ok()) {
+        return arrow::Future<Batch>::MakeFinished(arrow::Status::ExecutionError(
+            "collect batch failed:", record_batch.status().ToString()));
+      }
+      cp::ExecBatch exec_batch(*record_batch.ValueOrDie());
+      return arrow::Future<Batch>::MakeFinished(std::move(exec_batch));
+    } catch (const std::bad_alloc &) {
+      return oom_fallback;
+    } catch (const std::exception &error) {
+      try {
+        return arrow::Future<Batch>::MakeFinished(
+            arrow::Status::ExecutionError(error.what()));
+      } catch (...) {
+        return oom_fallback;
+      }
+    } catch (...) {
+      return exec_fallback;
     }
-    cp::ExecBatch exec_batch(*record_batch.ValueOrDie());
-    return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-        std::move(exec_batch));
   };
 }
 
@@ -134,21 +153,23 @@ std::string decode_group_id_from_forward(const FieldSchema *schema,
   }
 }
 
-Result<IndexResults::Ptr> VectorRecallNode::prepare() {
-  auto filter_status = doc_filter_->compute_filter();
+Result<IndexResults::Ptr> VectorRecallNode::Recall(
+    const Segment::Ptr &segment, const QueryInfo::Ptr &query_info,
+    const DocFilter::Ptr &doc_filter) {
+  auto filter_status = doc_filter->compute_filter();
   if (!filter_status.ok()) {
     return tl::make_unexpected(filter_status);
   }
-  auto &vector_cond = query_info_->vector_cond_info();
+  auto &vector_cond = query_info->vector_cond_info();
   CombinedVectorColumnIndexer::Ptr vector_indexer;
   if (auto *vector_params = dynamic_cast<const VectorIndexParams *>(
           vector_cond->vector_schema()->index_params().get());
       vector_params == nullptr ||
       vector_params->quantize_type() == QuantizeType::UNDEFINED) {
     vector_indexer =
-        segment_->get_combined_vector_indexer(vector_cond->vector_field_name());
+        segment->get_combined_vector_indexer(vector_cond->vector_field_name());
   } else {
-    vector_indexer = segment_->get_quant_combined_vector_indexer(
+    vector_indexer = segment->get_quant_combined_vector_indexer(
         vector_cond->vector_field_name());
   }
   if (!vector_indexer) {
@@ -156,21 +177,22 @@ Result<IndexResults::Ptr> VectorRecallNode::prepare() {
         "vector index not found:", vector_cond->vector_field_name()));
   }
   vector_column_params::QueryParams query_params;
-  query_params.topk = query_info_->query_topn();
+  query_params.topk = query_info->query_topn();
   query_params.data_type = vector_cond->vector_schema()->data_type();
   query_params.dimension = vector_cond->dimension();
   query_params.query_params = vector_cond->query_params();
-  auto brute_force_keys = doc_filter_->get_bf_by_keys_and_update(
+  auto brute_force_keys = doc_filter->get_bf_by_keys_and_update(
       GlobalConfig::Instance().brute_force_by_keys_ratio());
   if (brute_force_keys) {
     query_params.bf_pks.emplace_back(std::move(brute_force_keys.value()));
   }
   // set filter after brute force check
-  query_params.filter = doc_filter_->empty() ? nullptr : doc_filter_.get();
-  if (const auto &group_by = query_info_->group_by(); group_by) {
-    auto group_fun = [this, &group_by](uint64_t row_id) -> std::string {
-      auto table = segment_->fetch({group_by->group_by_field},
-                                   std::vector<int>{(int)row_id});
+  query_params.filter = doc_filter->empty() ? nullptr : doc_filter.get();
+  if (const auto &group_by = query_info->group_by(); group_by) {
+    auto group_fun = [&segment, &query_info,
+                      &group_by](uint64_t row_id) -> std::string {
+      auto table = segment->fetch({group_by->group_by_field},
+                                  std::vector<int>{(int)row_id});
       static std::string kEmpty;
       if (!table) {
         LOG_ERROR("Fetch group by field failed: field[%s] row_id[%zu]",
@@ -187,7 +209,7 @@ Result<IndexResults::Ptr> VectorRecallNode::prepare() {
       if (table->column(0)->chunk(0)->IsNull(0)) {
         return kEmpty;
       }
-      return decode_group_id_from_forward(query_info_->group_by_schema_ptr(),
+      return decode_group_id_from_forward(query_info->group_by_schema_ptr(),
                                           *table->column(0)->chunk(0));
     };
     query_params.group_by =
@@ -211,6 +233,10 @@ Result<IndexResults::Ptr> VectorRecallNode::prepare() {
     return tl::make_unexpected(vector_ret.error());
   }
   return vector_ret;
+}
+
+Result<IndexResults::Ptr> VectorRecallNode::prepare() {
+  return Recall(segment_, query_info_, doc_filter_);
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>

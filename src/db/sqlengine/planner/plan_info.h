@@ -14,9 +14,11 @@
 
 #pragma once
 
+#include <functional>
 #include <list>
 #include <memory>
 #include <string>
+#include <vector>
 #include <arrow/acero/api.h>
 #include <arrow/acero/exec_plan.h>
 #include <zvec/db/status.h>
@@ -26,12 +28,20 @@ namespace zvec::sqlengine {
 class PlanInfo {
  public:
   using Ptr = std::shared_ptr<PlanInfo>;
+  using ReaderFactory =
+      std::function<Result<std::unique_ptr<arrow::RecordBatchReader>>()>;
 
   PlanInfo(arrow::acero::Declaration plan,
            std::shared_ptr<arrow::Schema> schema)
       : plan_(std::move(plan)), schema_(std::move(schema)) {}
 
+  PlanInfo(ReaderFactory reader_factory, std::shared_ptr<arrow::Schema> schema)
+      : reader_factory_(std::move(reader_factory)),
+        schema_(std::move(schema)) {}
+
   Result<std::unique_ptr<arrow::RecordBatchReader>> execute_to_reader();
+
+  Status project(const std::vector<std::string> &columns);
 
   std::shared_ptr<arrow::Schema> schema() const {
     return schema_;
@@ -39,6 +49,7 @@ class PlanInfo {
 
  private:
   arrow::acero::Declaration plan_;
+  ReaderFactory reader_factory_;
   std::shared_ptr<arrow::Schema> schema_;
 };
 

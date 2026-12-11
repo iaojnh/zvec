@@ -15,6 +15,7 @@
 #pragma once
 
 #include <sys/stat.h>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -99,10 +100,11 @@ class ParquetBufferContextHandle {
   ParquetBufferContextHandle(ParquetBufferContextHandle &&handle)
       : buffer_id_(std::move(handle.buffer_id_)),
         arrow_(std::move(handle.arrow_)) {}
+  ParquetBufferContextHandle &operator=(ParquetBufferContextHandle &&handle);
 
   ~ParquetBufferContextHandle();
 
-  std::shared_ptr<arrow::ChunkedArray> data() {
+  std::shared_ptr<arrow::ChunkedArray> data() const {
     return arrow_;
   }
 
@@ -116,6 +118,14 @@ class ParquetBufferPool {
   typedef std::shared_ptr<ParquetBufferPool> Pointer;
 
   ParquetBufferContextHandle acquire_buffer(ParquetBufferID buffer_id);
+
+  uint64_t acquire_count() const {
+    return acquire_count_.load(std::memory_order_relaxed);
+  }
+
+  int64_t active_pin_count() const {
+    return active_pin_count_.load(std::memory_order_acquire);
+  }
 
   static ParquetBufferPool &get_instance() {
     static ParquetBufferPool instance;
@@ -143,6 +153,8 @@ class ParquetBufferPool {
 
  private:
   Cache cache_;
+  std::atomic<uint64_t> acquire_count_{0};
+  std::atomic<int64_t> active_pin_count_{0};
 };
 
 }  // namespace zvec
