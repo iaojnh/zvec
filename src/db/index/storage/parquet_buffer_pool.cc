@@ -131,6 +131,7 @@ void detail::ParquetBufferLoader::clear(ParquetBufferPayload &payload) const {
 
 ParquetBufferContextHandle ParquetBufferPool::acquire_buffer(
     ParquetBufferID buffer_id) {
+  acquire_count_.fetch_add(1, std::memory_order_relaxed);
   auto arrow = cache_.acquire(buffer_id);
   if (!arrow) {
     LOG_ERROR("Failed to acquire parquet buffer: %s",

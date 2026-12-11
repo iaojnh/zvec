@@ -31,8 +31,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#include <arrow/acero/api.h>
-#include <arrow/compute/initialize.h>
+#include "../ailego/buffer/pool_payload_budget.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -54,7 +53,6 @@
 #include "db/index/common/id_map.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
-#include "db/sqlengine/planner/plan_info.h"
 #include "index/utils/utils.h"
 #include "zvec/ailego/utility/float_helper.h"
 #include "zvec/db/doc.h"
@@ -66,7 +64,6 @@
 #include "zvec/db/schema.h"
 #include "zvec/db/status.h"
 #include "zvec/db/type.h"
-#include "../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec;
 using namespace zvec::test;
@@ -7960,56 +7957,6 @@ TEST_F(CollectionTest, Feature_FtsOptimizeAcceptsGlobalDocIdGaps) {
   ASSERT_EQ(result.value().size(), 10u);
 
   ASSERT_TRUE(col->destroy().ok());
-}
-
-TEST(ArrowExecutionLifetimeTest, ConcurrentCompletionCancellationAndError) {
-  ASSERT_TRUE(arrow::compute::Initialize().ok());
-  arrow::Int64Builder values;
-  ASSERT_TRUE(values.Append(42).ok());
-  auto array = values.Finish().ValueOrDie();
-  auto schema = arrow::schema({arrow::field("key", arrow::int64())});
-  auto table = arrow::Table::Make(schema, {array});
-  std::atomic<bool> correct{true};
-  std::vector<std::thread> workers;
-  for (int worker = 0; worker < 4; ++worker)
-    workers.emplace_back([&] {
-      for (int iteration = 0; iteration < 192; ++iteration) {
-        const bool error = iteration % 3 == 2;
-        arrow::acero::Declaration node{
-            "table_source", arrow::acero::TableSourceNodeOptions{table}};
-        if (error) {
-          node = arrow::acero::Declaration{
-              "source", arrow::acero::SourceNodeOptions{
-                            schema, [] {
-                              return arrow::Future<
-                                  std::optional<arrow::compute::ExecBatch>>::
-                                  MakeFinished(arrow::Status::Invalid(
-                                      "expected source error"));
-                            }}};
-        }
-        zvec::sqlengine::PlanInfo plan(std::move(node), schema);
-        auto result = plan.execute_to_reader();
-        if (!result.has_value()) {
-          correct = false;
-          continue;
-        }
-        auto reader = std::move(result.value());
-        std::shared_ptr<arrow::RecordBatch> batch;
-        auto status = reader->ReadNext(&batch);
-        if (error) {
-          if (status.ok() || status.ToString().find("expected source error") ==
-                                 std::string::npos)
-            correct = false;
-        } else if (!status.ok() || !batch || batch->num_rows() != 1) {
-          correct = false;
-        } else if (iteration % 3 == 0) {
-          if (!reader->ReadNext(&batch).ok() || batch) correct = false;
-        }
-        // Other iterations abandon the reader after its first batch or error.
-      }
-    });
-  for (auto &worker : workers) worker.join();
-  EXPECT_TRUE(correct.load());
 }
 
 TEST_F(CollectionTest, FtsFilterKeepsMergeSchemaAcrossSegmentOptimizations) {

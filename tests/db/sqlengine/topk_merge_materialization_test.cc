@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -15,7 +17,8 @@
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include "db/common/file_helper.h"
-#include "db/sqlengine/planner/rank_batch.h"
+#include "db/index/column/fts_column/fts_index_results.h"
+#include "db/index/storage/parquet_buffer_pool.h"
 #include "db/sqlengine/planner/topk_merge_node.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/index_params.h"
@@ -468,6 +471,11 @@ TEST(TopKMergeMaterializationTest, CreateReturnsErrorOnEmptySegments) {
   auto result = TopKMergeNode::Create({}, {}, nullptr, true, nullptr);
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
+
+  std::vector<Segment::Ptr> segments{nullptr};
+  auto mismatch = TopKMergeNode::Create({}, segments, nullptr, true, nullptr);
+  ASSERT_FALSE(mismatch.has_value());
+  EXPECT_EQ(mismatch.error().code(), StatusCode::INTERNAL_ERROR);
 }
 
 TEST(TopKMergeMaterializationTest, CandidatesHeapOrderAndCompactLayout) {
@@ -676,47 +684,71 @@ class MinimalFetchSegment : public MockSegment {
   SegmentID id_;
 };
 
-TEST(TopKMergeMaterializationTest,
-     SingleSegmentWindowUsesPoolAndBoundsUnreadBackpressure) {
-  auto make_rank_plan = [](int total_batches, int batch_rows, int fetch_limit,
-                           std::shared_ptr<std::atomic<int>> produced,
-                           std::function<void(int)> on_batch) -> PlanInfo::Ptr {
-    auto schema = MakeRankBatchSchema();
-    arrow::Int32Builder row_builder;
-    arrow::FloatBuilder score_builder;
-    for (int i = 0; i < batch_rows; ++i) {
-      EXPECT_TRUE(row_builder.Append(i).ok());
-      EXPECT_TRUE(score_builder.Append(static_cast<float>(i + 1)).ok());
+class TrackedIndexResults : public IndexResults {
+ public:
+  TrackedIndexResults(std::vector<std::pair<idx_t, float>> entries,
+                      std::shared_ptr<std::atomic<int>> live_counter,
+                      std::shared_ptr<std::atomic<int>> peak_counter,
+                      std::function<void()> on_destroy = nullptr)
+      : entries_(std::move(entries)),
+        live_counter_(std::move(live_counter)),
+        peak_counter_(std::move(peak_counter)),
+        on_destroy_(std::move(on_destroy)) {
+    const int cur = live_counter_->fetch_add(1, std::memory_order_acq_rel) + 1;
+    int prev = peak_counter_->load(std::memory_order_relaxed);
+    while (cur > prev && !peak_counter_->compare_exchange_weak(
+                             prev, cur, std::memory_order_relaxed)) {
     }
-    auto batch =
-        arrow::RecordBatch::Make(schema, batch_rows,
-                                 {row_builder.Finish().ValueOrDie(),
-                                  score_builder.Finish().ValueOrDie()});
-    using Batch = std::optional<arrow::compute::ExecBatch>;
-    arrow::AsyncGenerator<Batch> gen =
-        [produced, batch, total_batches,
-         on_batch = std::move(on_batch)]() -> arrow::Future<Batch> {
-      const int idx = produced->fetch_add(1, std::memory_order_relaxed);
-      if (idx >= total_batches) {
-        produced->fetch_sub(1, std::memory_order_relaxed);
-        return arrow::Future<Batch>::MakeFinished(std::nullopt);
-      }
-      if (on_batch) on_batch(idx);
-      return arrow::Future<Batch>::MakeFinished(
-          arrow::compute::ExecBatch(*batch));
-    };
-    arrow::acero::Declaration node{
-        "source",
-        arrow::acero::SourceNodeOptions{schema, std::move(gen),
-                                        arrow::compute::Ordering::Implicit()}};
-    node = arrow::acero::Declaration{
-        "fetch",
-        {std::move(node)},
-        arrow::acero::FetchNodeOptions{0, fetch_limit}};
-    return std::make_shared<PlanInfo>(std::move(node), std::move(schema));
+  }
+
+  ~TrackedIndexResults() override {
+    live_counter_->fetch_sub(1, std::memory_order_acq_rel);
+    if (on_destroy_) {
+      on_destroy_();
+    }
+  }
+
+  size_t count() const override {
+    return entries_.size();
+  }
+
+  class VecIterator : public Iterator {
+   public:
+    explicit VecIterator(const std::vector<std::pair<idx_t, float>> &entries)
+        : entries_(entries) {}
+    idx_t doc_id() const override {
+      return pos_ < entries_.size() ? entries_[pos_].first : INVALID_DOC_ID;
+    }
+    float score() const override {
+      return pos_ < entries_.size() ? entries_[pos_].second : 0.0f;
+    }
+    void next() override {
+      if (pos_ < entries_.size()) ++pos_;
+    }
+    bool valid() const override {
+      return pos_ < entries_.size();
+    }
+
+   private:
+    const std::vector<std::pair<idx_t, float>> &entries_;
+    size_t pos_{0};
   };
 
-  auto drain_merge = [](const std::shared_ptr<TopKMergeNode> &merge) {
+  IteratorUPtr create_iterator() override {
+    return std::make_unique<VecIterator>(entries_);
+  }
+
+ private:
+  std::vector<std::pair<idx_t, float>> entries_;
+  std::shared_ptr<std::atomic<int>> live_counter_;
+  std::shared_ptr<std::atomic<int>> peak_counter_;
+  std::function<void()> on_destroy_;
+};
+
+TEST(TopKMergeMaterializationTest,
+     SlidingWindowPoolDispatchOverlapAndSlotRelease) {
+  auto drain_merge = [](const std::shared_ptr<TopKMergeNode> &merge,
+                        std::vector<std::string> *out_pks = nullptr) {
     auto gen = merge->gen();
     int64_t total_rows = 0;
     for (;;) {
@@ -724,35 +756,50 @@ TEST(TopKMergeMaterializationTest,
       EXPECT_TRUE(next.ok()) << next.status().ToString();
       if (!next.ok() || !next->has_value()) break;
       total_rows += (*next)->length;
+      if (out_pks) {
+        auto arr = std::static_pointer_cast<arrow::StringArray>(
+            (*next)->values[0].make_array());
+        for (int64_t i = 0; i < arr->length(); ++i) {
+          out_pks->push_back(arr->GetString(i));
+        }
+      }
     }
     return total_rows;
   };
 
-  // Case 1: query_thread_count=1 (2 segments -> two 1-segment windows) and
-  // query_thread_count=2 with 3 segments (final 1-segment window) must still
-  // dispatch segment recall onto the pool rather than the caller thread.
+  auto make_fts_task = [](std::vector<fts::FtsResult> rows,
+                          std::function<void()> on_run =
+                              nullptr) -> TopKMergeNode::RecallTask {
+    return [rows = std::move(rows),
+            on_run = std::move(on_run)]() -> Result<IndexResults::Ptr> {
+      if (on_run) on_run();
+      return std::static_pointer_cast<IndexResults>(
+          std::make_shared<FtsIndexResults>(rows));
+    };
+  };
+
+  // Case 1: query_thread_count=1 (2 segments) and query_thread_count=2 with 3
+  // segments (trailing single segment) must dispatch every recall onto pool_.
   for (const auto &[pool_threads, num_segments] :
        std::vector<std::pair<uint32_t, size_t>>{{1, 2}, {2, 3}}) {
     ailego::ThreadPool pool(pool_threads, false);
     const auto caller_tid = std::this_thread::get_id();
     std::mutex mu;
     std::vector<std::thread::id> recall_tids;
-    std::vector<PlanInfo::Ptr> plans;
+    std::vector<TopKMergeNode::RecallTask> tasks;
     std::vector<Segment::Ptr> segments;
     for (size_t s = 0; s < num_segments; ++s) {
-      auto produced = std::make_shared<std::atomic<int>>(0);
-      plans.push_back(make_rank_plan(1, 4, 4, produced, [&](int batch_idx) {
-        if (batch_idx == 0) {
-          std::lock_guard<std::mutex> lock(mu);
-          recall_tids.push_back(std::this_thread::get_id());
-        }
-      }));
+      tasks.push_back(
+          make_fts_task({{0, 4.0f}, {1, 3.0f}, {2, 2.0f}, {3, 1.0f}}, [&]() {
+            std::lock_guard<std::mutex> lock(mu);
+            recall_tids.push_back(std::this_thread::get_id());
+          }));
       segments.push_back(std::make_shared<MinimalFetchSegment>(s));
     }
     auto query_info = std::make_shared<QueryInfo>();
     query_info->set_query_topn(4);
     auto merge_res =
-        TopKMergeNode::Create(std::move(plans), std::move(segments), query_info,
+        TopKMergeNode::Create(std::move(tasks), std::move(segments), query_info,
                               /*descending=*/true, &pool);
     ASSERT_TRUE(merge_res) << merge_res.error().message();
     EXPECT_EQ(drain_merge(*merge_res), 4);
@@ -763,22 +810,21 @@ TEST(TopKMergeMaterializationTest,
     }
   }
 
-  // Case 2: Calling from a thread already inside the pool must run inline
-  // without deadlocking.
+  // Case 2: Calling from a thread already inside the pool runs inline without
+  // deadlocking.
   {
     ailego::ThreadPool pool(1, false);
     int64_t rows_on_worker = -1;
     pool.execute_and_wait([&]() {
-      std::vector<PlanInfo::Ptr> plans;
+      std::vector<TopKMergeNode::RecallTask> tasks;
       std::vector<Segment::Ptr> segments;
       for (size_t s = 0; s < 2; ++s) {
-        auto produced = std::make_shared<std::atomic<int>>(0);
-        plans.push_back(make_rank_plan(1, 3, 3, produced, nullptr));
+        tasks.push_back(make_fts_task({{0, 3.0f}, {1, 2.0f}, {2, 1.0f}}));
         segments.push_back(std::make_shared<MinimalFetchSegment>(s));
       }
       auto query_info = std::make_shared<QueryInfo>();
       query_info->set_query_topn(3);
-      auto merge_res = TopKMergeNode::Create(std::move(plans),
+      auto merge_res = TopKMergeNode::Create(std::move(tasks),
                                              std::move(segments), query_info,
                                              /*descending=*/true, &pool);
       ASSERT_TRUE(merge_res) << merge_res.error().message();
@@ -787,104 +833,445 @@ TEST(TopKMergeMaterializationTest,
     EXPECT_EQ(rows_on_worker, 3);
   }
 
-  // Case 3: In a 2-segment window producing 98 batches each, the unread
-  // segment must not queue all 98 batches while the other segment is collected.
+  // Case 3: Deterministic synchronization test for sliding window on 2 threads
+  // with 4 segments [heavy0, light1, heavy2, light3] (dispatched 3, 2, 1, 0).
+  // - Proves heavy0 starts BEFORE heavy2 exits (two heavy segments overlap).
+  // - Proves a slot is held until the completed segment's IndexResults is
+  //   merged and destroyed (seg3 result destroyed before seg1 starts; peak live
+  //   IndexResults <= 2).
+  // - Proves equal-score tie-breaking remains independent of completion order.
   {
     ailego::ThreadPool pool(2, false);
-    auto seg0_produced = std::make_shared<std::atomic<int>>(0);
-    auto seg1_produced = std::make_shared<std::atomic<int>>(0);
-    std::atomic<int> seg0_count_while_reading_seg1{-1};
+    auto live = std::make_shared<std::atomic<int>>(0);
+    auto peak = std::make_shared<std::atomic<int>>(0);
+    std::mutex sync_mu;
+    std::condition_variable sync_cv;
+    bool heavy2_entered = false;
+    bool heavy0_entered = false;
+    bool seg3_released = false;
+    bool seg1_saw_seg3_released = false;
+    bool heavy0_saw_heavy2_active = false;
 
-    std::vector<PlanInfo::Ptr> plans;
+    std::vector<TopKMergeNode::RecallTask> tasks(4);
     std::vector<Segment::Ptr> segments;
-    // TopKMergeNode iterates end-1 down to 0, so segment 1 is collected first
-    // while segment 0 waits unread in the same 2-segment window.
-    plans.push_back(make_rank_plan(98, 1024, 100000, seg0_produced, nullptr));
-    plans.push_back(
-        make_rank_plan(98, 1024, 100000, seg1_produced, [&](int batch_idx) {
-          if (batch_idx == 1) {
-            seg0_count_while_reading_seg1.store(
-                seg0_produced->load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-          }
-        }));
-    segments.push_back(std::make_shared<MinimalFetchSegment>(0));
-    segments.push_back(std::make_shared<MinimalFetchSegment>(1));
+    for (size_t s = 0; s < 4; ++s) {
+      segments.push_back(std::make_shared<MinimalFetchSegment>(s));
+    }
+
+    // seg3 (light): returns immediately; records destruction of its results.
+    tasks[3] = [&]() -> Result<IndexResults::Ptr> {
+      return std::make_shared<TrackedIndexResults>(
+          std::vector<std::pair<idx_t, float>>{{0, 10.0f}}, live, peak, [&]() {
+            std::lock_guard<std::mutex> lock(sync_mu);
+            seg3_released = true;
+          });
+    };
+
+    // seg2 (heavy2): waits until heavy0 has started before finishing!
+    // Under a fixed 2-segment barrier window this would deadlock; under a
+    // sliding window seg3 finishes, releases its slot, seg1 runs & releases,
+    // and heavy0 starts and unblocks heavy2.
+    tasks[2] = [&]() -> Result<IndexResults::Ptr> {
+      {
+        std::unique_lock<std::mutex> lock(sync_mu);
+        heavy2_entered = true;
+        sync_cv.notify_all();
+        sync_cv.wait(lock, [&]() { return heavy0_entered; });
+      }
+      return std::make_shared<TrackedIndexResults>(
+          std::vector<std::pair<idx_t, float>>{{0, 10.0f}}, live, peak);
+    };
+
+    // seg1 (light): verifies seg3's IndexResults was already destroyed before
+    // this refill started.
+    tasks[1] = [&]() -> Result<IndexResults::Ptr> {
+      {
+        std::lock_guard<std::mutex> lock(sync_mu);
+        seg1_saw_seg3_released = seg3_released;
+      }
+      return std::make_shared<TrackedIndexResults>(
+          std::vector<std::pair<idx_t, float>>{{0, 10.0f}}, live, peak);
+    };
+
+    // seg0 (heavy0): asserts heavy2 is already running and unblocks it.
+    tasks[0] = [&]() -> Result<IndexResults::Ptr> {
+      {
+        std::unique_lock<std::mutex> lock(sync_mu);
+        sync_cv.wait(lock, [&]() { return heavy2_entered; });
+        heavy0_saw_heavy2_active = true;
+        heavy0_entered = true;
+        sync_cv.notify_all();
+      }
+      return std::make_shared<TrackedIndexResults>(
+          std::vector<std::pair<idx_t, float>>{{0, 10.0f}}, live, peak);
+    };
 
     auto query_info = std::make_shared<QueryInfo>();
-    query_info->set_query_topn(5);
+    query_info->set_query_topn(4);
     auto merge_res =
-        TopKMergeNode::Create(std::move(plans), std::move(segments), query_info,
+        TopKMergeNode::Create(std::move(tasks), std::move(segments), query_info,
                               /*descending=*/true, &pool);
     ASSERT_TRUE(merge_res) << merge_res.error().message();
-    EXPECT_EQ(drain_merge(*merge_res), 5);
-    EXPECT_EQ(seg0_count_while_reading_seg1.load(), 1);
-    EXPECT_EQ(seg0_produced->load(), 98);
-    EXPECT_EQ(seg1_produced->load(), 98);
+    std::vector<std::string> pks;
+    ASSERT_EQ(drain_merge(*merge_res, &pks), 4);
+    EXPECT_TRUE(seg1_saw_seg3_released);
+    EXPECT_TRUE(heavy0_saw_heavy2_active);
+    EXPECT_LE(peak->load(), 2);
+    EXPECT_EQ(live->load(), 0);
+    // All four segments tied at score 10.0; deterministic tie-break prefers
+    // higher segment index first regardless of completion order.
+    EXPECT_EQ(pks, (std::vector<std::string>{"s3_0", "s2_0", "s1_0", "s0_0"}));
   }
 
-  // Case 4: A std::bad_alloc thrown during StartProducing() on one segment
-  // must convert into an OutOfMemory error without deadlocking ~ExecPlanImpl(),
-  // and must release the unread peer segment in the same window without
-  // draining its remaining batches.
-  {
-    ailego::ThreadPool pool(2, false);
-    auto seg0_produced = std::make_shared<std::atomic<int>>(0);
-    std::weak_ptr<int> seg0_lease;
-    {
-      auto lease = std::make_shared<int>(1);
-      seg0_lease = lease;
-      std::vector<PlanInfo::Ptr> plans;
-      std::vector<Segment::Ptr> segments;
-      plans.push_back(
-          make_rank_plan(98, 1024, 100000, seg0_produced, [lease](int) {}));
-      auto bad_alloc_schema = MakeRankBatchSchema();
-      using Batch = std::optional<arrow::compute::ExecBatch>;
-      arrow::AsyncGenerator<Batch> throwing_gen = []() -> arrow::Future<Batch> {
-        throw std::bad_alloc();
-      };
-      arrow::acero::Declaration throwing_node{
-          "source", arrow::acero::SourceNodeOptions{
-                        bad_alloc_schema, std::move(throwing_gen),
-                        arrow::compute::Ordering::Implicit()}};
-      throwing_node =
-          arrow::acero::Declaration{"fetch",
-                                    {std::move(throwing_node)},
-                                    arrow::acero::FetchNodeOptions{0, 10}};
-      plans.push_back(std::make_shared<PlanInfo>(std::move(throwing_node),
-                                                 std::move(bad_alloc_schema)));
-      segments.push_back(std::make_shared<MinimalFetchSegment>(0));
-      segments.push_back(std::make_shared<MinimalFetchSegment>(1));
-
-      auto query_info = std::make_shared<QueryInfo>();
-      query_info->set_query_topn(10);
-      auto merge_res = TopKMergeNode::Create(std::move(plans),
-                                             std::move(segments), query_info,
-                                             /*descending=*/true, &pool);
-      ASSERT_TRUE(merge_res) << merge_res.error().message();
-      auto gen = (*merge_res)->gen();
-      auto res = gen().result();
-      ASSERT_FALSE(res.ok());
-      EXPECT_TRUE(res.status().IsOutOfMemory()) << res.status().ToString();
+  // Case 4a: On a 1-thread pool, a worker failure (Status error or bad_alloc)
+  // deterministically prevents subsequent segments from ever being submitted,
+  // releases all results, and leaves the pool healthy for the next query.
+  for (const bool throw_bad_alloc : {false, true}) {
+    ailego::ThreadPool pool(1, false);
+    std::atomic<int> unsubmitted_ran{0};
+    std::vector<TopKMergeNode::RecallTask> tasks(3);
+    std::vector<Segment::Ptr> segments;
+    for (size_t s = 0; s < 3; ++s) {
+      segments.push_back(std::make_shared<MinimalFetchSegment>(s));
     }
-    EXPECT_LE(seg0_produced->load(std::memory_order_relaxed), 2);
-    EXPECT_TRUE(seg0_lease.expired());
+    tasks[2] = [throw_bad_alloc]() -> Result<IndexResults::Ptr> {
+      if (throw_bad_alloc) {
+        throw std::bad_alloc();
+      }
+      return tl::make_unexpected(
+          Status::InternalError("injected recall error"));
+    };
+    for (size_t s = 0; s < 2; ++s) {
+      tasks[s] = [&]() -> Result<IndexResults::Ptr> {
+        unsubmitted_ran.fetch_add(1, std::memory_order_relaxed);
+        return std::static_pointer_cast<IndexResults>(
+            std::make_shared<FtsIndexResults>(
+                std::vector<fts::FtsResult>{{0, 1.0f}}));
+      };
+    }
 
-    // Subsequent normal query on the same pool must complete cleanly.
-    std::vector<PlanInfo::Ptr> followup_plans;
+    auto query_info = std::make_shared<QueryInfo>();
+    query_info->set_query_topn(4);
+    auto merge_res =
+        TopKMergeNode::Create(std::move(tasks), std::move(segments), query_info,
+                              /*descending=*/true, &pool);
+    ASSERT_TRUE(merge_res) << merge_res.error().message();
+    auto gen = (*merge_res)->gen();
+    auto res = gen().result();
+    ASSERT_FALSE(res.ok());
+    if (throw_bad_alloc) {
+      EXPECT_TRUE(res.status().IsOutOfMemory()) << res.status().ToString();
+    } else {
+      EXPECT_TRUE(res.status().IsExecutionError()) << res.status().ToString();
+    }
+    EXPECT_EQ(unsubmitted_ran.load(), 0);
+
+    // Subsequent normal query on the same pool must succeed cleanly.
+    std::vector<TopKMergeNode::RecallTask> followup_tasks;
     std::vector<Segment::Ptr> followup_segments;
     for (size_t s = 0; s < 2; ++s) {
-      auto produced = std::make_shared<std::atomic<int>>(0);
-      followup_plans.push_back(make_rank_plan(1, 3, 3, produced, nullptr));
+      followup_tasks.push_back(make_fts_task({{0, 3.0f}, {1, 2.0f}}));
       followup_segments.push_back(std::make_shared<MinimalFetchSegment>(s));
     }
     auto followup_qi = std::make_shared<QueryInfo>();
     followup_qi->set_query_topn(4);
     auto followup_merge = TopKMergeNode::Create(
-        std::move(followup_plans), std::move(followup_segments), followup_qi,
+        std::move(followup_tasks), std::move(followup_segments), followup_qi,
         /*descending=*/true, &pool);
     ASSERT_TRUE(followup_merge) << followup_merge.error().message();
     EXPECT_EQ(drain_merge(*followup_merge), 4);
+  }
+
+  // Case 4b: On a 2-thread pool, when one in-flight segment fails in merge
+  // while the peer segment is still running, seg3's result destructor runs
+  // strictly AFTER failed=true is recorded; unblocking seg2 from that
+  // destructor deterministically proves seg0/seg1 are never admitted and seg2
+  // exits and releases its results before the query returns.
+  {
+    ailego::ThreadPool pool(2, false);
+    auto live = std::make_shared<std::atomic<int>>(0);
+    auto peak = std::make_shared<std::atomic<int>>(0);
+    std::atomic<int> unsubmitted_ran{0};
+    std::atomic<bool> peer_exited{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    bool peer_started = false;
+    bool seg3_failed_and_released = false;
+
+    std::vector<TopKMergeNode::RecallTask> tasks(4);
+    std::vector<Segment::Ptr> segments;
+    for (size_t s = 0; s < 4; ++s) {
+      segments.push_back(std::make_shared<MinimalFetchSegment>(s));
+    }
+
+    // seg3 returns an out-of-range doc_id so merge_result() sets failed=true,
+    // then destroys seg3's TrackedIndexResults which unblocks seg2.
+    tasks[3] = [&]() -> Result<IndexResults::Ptr> {
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&]() { return peer_started; });
+      }
+      const idx_t overflow_id =
+          static_cast<idx_t>(std::numeric_limits<int32_t>::max()) + 1;
+      return std::make_shared<TrackedIndexResults>(
+          std::vector<std::pair<idx_t, float>>{{overflow_id, 5.0f}}, live, peak,
+          [&]() {
+            std::lock_guard<std::mutex> lock(mu);
+            seg3_failed_and_released = true;
+            cv.notify_all();
+          });
+    };
+    tasks[2] = [&]() -> Result<IndexResults::Ptr> {
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        peer_started = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return seg3_failed_and_released; });
+      }
+      auto res = std::make_shared<TrackedIndexResults>(
+          std::vector<std::pair<idx_t, float>>{{0, 5.0f}}, live, peak);
+      peer_exited.store(true, std::memory_order_release);
+      return res;
+    };
+    for (size_t s = 0; s < 2; ++s) {
+      tasks[s] = [&]() -> Result<IndexResults::Ptr> {
+        unsubmitted_ran.fetch_add(1, std::memory_order_relaxed);
+        return std::make_shared<TrackedIndexResults>(
+            std::vector<std::pair<idx_t, float>>{{0, 1.0f}}, live, peak);
+      };
+    }
+
+    auto query_info = std::make_shared<QueryInfo>();
+    query_info->set_query_topn(4);
+    auto merge_res =
+        TopKMergeNode::Create(std::move(tasks), std::move(segments), query_info,
+                              /*descending=*/true, &pool);
+    ASSERT_TRUE(merge_res) << merge_res.error().message();
+    auto gen = (*merge_res)->gen();
+    auto res = gen().result();
+    ASSERT_FALSE(res.ok());
+    EXPECT_TRUE(res.status().IsInvalid()) << res.status().ToString();
+    EXPECT_TRUE(peer_exited.load(std::memory_order_acquire));
+    EXPECT_EQ(unsubmitted_ran.load(), 0);
+    EXPECT_EQ(live->load(), 0);
+
+    // Subsequent normal query on the same pool must succeed cleanly.
+    std::vector<TopKMergeNode::RecallTask> followup_tasks;
+    std::vector<Segment::Ptr> followup_segments;
+    for (size_t s = 0; s < 2; ++s) {
+      followup_tasks.push_back(make_fts_task({{0, 3.0f}, {1, 2.0f}}));
+      followup_segments.push_back(std::make_shared<MinimalFetchSegment>(s));
+    }
+    auto followup_qi = std::make_shared<QueryInfo>();
+    followup_qi->set_query_topn(4);
+    auto followup_merge = TopKMergeNode::Create(
+        std::move(followup_tasks), std::move(followup_segments), followup_qi,
+        /*descending=*/true, &pool);
+    ASSERT_TRUE(followup_merge) << followup_merge.error().message();
+    EXPECT_EQ(drain_merge(*followup_merge), 4);
+  }
+}
+
+TEST(TopKMergeMaterializationTest,
+     BufferedNarrowAndWideProjectionBatchingAndPeakMemory) {
+  ASSERT_EQ(0, EnsureMemoryPoolInitialized());
+
+  // 1. Narrow projection (2 segments x 4,096 rows = 8,192 interleaved winners,
+  // PK + int64 tag): must materialize in 1 single batch so ParquetBufferPool
+  // acquire count matches baseline (4 = 2 segments * 2 columns).
+  {
+    const std::string path = "buffered_narrow_batch_test_collection";
+    FileHelper::RemoveDirectory(path);
+    constexpr int kSegments = 2;
+    constexpr int kRowsPerSeg = 4096;
+    constexpr int kTotalRows = kSegments * kRowsPerSeg;
+
+    auto schema = std::make_shared<CollectionSchema>("narrow_batch_test");
+    schema->set_max_doc_count_per_segment(kRowsPerSeg);
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "tag", DataType::INT64, false))
+                    .ok());
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "vec", DataType::VECTOR_FP32, uint32_t{2}, false,
+                        std::make_shared<FlatIndexParams>(
+                            MetricType::IP, QuantizeType::UNDEFINED)))
+                    .ok());
+    auto created = Collection::CreateAndOpen(path, *schema,
+                                             CollectionOptions{false, false});
+    ASSERT_TRUE(created) << created.error().message();
+    auto col = std::move(*created);
+    for (int seg = 0; seg < kSegments; ++seg) {
+      for (int base = 0; base < kRowsPerSeg; base += 1024) {
+        std::vector<Doc> docs;
+        const int chunk = std::min(1024, kRowsPerSeg - base);
+        docs.reserve(chunk);
+        for (int row = base; row < base + chunk; ++row) {
+          const int key = seg * kRowsPerSeg + row;
+          const float score =
+              static_cast<float>(kTotalRows - (row * kSegments + seg));
+          Doc doc;
+          doc.set_pk(std::to_string(key));
+          doc.set<int64_t>("tag", key * 7);
+          doc.set<std::vector<float>>("vec", {score, 0.0f});
+          docs.push_back(std::move(doc));
+        }
+        auto ins = col->insert(docs);
+        ASSERT_TRUE(ins) << ins.error().message();
+      }
+      ASSERT_TRUE(col->flush().ok());
+    }
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+
+    auto opened = Collection::Open(path, CollectionOptions{true, false});
+    ASSERT_TRUE(opened) << opened.error().message();
+    col = std::move(*opened);
+
+    SearchQuery query;
+    query.target_.field_name_ = "vec";
+    query.target_.set_vector(EncodeDense({1.0f, 0.0f}));
+    query.topk_ = kTotalRows;
+    query.include_vector_ = false;
+    query.output_fields_ = std::vector<std::string>{"tag"};
+
+    // Warm up ParquetBufferPool cache, then verify the steady-state acquire
+    // count is exactly 4 (2 segments * 2 columns = 1 batch, not 8 batches).
+    auto warmup = col->query(query);
+    ASSERT_TRUE(warmup) << warmup.error().message();
+    ASSERT_EQ(warmup->size(), static_cast<size_t>(kTotalRows));
+
+    const uint64_t before_acquires =
+        ParquetBufferPool::get_instance().acquire_count();
+    auto res = col->query(query);
+    const uint64_t after_acquires =
+        ParquetBufferPool::get_instance().acquire_count();
+    ASSERT_TRUE(res) << res.error().message();
+    ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
+    EXPECT_EQ(after_acquires - before_acquires, 4u);
+
+    for (int i = 0; i < kTotalRows; ++i) {
+      const int expected_row = i / kSegments;
+      const int expected_seg = i % kSegments;
+      const int expected_key = expected_seg * kRowsPerSeg + expected_row;
+      EXPECT_EQ((*res)[i]->pk(), std::to_string(expected_key));
+      EXPECT_EQ((*res)[i]->get<int64_t>("tag"),
+                static_cast<int64_t>(expected_key) * 7);
+      if (i > 0) {
+        EXPECT_GE((*res)[i - 1]->score(), (*res)[i]->score());
+      }
+    }
+
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+    FileHelper::RemoveDirectory(path);
+  }
+
+  // 2. Wide projection (4 segments x 2,048 rows = 8,192 interleaved winners,
+  // three 4 KiB text columns -> ~96 MiB total payload): adaptive batch sizing
+  // must split materialization into multiple batches while keeping correctness
+  // and bounding transient Arrow peak memory well below unbatched full-result
+  // materialization (~192 MiB for table + Take).
+  {
+    const std::string path = "buffered_wide_batch_test_collection";
+    FileHelper::RemoveDirectory(path);
+    constexpr int kSegments = 4;
+    constexpr int kRowsPerSeg = 2048;
+    constexpr int kTotalRows = kSegments * kRowsPerSeg;
+    constexpr size_t kWideBytes = 4096;
+
+    auto schema = std::make_shared<CollectionSchema>("wide_batch_test");
+    schema->set_max_doc_count_per_segment(kRowsPerSeg);
+    for (const char *col_name : {"p1", "p2", "p3"}) {
+      ASSERT_TRUE(schema
+                      ->add_field(std::make_shared<FieldSchema>(
+                          col_name, DataType::STRING, false))
+                      .ok());
+    }
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "vec", DataType::VECTOR_FP32, uint32_t{2}, false,
+                        std::make_shared<FlatIndexParams>(
+                            MetricType::IP, QuantizeType::UNDEFINED)))
+                    .ok());
+    auto created = Collection::CreateAndOpen(path, *schema,
+                                             CollectionOptions{false, false});
+    ASSERT_TRUE(created) << created.error().message();
+    auto col = std::move(*created);
+    const std::string pad(kWideBytes - 16, 'x');
+    for (int seg = 0; seg < kSegments; ++seg) {
+      for (int base = 0; base < kRowsPerSeg; base += 1024) {
+        std::vector<Doc> docs;
+        const int chunk = std::min(1024, kRowsPerSeg - base);
+        docs.reserve(chunk);
+        for (int row = base; row < base + chunk; ++row) {
+          const int key = seg * kRowsPerSeg + row;
+          const float score =
+              static_cast<float>(kTotalRows - (row * kSegments + seg));
+          Doc doc;
+          doc.set_pk(std::to_string(key));
+          doc.set<std::string>("p1", "a_" + std::to_string(key) + "_" + pad);
+          doc.set<std::string>("p2", "b_" + std::to_string(key) + "_" + pad);
+          doc.set<std::string>("p3", "c_" + std::to_string(key) + "_" + pad);
+          doc.set<std::vector<float>>("vec", {score, 0.0f});
+          docs.push_back(std::move(doc));
+        }
+        auto ins = col->insert(docs);
+        ASSERT_TRUE(ins) << ins.error().message();
+      }
+      ASSERT_TRUE(col->flush().ok());
+    }
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+
+    auto opened = Collection::Open(path, CollectionOptions{true, false});
+    ASSERT_TRUE(opened) << opened.error().message();
+    col = std::move(*opened);
+
+    SearchQuery query;
+    query.target_.field_name_ = "vec";
+    query.target_.set_vector(EncodeDense({1.0f, 0.0f}));
+    query.topk_ = kTotalRows;
+    query.include_vector_ = false;
+    query.output_fields_ = std::vector<std::string>{"p1", "p2", "p3"};
+
+    auto *pool = arrow::default_memory_pool();
+    const uint64_t before_acquires =
+        ParquetBufferPool::get_instance().acquire_count();
+    auto res = col->query(query);
+    const uint64_t after_acquires =
+        ParquetBufferPool::get_instance().acquire_count();
+    const int64_t steady_bytes = pool->bytes_allocated();
+    const int64_t peak_bytes = pool->max_memory();
+    ASSERT_TRUE(res) << res.error().message();
+    ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
+    // 4 segments * 4 columns = 16 acquires per batch. Adaptive batching splits
+    // 8,192 wide rows (~96 MiB) into multiple batches (3,612 then ~1,363 rows).
+    EXPECT_GT(after_acquires - before_acquires, 16u * 3u);
+    // Transient Arrow peak above steady cached buffers must stay well below
+    // full-result single-batch materialization (~192 MiB for table + Take).
+    ASSERT_GE(peak_bytes, steady_bytes);
+    EXPECT_LT(peak_bytes - steady_bytes, 140 * 1024 * 1024)
+        << "peak_bytes=" << peak_bytes << " steady_bytes=" << steady_bytes;
+
+    // Spot-check rank order and exact wide payloads across batch boundaries.
+    for (int i : {0, 1, 2047, 2048, 3611, 3612, 4975, 4976, kTotalRows - 1}) {
+      const int expected_row = i / kSegments;
+      const int expected_seg = i % kSegments;
+      const int expected_key = expected_seg * kRowsPerSeg + expected_row;
+      EXPECT_EQ((*res)[i]->pk(), std::to_string(expected_key));
+      EXPECT_EQ((*res)[i]->get<std::string>("p1"),
+                "a_" + std::to_string(expected_key) + "_" + pad);
+      EXPECT_EQ((*res)[i]->get<std::string>("p2"),
+                "b_" + std::to_string(expected_key) + "_" + pad);
+      EXPECT_EQ((*res)[i]->get<std::string>("p3"),
+                "c_" + std::to_string(expected_key) + "_" + pad);
+    }
+
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+    FileHelper::RemoveDirectory(path);
   }
 }
 

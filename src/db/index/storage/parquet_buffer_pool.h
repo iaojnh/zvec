@@ -15,6 +15,7 @@
 #pragma once
 
 #include <sys/stat.h>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -117,6 +118,10 @@ class ParquetBufferPool {
 
   ParquetBufferContextHandle acquire_buffer(ParquetBufferID buffer_id);
 
+  uint64_t acquire_count() const {
+    return acquire_count_.load(std::memory_order_relaxed);
+  }
+
   static ParquetBufferPool &get_instance() {
     static ParquetBufferPool instance;
     return instance;
@@ -143,6 +148,7 @@ class ParquetBufferPool {
 
  private:
   Cache cache_;
+  std::atomic<uint64_t> acquire_count_{0};
 };
 
 }  // namespace zvec

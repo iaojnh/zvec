@@ -19,25 +19,54 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/config.h>
 #include "db/sqlengine/common/util.h"
-#include "db/sqlengine/planner/rank_batch.h"
 
 namespace cp = arrow::compute;
 
 namespace zvec::sqlengine {
 
+Result<IndexResults::Ptr> FtsRecallNode::Recall(
+    const Segment::Ptr &segment, const QueryInfo::Ptr &query_info,
+    const DocFilter::Ptr &doc_filter) {
+  auto filter_status = doc_filter->compute_filter();
+  if (!filter_status.ok()) {
+    return tl::make_unexpected(filter_status);
+  }
+
+  const auto &fts_cond = query_info->fts_cond_info();
+  if (!fts_cond) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("FtsRecallNode: no fts_cond_info in query"));
+  }
+
+  fts::FtsQueryParams params;
+  params.topk = query_info->query_topn();
+  // Brute-force path: get_bf_by_keys_and_update also clears invert_filter_
+  // when it returns ids, so the filter set below won't double-check them.
+  if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(
+          GlobalConfig::Instance().fts_brute_force_by_keys_ratio())) {
+    params.candidate_ids = std::move(bf_keys.value());
+  }
+  // Push down remaining filters (delete / forward) so filtered docs are
+  // skipped during scoring and we still return up to topk results.
+  params.filter = doc_filter->empty() ? nullptr : doc_filter;
+
+  auto results =
+      segment->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);
+  if (!results) {
+    return tl::make_unexpected(results.error());
+  }
+
+  return std::static_pointer_cast<IndexResults>(
+      std::make_shared<FtsIndexResults>(std::move(results.value())));
+}
+
 FtsRecallNode::FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
-                             DocFilter::Ptr doc_filter, int batch_size,
-                             bool rank_only)
+                             DocFilter::Ptr doc_filter, int batch_size)
     : segment_(std::move(segment)),
       query_info_(std::move(query_info)),
       doc_filter_(std::move(doc_filter)),
       fetched_columns_(query_info_->get_all_fetched_scalar_field_names()),
-      batch_size_(batch_size),
-      rank_only_(rank_only) {
-  if (rank_only_) {
-    schema_ = MakeRankBatchSchema();
-    return;
-  }
+      batch_size_(batch_size) {
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
   // Append BM25 score column so downstream fill_doc_score() surfaces it to
   // the Python Doc.score, matching the vector-recall path.
@@ -65,21 +94,9 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
                                             fts_ret.error().c_str()));
         }
         state.fts_result_ = fts_ret.value();
-        if (!self->rank_only_)
-          state.iter_ = state.fts_result_->create_iterator();
+        state.iter_ = state.fts_result_->create_iterator();
       }
 
-      if (self->rank_only_) {
-        if (state.rank_offset_ == state.fts_result_->count())
-          return arrow::Future<Batch>::MakeFinished(std::nullopt);
-        auto batch = MakeRankBatch(*state.fts_result_, state.rank_offset_,
-                                   self->batch_size_, self->schema_,
-                                   arrow::default_memory_pool());
-        if (!batch.ok())
-          return arrow::Future<Batch>::MakeFinished(batch.status());
-        state.rank_offset_ += (*batch)->num_rows();
-        return arrow::Future<Batch>::MakeFinished(cp::ExecBatch(**batch));
-      }
       if (!state.iter_->valid()) {
         return arrow::Future<Batch>::MakeFinished(std::nullopt);
       }
@@ -141,37 +158,8 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
   };
 }
 
-Result<FtsIndexResults::Ptr> FtsRecallNode::prepare() {
-  auto filter_status = doc_filter_->compute_filter();
-  if (!filter_status.ok()) {
-    return tl::make_unexpected(filter_status);
-  }
-
-  const auto &fts_cond = query_info_->fts_cond_info();
-  if (!fts_cond) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("FtsRecallNode: no fts_cond_info in query"));
-  }
-
-  fts::FtsQueryParams params;
-  params.topk = query_info_->query_topn();
-  // Brute-force path: get_bf_by_keys_and_update also clears invert_filter_
-  // when it returns ids, so the filter set below won't double-check them.
-  if (auto bf_keys = doc_filter_->get_bf_by_keys_and_update(
-          GlobalConfig::Instance().fts_brute_force_by_keys_ratio())) {
-    params.candidate_ids = std::move(bf_keys.value());
-  }
-  // Push down remaining filters (delete / forward) so filtered docs are
-  // skipped during scoring and we still return up to topk results.
-  params.filter = doc_filter_->empty() ? nullptr : doc_filter_;
-
-  auto results =
-      segment_->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);
-  if (!results) {
-    return tl::make_unexpected(results.error());
-  }
-
-  return std::make_shared<FtsIndexResults>(std::move(results.value()));
+Result<IndexResults::Ptr> FtsRecallNode::prepare() {
+  return Recall(segment_, query_info_, doc_filter_);
 }
 
 }  // namespace zvec::sqlengine
