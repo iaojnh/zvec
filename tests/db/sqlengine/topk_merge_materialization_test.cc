@@ -33,17 +33,23 @@ struct ThreadAllocFailConfig {
   size_t max_size{0};
   int remaining{0};
   int hits{0};
+  bool fail_all_after_trigger{false};
+  bool latched{false};
 };
 
 thread_local ThreadAllocFailConfig g_tl_alloc_fail;
 
 class ScopedThreadAllocFailure {
  public:
-  ScopedThreadAllocFailure(size_t min_size, size_t max_size, int count = 1) {
-    g_tl_alloc_fail = {min_size, max_size, count, 0};
+  ScopedThreadAllocFailure(size_t min_size, size_t max_size, int count = 1,
+                           bool fail_all_after_trigger = false) {
+    g_tl_alloc_fail = {min_size, max_size, count, 0, fail_all_after_trigger,
+                       false};
   }
   ~ScopedThreadAllocFailure() {
     g_tl_alloc_fail.remaining = 0;
+    g_tl_alloc_fail.fail_all_after_trigger = false;
+    g_tl_alloc_fail.latched = false;
   }
   int hits() const {
     return g_tl_alloc_fail.hits;
@@ -53,10 +59,17 @@ class ScopedThreadAllocFailure {
 }  // namespace
 
 void *operator new(std::size_t size) {
+  if (g_tl_alloc_fail.latched) {
+    ++g_tl_alloc_fail.hits;
+    throw std::bad_alloc();
+  }
   if (g_tl_alloc_fail.remaining > 0 && size >= g_tl_alloc_fail.min_size &&
       size <= g_tl_alloc_fail.max_size) {
     --g_tl_alloc_fail.remaining;
     ++g_tl_alloc_fail.hits;
+    if (g_tl_alloc_fail.fail_all_after_trigger) {
+      g_tl_alloc_fail.latched = true;
+    }
     throw std::bad_alloc();
   }
   if (size == 0) size = 1;
@@ -1759,6 +1772,137 @@ TEST(TopKMergeMaterializationTest,
     EXPECT_EQ(fetched_rows->load(std::memory_order_acquire), 8192u);
     EXPECT_EQ(query_pool.bytes_allocated(), 0);
   }
+}
+
+TEST(TopKMergeMaterializationTest,
+     PublicQueryOomFallbackDoesNotThrowAndRecovers) {
+  ASSERT_EQ(0, EnsureMemoryPoolInitialized());
+
+  // 1. Direct Reader: once OOM triggers inside ReadNext(), latch ALL
+  // subsequent allocations on the query thread to fail as well. Moving the
+  // pre-built oom_status_ must not allocate, must return OutOfMemory without
+  // throwing, and must put the reader into a terminal state.
+  {
+    std::vector<TopKMergeNode::RecallTask> tasks(2);
+    std::vector<Segment::Ptr> segments;
+    for (size_t s = 0; s < 2; ++s) {
+      segments.push_back(std::make_shared<MinimalFetchSegment>(s));
+    }
+    tasks[1] = []() -> Result<IndexResults::Ptr> { throw std::bad_alloc(); };
+    tasks[0] = []() -> Result<IndexResults::Ptr> {
+      return std::static_pointer_cast<IndexResults>(
+          std::make_shared<FtsIndexResults>(
+              std::vector<fts::FtsResult>{{0, 1.0f}}));
+    };
+    auto query_info = std::make_shared<QueryInfo>();
+    query_info->set_query_topn(4);
+    auto merge_res =
+        TopKMergeNode::Create(std::move(tasks), std::move(segments), query_info,
+                              /*descending=*/true,
+                              /*pool=*/nullptr);
+    ASSERT_TRUE(merge_res) << merge_res.error().message();
+    auto reader = (*merge_res)->make_reader();
+    std::shared_ptr<arrow::RecordBatch> batch;
+    arrow::Status st;
+    {
+      // Fail every single allocation on the query thread during ReadNext().
+      ScopedThreadAllocFailure fail_all(0, std::numeric_limits<size_t>::max(),
+                                        1, /*fail_all_after_trigger=*/true);
+      EXPECT_NO_THROW(st = reader->ReadNext(&batch));
+    }
+    ASSERT_FALSE(st.ok());
+    EXPECT_TRUE(st.IsOutOfMemory()) << st.ToString();
+    EXPECT_EQ(batch, nullptr);
+
+    // Terminal state: a second ReadNext() returns EOF cleanly without rerun.
+    EXPECT_TRUE(reader->ReadNext(&batch).ok());
+    EXPECT_EQ(batch, nullptr);
+  }
+
+  // 2. Public Collection::query(): trigger OOM inside TopKMergeNode::prepare()
+  // (during global heap growth on the query thread) AND latch all subsequent
+  // allocations to fail through Reader::ReadNext() and SQLEngineImpl.
+  // Collection::query() must return RESOURCE_EXHAUSTED (not throw bad_alloc),
+  // and once OOM clears, the next query on the same Collection must succeed.
+  const std::string path = "public_query_oom_fallback_collection";
+  FileHelper::RemoveDirectory(path);
+  constexpr int kSegments = 2;
+  constexpr int kRowsPerSeg = 1000;
+  auto schema = std::make_shared<CollectionSchema>("oom_fallback_test");
+  schema->set_max_doc_count_per_segment(kRowsPerSeg);
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "content", DataType::STRING, false,
+                      std::make_shared<FtsIndexParams>()))
+                  .ok());
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "payload", DataType::STRING, false))
+                  .ok());
+  auto created =
+      Collection::CreateAndOpen(path, *schema, CollectionOptions{false, false});
+  ASSERT_TRUE(created) << created.error().message();
+  auto col = std::move(*created);
+  for (int seg = 0; seg < kSegments; ++seg) {
+    std::vector<Doc> docs;
+    docs.reserve(kRowsPerSeg);
+    for (int row = 0; row < kRowsPerSeg; ++row) {
+      const int key = seg * kRowsPerSeg + row;
+      Doc doc;
+      doc.set_pk(std::to_string(key));
+      doc.set<std::string>("content", "needle common");
+      doc.set<std::string>("payload", "p_" + std::to_string(key));
+      docs.push_back(std::move(doc));
+    }
+    auto ins = col->insert(docs);
+    ASSERT_TRUE(ins) << ins.error().message();
+    ASSERT_TRUE(col->flush().ok());
+  }
+  ASSERT_TRUE(col->close().ok());
+  col.reset();
+
+  auto opened = Collection::Open(path, CollectionOptions{true, false});
+  ASSERT_TRUE(opened) << opened.error().message();
+  col = std::move(*opened);
+
+  SearchQuery query;
+  query.target_.field_name_ = "content";
+  FtsClause fts;
+  fts.query_string_ = "needle";
+  query.target_.clause_ = fts;
+  query.topk_ = 500;
+  query.output_fields_ = std::vector<std::string>{"payload"};
+
+  // Warm up caches before injecting OOM so the first [10000, 16384] query-
+  // thread allocation is TopKCandidates::offer() growing to 512 RankedDocs
+  // (12,288 bytes) inside TopKMergeNode::prepare().
+  auto warmup = col->query(query);
+  ASSERT_TRUE(warmup) << warmup.error().message();
+  ASSERT_EQ(warmup->size(), 500u);
+
+  Result<DocPtrList> oom_res = tl::make_unexpected(Status::InternalError(""));
+  int hits = 0;
+  {
+    ScopedThreadAllocFailure fail_and_latch(10000, 16384, 1,
+                                            /*fail_all_after_trigger=*/true);
+    EXPECT_NO_THROW(oom_res = col->query(query));
+    hits = fail_and_latch.hits();
+  }
+  EXPECT_GE(hits, 1);
+  ASSERT_FALSE(oom_res.has_value());
+  EXPECT_EQ(oom_res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+
+  // Follow-up query on the same Collection must succeed cleanly.
+  auto recovered = col->query(query);
+  ASSERT_TRUE(recovered) << recovered.error().message();
+  ASSERT_EQ(recovered->size(), 500u);
+  for (const auto &doc : *recovered) {
+    EXPECT_EQ(doc->get<std::string>("payload"), "p_" + doc->pk());
+  }
+
+  ASSERT_TRUE(col->close().ok());
+  col.reset();
+  FileHelper::RemoveDirectory(path);
 }
 
 }  // namespace

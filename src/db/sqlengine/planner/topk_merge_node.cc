@@ -188,30 +188,49 @@ class TopKMergeNode::Reader : public arrow::RecordBatchReader {
     // Release any previous batch held by the caller before materializing the
     // next batch so transient Arrow buffers do not stack across iterations.
     *batch = nullptr;
+    if (finished_) {
+      return arrow::Status::OK();
+    }
     try {
       if (!node_->prepared_) {
-        ARROW_RETURN_NOT_OK(node_->prepare());
+        auto st = node_->prepare();
         node_->tasks_.clear();
+        if (!st.ok()) {
+          finished_ = true;
+          return st;
+        }
         node_->prepared_ = true;
       }
       if (node_->offset_ == node_->winners().size()) {
+        finished_ = true;
         return arrow::Status::OK();
       }
-      ARROW_ASSIGN_OR_RAISE(*batch, node_->materialize());
+      auto res = node_->materialize();
+      if (!res.ok()) {
+        finished_ = true;
+        if (res.status().IsOutOfMemory()) {
+          return std::move(oom_status_);
+        }
+        return res.status();
+      }
+      *batch = res.MoveValueUnsafe();
       return arrow::Status::OK();
     } catch (const std::bad_alloc &) {
       node_->tasks_.clear();
-      return oom_status_;
+      finished_ = true;
+      return std::move(oom_status_);
     } catch (const std::exception &error) {
       node_->tasks_.clear();
+      finished_ = true;
       try {
-        return arrow::Status::ExecutionError(error.what());
+        return arrow::Status(arrow::StatusCode::ExecutionError, error.what());
       } catch (...) {
-        return oom_status_;
+        return std::move(oom_status_);
       }
     } catch (...) {
       node_->tasks_.clear();
-      return exec_status_;
+      finished_ = true;
+      return std::move(exec_status_);
     }
   }
 
@@ -219,6 +238,7 @@ class TopKMergeNode::Reader : public arrow::RecordBatchReader {
   std::shared_ptr<TopKMergeNode> node_;
   arrow::Status oom_status_;
   arrow::Status exec_status_;
+  bool finished_{false};
 };
 
 Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
@@ -268,8 +288,7 @@ Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
         batch_plan.has_var_columns);
   } catch (const std::bad_alloc &) {
     return tl::make_unexpected(
-        Status(StatusCode::RESOURCE_EXHAUSTED,
-               "TopK merge workspace allocation failed"));
+        Status(StatusCode::RESOURCE_EXHAUSTED, std::string()));
   }
 }
 
