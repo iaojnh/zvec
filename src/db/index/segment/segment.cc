@@ -262,6 +262,9 @@ class SegmentImpl : public Segment,
   ExecBatchPtr fetch(const std::vector<std::string> &columns,
                      int segment_doc_id) const override;
 
+  std::unique_ptr<ForwardStoreSnapshot> create_forward_store_snapshot()
+      const override;
+
   arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) override;
 
@@ -3290,6 +3293,95 @@ ExecBatchPtr SegmentImpl::fetch(const std::vector<std::string> &columns,
                                 int segment_doc_id) const {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
   return fetch_exec_unsafe(columns, segment_doc_id);
+}
+
+namespace {
+
+class SegmentForwardStoreSnapshot final : public Segment::ForwardStoreSnapshot {
+ public:
+  SegmentForwardStoreSnapshot(std::vector<BlockMeta> blocks,
+                              std::vector<BaseForwardStore::Ptr> persist_stores,
+                              BaseForwardStore::Ptr memory_store,
+                              bool has_mem_block, int mem_offset,
+                              int mem_doc_count)
+      : blocks_(std::move(blocks)),
+        persist_stores_(std::move(persist_stores)),
+        memory_store_(std::move(memory_store)),
+        has_mem_block_(has_mem_block),
+        mem_offset_(mem_offset),
+        mem_doc_count_(mem_doc_count) {}
+
+  bool resolve(const std::string &column, int segment_doc_id,
+               BaseForwardStore::Ptr *store, int *block_row) const override {
+    if (segment_doc_id < 0) return false;
+    if (!blocks_.empty()) {
+      std::string filter_column = column;
+      if (column.empty() || column == GLOBAL_DOC_ID || column == USER_ID) {
+        if (blocks_[0].columns().empty()) return false;
+        filter_column = blocks_[0].columns()[0];
+      }
+      int current_offset = 0;
+      for (size_t block_idx = 0; block_idx < blocks_.size(); ++block_idx) {
+        const auto &block = blocks_[block_idx];
+        if (!block.contain_column(filter_column)) {
+          continue;
+        }
+        if (segment_doc_id >= current_offset &&
+            segment_doc_id <
+                current_offset + static_cast<int>(block.doc_count_)) {
+          if (block_idx >= persist_stores_.size() ||
+              !persist_stores_[block_idx]) {
+            return false;
+          }
+          *store = persist_stores_[block_idx];
+          *block_row = segment_doc_id - current_offset;
+          return *block_row >= 0;
+        }
+        current_offset += static_cast<int>(block.doc_count_);
+      }
+    }
+    if (has_mem_block_ && memory_store_ && segment_doc_id >= mem_offset_ &&
+        segment_doc_id < mem_offset_ + mem_doc_count_) {
+      *store = memory_store_;
+      *block_row = segment_doc_id - mem_offset_;
+      return *block_row >= 0;
+    }
+    return false;
+  }
+
+ private:
+  std::vector<BlockMeta> blocks_;
+  std::vector<BaseForwardStore::Ptr> persist_stores_;
+  BaseForwardStore::Ptr memory_store_;
+  bool has_mem_block_{false};
+  int mem_offset_{0};
+  int mem_doc_count_{0};
+};
+
+}  // namespace
+
+std::unique_ptr<Segment::ForwardStoreSnapshot>
+SegmentImpl::create_forward_store_snapshot() const {
+  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+  if (closed_) return nullptr;
+  const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
+  const auto &offsets = get_persist_block_offsets(BlockType::SCALAR);
+  bool has_mem = false;
+  int mem_offset = 0;
+  int mem_doc_count = 0;
+  if (segment_meta_ && segment_meta_->has_writing_forward_block() &&
+      memory_store_) {
+    has_mem = true;
+    mem_offset =
+        offsets.empty()
+            ? 0
+            : offsets.back() + static_cast<int>(blocks.back().doc_count_);
+    mem_doc_count =
+        static_cast<int>(segment_meta_->writing_forward_block()->doc_count_);
+  }
+  return std::make_unique<SegmentForwardStoreSnapshot>(
+      blocks, persist_stores_, memory_store_, has_mem, mem_offset,
+      mem_doc_count);
 }
 
 ExecBatchPtr SegmentImpl::fetch_exec_unsafe(

@@ -10,8 +10,14 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <arrow/array/array_binary.h>
+#include <arrow/array/array_nested.h>
+#include <arrow/array/builder_base.h>
+#include <arrow/array/builder_primitive.h>
+#include <arrow/builder.h>
 #include <arrow/compute/api.h>
 #include "db/index/column/fts_column/fts_index_results.h"
+#include "db/index/storage/bufferpool_forward_store.h"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
 
@@ -23,11 +29,6 @@ constexpr size_t kVarCalibrationRows = 256;
 constexpr size_t kMaxVarBatchRows = 4096;
 constexpr size_t kMaxBatchRows = 32 * 1024;
 constexpr size_t kVarRampUpFactor = 4;
-// Soft memory target per materialized batch. Used as a sizing signal:
-// fixed-width narrow projections stay in a single batch (up to 32K rows) to
-// avoid repeated Parquet row-group lookups, while variable-length projections
-// start with a small reusable calibration batch and adapt from measured bytes.
-constexpr size_t kTargetBatchBytes = 16 * 1024 * 1024;
 constexpr size_t kEstimatedPkBytes = 32;
 constexpr size_t kEstimatedVarScalarBytes = 1536;
 constexpr size_t kEstimatedSparseVectorBytes = 1024;
@@ -83,6 +84,20 @@ size_t EstimateDenseVectorBytes(const FieldSchema &field) {
   }
 }
 
+size_t EstimateVectorRowBytes(
+    const std::vector<FieldAndSchema> &vector_fields) {
+  size_t total = 0;
+  for (const auto &vf : vector_fields) {
+    if (!vf.field_schema_ptr) continue;
+    if (vf.field_schema_ptr->is_dense_vector()) {
+      total += EstimateDenseVectorBytes(*vf.field_schema_ptr) + sizeof(int32_t);
+    } else {
+      total += kEstimatedSparseVectorBytes;
+    }
+  }
+  return total;
+}
+
 struct InitialBatchPlan {
   size_t rows{kVarCalibrationRows};
   bool has_var_columns{false};
@@ -90,7 +105,8 @@ struct InitialBatchPlan {
 
 InitialBatchPlan EstimateInitialBatchPlan(
     const arrow::Schema &schema,
-    const std::vector<FieldAndSchema> &vector_fields) {
+    const std::vector<FieldAndSchema> &vector_fields,
+    size_t output_budget_bytes) {
   std::unordered_map<std::string_view, const FieldSchema *> vector_map;
   vector_map.reserve(vector_fields.size());
   for (const auto &vf : vector_fields) {
@@ -131,7 +147,7 @@ InitialBatchPlan EstimateInitialBatchPlan(
     }
   }
   const size_t rows =
-      kTargetBatchBytes / std::max<size_t>(1, estimated_row_bytes);
+      output_budget_bytes / std::max<size_t>(1, estimated_row_bytes);
   const size_t max_initial_rows =
       has_var_columns ? kVarCalibrationRows : kMaxBatchRows;
   return InitialBatchPlan{
@@ -151,6 +167,16 @@ size_t TotalArrayDataBytes(const arrow::ArrayData &data) {
   return total;
 }
 
+size_t TotalChunkedArrayBytes(const arrow::ChunkedArray &chunked) {
+  size_t total = 0;
+  for (const auto &chunk : chunked.chunks()) {
+    if (chunk && chunk->data()) {
+      total += TotalArrayDataBytes(*chunk->data());
+    }
+  }
+  return total;
+}
+
 size_t TotalRecordBatchBytes(const arrow::RecordBatch &batch) {
   size_t total = 0;
   for (int i = 0; i < batch.num_columns(); ++i) {
@@ -161,6 +187,158 @@ size_t TotalRecordBatchBytes(const arrow::RecordBatch &batch) {
   }
   return total;
 }
+
+// Measures the output byte contribution of a single Arrow value, accounting
+// for payload data, offsets, validity overhead, and nested child arrays.
+size_t MeasureArrayElementBytes(const arrow::Array &arr, int64_t idx) {
+  constexpr size_t kValidityOverhead = 1;
+  const auto &type = *arr.type();
+  const int bits = type.bit_width();
+  if (bits > 0) {
+    return (static_cast<size_t>(bits) + 7) / 8 + kValidityOverhead;
+  }
+  switch (type.id()) {
+    case arrow::Type::STRING:
+    case arrow::Type::BINARY: {
+      const auto &bin = static_cast<const arrow::BinaryArray &>(arr);
+      const size_t len =
+          bin.IsNull(idx) ? 0 : static_cast<size_t>(bin.value_length(idx));
+      return sizeof(int32_t) + len + kValidityOverhead;
+    }
+    case arrow::Type::LARGE_STRING:
+    case arrow::Type::LARGE_BINARY: {
+      const auto &bin = static_cast<const arrow::LargeBinaryArray &>(arr);
+      const size_t len =
+          bin.IsNull(idx) ? 0 : static_cast<size_t>(bin.value_length(idx));
+      return sizeof(int64_t) + len + kValidityOverhead;
+    }
+    case arrow::Type::LIST: {
+      const auto &list = static_cast<const arrow::ListArray &>(arr);
+      size_t bytes = sizeof(int32_t) + kValidityOverhead;
+      if (!list.IsNull(idx)) {
+        const int64_t start = list.value_offset(idx);
+        const int64_t len = list.value_length(idx);
+        const auto &values = *list.values();
+        const int child_bits = values.type()->bit_width();
+        if (child_bits > 0) {
+          bytes += static_cast<size_t>(len) *
+                       ((static_cast<size_t>(child_bits) + 7) / 8) +
+                   (static_cast<size_t>(len) + 7) / 8;
+        } else if (values.type_id() == arrow::Type::STRING ||
+                   values.type_id() == arrow::Type::BINARY) {
+          const auto &bin = static_cast<const arrow::BinaryArray &>(values);
+          const size_t data_bytes = static_cast<size_t>(
+              bin.value_offset(start + len) - bin.value_offset(start));
+          bytes += static_cast<size_t>(len) * sizeof(int32_t) + data_bytes +
+                   (static_cast<size_t>(len) + 7) / 8;
+        } else {
+          for (int64_t c = start; c < start + len; ++c) {
+            bytes += MeasureArrayElementBytes(values, c);
+          }
+        }
+      }
+      return bytes;
+    }
+    case arrow::Type::LARGE_LIST: {
+      const auto &list = static_cast<const arrow::LargeListArray &>(arr);
+      size_t bytes = sizeof(int64_t) + kValidityOverhead;
+      if (!list.IsNull(idx)) {
+        const int64_t start = list.value_offset(idx);
+        const int64_t len = list.value_length(idx);
+        const auto &values = *list.values();
+        for (int64_t c = start; c < start + len; ++c) {
+          bytes += MeasureArrayElementBytes(values, c);
+        }
+      }
+      return bytes;
+    }
+    case arrow::Type::FIXED_SIZE_LIST: {
+      const auto &list = static_cast<const arrow::FixedSizeListArray &>(arr);
+      size_t bytes = kValidityOverhead;
+      if (!list.IsNull(idx)) {
+        const int64_t start = list.value_offset(idx);
+        const int64_t len = list.value_length(idx);
+        const auto &values = *list.values();
+        for (int64_t c = start; c < start + len; ++c) {
+          bytes += MeasureArrayElementBytes(values, c);
+        }
+      }
+      return bytes;
+    }
+    case arrow::Type::STRUCT: {
+      const auto &st = static_cast<const arrow::StructArray &>(arr);
+      size_t bytes = kValidityOverhead;
+      for (int f = 0; f < st.num_fields(); ++f) {
+        bytes += MeasureArrayElementBytes(*st.field(f), idx);
+      }
+      return bytes;
+    }
+    default:
+      return kEstimatedVarScalarBytes + kValidityOverhead;
+  }
+}
+
+struct ArrayCell {
+  const arrow::Array *array{nullptr};
+  int64_t offset{0};
+};
+
+bool LocateInChunkedArray(const arrow::ChunkedArray &chunked,
+                          int64_t row_offset, ArrayCell *out) {
+  if (row_offset < 0) return false;
+  if (chunked.num_chunks() == 1) {
+    const auto *arr = chunked.chunk(0).get();
+    if (!arr || row_offset >= arr->length()) return false;
+    out->array = arr;
+    out->offset = row_offset;
+    return true;
+  }
+  int64_t remaining = row_offset;
+  for (const auto &chunk : chunked.chunks()) {
+    if (remaining < chunk->length()) {
+      out->array = chunk.get();
+      out->offset = remaining;
+      return true;
+    }
+    remaining -= chunk->length();
+  }
+  return false;
+}
+
+arrow::Status AppendArrayCell(arrow::ArrayBuilder &builder,
+                              const ArrayCell &cell) {
+  arrow::ArraySpan span(*cell.array->data());
+  auto st = builder.AppendArraySlice(span, cell.offset, 1);
+  if (!st.IsNotImplemented()) {
+    return st;
+  }
+  ARROW_ASSIGN_OR_RAISE(auto scalar, cell.array->GetScalar(cell.offset));
+  return builder.AppendScalar(*scalar);
+}
+
+// Physical Parquet chunk identity: keyed by the physical BufferPoolForwardStore
+// pointer (kept alive via store_ref inside the entry for the duration of a
+// single ReadNext() call), column index, and row group ID. Two Parquet files
+// in the same segment both having row_group 0 map to distinct keys.
+struct ParquetChunkKey {
+  const BufferPoolForwardStore *store{nullptr};
+  int col_idx{0};
+  int rg_id{0};
+
+  bool operator==(const ParquetChunkKey &other) const {
+    return store == other.store && col_idx == other.col_idx &&
+           rg_id == other.rg_id;
+  }
+};
+
+struct ParquetChunkKeyHash {
+  size_t operator()(const ParquetChunkKey &key) const {
+    size_t h = std::hash<const void *>{}(key.store);
+    h = h * 31 + std::hash<int>{}(key.col_idx);
+    h = h * 31 + std::hash<int>{}(key.rg_id);
+    return h;
+  }
+};
 
 arrow::Status ToArrowError(const Status &error) {
   if (error.code() == StatusCode::RESOURCE_EXHAUSTED) {
@@ -244,7 +422,7 @@ class TopKMergeNode::Reader : public arrow::RecordBatchReader {
 Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
     std::vector<RecallTask> recall_tasks, std::vector<Segment::Ptr> segments,
     QueryInfo::Ptr output, bool descending, ailego::ThreadPool *pool,
-    arrow::MemoryPool *memory_pool) {
+    arrow::MemoryPool *memory_pool, MaterializeOptions options) {
   if (segments.empty()) {
     return tl::make_unexpected(
         Status::InternalError("Cannot build topK result schema: no segments"));
@@ -257,6 +435,8 @@ Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
   if (!memory_pool) {
     memory_pool = arrow::default_memory_pool();
   }
+  options.output_budget_bytes =
+      std::max<size_t>(1, options.output_budget_bytes);
   auto scalar_fields =
       DeduplicateFieldNames(output->get_selected_scalar_field_names());
   auto table = segments.front()->fetch(scalar_fields, std::vector<int>{});
@@ -278,14 +458,14 @@ Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
       }
     }
   }
-  const InitialBatchPlan batch_plan =
-      EstimateInitialBatchPlan(*schema, vector_fields);
+  const InitialBatchPlan batch_plan = EstimateInitialBatchPlan(
+      *schema, vector_fields, options.output_budget_bytes);
   try {
     return std::make_shared<TopKMergeNode>(
         PrivateTag{}, std::move(recall_tasks), std::move(segments),
         std::move(output), descending, pool, memory_pool, std::move(schema),
         std::move(scalar_fields), std::move(vector_fields), batch_plan.rows,
-        batch_plan.has_var_columns);
+        batch_plan.has_var_columns, options);
   } catch (const std::bad_alloc &) {
     return tl::make_unexpected(
         Status(StatusCode::RESOURCE_EXHAUSTED, std::string()));
@@ -300,7 +480,8 @@ TopKMergeNode::TopKMergeNode(PrivateTag, std::vector<RecallTask> recall_tasks,
                              std::shared_ptr<arrow::Schema> schema,
                              std::vector<std::string> scalar_fields,
                              std::vector<FieldAndSchema> vector_fields,
-                             size_t initial_batch_rows, bool has_var_columns)
+                             size_t initial_batch_rows, bool has_var_columns,
+                             MaterializeOptions options)
     : tasks_(std::move(recall_tasks)),
       segments_(std::move(segments)),
       output_(std::move(output)),
@@ -311,7 +492,8 @@ TopKMergeNode::TopKMergeNode(PrivateTag, std::vector<RecallTask> recall_tasks,
       scalar_fields_(std::move(scalar_fields)),
       vector_fields_(std::move(vector_fields)),
       next_batch_rows_(initial_batch_rows),
-      has_var_columns_(has_var_columns) {}
+      has_var_columns_(has_var_columns),
+      options_(options) {}
 
 arrow::Status TopKMergeNode::merge_result(size_t segment, IndexResults &results,
                                           uint32_t limit) {
@@ -593,8 +775,100 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> TopKMergeNode::fetch(
   return batch;
 }
 
+arrow::Result<std::vector<std::shared_ptr<arrow::Array>>>
+TopKMergeNode::fetch_vector_arrays(size_t start_offset, size_t count) const {
+  std::vector<std::shared_ptr<arrow::Array>> result_arrays;
+  if (vector_fields_.empty()) {
+    return result_arrays;
+  }
+  constexpr size_t kNoGroup = std::numeric_limits<size_t>::max();
+  const auto &winners = this->winners();
+  struct SegmentGroup {
+    size_t segment;
+    std::vector<uint32_t> ranks;
+  };
+  std::vector<size_t> seg_to_group(segments_.size(), kNoGroup);
+  std::vector<SegmentGroup> groups;
+  groups.reserve(std::min(count, segments_.size()));
+  bool interleaved = false;
+  size_t prev_group = kNoGroup;
+  for (uint32_t rank = 0; rank < count; ++rank) {
+    const size_t segment = winners[start_offset + rank].segment;
+    size_t group_idx = seg_to_group[segment];
+    if (group_idx == kNoGroup) {
+      group_idx = groups.size();
+      seg_to_group[segment] = group_idx;
+      groups.push_back(SegmentGroup{segment, {}});
+    } else if (group_idx != prev_group) {
+      interleaved = true;
+    }
+    groups[group_idx].ranks.push_back(rank);
+    prev_group = group_idx;
+  }
+
+  std::vector<uint32_t> take_indices;
+  if (interleaved) {
+    take_indices.resize(count);
+  }
+  std::vector<std::vector<int>> group_rows(groups.size());
+  uint32_t fetched_pos = 0;
+  for (size_t g = 0; g < groups.size(); ++g) {
+    group_rows[g].reserve(groups[g].ranks.size());
+    for (uint32_t rank : groups[g].ranks) {
+      group_rows[g].push_back(winners[start_offset + rank].row);
+      if (interleaved) take_indices[rank] = fetched_pos;
+      ++fetched_pos;
+    }
+  }
+
+  std::shared_ptr<arrow::Array> indices_array;
+  if (interleaved) {
+    arrow::UInt32Builder positions(memory_pool_);
+    ARROW_RETURN_NOT_OK(positions.AppendValues(take_indices.data(), count));
+    ARROW_ASSIGN_OR_RAISE(indices_array, positions.Finish());
+  }
+
+  result_arrays.reserve(vector_fields_.size());
+  arrow::compute::ExecContext context(memory_pool_);
+  for (const auto &field : vector_fields_) {
+    arrow::ArrayVector chunks;
+    chunks.reserve(groups.size());
+    for (size_t g = 0; g < groups.size(); ++g) {
+      Result<std::shared_ptr<arrow::Array>> array_res;
+      if (field.field_schema_ptr->is_dense_vector()) {
+        array_res = FetchVectorOp::fetch_dense_vector(
+            *segments_[groups[g].segment], field.field_name, group_rows[g]);
+      } else {
+        array_res = FetchVectorOp::fetch_sparse_vector(
+            *segments_[groups[g].segment], field.field_name, group_rows[g]);
+      }
+      if (!array_res) {
+        return arrow::Status::ExecutionError("fetch vector failed:",
+                                             array_res.error().c_str());
+      }
+      chunks.push_back(std::move(array_res.value()));
+    }
+    auto chunked = std::make_shared<arrow::ChunkedArray>(std::move(chunks));
+    if (!interleaved) {
+      ARROW_ASSIGN_OR_RAISE(
+          auto combined, arrow::Concatenate(chunked->chunks(), memory_pool_));
+      result_arrays.push_back(std::move(combined));
+    } else {
+      ARROW_ASSIGN_OR_RAISE(
+          auto taken, arrow::compute::Take(
+                          chunked, indices_array,
+                          arrow::compute::TakeOptions::Defaults(), &context));
+      ARROW_ASSIGN_OR_RAISE(
+          auto combined,
+          arrow::Concatenate(taken.chunked_array()->chunks(), memory_pool_));
+      result_arrays.push_back(std::move(combined));
+    }
+  }
+  return result_arrays;
+}
+
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-TopKMergeNode::materialize() {
+TopKMergeNode::materialize_via_fetch() {
   constexpr size_t kNoGroup = std::numeric_limits<size_t>::max();
   const auto &winners = this->winners();
   const size_t count = std::min(next_batch_rows_, winners.size() - offset_);
@@ -673,17 +947,359 @@ TopKMergeNode::materialize() {
     const size_t batch_bytes = TotalRecordBatchBytes(*result);
     const size_t bytes_per_row = std::max<size_t>(1, batch_bytes / count);
     const size_t max_rows = has_var_columns_ ? kMaxVarBatchRows : kMaxBatchRows;
-    size_t target_rows =
-        std::clamp(kTargetBatchBytes / bytes_per_row, kMinBatchRows, max_rows);
+    size_t target_rows = std::clamp(
+        options_.output_budget_bytes / bytes_per_row, kMinBatchRows, max_rows);
     if (has_var_columns_ && target_rows > count) {
-      // Shrink immediately when rows get wider, but ramp up gradually to cap
-      // overshoot when row widths jump mid-result.
       const size_t ramp_cap = std::min(max_rows, count * kVarRampUpFactor);
       target_rows = std::min(target_rows, ramp_cap);
     }
     next_batch_rows_ = target_rows;
   }
   return result;
+}
+
+arrow::Result<std::shared_ptr<arrow::RecordBatch>>
+TopKMergeNode::materialize() {
+  const auto &winners = this->winners();
+  const size_t remaining = winners.size() - offset_;
+  const size_t max_rows = std::min(remaining, kMaxBatchRows);
+  const size_t num_scalar_cols = scalar_fields_.size();
+  const size_t vector_row_bytes = EstimateVectorRowBytes(vector_fields_);
+
+  // Single-ReadNext() read scope: holds segment forward-store snapshots and
+  // borrowed Parquet column chunks strictly within this materialize() call.
+  // Destroying `scope` before returning releases every ParquetBufferPool pin
+  // so slow consumers never retain cache pins between ReadNext() calls.
+  struct PinnedChunk {
+    BaseForwardStore::Ptr store_ref;
+    ParquetBufferContextHandle handle;
+    size_t bytes{0};
+  };
+  struct CachedTable {
+    BaseForwardStore::Ptr store_ref;
+    TablePtr table;
+  };
+  struct ReadScope {
+    std::vector<std::unique_ptr<Segment::ForwardStoreSnapshot>> snapshots;
+    std::vector<bool> snapshot_attempted;
+    std::unordered_map<ParquetChunkKey, PinnedChunk, ParquetChunkKeyHash>
+        pinned;
+    std::unordered_map<const BaseForwardStore *, CachedTable> tables;
+    size_t pinned_bytes{0};
+
+    explicit ReadScope(size_t num_segments)
+        : snapshots(num_segments), snapshot_attempted(num_segments, false) {}
+
+    void clear_pins() {
+      pinned.clear();
+      pinned_bytes = 0;
+    }
+
+    ~ReadScope() {
+      clear_pins();
+    }
+  };
+
+  std::vector<std::shared_ptr<arrow::Array>> output_arrays;
+  size_t selected_count = 0;
+  bool fallback_needed = false;
+
+  {
+    ReadScope scope(segments_.size());
+
+    auto get_snapshot =
+        [&](size_t seg_idx) -> const Segment::ForwardStoreSnapshot * {
+      if (!scope.snapshot_attempted[seg_idx]) {
+        scope.snapshot_attempted[seg_idx] = true;
+        scope.snapshots[seg_idx] =
+            segments_[seg_idx]->create_forward_store_snapshot();
+      }
+      return scope.snapshots[seg_idx].get();
+    };
+
+    std::vector<std::vector<ArrayCell>> selected_cells(num_scalar_cols);
+    std::vector<ArrayCell> row_cells(num_scalar_cols);
+    std::vector<bool> is_local_row_id_col(num_scalar_cols, false);
+    for (size_t c = 0; c < num_scalar_cols; ++c) {
+      is_local_row_id_col[c] = (scalar_fields_[c] == LOCAL_ROW_ID);
+    }
+
+    size_t batch_output_bytes = 0;
+    bool first_row_pin_degrade = false;
+
+    for (size_t rank = 0; rank < max_rows; ++rank) {
+      const auto &winner = winners[offset_ + rank];
+      const auto *snapshot = get_snapshot(winner.segment);
+      if (!snapshot) {
+        if (rank == 0) {
+          fallback_needed = true;
+        }
+        break;
+      }
+
+      size_t row_bytes = sizeof(float) + vector_row_bytes;
+      bool stop_scan = false;
+
+      for (size_t c = 0; c < num_scalar_cols; ++c) {
+        if (is_local_row_id_col[c]) {
+          row_bytes += sizeof(uint64_t);
+          continue;
+        }
+        BaseForwardStore::Ptr store;
+        int block_row = -1;
+        if (!snapshot->resolve(scalar_fields_[c], winner.row, &store,
+                               &block_row) ||
+            !store) {
+          if (rank == 0) {
+            fallback_needed = true;
+          }
+          stop_scan = true;
+          break;
+        }
+
+        const auto *bp_store =
+            dynamic_cast<const BufferPoolForwardStore *>(store.get());
+        std::shared_ptr<arrow::ChunkedArray> chunked;
+        int64_t row_offset = 0;
+        if (bp_store) {
+          int phys_col_idx = -1;
+          int rg_id = -1;
+          int64_t local_in_rg = -1;
+          if (!bp_store->locate_parquet_cell(scalar_fields_[c], block_row,
+                                             &phys_col_idx, &rg_id,
+                                             &local_in_rg)) {
+            if (rank == 0) {
+              fallback_needed = true;
+            }
+            stop_scan = true;
+            break;
+          }
+          ParquetChunkKey key{bp_store, phys_col_idx, rg_id};
+          auto it = scope.pinned.find(key);
+          if (it != scope.pinned.end()) {
+            chunked = it->second.handle.data();
+          } else {
+            if (rank > 0 && scope.pinned_bytes >= options_.pin_budget_bytes) {
+              stop_scan = true;
+              break;
+            }
+            auto handle = bp_store->acquire_parquet_chunk(phys_col_idx, rg_id);
+            chunked = handle.data();
+            if (!chunked) {
+              return arrow::Status::ExecutionError(
+                  "Failed to acquire Parquet column chunk");
+            }
+            const size_t chunk_bytes = TotalChunkedArrayBytes(*chunked);
+            if (scope.pinned_bytes + chunk_bytes > options_.pin_budget_bytes) {
+              if (rank > 0) {
+                // Drop newly acquired handle immediately and emit the already
+                // selected prefix within pin_budget_bytes.
+                stop_scan = true;
+                break;
+              }
+              // First-row degradation (single or multi-column chunks exceed
+              // pin_budget_bytes): release all held pins immediately and
+              // materialize this single row one column at a time.
+              scope.clear_pins();
+              first_row_pin_degrade = true;
+              stop_scan = true;
+              break;
+            }
+            scope.pinned_bytes += chunk_bytes;
+            scope.pinned.emplace(
+                key,
+                PinnedChunk{std::move(store), std::move(handle), chunk_bytes});
+          }
+          row_offset = local_in_rg;
+        } else {
+          auto it = scope.tables.find(store.get());
+          if (it == scope.tables.end()) {
+            auto table = store->get_table();
+            if (!table) {
+              if (rank == 0) {
+                fallback_needed = true;
+              }
+              stop_scan = true;
+              break;
+            }
+            it = scope.tables
+                     .emplace(store.get(),
+                              CachedTable{std::move(store), std::move(table)})
+                     .first;
+          }
+          chunked = it->second.table->GetColumnByName(scalar_fields_[c]);
+          row_offset = block_row;
+        }
+
+        ArrayCell cell;
+        if (!chunked || !LocateInChunkedArray(*chunked, row_offset, &cell) ||
+            !cell.array->type()->Equals(
+                schema_->field(static_cast<int>(c))->type())) {
+          if (rank == 0) {
+            fallback_needed = true;
+          }
+          stop_scan = true;
+          break;
+        }
+        row_bytes += MeasureArrayElementBytes(*cell.array, cell.offset);
+        row_cells[c] = cell;
+      }
+
+      if (stop_scan) {
+        break;
+      }
+      if (rank > 0 &&
+          batch_output_bytes + row_bytes > options_.output_budget_bytes) {
+        break;
+      }
+      for (size_t c = 0; c < num_scalar_cols; ++c) {
+        if (!is_local_row_id_col[c]) {
+          selected_cells[c].push_back(row_cells[c]);
+        }
+      }
+      batch_output_bytes += row_bytes;
+      selected_count = rank + 1;
+      if (selected_count == 1 &&
+          batch_output_bytes >= options_.output_budget_bytes) {
+        // Oversized single row admitted to guarantee forward progress.
+        break;
+      }
+    }
+
+    if (!fallback_needed) {
+      output_arrays.reserve(num_scalar_cols + 1 + vector_fields_.size());
+      if (first_row_pin_degrade) {
+        // Column-by-column borrow -> copy 1 row -> release pin so at most a
+        // single column chunk is pinned at any point during first-row fallback.
+        const auto &winner = winners[offset_];
+        const auto *snapshot = get_snapshot(winner.segment);
+        for (size_t c = 0; c < num_scalar_cols; ++c) {
+          if (is_local_row_id_col[c]) {
+            arrow::UInt64Builder id_builder(memory_pool_);
+            ARROW_RETURN_NOT_OK(
+                id_builder.Append(static_cast<uint64_t>(winner.row)));
+            ARROW_ASSIGN_OR_RAISE(auto arr, id_builder.Finish());
+            output_arrays.push_back(std::move(arr));
+            continue;
+          }
+          BaseForwardStore::Ptr store;
+          int block_row = -1;
+          if (!snapshot ||
+              !snapshot->resolve(scalar_fields_[c], winner.row, &store,
+                                 &block_row) ||
+              !store) {
+            fallback_needed = true;
+            break;
+          }
+          std::unique_ptr<arrow::ArrayBuilder> builder;
+          ARROW_RETURN_NOT_OK(arrow::MakeBuilder(
+              memory_pool_, schema_->field(static_cast<int>(c))->type(),
+              &builder));
+          ARROW_RETURN_NOT_OK(builder->Reserve(1));
+
+          const auto *bp_store =
+              dynamic_cast<const BufferPoolForwardStore *>(store.get());
+          if (bp_store) {
+            int phys_col_idx = -1;
+            int rg_id = -1;
+            int64_t local_in_rg = -1;
+            if (!bp_store->locate_parquet_cell(scalar_fields_[c], block_row,
+                                               &phys_col_idx, &rg_id,
+                                               &local_in_rg)) {
+              fallback_needed = true;
+              break;
+            }
+            // Local handle destroyed at end of this block before next column.
+            auto handle = bp_store->acquire_parquet_chunk(phys_col_idx, rg_id);
+            auto chunked = handle.data();
+            ArrayCell cell;
+            if (!chunked ||
+                !LocateInChunkedArray(*chunked, local_in_rg, &cell) ||
+                !cell.array->type()->Equals(
+                    schema_->field(static_cast<int>(c))->type())) {
+              fallback_needed = true;
+              break;
+            }
+            ARROW_RETURN_NOT_OK(AppendArrayCell(*builder, cell));
+          } else {
+            auto it = scope.tables.find(store.get());
+            if (it == scope.tables.end()) {
+              auto table = store->get_table();
+              if (!table) {
+                fallback_needed = true;
+                break;
+              }
+              it = scope.tables
+                       .emplace(store.get(),
+                                CachedTable{std::move(store), std::move(table)})
+                       .first;
+            }
+            auto chunked = it->second.table->GetColumnByName(scalar_fields_[c]);
+            ArrayCell cell;
+            if (!chunked || !LocateInChunkedArray(*chunked, block_row, &cell) ||
+                !cell.array->type()->Equals(
+                    schema_->field(static_cast<int>(c))->type())) {
+              fallback_needed = true;
+              break;
+            }
+            ARROW_RETURN_NOT_OK(AppendArrayCell(*builder, cell));
+          }
+          ARROW_ASSIGN_OR_RAISE(auto arr, builder->Finish());
+          output_arrays.push_back(std::move(arr));
+        }
+        selected_count = 1;
+      } else {
+        for (size_t c = 0; c < num_scalar_cols; ++c) {
+          if (is_local_row_id_col[c]) {
+            arrow::UInt64Builder id_builder(memory_pool_);
+            ARROW_RETURN_NOT_OK(id_builder.Reserve(selected_count));
+            for (size_t r = 0; r < selected_count; ++r) {
+              ARROW_RETURN_NOT_OK(id_builder.Append(
+                  static_cast<uint64_t>(winners[offset_ + r].row)));
+            }
+            ARROW_ASSIGN_OR_RAISE(auto arr, id_builder.Finish());
+            output_arrays.push_back(std::move(arr));
+            continue;
+          }
+          std::unique_ptr<arrow::ArrayBuilder> builder;
+          ARROW_RETURN_NOT_OK(arrow::MakeBuilder(
+              memory_pool_, schema_->field(static_cast<int>(c))->type(),
+              &builder));
+          ARROW_RETURN_NOT_OK(builder->Reserve(selected_count));
+          for (const auto &cell : selected_cells[c]) {
+            ARROW_RETURN_NOT_OK(AppendArrayCell(*builder, cell));
+          }
+          ARROW_ASSIGN_OR_RAISE(auto arr, builder->Finish());
+          output_arrays.push_back(std::move(arr));
+        }
+      }
+    }
+    // `scope` destructs here, releasing all ParquetBufferPool pins immediately.
+  }
+
+  if (fallback_needed) {
+    return materialize_via_fetch();
+  }
+
+  arrow::FloatBuilder scores(memory_pool_);
+  ARROW_RETURN_NOT_OK(scores.Reserve(selected_count));
+  for (size_t r = 0; r < selected_count; ++r) {
+    ARROW_RETURN_NOT_OK(scores.Append(winners[offset_ + r].score));
+  }
+  ARROW_ASSIGN_OR_RAISE(auto score_array, scores.Finish());
+  output_arrays.push_back(std::move(score_array));
+
+  if (!vector_fields_.empty()) {
+    ARROW_ASSIGN_OR_RAISE(auto vec_arrays,
+                          fetch_vector_arrays(offset_, selected_count));
+    for (auto &arr : vec_arrays) {
+      output_arrays.push_back(std::move(arr));
+    }
+  }
+
+  offset_ += selected_count;
+  return arrow::RecordBatch::Make(schema_, static_cast<int64_t>(selected_count),
+                                  std::move(output_arrays));
 }
 
 std::unique_ptr<arrow::RecordBatchReader> TopKMergeNode::make_reader() {

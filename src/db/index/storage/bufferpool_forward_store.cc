@@ -102,7 +102,7 @@ bool BufferPoolForwardStore::validate(
   return true;
 }
 
-int BufferPoolForwardStore::find_row_group_for_row(int64_t row) {
+int BufferPoolForwardStore::find_row_group_for_row(int64_t row) const {
   auto it = std::upper_bound(row_group_offsets_.begin(),
                              row_group_offsets_.end(), row);
   if (it == row_group_offsets_.begin()) {
@@ -111,13 +111,41 @@ int BufferPoolForwardStore::find_row_group_for_row(int64_t row) {
   return static_cast<int>(std::distance(row_group_offsets_.begin(), it) - 1);
 }
 
-int64_t BufferPoolForwardStore::get_row_group_offset(int rg_id) {
+int64_t BufferPoolForwardStore::get_row_group_offset(int rg_id) const {
   if (rg_id < 0 || rg_id >= static_cast<int>(row_group_offsets_.size())) {
     LOG_ERROR("Invalid row group id: %d, max: %zu", rg_id,
               row_group_offsets_.size());
     return -1;
   }
   return row_group_offsets_[rg_id];
+}
+
+bool BufferPoolForwardStore::locate_parquet_cell(const std::string &column,
+                                                 int row, int *col_idx,
+                                                 int *rg_id,
+                                                 int64_t *local_in_rg) const {
+  if (!physic_schema_ || row < 0 || row >= num_rows_) {
+    return false;
+  }
+  const int idx = physic_schema_->GetFieldIndex(column);
+  if (idx < 0) {
+    return false;
+  }
+  const int rg = find_row_group_for_row(row);
+  const int64_t offset = get_row_group_offset(rg);
+  if (offset < 0 || row < offset) {
+    return false;
+  }
+  *col_idx = idx;
+  *rg_id = rg;
+  *local_in_rg = static_cast<int64_t>(row) - offset;
+  return true;
+}
+
+ParquetBufferContextHandle BufferPoolForwardStore::acquire_parquet_chunk(
+    int col_idx, int rg_id) const {
+  ParquetBufferID buffer_id(file_path_, col_idx, rg_id);
+  return ParquetBufferPool::get_instance().acquire_buffer(std::move(buffer_id));
 }
 
 

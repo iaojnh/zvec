@@ -194,6 +194,23 @@ class Segment {
   virtual ExecBatchPtr fetch(const std::vector<std::string> &columns,
                              int segment_doc_id) const = 0;
 
+  // Read-only snapshot of a segment's forward-store block layout for a single
+  // ReadNext() materialization scope. Keeps referenced physical stores alive
+  // and maps (column, segment_doc_id) -> (store, store_local_row) using the
+  // segment's existing row-to-file mapping without taking seg_mtx_ per row.
+  class ForwardStoreSnapshot {
+   public:
+    virtual ~ForwardStoreSnapshot() = default;
+    virtual bool resolve(const std::string &column, int segment_doc_id,
+                         BaseForwardStore::Ptr *store,
+                         int *block_row) const = 0;
+  };
+
+  virtual std::unique_ptr<ForwardStoreSnapshot> create_forward_store_snapshot()
+      const {
+    return nullptr;
+  }
+
   // Valid only while the owning collection is open read-only. Computed by
   // Open after recovery, before queries can run; not maintained for writes.
   virtual bool has_identity_doc_ids() const = 0;

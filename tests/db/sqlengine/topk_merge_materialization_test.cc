@@ -1291,6 +1291,10 @@ TEST(TopKMergeMaterializationTest,
                     .ok());
     ASSERT_TRUE(schema
                     ->add_field(std::make_shared<FieldSchema>(
+                        "short_str", DataType::STRING, false))
+                    .ok());
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
                         "vec", DataType::VECTOR_FP32, uint32_t{2}, false,
                         std::make_shared<FlatIndexParams>(
                             MetricType::IP, QuantizeType::UNDEFINED)))
@@ -1313,6 +1317,7 @@ TEST(TopKMergeMaterializationTest,
           doc.set<int64_t>("tag", key * 7);
           doc.set<bool>("b1", (key % 2) == 0);
           doc.set<bool>("b2", (key % 3) == 0);
+          doc.set<std::string>("short_str", "s_" + std::to_string(key));
           doc.set<std::vector<float>>("vec", {score, 0.0f});
           docs.push_back(std::move(doc));
         }
@@ -1399,6 +1404,49 @@ TEST(TopKMergeMaterializationTest,
       }
     }
 
+    // 1c. PK + short variable-length STRING -> single-ReadNext() scope measures
+    // real Arrow offset lengths (~200 KiB << 16 MiB), fitting all 8,192 rows in
+    // 1 batch with exactly 4 Parquet acquires (matching baseline) and 0 pins
+    // retained after return.
+    {
+      SearchQuery query;
+      query.target_.field_name_ = "vec";
+      query.target_.set_vector(EncodeDense({1.0f, 0.0f}));
+      query.topk_ = kTotalRows;
+      query.include_vector_ = false;
+      query.output_fields_ = std::vector<std::string>{"short_str"};
+
+      auto warmup = col->query(query);
+      ASSERT_TRUE(warmup) << warmup.error().message();
+      ASSERT_EQ(warmup->size(), static_cast<size_t>(kTotalRows));
+
+      const int64_t pins_before =
+          ParquetBufferPool::get_instance().active_pin_count();
+      const uint64_t before_acquires =
+          ParquetBufferPool::get_instance().acquire_count();
+      auto res = col->query(query);
+      const uint64_t after_acquires =
+          ParquetBufferPool::get_instance().acquire_count();
+      const int64_t pins_after =
+          ParquetBufferPool::get_instance().active_pin_count();
+      ASSERT_TRUE(res) << res.error().message();
+      ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
+      EXPECT_EQ(after_acquires - before_acquires, 4u);
+      EXPECT_EQ(pins_after, pins_before);
+
+      for (int i = 0; i < kTotalRows; ++i) {
+        const int expected_row = i / kSegments;
+        const int expected_seg = i % kSegments;
+        const int expected_key = expected_seg * kRowsPerSeg + expected_row;
+        EXPECT_EQ((*res)[i]->pk(), std::to_string(expected_key));
+        EXPECT_EQ((*res)[i]->get<std::string>("short_str"),
+                  "s_" + std::to_string(expected_key));
+        if (i > 0) {
+          EXPECT_GE((*res)[i - 1]->score(), (*res)[i]->score());
+        }
+      }
+    }
+
     ASSERT_TRUE(col->close().ok());
     col.reset();
     FileHelper::RemoveDirectory(path);
@@ -1466,8 +1514,8 @@ TEST(TopKMergeMaterializationTest,
     col = std::move(*opened);
 
     // 2a. Single 4 KiB wide column on real buffered Collection::query():
-    // calibration + ramp-up splits 8,192 rows into multiple batches (256,
-    // 1024, 4096, 2816) instead of materializing all 8,192 rows in one batch.
+    // real-width batching splits 8,192 rows (~32 MiB) into ~3 batches (<= 16
+    // MiB each) instead of a single 32+ MiB batch.
     {
       SearchQuery single_wide;
       single_wide.target_.field_name_ = "vec";
@@ -1476,15 +1524,20 @@ TEST(TopKMergeMaterializationTest,
       single_wide.include_vector_ = false;
       single_wide.output_fields_ = std::vector<std::string>{"p1"};
 
+      const int64_t pins_before =
+          ParquetBufferPool::get_instance().active_pin_count();
       const uint64_t before_acquires =
           ParquetBufferPool::get_instance().acquire_count();
       auto res = col->query(single_wide);
       const uint64_t after_acquires =
           ParquetBufferPool::get_instance().acquire_count();
+      const int64_t pins_after =
+          ParquetBufferPool::get_instance().active_pin_count();
       ASSERT_TRUE(res) << res.error().message();
       ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
-      // 4 segments * 2 columns = 8 acquires per batch -> >= 4 batches (>= 32).
-      EXPECT_GE(after_acquires - before_acquires, 8u * 4u);
+      // 4 segments * 2 columns = 8 acquires per batch -> >= 3 batches (>= 24).
+      EXPECT_GE(after_acquires - before_acquires, 8u * 3u);
+      EXPECT_EQ(pins_after, pins_before);
       for (int i : {0, 255, 256, 1279, 1280, 5375, 5376, kTotalRows - 1}) {
         const int expected_row = i / kSegments;
         const int expected_seg = i % kSegments;
@@ -1903,6 +1956,358 @@ TEST(TopKMergeMaterializationTest,
   ASSERT_TRUE(col->close().ok());
   col.reset();
   FileHelper::RemoveDirectory(path);
+}
+
+TEST(TopKMergeMaterializationTest,
+     BufferedParquetScopedBatchingPinReleaseAndDegradation) {
+  ASSERT_EQ(0, EnsureMemoryPoolInitialized());
+
+  auto open_persisted_segments = [](const std::string &path,
+                                    const CollectionSchema &schema,
+                                    const std::string &name) {
+    auto vm_res = VersionManager::Recovery(path);
+    EXPECT_TRUE(vm_res.has_value());
+    auto vm = vm_res.value();
+    Version ver = vm->get_current_version();
+    auto id_map = std::make_shared<IDMap>(name);
+    const std::string idmap_path = FileHelper::MakeFilePath(
+        path, FileID::ID_FILE, ver.id_map_path_suffix());
+    EXPECT_TRUE(id_map->open(idmap_path, false, false).ok());
+    const std::string del_path = FileHelper::MakeFilePath(
+        path, FileID::DELETE_FILE, ver.delete_snapshot_path_suffix());
+    auto del_store = DeleteStore::CreateAndLoad(name, del_path);
+    EXPECT_NE(del_store, nullptr);
+    SegmentOptions seg_opts;
+    seg_opts.read_only_ = true;
+    seg_opts.enable_mmap_ = false;
+    std::vector<Segment::Ptr> segments;
+    for (const auto &meta : ver.persisted_segment_metas()) {
+      auto seg_res =
+          Segment::Open(path, schema, *meta, id_map, del_store, vm, seg_opts);
+      EXPECT_TRUE(seg_res.has_value());
+      segments.push_back(std::move(seg_res).value());
+    }
+    if (ver.writing_segment_meta() &&
+        ver.writing_segment_meta()->doc_count() > 0) {
+      auto seg_res = Segment::Open(path, schema, *ver.writing_segment_meta(),
+                                   id_map, del_store, vm, seg_opts);
+      EXPECT_TRUE(seg_res.has_value());
+      segments.push_back(std::move(seg_res).value());
+    }
+    return segments;
+  };
+
+  // Case 1: Real buffered Parquet segments with wide 4 KiB text column +
+  // width-jump column + 3 columns for pin-budget degradation.
+  {
+    const std::string path = "buffered_parquet_scoped_test_collection";
+    FileHelper::RemoveDirectory(path);
+    constexpr int kSegments = 2;
+    constexpr int kRowsPerSeg = 3000;
+    constexpr int kTotalRows = kSegments * kRowsPerSeg;
+
+    auto schema = std::make_shared<CollectionSchema>("parquet_scoped_test");
+    schema->set_max_doc_count_per_segment(kRowsPerSeg);
+    for (const char *col_name : {"wide", "jump", "extra"}) {
+      ASSERT_TRUE(schema
+                      ->add_field(std::make_shared<FieldSchema>(
+                          col_name, DataType::STRING, false))
+                      .ok());
+    }
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "vec", DataType::VECTOR_FP32, uint32_t{2}, false,
+                        std::make_shared<FlatIndexParams>(
+                            MetricType::IP, QuantizeType::UNDEFINED)))
+                    .ok());
+
+    auto created = Collection::CreateAndOpen(path, *schema,
+                                             CollectionOptions{false, false});
+    ASSERT_TRUE(created) << created.error().message();
+    auto col = std::move(*created);
+    const std::string pad_4k(4096 - 16, 'w');
+    const std::string pad_16k(16384 - 16, 'j');
+    for (int seg = 0; seg < kSegments; ++seg) {
+      for (int base = 0; base < kRowsPerSeg; base += 1000) {
+        std::vector<Doc> docs;
+        docs.reserve(1000);
+        for (int row = base; row < base + 1000; ++row) {
+          const int key = seg * kRowsPerSeg + row;
+          const float score =
+              static_cast<float>(kTotalRows - (row * kSegments + seg));
+          Doc doc;
+          doc.set_pk(std::to_string(key));
+          doc.set<std::string>("wide",
+                               "w_" + std::to_string(key) + "_" + pad_4k);
+          // First 256 interleaved rows (row < 128 per segment) are tiny; the
+          // rest jump to 16 KiB each.
+          if (row < 128) {
+            doc.set<std::string>("jump", "tiny_" + std::to_string(key));
+          } else {
+            doc.set<std::string>("jump",
+                                 "j_" + std::to_string(key) + "_" + pad_16k);
+          }
+          doc.set<std::string>("extra",
+                               "e_" + std::to_string(key) + "_" + pad_4k);
+          doc.set<std::vector<float>>("vec", {score, 0.0f});
+          docs.push_back(std::move(doc));
+        }
+        auto ins = col->insert(docs);
+        ASSERT_TRUE(ins) << ins.error().message();
+      }
+      ASSERT_TRUE(col->flush().ok());
+    }
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+
+    auto segments =
+        open_persisted_segments(path, *schema, "parquet_scoped_test");
+    ASSERT_EQ(segments.size(), static_cast<size_t>(kSegments));
+
+    auto make_tasks = [&](int rows_per_seg) {
+      const int total = kSegments * rows_per_seg;
+      std::vector<TopKMergeNode::RecallTask> tasks;
+      for (int seg = 0; seg < kSegments; ++seg) {
+        std::vector<fts::FtsResult> hits;
+        hits.reserve(rows_per_seg);
+        for (int row = 0; row < rows_per_seg; ++row) {
+          const float score =
+              static_cast<float>(total - (row * kSegments + seg));
+          hits.push_back(fts::FtsResult{static_cast<uint64_t>(row), score});
+        }
+        tasks.push_back(
+            [hits = std::move(hits)]() -> Result<IndexResults::Ptr> {
+              return std::static_pointer_cast<IndexResults>(
+                  std::make_shared<FtsIndexResults>(hits));
+            });
+      }
+      return tasks;
+    };
+
+    // 1a. Single 4 KiB wide column (6,000 rows ~= 24 MiB): Batch #1 stops
+    // right at <= 16 MiB (no 41.8 MiB overshoot), and active Parquet pins
+    // return to baseline immediately after ReadNext() while consumer pauses.
+    {
+      arrow::ProxyMemoryPool query_pool(arrow::default_memory_pool());
+      auto qi = std::make_shared<QueryInfo>();
+      qi->set_query_topn(kTotalRows);
+      qi->add_select_item_schema_ptr("wide", schema->get_field("wide"));
+      auto node_res = TopKMergeNode::Create(make_tasks(kRowsPerSeg), segments,
+                                            qi, /*descending=*/true,
+                                            /*pool=*/nullptr, &query_pool);
+      ASSERT_TRUE(node_res) << node_res.error().message();
+      auto reader = (*node_res)->make_reader();
+
+      const int64_t pins_baseline =
+          ParquetBufferPool::get_instance().active_pin_count();
+      int64_t total = 0;
+      size_t batches = 0;
+      std::shared_ptr<arrow::RecordBatch> batch;
+      for (;;) {
+        ASSERT_TRUE(reader->ReadNext(&batch).ok());
+        // Pins must already be released when ReadNext() returns (slow consumer
+        // pausing here holds 0 ParquetBufferPool pins).
+        EXPECT_EQ(ParquetBufferPool::get_instance().active_pin_count(),
+                  pins_baseline);
+        if (!batch) break;
+        const size_t bytes = MeasureBatchBytes(*batch);
+        EXPECT_LE(bytes, 16u * 1024u * 1024u)
+            << "batch=" << batches << " rows=" << batch->num_rows();
+        if (batches == 0) {
+          // Real-width scan fills ~16 MiB on Batch #1 (not 256 rows, not 24
+          // MiB).
+          EXPECT_GT(bytes, 12u * 1024u * 1024u);
+        }
+        total += batch->num_rows();
+        ++batches;
+        // Pause as slow consumer and verify pins remain released.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        EXPECT_EQ(ParquetBufferPool::get_instance().active_pin_count(),
+                  pins_baseline);
+      }
+      EXPECT_EQ(total, kTotalRows);
+      EXPECT_EQ(batches, 2u);
+      EXPECT_EQ(query_pool.bytes_allocated(), 0);
+    }
+
+    // 1b. Sudden width jump (rows 0..255 tiny, rows 256..5999 16 KiB) on real
+    // buffered Parquet segments: exact Arrow offset accounting keeps EVERY
+    // batch <= 16 MiB with zero overshoot and 0 pins held between calls.
+    {
+      arrow::ProxyMemoryPool query_pool(arrow::default_memory_pool());
+      auto qi = std::make_shared<QueryInfo>();
+      qi->set_query_topn(kTotalRows);
+      qi->add_select_item_schema_ptr("jump", schema->get_field("jump"));
+      auto node_res = TopKMergeNode::Create(make_tasks(kRowsPerSeg), segments,
+                                            qi, /*descending=*/true,
+                                            /*pool=*/nullptr, &query_pool);
+      ASSERT_TRUE(node_res) << node_res.error().message();
+      auto reader = (*node_res)->make_reader();
+
+      const int64_t pins_baseline =
+          ParquetBufferPool::get_instance().active_pin_count();
+      int64_t total = 0;
+      size_t batches = 0;
+      std::shared_ptr<arrow::RecordBatch> batch;
+      for (;;) {
+        ASSERT_TRUE(reader->ReadNext(&batch).ok());
+        EXPECT_EQ(ParquetBufferPool::get_instance().active_pin_count(),
+                  pins_baseline);
+        if (!batch) break;
+        EXPECT_LE(MeasureBatchBytes(*batch), 16u * 1024u * 1024u);
+        total += batch->num_rows();
+        ++batches;
+      }
+      EXPECT_EQ(total, kTotalRows);
+      EXPECT_GE(batches, 5u);
+      EXPECT_EQ(query_pool.bytes_allocated(), 0);
+    }
+
+    // 1c. Oversized first row (> output_budget_bytes) AND multi-column first
+    // row exceeding pin_budget_bytes (wide + jump + extra chunks together >>
+    // pin_budget_bytes): column-by-column borrow/copy/release must make forward
+    // progress, return exact values, and release all pins on every ReadNext().
+    {
+      arrow::ProxyMemoryPool query_pool(arrow::default_memory_pool());
+      auto qi = std::make_shared<QueryInfo>();
+      qi->set_query_topn(8);
+      qi->add_select_item_schema_ptr("wide", schema->get_field("wide"));
+      qi->add_select_item_schema_ptr("jump", schema->get_field("jump"));
+      qi->add_select_item_schema_ptr("extra", schema->get_field("extra"));
+      TopKMergeNode::MaterializeOptions tight_opts;
+      tight_opts.output_budget_bytes = 2 * 1024;  // smaller than a single row
+      tight_opts.pin_budget_bytes =
+          1024 * 1024;  // smaller than 1 wide chunk (~12 MiB)
+      auto node_res = TopKMergeNode::Create(
+          make_tasks(4), segments, qi, /*descending=*/true, /*pool=*/nullptr,
+          &query_pool, tight_opts);
+      ASSERT_TRUE(node_res) << node_res.error().message();
+      auto reader = (*node_res)->make_reader();
+
+      const int64_t pins_baseline =
+          ParquetBufferPool::get_instance().active_pin_count();
+      int64_t total = 0;
+      std::shared_ptr<arrow::RecordBatch> batch;
+      for (;;) {
+        ASSERT_TRUE(reader->ReadNext(&batch).ok());
+        EXPECT_EQ(ParquetBufferPool::get_instance().active_pin_count(),
+                  pins_baseline);
+        if (!batch) break;
+        EXPECT_EQ(batch->num_rows(), 1);
+        const int expected_row = static_cast<int>(total / kSegments);
+        const int expected_seg = static_cast<int>(total % kSegments);
+        const int expected_key = expected_seg * kRowsPerSeg + expected_row;
+        auto pk_arr = std::static_pointer_cast<arrow::StringArray>(
+            batch->GetColumnByName(USER_ID));
+        auto wide_arr = std::static_pointer_cast<arrow::StringArray>(
+            batch->GetColumnByName("wide"));
+        auto jump_arr = std::static_pointer_cast<arrow::StringArray>(
+            batch->GetColumnByName("jump"));
+        auto extra_arr = std::static_pointer_cast<arrow::StringArray>(
+            batch->GetColumnByName("extra"));
+        ASSERT_TRUE(pk_arr && wide_arr && jump_arr && extra_arr);
+        EXPECT_EQ(pk_arr->GetString(0), std::to_string(expected_key));
+        EXPECT_EQ(wide_arr->GetString(0),
+                  "w_" + std::to_string(expected_key) + "_" + pad_4k);
+        EXPECT_EQ(jump_arr->GetString(0),
+                  "tiny_" + std::to_string(expected_key));
+        EXPECT_EQ(extra_arr->GetString(0),
+                  "e_" + std::to_string(expected_key) + "_" + pad_4k);
+        ++total;
+      }
+      EXPECT_EQ(total, 8);
+      EXPECT_EQ(query_pool.bytes_allocated(), 0);
+    }
+
+    segments.clear();
+    FileHelper::RemoveDirectory(path);
+  }
+
+  // Case 2: Multi-file segment (DDL add_column creates a second Parquet file
+  // per segment that also has row_group 0). Physical-store-keyed
+  // ParquetChunkKey must read exact values from both files without colliding on
+  // row_group 0.
+  {
+    const std::string path = "buffered_multifile_segment_test_collection";
+    FileHelper::RemoveDirectory(path);
+    constexpr int kSegments = 2;
+    constexpr int kRowsPerSeg = 1000;
+
+    auto schema = std::make_shared<CollectionSchema>("multifile_seg_test");
+    schema->set_max_doc_count_per_segment(kRowsPerSeg);
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "base_val", DataType::INT64, false))
+                    .ok());
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "vec", DataType::VECTOR_FP32, uint32_t{2}, false,
+                        std::make_shared<FlatIndexParams>(
+                            MetricType::IP, QuantizeType::UNDEFINED)))
+                    .ok());
+    auto created = Collection::CreateAndOpen(path, *schema,
+                                             CollectionOptions{false, false});
+    ASSERT_TRUE(created) << created.error().message();
+    auto col = std::move(*created);
+    for (int seg = 0; seg < kSegments; ++seg) {
+      std::vector<Doc> docs;
+      docs.reserve(kRowsPerSeg);
+      for (int row = 0; row < kRowsPerSeg; ++row) {
+        const int key = seg * kRowsPerSeg + row;
+        const float score = static_cast<float>(kSegments * kRowsPerSeg -
+                                               (row * kSegments + seg));
+        Doc doc;
+        doc.set_pk(std::to_string(key));
+        doc.set<int64_t>("base_val", key * 3);
+        doc.set<std::vector<float>>("vec", {score, 0.0f});
+        docs.push_back(std::move(doc));
+      }
+      auto ins = col->insert(docs);
+      ASSERT_TRUE(ins) << ins.error().message();
+      ASSERT_TRUE(col->flush().ok());
+    }
+    // Add a computed column in a separate Parquet file (also row_group 0) per
+    // segment.
+    auto added =
+        std::make_shared<FieldSchema>("added_val", DataType::INT64, true);
+    ASSERT_TRUE(col->add_column(added, "base_val + 100").ok());
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+
+    auto opened = Collection::Open(path, CollectionOptions{true, false});
+    ASSERT_TRUE(opened) << opened.error().message();
+    col = std::move(*opened);
+
+    SearchQuery query;
+    query.target_.field_name_ = "vec";
+    query.target_.set_vector(EncodeDense({1.0f, 0.0f}));
+    query.topk_ = 20;
+    query.include_vector_ = false;
+    query.output_fields_ = std::vector<std::string>{"base_val", "added_val"};
+
+    const int64_t pins_before =
+        ParquetBufferPool::get_instance().active_pin_count();
+    auto res = col->query(query);
+    const int64_t pins_after =
+        ParquetBufferPool::get_instance().active_pin_count();
+    ASSERT_TRUE(res) << res.error().message();
+    ASSERT_EQ(res->size(), 20u);
+    EXPECT_EQ(pins_after, pins_before);
+    for (int i = 0; i < 20; ++i) {
+      const int expected_row = i / kSegments;
+      const int expected_seg = i % kSegments;
+      const int expected_key = expected_seg * kRowsPerSeg + expected_row;
+      EXPECT_EQ((*res)[i]->pk(), std::to_string(expected_key));
+      EXPECT_EQ((*res)[i]->get<int64_t>("base_val"),
+                static_cast<int64_t>(expected_key) * 3);
+      EXPECT_EQ((*res)[i]->get<int64_t>("added_val"),
+                static_cast<int64_t>(expected_key) * 3 + 100);
+    }
+
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+    FileHelper::RemoveDirectory(path);
+  }
 }
 
 }  // namespace

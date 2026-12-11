@@ -65,6 +65,18 @@ ParquetBufferContextHandle::ParquetBufferContextHandle(
   }
 }
 
+ParquetBufferContextHandle &ParquetBufferContextHandle::operator=(
+    ParquetBufferContextHandle &&handle) {
+  if (this != &handle) {
+    if (arrow_) {
+      ParquetBufferPool::get_instance().release(buffer_id_);
+    }
+    buffer_id_ = std::move(handle.buffer_id_);
+    arrow_ = std::move(handle.arrow_);
+  }
+  return *this;
+}
+
 ParquetBufferContextHandle::~ParquetBufferContextHandle() {
   if (arrow_) {
     ParquetBufferPool::get_instance().release(buffer_id_);
@@ -138,16 +150,22 @@ ParquetBufferContextHandle ParquetBufferPool::acquire_buffer(
               buffer_id.to_string().c_str());
     return ParquetBufferContextHandle();
   }
+  active_pin_count_.fetch_add(1, std::memory_order_acq_rel);
   return ParquetBufferContextHandle(buffer_id, arrow);
 }
 
 void ParquetBufferPool::release(ParquetBufferID buffer_id) {
   cache_.release(buffer_id);
+  active_pin_count_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 std::shared_ptr<arrow::ChunkedArray> ParquetBufferPool::retain(
     ParquetBufferID buffer_id) {
-  return cache_.retain(buffer_id);
+  auto arrow = cache_.retain(buffer_id);
+  if (arrow) {
+    active_pin_count_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  return arrow;
 }
 
 }  // namespace zvec
