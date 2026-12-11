@@ -18,11 +18,15 @@
 namespace zvec::sqlengine {
 namespace {
 
-constexpr size_t kMinBatchRows = 1024;
+constexpr size_t kMinBatchRows = 64;
+constexpr size_t kVarCalibrationRows = 256;
+constexpr size_t kMaxVarBatchRows = 4096;
 constexpr size_t kMaxBatchRows = 32 * 1024;
+constexpr size_t kVarRampUpFactor = 4;
 // Soft memory target per materialized batch. Used as a sizing signal:
-// narrow projections stay in a single batch (up to 32K rows) to avoid repeated
-// Parquet row-group lookups, while wide projections split into smaller batches.
+// fixed-width narrow projections stay in a single batch (up to 32K rows) to
+// avoid repeated Parquet row-group lookups, while variable-length projections
+// start with a small reusable calibration batch and adapt from measured bytes.
 constexpr size_t kTargetBatchBytes = 16 * 1024 * 1024;
 constexpr size_t kEstimatedPkBytes = 32;
 constexpr size_t kEstimatedVarScalarBytes = 1536;
@@ -79,7 +83,12 @@ size_t EstimateDenseVectorBytes(const FieldSchema &field) {
   }
 }
 
-size_t EstimateInitialBatchRows(
+struct InitialBatchPlan {
+  size_t rows{kVarCalibrationRows};
+  bool has_var_columns{false};
+};
+
+InitialBatchPlan EstimateInitialBatchPlan(
     const arrow::Schema &schema,
     const std::vector<FieldAndSchema> &vector_fields) {
   std::unordered_map<std::string_view, const FieldSchema *> vector_map;
@@ -89,6 +98,7 @@ size_t EstimateInitialBatchRows(
   }
 
   size_t estimated_row_bytes = 0;
+  bool has_var_columns = false;
   for (const auto &field : schema.fields()) {
     const std::string_view name = field->name();
     if (name == USER_ID) {
@@ -104,19 +114,30 @@ size_t EstimateInitialBatchRows(
         estimated_row_bytes += EstimateDenseVectorBytes(*it->second);
       } else {
         estimated_row_bytes += kEstimatedSparseVectorBytes;
+        has_var_columns = true;
       }
       continue;
     }
-    const int width = field->type()->byte_width();
-    if (width > 0) {
-      estimated_row_bytes += static_cast<size_t>(width);
+    // Use bit_width() so bit-packed fixed-width columns (e.g. boolean with
+    // bit_width() == 1, byte_width() == 0) are not misclassified as variable
+    // width. Include 1 bit per row for the validity bitmap.
+    const int bits = field->type()->bit_width();
+    if (bits > 0) {
+      estimated_row_bytes +=
+          std::max<size_t>(1, (static_cast<size_t>(bits) + 8) / 8);
     } else {
       estimated_row_bytes += kEstimatedVarScalarBytes;
+      has_var_columns = true;
     }
   }
   const size_t rows =
       kTargetBatchBytes / std::max<size_t>(1, estimated_row_bytes);
-  return std::clamp(rows, kMinBatchRows, kMaxBatchRows);
+  const size_t max_initial_rows =
+      has_var_columns ? kVarCalibrationRows : kMaxBatchRows;
+  return InitialBatchPlan{
+      std::clamp(rows, kMinBatchRows, max_initial_rows),
+      has_var_columns,
+  };
 }
 
 size_t TotalArrayDataBytes(const arrow::ArrayData &data) {
@@ -143,16 +164,67 @@ size_t TotalRecordBatchBytes(const arrow::RecordBatch &batch) {
 
 arrow::Status ToArrowError(const Status &error) {
   if (error.code() == StatusCode::RESOURCE_EXHAUSTED) {
-    return arrow::Status::OutOfMemory(error.message());
+    return arrow::Status(arrow::StatusCode::OutOfMemory, error.message());
   }
-  return arrow::Status::ExecutionError(error.message());
+  return arrow::Status(arrow::StatusCode::ExecutionError, error.message());
 }
 
 }  // namespace
 
+class TopKMergeNode::Reader : public arrow::RecordBatchReader {
+ public:
+  explicit Reader(std::shared_ptr<TopKMergeNode> node)
+      : node_(std::move(node)),
+        oom_status_(arrow::Status::OutOfMemory(
+            "Global topK workspace allocation failed")),
+        exec_status_(
+            arrow::Status::ExecutionError("Global topK execution failed")) {}
+
+  std::shared_ptr<arrow::Schema> schema() const override {
+    return node_->schema();
+  }
+
+  arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch> *batch) override {
+    // Release any previous batch held by the caller before materializing the
+    // next batch so transient Arrow buffers do not stack across iterations.
+    *batch = nullptr;
+    try {
+      if (!node_->prepared_) {
+        ARROW_RETURN_NOT_OK(node_->prepare());
+        node_->tasks_.clear();
+        node_->prepared_ = true;
+      }
+      if (node_->offset_ == node_->winners().size()) {
+        return arrow::Status::OK();
+      }
+      ARROW_ASSIGN_OR_RAISE(*batch, node_->materialize());
+      return arrow::Status::OK();
+    } catch (const std::bad_alloc &) {
+      node_->tasks_.clear();
+      return oom_status_;
+    } catch (const std::exception &error) {
+      node_->tasks_.clear();
+      try {
+        return arrow::Status::ExecutionError(error.what());
+      } catch (...) {
+        return oom_status_;
+      }
+    } catch (...) {
+      node_->tasks_.clear();
+      return exec_status_;
+    }
+  }
+
+ private:
+  std::shared_ptr<TopKMergeNode> node_;
+  arrow::Status oom_status_;
+  arrow::Status exec_status_;
+};
+
 Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
     std::vector<RecallTask> recall_tasks, std::vector<Segment::Ptr> segments,
-    QueryInfo::Ptr output, bool descending, ailego::ThreadPool *pool) {
+    QueryInfo::Ptr output, bool descending, ailego::ThreadPool *pool,
+    arrow::MemoryPool *memory_pool) {
   if (segments.empty()) {
     return tl::make_unexpected(
         Status::InternalError("Cannot build topK result schema: no segments"));
@@ -161,6 +233,9 @@ Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
     return tl::make_unexpected(Status::InternalError(
         "Cannot build topK merge node: recall task and segment count "
         "mismatch"));
+  }
+  if (!memory_pool) {
+    memory_pool = arrow::default_memory_pool();
   }
   auto scalar_fields =
       DeduplicateFieldNames(output->get_selected_scalar_field_names());
@@ -183,13 +258,14 @@ Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
       }
     }
   }
-  const size_t initial_batch_rows =
-      EstimateInitialBatchRows(*schema, vector_fields);
+  const InitialBatchPlan batch_plan =
+      EstimateInitialBatchPlan(*schema, vector_fields);
   try {
     return std::make_shared<TopKMergeNode>(
         PrivateTag{}, std::move(recall_tasks), std::move(segments),
-        std::move(output), descending, pool, std::move(schema),
-        std::move(scalar_fields), std::move(vector_fields), initial_batch_rows);
+        std::move(output), descending, pool, memory_pool, std::move(schema),
+        std::move(scalar_fields), std::move(vector_fields), batch_plan.rows,
+        batch_plan.has_var_columns);
   } catch (const std::bad_alloc &) {
     return tl::make_unexpected(
         Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -201,19 +277,22 @@ TopKMergeNode::TopKMergeNode(PrivateTag, std::vector<RecallTask> recall_tasks,
                              std::vector<Segment::Ptr> segments,
                              QueryInfo::Ptr output, bool descending,
                              ailego::ThreadPool *pool,
+                             arrow::MemoryPool *memory_pool,
                              std::shared_ptr<arrow::Schema> schema,
                              std::vector<std::string> scalar_fields,
                              std::vector<FieldAndSchema> vector_fields,
-                             size_t initial_batch_rows)
+                             size_t initial_batch_rows, bool has_var_columns)
     : tasks_(std::move(recall_tasks)),
       segments_(std::move(segments)),
       output_(std::move(output)),
       candidates_(output_->query_topn(), descending),
       pool_(pool),
+      memory_pool_(memory_pool ? memory_pool : arrow::default_memory_pool()),
       schema_(std::move(schema)),
       scalar_fields_(std::move(scalar_fields)),
       vector_fields_(std::move(vector_fields)),
-      next_batch_rows_(initial_batch_rows) {}
+      next_batch_rows_(initial_batch_rows),
+      has_var_columns_(has_var_columns) {}
 
 arrow::Status TopKMergeNode::merge_result(size_t segment, IndexResults &results,
                                           uint32_t limit) {
@@ -288,6 +367,7 @@ arrow::Status TopKMergeNode::prepare() {
 
   const size_t limit =
       std::min(tasks_.size(), std::max(size_t{1}, pool_->count()));
+  auto group = pool_->make_group();
   std::mutex mu;
   std::condition_variable cv;
   std::vector<CompletedSlot> ready;
@@ -296,33 +376,68 @@ arrow::Status TopKMergeNode::prepare() {
   size_t next_segment = tasks_.size();
   bool failed = false;
 
-  // Ensures all already-submitted workers finish and release their results
-  // before stack-owned synchronization state is destroyed on any exception
-  // path (e.g., pool_->execute() or TopKCandidates::offer() throwing).
+  // Ensures all already-submitted workers finish releasing their results and
+  // completely exit their pool task (including cv.notify_one() and lambda
+  // capture destruction) before stack-owned synchronization state is destroyed
+  // on both normal and exception exit paths.
   struct DrainGuard {
     std::mutex &mu;
     std::condition_variable &cv;
     std::vector<CompletedSlot> &ready;
     size_t &in_flight;
     bool &failed;
+    ailego::ThreadPool::TaskGroup::Pointer &group;
 
     ~DrainGuard() {
-      std::unique_lock<std::mutex> lock(mu);
-      failed = true;
-      while (in_flight > 0) {
-        cv.wait(lock, [&] { return !ready.empty(); });
-        CompletedSlot slot = std::move(ready.back());
-        ready.pop_back();
-        lock.unlock();
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        failed = true;
+        while (in_flight > 0) {
+          cv.wait(lock, [&] { return !ready.empty(); });
+          CompletedSlot slot = std::move(ready.back());
+          ready.pop_back();
+          lock.unlock();
+          slot.result = IndexResults::Ptr{nullptr};
+          slot.exception = nullptr;
+          lock.lock();
+          --in_flight;
+        }
+      }
+      group->wait_finish();
+    }
+  };
+
+  // Guarantees every dequeued slot releases its IndexResults outside mu and
+  // decrements in_flight exactly once, even if post-dequeue work (such as
+  // ToArrowError() or merge_result()) throws std::bad_alloc.
+  struct PoppedSlotGuard {
+    CompletedSlot &slot;
+    std::mutex &mu;
+    size_t &in_flight;
+    bool &failed;
+    bool released{false};
+
+    bool release_and_check_refill(size_t next_segment) {
+      slot.result = IndexResults::Ptr{nullptr};
+      slot.exception = nullptr;
+      std::lock_guard<std::mutex> lock(mu);
+      --in_flight;
+      released = true;
+      return !failed && next_segment > 0;
+    }
+
+    ~PoppedSlotGuard() {
+      if (!released) {
         slot.result = IndexResults::Ptr{nullptr};
         slot.exception = nullptr;
-        lock.lock();
+        std::lock_guard<std::mutex> lock(mu);
+        failed = true;
         --in_flight;
       }
     }
   };
 
-  DrainGuard drain{mu, cv, ready, in_flight, failed};
+  DrainGuard drain{mu, cv, ready, in_flight, failed, group};
 
   auto submit_next = [&]() -> bool {
     size_t seg = 0;
@@ -337,14 +452,13 @@ arrow::Status TopKMergeNode::prepare() {
       ++in_flight;
     }
     try {
-      pool_->execute([&, seg, task = std::move(task)]() mutable {
+      group->execute([&, seg, task = std::move(task)]() mutable {
         CompletedSlot slot{seg, IndexResults::Ptr{nullptr}, nullptr};
         try {
           slot.result = task();
         } catch (...) {
           slot.exception = std::current_exception();
         }
-        task = nullptr;
         const bool slot_failed =
             slot.exception != nullptr || !slot.result.has_value();
         {
@@ -383,41 +497,38 @@ arrow::Status TopKMergeNode::prepare() {
       ready.pop_back();
     }
 
-    if (slot.exception) {
-      if (!first_exception && first_error.ok()) {
-        first_exception = slot.exception;
-      }
-    } else if (!slot.result.has_value()) {
-      if (!first_exception && first_error.ok()) {
-        first_error = ToArrowError(slot.result.error());
-      }
-    } else if (!first_exception && first_error.ok() && slot.result.value()) {
-      try {
-        arrow::Status st =
-            merge_result(slot.segment, *slot.result.value(), topn);
-        if (!st.ok()) {
-          first_error = std::move(st);
+    bool should_refill = false;
+    {
+      PoppedSlotGuard slot_guard{slot, mu, in_flight, failed};
+      if (slot.exception) {
+        if (!first_exception && first_error.ok()) {
+          first_exception = slot.exception;
+        }
+      } else if (!slot.result.has_value()) {
+        if (!first_exception && first_error.ok()) {
+          first_error = ToArrowError(slot.result.error());
+        }
+      } else if (!first_exception && first_error.ok() && slot.result.value()) {
+        try {
+          arrow::Status st =
+              merge_result(slot.segment, *slot.result.value(), topn);
+          if (!st.ok()) {
+            first_error = std::move(st);
+            std::lock_guard<std::mutex> lock(mu);
+            failed = true;
+          }
+        } catch (...) {
+          first_exception = std::current_exception();
           std::lock_guard<std::mutex> lock(mu);
           failed = true;
         }
-      } catch (...) {
-        first_exception = std::current_exception();
-        std::lock_guard<std::mutex> lock(mu);
-        failed = true;
       }
+
+      // Release the segment's recall results before returning the slot and
+      // admitting the next segment.
+      should_refill = slot_guard.release_and_check_refill(next_segment);
     }
 
-    // Release the segment's recall results before returning the slot and
-    // admitting the next segment.
-    slot.result = IndexResults::Ptr{nullptr};
-    slot.exception = nullptr;
-
-    bool should_refill = false;
-    {
-      std::lock_guard<std::mutex> lock(mu);
-      --in_flight;
-      should_refill = !failed && next_segment > 0;
-    }
     if (should_refill) {
       submit_next();
     }
@@ -439,7 +550,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> TopKMergeNode::fetch(
     std::shared_ptr<arrow::Array> scores) const {
   auto table = segments_[segment]->fetch(scalar_fields_, rows);
   if (!table) return arrow::Status::ExecutionError("Cannot fetch topK winners");
-  ARROW_ASSIGN_OR_RAISE(auto batch, table->CombineChunksToBatch());
+  ARROW_ASSIGN_OR_RAISE(auto batch, table->CombineChunksToBatch(memory_pool_));
   ARROW_ASSIGN_OR_RAISE(
       batch,
       batch->AddColumn(batch->num_columns(), FIELD_SCORE, std::move(scores)));
@@ -465,7 +576,6 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> TopKMergeNode::fetch(
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 TopKMergeNode::materialize() {
-  auto *memory_pool = arrow::default_memory_pool();
   constexpr size_t kNoGroup = std::numeric_limits<size_t>::max();
   const auto &winners = this->winners();
   const size_t count = std::min(next_batch_rows_, winners.size() - offset_);
@@ -504,7 +614,7 @@ TopKMergeNode::materialize() {
   uint32_t fetched_position = 0;
   for (const auto &group : groups) {
     rows.clear();
-    arrow::FloatBuilder scores(memory_pool);
+    arrow::FloatBuilder scores(memory_pool_);
     ARROW_RETURN_NOT_OK(scores.Reserve(group.ranks.size()));
     for (uint32_t rank : group.ranks) {
       const auto &winner = winners[offset_ + rank];
@@ -524,70 +634,41 @@ TopKMergeNode::materialize() {
   batches.clear();
   std::shared_ptr<arrow::RecordBatch> result;
   if (!interleaved) {
-    ARROW_ASSIGN_OR_RAISE(result, table->CombineChunksToBatch(memory_pool));
+    ARROW_ASSIGN_OR_RAISE(result, table->CombineChunksToBatch(memory_pool_));
     table.reset();
   } else {
-    arrow::UInt32Builder positions(memory_pool);
+    arrow::UInt32Builder positions(memory_pool_);
     ARROW_RETURN_NOT_OK(positions.AppendValues(take_indices.data(), count));
     ARROW_ASSIGN_OR_RAISE(auto indices, positions.Finish());
-    arrow::compute::ExecContext context(memory_pool);
+    arrow::compute::ExecContext context(memory_pool_);
     ARROW_ASSIGN_OR_RAISE(
         auto sorted,
         arrow::compute::Take(
             table, indices, arrow::compute::TakeOptions::Defaults(), &context));
     table.reset();
     ARROW_ASSIGN_OR_RAISE(result,
-                          sorted.table()->CombineChunksToBatch(memory_pool));
+                          sorted.table()->CombineChunksToBatch(memory_pool_));
   }
   offset_ += count;
   if (count > 0 && offset_ < winners.size()) {
     const size_t batch_bytes = TotalRecordBatchBytes(*result);
     const size_t bytes_per_row = std::max<size_t>(1, batch_bytes / count);
-    next_batch_rows_ = std::clamp(kTargetBatchBytes / bytes_per_row,
-                                  kMinBatchRows, kMaxBatchRows);
+    const size_t max_rows = has_var_columns_ ? kMaxVarBatchRows : kMaxBatchRows;
+    size_t target_rows =
+        std::clamp(kTargetBatchBytes / bytes_per_row, kMinBatchRows, max_rows);
+    if (has_var_columns_ && target_rows > count) {
+      // Shrink immediately when rows get wider, but ramp up gradually to cap
+      // overshoot when row widths jump mid-result.
+      const size_t ramp_cap = std::min(max_rows, count * kVarRampUpFactor);
+      target_rows = std::min(target_rows, ramp_cap);
+    }
+    next_batch_rows_ = target_rows;
   }
   return result;
 }
 
-arrow::AsyncGenerator<std::optional<arrow::compute::ExecBatch>>
-TopKMergeNode::gen() {
-  using Batch = std::optional<arrow::compute::ExecBatch>;
-  auto oom_fallback = arrow::Future<Batch>::MakeFinished(
-      arrow::Status::OutOfMemory("Global topK workspace allocation failed"));
-  auto exec_fallback = arrow::Future<Batch>::MakeFinished(
-      arrow::Status::ExecutionError("Global topK execution failed"));
-  return [self = shared_from_this(), oom_fallback = std::move(oom_fallback),
-          exec_fallback = std::move(exec_fallback)]() -> arrow::Future<Batch> {
-    try {
-      if (!self->prepared_) {
-        auto status = self->prepare();
-        self->tasks_.clear();
-        if (!status.ok()) return arrow::Future<Batch>::MakeFinished(status);
-        self->prepared_ = true;
-      }
-      if (self->offset_ == self->winners().size())
-        return arrow::Future<Batch>::MakeFinished(std::nullopt);
-      auto result = self->materialize();
-      if (!result.ok())
-        return arrow::Future<Batch>::MakeFinished(result.status());
-      return arrow::Future<Batch>::MakeFinished(
-          arrow::compute::ExecBatch(**result));
-    } catch (const std::bad_alloc &) {
-      self->tasks_.clear();
-      return oom_fallback;
-    } catch (const std::exception &error) {
-      self->tasks_.clear();
-      try {
-        return arrow::Future<Batch>::MakeFinished(
-            arrow::Status::ExecutionError(error.what()));
-      } catch (...) {
-        return oom_fallback;
-      }
-    } catch (...) {
-      self->tasks_.clear();
-      return exec_fallback;
-    }
-  };
+std::unique_ptr<arrow::RecordBatchReader> TopKMergeNode::make_reader() {
+  return std::make_unique<Reader>(shared_from_this());
 }
 
 }  // namespace zvec::sqlengine

@@ -7,7 +7,8 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include <arrow/util/async_generator.h>
+#include <arrow/memory_pool.h>
+#include <arrow/record_batch.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include "db/index/column/common/index_results.h"
 #include "db/index/segment/segment.h"
@@ -17,8 +18,9 @@
 namespace zvec::sqlengine {
 
 // Synchronous per-segment rank recall tasks feed a bounded global heap. Output
-// fields (scalars and any requested vectors) are fetched only for the global
-// winners, in memory-targeted batches, after selection is complete.
+// fields (scalars and any requested vectors) are fetched lazily on demand for
+// the global winners via a pull-based RecordBatchReader in memory-targeted
+// batches, after selection is complete.
 class TopKMergeNode : public std::enable_shared_from_this<TopKMergeNode> {
   struct PrivateTag {};
 
@@ -27,22 +29,26 @@ class TopKMergeNode : public std::enable_shared_from_this<TopKMergeNode> {
 
   static Result<std::shared_ptr<TopKMergeNode>> Create(
       std::vector<RecallTask> recall_tasks, std::vector<Segment::Ptr> segments,
-      QueryInfo::Ptr output, bool descending, ailego::ThreadPool *pool);
+      QueryInfo::Ptr output, bool descending, ailego::ThreadPool *pool,
+      arrow::MemoryPool *memory_pool = arrow::default_memory_pool());
 
   TopKMergeNode(PrivateTag, std::vector<RecallTask> recall_tasks,
                 std::vector<Segment::Ptr> segments, QueryInfo::Ptr output,
                 bool descending, ailego::ThreadPool *pool,
+                arrow::MemoryPool *memory_pool,
                 std::shared_ptr<arrow::Schema> schema,
                 std::vector<std::string> scalar_fields,
                 std::vector<FieldAndSchema> vector_fields,
-                size_t initial_batch_rows);
+                size_t initial_batch_rows, bool has_var_columns);
 
   std::shared_ptr<arrow::Schema> schema() const {
     return schema_;
   }
-  arrow::AsyncGenerator<std::optional<arrow::compute::ExecBatch>> gen();
+  std::unique_ptr<arrow::RecordBatchReader> make_reader();
 
  private:
+  class Reader;
+
   arrow::Status prepare();
   arrow::Status merge_result(size_t segment, IndexResults &results,
                              uint32_t limit);
@@ -59,10 +65,12 @@ class TopKMergeNode : public std::enable_shared_from_this<TopKMergeNode> {
     return candidates_.rows();
   }
   ailego::ThreadPool *pool_;
+  arrow::MemoryPool *memory_pool_;
   std::shared_ptr<arrow::Schema> schema_;
   std::vector<std::string> scalar_fields_;
   std::vector<FieldAndSchema> vector_fields_;
-  size_t next_batch_rows_{1024};
+  size_t next_batch_rows_{256};
+  bool has_var_columns_{false};
   size_t offset_{0};
   bool prepared_{false};
 };

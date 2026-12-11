@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -23,6 +25,53 @@
 #include "zvec/db/collection.h"
 #include "zvec/db/index_params.h"
 #include "mock_segment.h"
+
+namespace {
+
+struct ThreadAllocFailConfig {
+  size_t min_size{0};
+  size_t max_size{0};
+  int remaining{0};
+  int hits{0};
+};
+
+thread_local ThreadAllocFailConfig g_tl_alloc_fail;
+
+class ScopedThreadAllocFailure {
+ public:
+  ScopedThreadAllocFailure(size_t min_size, size_t max_size, int count = 1) {
+    g_tl_alloc_fail = {min_size, max_size, count, 0};
+  }
+  ~ScopedThreadAllocFailure() {
+    g_tl_alloc_fail.remaining = 0;
+  }
+  int hits() const {
+    return g_tl_alloc_fail.hits;
+  }
+};
+
+}  // namespace
+
+void *operator new(std::size_t size) {
+  if (g_tl_alloc_fail.remaining > 0 && size >= g_tl_alloc_fail.min_size &&
+      size <= g_tl_alloc_fail.max_size) {
+    --g_tl_alloc_fail.remaining;
+    ++g_tl_alloc_fail.hits;
+    throw std::bad_alloc();
+  }
+  if (size == 0) size = 1;
+  void *ptr = std::malloc(size);
+  if (!ptr) throw std::bad_alloc();
+  return ptr;
+}
+
+void operator delete(void *ptr) noexcept {
+  std::free(ptr);
+}
+
+void operator delete(void *ptr, std::size_t) noexcept {
+  std::free(ptr);
+}
 
 namespace zvec::sqlengine {
 namespace {
@@ -749,16 +798,17 @@ TEST(TopKMergeMaterializationTest,
      SlidingWindowPoolDispatchOverlapAndSlotRelease) {
   auto drain_merge = [](const std::shared_ptr<TopKMergeNode> &merge,
                         std::vector<std::string> *out_pks = nullptr) {
-    auto gen = merge->gen();
+    auto reader = merge->make_reader();
     int64_t total_rows = 0;
     for (;;) {
-      auto next = gen().result();
-      EXPECT_TRUE(next.ok()) << next.status().ToString();
-      if (!next.ok() || !next->has_value()) break;
-      total_rows += (*next)->length;
+      std::shared_ptr<arrow::RecordBatch> batch;
+      auto st = reader->ReadNext(&batch);
+      EXPECT_TRUE(st.ok()) << st.ToString();
+      if (!st.ok() || !batch) break;
+      total_rows += batch->num_rows();
       if (out_pks) {
-        auto arr = std::static_pointer_cast<arrow::StringArray>(
-            (*next)->values[0].make_array());
+        auto arr =
+            std::static_pointer_cast<arrow::StringArray>(batch->column(0));
         for (int64_t i = 0; i < arr->length(); ++i) {
           out_pks->push_back(arr->GetString(i));
         }
@@ -956,13 +1006,14 @@ TEST(TopKMergeMaterializationTest,
         TopKMergeNode::Create(std::move(tasks), std::move(segments), query_info,
                               /*descending=*/true, &pool);
     ASSERT_TRUE(merge_res) << merge_res.error().message();
-    auto gen = (*merge_res)->gen();
-    auto res = gen().result();
-    ASSERT_FALSE(res.ok());
+    auto reader = (*merge_res)->make_reader();
+    std::shared_ptr<arrow::RecordBatch> batch;
+    auto st = reader->ReadNext(&batch);
+    ASSERT_FALSE(st.ok());
     if (throw_bad_alloc) {
-      EXPECT_TRUE(res.status().IsOutOfMemory()) << res.status().ToString();
+      EXPECT_TRUE(st.IsOutOfMemory()) << st.ToString();
     } else {
-      EXPECT_TRUE(res.status().IsExecutionError()) << res.status().ToString();
+      EXPECT_TRUE(st.IsExecutionError()) << st.ToString();
     }
     EXPECT_EQ(unsubmitted_ran.load(), 0);
 
@@ -1047,15 +1098,140 @@ TEST(TopKMergeMaterializationTest,
         TopKMergeNode::Create(std::move(tasks), std::move(segments), query_info,
                               /*descending=*/true, &pool);
     ASSERT_TRUE(merge_res) << merge_res.error().message();
-    auto gen = (*merge_res)->gen();
-    auto res = gen().result();
-    ASSERT_FALSE(res.ok());
-    EXPECT_TRUE(res.status().IsInvalid()) << res.status().ToString();
+    auto reader = (*merge_res)->make_reader();
+    std::shared_ptr<arrow::RecordBatch> batch;
+    auto st = reader->ReadNext(&batch);
+    ASSERT_FALSE(st.ok());
+    EXPECT_TRUE(st.IsInvalid()) << st.ToString();
     EXPECT_TRUE(peer_exited.load(std::memory_order_acquire));
     EXPECT_EQ(unsubmitted_ran.load(), 0);
     EXPECT_EQ(live->load(), 0);
 
     // Subsequent normal query on the same pool must succeed cleanly.
+    std::vector<TopKMergeNode::RecallTask> followup_tasks;
+    std::vector<Segment::Ptr> followup_segments;
+    for (size_t s = 0; s < 2; ++s) {
+      followup_tasks.push_back(make_fts_task({{0, 3.0f}, {1, 2.0f}}));
+      followup_segments.push_back(std::make_shared<MinimalFetchSegment>(s));
+    }
+    auto followup_qi = std::make_shared<QueryInfo>();
+    followup_qi->set_query_topn(4);
+    auto followup_merge = TopKMergeNode::Create(
+        std::move(followup_tasks), std::move(followup_segments), followup_qi,
+        /*descending=*/true, &pool);
+    ASSERT_TRUE(followup_merge) << followup_merge.error().message();
+    EXPECT_EQ(drain_merge(*followup_merge), 4);
+  }
+
+  // Case 5a: Last worker still tearing down after publishing to `ready` and
+  // calling `cv.notify_one()` — TaskGroup::wait_finish() must guarantee that
+  // prepare()/ReadNext() does not return (and destroy stack mu/cv) before the
+  // worker's closure has actually exited.
+  {
+    ailego::ThreadPool pool(2, false);
+    std::atomic<bool> last_worker_exited{false};
+    std::vector<TopKMergeNode::RecallTask> tasks(2);
+    std::vector<Segment::Ptr> segments;
+    for (size_t s = 0; s < 2; ++s) {
+      segments.push_back(std::make_shared<MinimalFetchSegment>(s));
+    }
+    tasks[1] = make_fts_task({{0, 2.0f}});
+    auto exit_guard = std::shared_ptr<void>(nullptr, [&](void *) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      last_worker_exited.store(true, std::memory_order_release);
+    });
+    tasks[0] = [exit_guard =
+                    std::move(exit_guard)]() -> Result<IndexResults::Ptr> {
+      (void)exit_guard;
+      return std::static_pointer_cast<IndexResults>(
+          std::make_shared<FtsIndexResults>(
+              std::vector<fts::FtsResult>{{0, 5.0f}}));
+    };
+
+    auto query_info = std::make_shared<QueryInfo>();
+    query_info->set_query_topn(2);
+    auto merge_res =
+        TopKMergeNode::Create(std::move(tasks), std::move(segments), query_info,
+                              /*descending=*/true, &pool);
+    ASSERT_TRUE(merge_res) << merge_res.error().message();
+    auto reader = (*merge_res)->make_reader();
+    std::shared_ptr<arrow::RecordBatch> batch;
+    ASSERT_TRUE(reader->ReadNext(&batch).ok());
+    ASSERT_TRUE(batch != nullptr);
+    EXPECT_EQ(batch->num_rows(), 2);
+    // Must already be true the instant ReadNext() returns.
+    EXPECT_TRUE(last_worker_exited.load(std::memory_order_acquire));
+  }
+
+  // Case 5b: Post-dequeue ToArrowError() throwing std::bad_alloc while a peer
+  // worker is still running — PoppedSlotGuard must decrement in_flight once so
+  // DrainGuard never blocks waiting on the already-dequeued slot, waits for
+  // the peer worker to exit, returns OutOfMemory, and leaves the pool healthy.
+  {
+    ailego::ThreadPool pool(2, false);
+    auto live = std::make_shared<std::atomic<int>>(0);
+    auto peak = std::make_shared<std::atomic<int>>(0);
+    std::atomic<bool> peer_exited{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    bool peer_started = false;
+    bool fail_submitted = false;
+
+    std::vector<TopKMergeNode::RecallTask> tasks(3);
+    std::vector<Segment::Ptr> segments;
+    for (size_t s = 0; s < 3; ++s) {
+      segments.push_back(std::make_shared<MinimalFetchSegment>(s));
+    }
+
+    // seg2 returns a Status with a 5 KiB message so ToArrowError() allocates
+    // within [4096, 8192] on the query thread after slot dequeue.
+    const std::string long_err(5000, 'e');
+    tasks[2] = [&]() -> Result<IndexResults::Ptr> {
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&]() { return peer_started; });
+        fail_submitted = true;
+        cv.notify_all();
+      }
+      return tl::make_unexpected(Status::InternalError(long_err));
+    };
+    tasks[1] = [&]() -> Result<IndexResults::Ptr> {
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        peer_started = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return fail_submitted; });
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      auto res = std::make_shared<TrackedIndexResults>(
+          std::vector<std::pair<idx_t, float>>{{0, 5.0f}}, live, peak);
+      peer_exited.store(true, std::memory_order_release);
+      return res;
+    };
+    tasks[0] = make_fts_task({{0, 1.0f}});
+
+    auto query_info = std::make_shared<QueryInfo>();
+    query_info->set_query_topn(4);
+    auto merge_res =
+        TopKMergeNode::Create(std::move(tasks), std::move(segments), query_info,
+                              /*descending=*/true, &pool);
+    ASSERT_TRUE(merge_res) << merge_res.error().message();
+    auto reader = (*merge_res)->make_reader();
+    std::shared_ptr<arrow::RecordBatch> batch;
+    arrow::Status st;
+    int injected_hits = 0;
+    {
+      ScopedThreadAllocFailure fail_to_arrow_error(4096, 8192, 10);
+      st = reader->ReadNext(&batch);
+      injected_hits = fail_to_arrow_error.hits();
+    }
+    EXPECT_GE(injected_hits, 1);
+    ASSERT_FALSE(st.ok());
+    EXPECT_TRUE(st.IsOutOfMemory()) << st.ToString();
+    EXPECT_TRUE(peer_exited.load(std::memory_order_acquire));
+    EXPECT_EQ(live->load(), 0);
+
+    // Follow-up query on the same pool succeeds cleanly.
     std::vector<TopKMergeNode::RecallTask> followup_tasks;
     std::vector<Segment::Ptr> followup_segments;
     for (size_t s = 0; s < 2; ++s) {
@@ -1094,6 +1270,14 @@ TEST(TopKMergeMaterializationTest,
                     .ok());
     ASSERT_TRUE(schema
                     ->add_field(std::make_shared<FieldSchema>(
+                        "b1", DataType::BOOL, false))
+                    .ok());
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "b2", DataType::BOOL, false))
+                    .ok());
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
                         "vec", DataType::VECTOR_FP32, uint32_t{2}, false,
                         std::make_shared<FlatIndexParams>(
                             MetricType::IP, QuantizeType::UNDEFINED)))
@@ -1114,6 +1298,8 @@ TEST(TopKMergeMaterializationTest,
           Doc doc;
           doc.set_pk(std::to_string(key));
           doc.set<int64_t>("tag", key * 7);
+          doc.set<bool>("b1", (key % 2) == 0);
+          doc.set<bool>("b2", (key % 3) == 0);
           doc.set<std::vector<float>>("vec", {score, 0.0f});
           docs.push_back(std::move(doc));
         }
@@ -1129,37 +1315,74 @@ TEST(TopKMergeMaterializationTest,
     ASSERT_TRUE(opened) << opened.error().message();
     col = std::move(*opened);
 
-    SearchQuery query;
-    query.target_.field_name_ = "vec";
-    query.target_.set_vector(EncodeDense({1.0f, 0.0f}));
-    query.topk_ = kTotalRows;
-    query.include_vector_ = false;
-    query.output_fields_ = std::vector<std::string>{"tag"};
+    // 1a. PK + int64 tag -> 4 acquires (2 segments * 2 columns = 1 batch).
+    {
+      SearchQuery query;
+      query.target_.field_name_ = "vec";
+      query.target_.set_vector(EncodeDense({1.0f, 0.0f}));
+      query.topk_ = kTotalRows;
+      query.include_vector_ = false;
+      query.output_fields_ = std::vector<std::string>{"tag"};
 
-    // Warm up ParquetBufferPool cache, then verify the steady-state acquire
-    // count is exactly 4 (2 segments * 2 columns = 1 batch, not 8 batches).
-    auto warmup = col->query(query);
-    ASSERT_TRUE(warmup) << warmup.error().message();
-    ASSERT_EQ(warmup->size(), static_cast<size_t>(kTotalRows));
+      auto warmup = col->query(query);
+      ASSERT_TRUE(warmup) << warmup.error().message();
+      ASSERT_EQ(warmup->size(), static_cast<size_t>(kTotalRows));
 
-    const uint64_t before_acquires =
-        ParquetBufferPool::get_instance().acquire_count();
-    auto res = col->query(query);
-    const uint64_t after_acquires =
-        ParquetBufferPool::get_instance().acquire_count();
-    ASSERT_TRUE(res) << res.error().message();
-    ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
-    EXPECT_EQ(after_acquires - before_acquires, 4u);
+      const uint64_t before_acquires =
+          ParquetBufferPool::get_instance().acquire_count();
+      auto res = col->query(query);
+      const uint64_t after_acquires =
+          ParquetBufferPool::get_instance().acquire_count();
+      ASSERT_TRUE(res) << res.error().message();
+      ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
+      EXPECT_EQ(after_acquires - before_acquires, 4u);
 
-    for (int i = 0; i < kTotalRows; ++i) {
-      const int expected_row = i / kSegments;
-      const int expected_seg = i % kSegments;
-      const int expected_key = expected_seg * kRowsPerSeg + expected_row;
-      EXPECT_EQ((*res)[i]->pk(), std::to_string(expected_key));
-      EXPECT_EQ((*res)[i]->get<int64_t>("tag"),
-                static_cast<int64_t>(expected_key) * 7);
-      if (i > 0) {
-        EXPECT_GE((*res)[i - 1]->score(), (*res)[i]->score());
+      for (int i = 0; i < kTotalRows; ++i) {
+        const int expected_row = i / kSegments;
+        const int expected_seg = i % kSegments;
+        const int expected_key = expected_seg * kRowsPerSeg + expected_row;
+        EXPECT_EQ((*res)[i]->pk(), std::to_string(expected_key));
+        EXPECT_EQ((*res)[i]->get<int64_t>("tag"),
+                  static_cast<int64_t>(expected_key) * 7);
+        if (i > 0) {
+          EXPECT_GE((*res)[i - 1]->score(), (*res)[i]->score());
+        }
+      }
+    }
+
+    // 1b. PK + two bit-packed BOOL columns -> 6 acquires (2 segments * 3
+    // columns = 1 batch, not split by misclassifying byte_width()==0).
+    {
+      SearchQuery query;
+      query.target_.field_name_ = "vec";
+      query.target_.set_vector(EncodeDense({1.0f, 0.0f}));
+      query.topk_ = kTotalRows;
+      query.include_vector_ = false;
+      query.output_fields_ = std::vector<std::string>{"b1", "b2"};
+
+      auto warmup = col->query(query);
+      ASSERT_TRUE(warmup) << warmup.error().message();
+      ASSERT_EQ(warmup->size(), static_cast<size_t>(kTotalRows));
+
+      const uint64_t before_acquires =
+          ParquetBufferPool::get_instance().acquire_count();
+      auto res = col->query(query);
+      const uint64_t after_acquires =
+          ParquetBufferPool::get_instance().acquire_count();
+      ASSERT_TRUE(res) << res.error().message();
+      ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
+      EXPECT_EQ(after_acquires - before_acquires, 6u);
+
+      for (int i = 0; i < kTotalRows; ++i) {
+        const int expected_row = i / kSegments;
+        const int expected_seg = i % kSegments;
+        const int expected_key = expected_seg * kRowsPerSeg + expected_row;
+        EXPECT_EQ((*res)[i]->pk(), std::to_string(expected_key));
+        EXPECT_EQ((*res)[i]->get<bool>("b1"), (expected_key % 2) == 0);
+        EXPECT_EQ((*res)[i]->get<bool>("b2"), (expected_key % 3) == 0);
+        if (i > 0) {
+          EXPECT_GE((*res)[i - 1]->score(), (*res)[i]->score());
+        }
       }
     }
 
@@ -1229,49 +1452,312 @@ TEST(TopKMergeMaterializationTest,
     ASSERT_TRUE(opened) << opened.error().message();
     col = std::move(*opened);
 
-    SearchQuery query;
-    query.target_.field_name_ = "vec";
-    query.target_.set_vector(EncodeDense({1.0f, 0.0f}));
-    query.topk_ = kTotalRows;
-    query.include_vector_ = false;
-    query.output_fields_ = std::vector<std::string>{"p1", "p2", "p3"};
+    // 2a. Single 4 KiB wide column on real buffered Collection::query():
+    // calibration + ramp-up splits 8,192 rows into multiple batches (256,
+    // 1024, 4096, 2816) instead of materializing all 8,192 rows in one batch.
+    {
+      SearchQuery single_wide;
+      single_wide.target_.field_name_ = "vec";
+      single_wide.target_.set_vector(EncodeDense({1.0f, 0.0f}));
+      single_wide.topk_ = kTotalRows;
+      single_wide.include_vector_ = false;
+      single_wide.output_fields_ = std::vector<std::string>{"p1"};
 
-    auto *pool = arrow::default_memory_pool();
-    const uint64_t before_acquires =
-        ParquetBufferPool::get_instance().acquire_count();
-    auto res = col->query(query);
-    const uint64_t after_acquires =
-        ParquetBufferPool::get_instance().acquire_count();
-    const int64_t steady_bytes = pool->bytes_allocated();
-    const int64_t peak_bytes = pool->max_memory();
-    ASSERT_TRUE(res) << res.error().message();
-    ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
-    // 4 segments * 4 columns = 16 acquires per batch. Adaptive batching splits
-    // 8,192 wide rows (~96 MiB) into multiple batches (3,612 then ~1,363 rows).
-    EXPECT_GT(after_acquires - before_acquires, 16u * 3u);
-    // Transient Arrow peak above steady cached buffers must stay well below
-    // full-result single-batch materialization (~192 MiB for table + Take).
-    ASSERT_GE(peak_bytes, steady_bytes);
-    EXPECT_LT(peak_bytes - steady_bytes, 140 * 1024 * 1024)
-        << "peak_bytes=" << peak_bytes << " steady_bytes=" << steady_bytes;
+      const uint64_t before_acquires =
+          ParquetBufferPool::get_instance().acquire_count();
+      auto res = col->query(single_wide);
+      const uint64_t after_acquires =
+          ParquetBufferPool::get_instance().acquire_count();
+      ASSERT_TRUE(res) << res.error().message();
+      ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
+      // 4 segments * 2 columns = 8 acquires per batch -> >= 4 batches (>= 32).
+      EXPECT_GE(after_acquires - before_acquires, 8u * 4u);
+      for (int i : {0, 255, 256, 1279, 1280, 5375, 5376, kTotalRows - 1}) {
+        const int expected_row = i / kSegments;
+        const int expected_seg = i % kSegments;
+        const int expected_key = expected_seg * kRowsPerSeg + expected_row;
+        EXPECT_EQ((*res)[i]->pk(), std::to_string(expected_key));
+        EXPECT_EQ((*res)[i]->get<std::string>("p1"),
+                  "a_" + std::to_string(expected_key) + "_" + pad);
+      }
+    }
 
-    // Spot-check rank order and exact wide payloads across batch boundaries.
-    for (int i : {0, 1, 2047, 2048, 3611, 3612, 4975, 4976, kTotalRows - 1}) {
-      const int expected_row = i / kSegments;
-      const int expected_seg = i % kSegments;
-      const int expected_key = expected_seg * kRowsPerSeg + expected_row;
-      EXPECT_EQ((*res)[i]->pk(), std::to_string(expected_key));
-      EXPECT_EQ((*res)[i]->get<std::string>("p1"),
-                "a_" + std::to_string(expected_key) + "_" + pad);
-      EXPECT_EQ((*res)[i]->get<std::string>("p2"),
-                "b_" + std::to_string(expected_key) + "_" + pad);
-      EXPECT_EQ((*res)[i]->get<std::string>("p3"),
-                "c_" + std::to_string(expected_key) + "_" + pad);
+    // 2b. Three 4 KiB wide columns (~96 MiB total) on real buffered
+    // Collection::query(): calibrates at 256 rows, adapts to ~1,363 rows/batch.
+    {
+      SearchQuery query;
+      query.target_.field_name_ = "vec";
+      query.target_.set_vector(EncodeDense({1.0f, 0.0f}));
+      query.topk_ = kTotalRows;
+      query.include_vector_ = false;
+      query.output_fields_ = std::vector<std::string>{"p1", "p2", "p3"};
+
+      const uint64_t before_acquires =
+          ParquetBufferPool::get_instance().acquire_count();
+      auto res = col->query(query);
+      const uint64_t after_acquires =
+          ParquetBufferPool::get_instance().acquire_count();
+      ASSERT_TRUE(res) << res.error().message();
+      ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
+      // 4 segments * 4 columns = 16 acquires per batch -> >= 6 batches.
+      EXPECT_GE(after_acquires - before_acquires, 16u * 6u);
+
+      for (int i : {0, 255, 256, 1279, 1280, 2642, 2643, kTotalRows - 1}) {
+        const int expected_row = i / kSegments;
+        const int expected_seg = i % kSegments;
+        const int expected_key = expected_seg * kRowsPerSeg + expected_row;
+        EXPECT_EQ((*res)[i]->pk(), std::to_string(expected_key));
+        EXPECT_EQ((*res)[i]->get<std::string>("p1"),
+                  "a_" + std::to_string(expected_key) + "_" + pad);
+        EXPECT_EQ((*res)[i]->get<std::string>("p2"),
+                  "b_" + std::to_string(expected_key) + "_" + pad);
+        EXPECT_EQ((*res)[i]->get<std::string>("p3"),
+                  "c_" + std::to_string(expected_key) + "_" + pad);
+      }
     }
 
     ASSERT_TRUE(col->close().ok());
     col.reset();
     FileHelper::RemoveDirectory(path);
+  }
+}
+
+size_t MeasureArrayDataBytes(const arrow::ArrayData &data) {
+  size_t total = 0;
+  for (const auto &buf : data.buffers) {
+    if (buf) total += static_cast<size_t>(buf->size());
+  }
+  for (const auto &child : data.child_data) {
+    if (child) total += MeasureArrayDataBytes(*child);
+  }
+  return total;
+}
+
+size_t MeasureBatchBytes(const arrow::RecordBatch &batch) {
+  size_t total = 0;
+  for (int i = 0; i < batch.num_columns(); ++i) {
+    const auto &col = batch.column(i);
+    if (col && col->data()) {
+      total += MeasureArrayDataBytes(*col->data());
+    }
+  }
+  return total;
+}
+
+class ConfigurableWideSegment : public MockSegment {
+ public:
+  ConfigurableWideSegment(SegmentID id,
+                          std::function<size_t(int)> payload_bytes_fn,
+                          arrow::MemoryPool *pool,
+                          std::shared_ptr<std::atomic<size_t>> fetched_rows)
+      : id_(id),
+        payload_bytes_fn_(std::move(payload_bytes_fn)),
+        pool_(pool),
+        fetched_rows_(std::move(fetched_rows)) {}
+
+  SegmentID id() const override {
+    return id_;
+  }
+
+  TablePtr fetch(const std::vector<std::string> &columns,
+                 const std::vector<int> &indices) const override {
+    if (!indices.empty() && fetched_rows_) {
+      fetched_rows_->fetch_add(indices.size(), std::memory_order_acq_rel);
+    }
+    arrow::FieldVector fields;
+    std::vector<std::shared_ptr<arrow::Array>> arrays;
+    for (const auto &col : columns) {
+      fields.push_back(arrow::field(col, arrow::utf8()));
+      arrow::StringBuilder builder(pool_);
+      for (int row : indices) {
+        if (col == USER_ID) {
+          if (!builder
+                   .Append("s" + std::to_string(id_) + "_" +
+                           std::to_string(row))
+                   .ok()) {
+            return nullptr;
+          }
+        } else {
+          const size_t target_len = payload_bytes_fn_(row);
+          std::string value =
+              "p_" + std::to_string(id_) + "_" + std::to_string(row) + "_";
+          if (value.size() < target_len) {
+            value.append(target_len - value.size(), 'x');
+          }
+          if (!builder.Append(value).ok()) {
+            return nullptr;
+          }
+        }
+      }
+      auto arr = builder.Finish();
+      if (!arr.ok()) return nullptr;
+      arrays.push_back(arr.MoveValueUnsafe());
+    }
+    return arrow::Table::Make(arrow::schema(std::move(fields)),
+                              std::move(arrays),
+                              static_cast<int64_t>(indices.size()));
+  }
+
+ private:
+  SegmentID id_;
+  std::function<size_t(int)> payload_bytes_fn_;
+  arrow::MemoryPool *pool_;
+  std::shared_ptr<std::atomic<size_t>> fetched_rows_;
+};
+
+TEST(TopKMergeMaterializationTest,
+     QueryIsolatedWideCalibrationWidthJumpAndSlowConsumer) {
+  auto make_interleaved_node =
+      [](size_t rows_per_seg, std::function<size_t(int)> width_fn,
+         arrow::MemoryPool *query_pool,
+         std::shared_ptr<std::atomic<size_t>> fetched_rows) {
+        constexpr size_t kSegments = 2;
+        const size_t total_rows = kSegments * rows_per_seg;
+        std::vector<TopKMergeNode::RecallTask> tasks;
+        std::vector<Segment::Ptr> segments;
+        for (size_t seg = 0; seg < kSegments; ++seg) {
+          std::vector<fts::FtsResult> hits;
+          hits.reserve(rows_per_seg);
+          for (size_t row = 0; row < rows_per_seg; ++row) {
+            const float score =
+                static_cast<float>(total_rows - (row * kSegments + seg));
+            hits.push_back(fts::FtsResult{static_cast<uint64_t>(row), score});
+          }
+          tasks.push_back(
+              [hits = std::move(hits)]() -> Result<IndexResults::Ptr> {
+                return std::static_pointer_cast<IndexResults>(
+                    std::make_shared<FtsIndexResults>(hits));
+              });
+          segments.push_back(std::make_shared<ConfigurableWideSegment>(
+              seg, width_fn, query_pool, fetched_rows));
+        }
+        auto query_info = std::make_shared<QueryInfo>();
+        query_info->set_query_topn(static_cast<uint32_t>(total_rows));
+        static const FieldSchema payload_schema("payload", DataType::STRING,
+                                                false);
+        query_info->add_select_item_schema_ptr("payload", &payload_schema);
+        return TopKMergeNode::Create(std::move(tasks), std::move(segments),
+                                     std::move(query_info), /*descending=*/true,
+                                     /*pool=*/nullptr, query_pool);
+      };
+
+  // Case 1: Single 4 KiB wide column (12,000 interleaved rows ~= 48 MiB).
+  // Isolated ProxyMemoryPool proves Batch #1 is calibrated (~1 MiB, not 41.8
+  // MiB), every batch stays near the 16 MiB soft target, and per-query peak
+  // Arrow memory stays far below unbatched (~96 MiB for table + Take).
+  {
+    arrow::ProxyMemoryPool query_pool(arrow::default_memory_pool());
+    auto fetched_rows = std::make_shared<std::atomic<size_t>>(0);
+    auto node_res = make_interleaved_node(
+        6000, [](int) { return size_t{4096}; }, &query_pool, fetched_rows);
+    ASSERT_TRUE(node_res) << node_res.error().message();
+    auto reader = (*node_res)->make_reader();
+
+    std::vector<int64_t> batch_rows;
+    std::vector<size_t> batch_bytes;
+    int64_t total = 0;
+    std::shared_ptr<arrow::RecordBatch> batch;
+    for (;;) {
+      ASSERT_TRUE(reader->ReadNext(&batch).ok());
+      if (!batch) break;
+      batch_rows.push_back(batch->num_rows());
+      batch_bytes.push_back(MeasureBatchBytes(*batch));
+      total += batch->num_rows();
+    }
+    EXPECT_EQ(total, 12000);
+    ASSERT_GE(batch_rows.size(), 4u);
+    EXPECT_EQ(batch_rows[0], 256);
+    EXPECT_LE(batch_bytes[0], 2u * 1024u * 1024u);
+    for (size_t bytes : batch_bytes) {
+      EXPECT_LE(bytes, 20u * 1024u * 1024u);
+    }
+    // Peak is ~48 MiB (16 MiB input batch + 32 MiB power-of-2 Take output
+    // buffer), far below unbatched single-batch materialization (~372 MiB).
+    EXPECT_LT(query_pool.max_memory(), 56LL * 1024 * 1024)
+        << "query_pool.max_memory=" << query_pool.max_memory();
+    EXPECT_EQ(query_pool.bytes_allocated(), 0);
+  }
+
+  // Case 2: Sudden width jump — first 256 rows (row < 128 per segment) are
+  // tiny (32 B), remaining rows jump 512x to 16 KiB each (~124 MiB total).
+  // Bounded ramp-up keeps Batch #2 at 1,024 rows (~16 MiB) instead of jumping
+  // to all remaining rows (~124 MiB).
+  {
+    arrow::ProxyMemoryPool query_pool(arrow::default_memory_pool());
+    auto fetched_rows = std::make_shared<std::atomic<size_t>>(0);
+    auto node_res = make_interleaved_node(
+        4096, [](int row) { return row < 128 ? size_t{32} : size_t{16384}; },
+        &query_pool, fetched_rows);
+    ASSERT_TRUE(node_res) << node_res.error().message();
+    auto reader = (*node_res)->make_reader();
+
+    std::vector<int64_t> batch_rows;
+    std::vector<size_t> batch_bytes;
+    int64_t total = 0;
+    std::shared_ptr<arrow::RecordBatch> batch;
+    for (;;) {
+      ASSERT_TRUE(reader->ReadNext(&batch).ok());
+      if (!batch) break;
+      batch_rows.push_back(batch->num_rows());
+      batch_bytes.push_back(MeasureBatchBytes(*batch));
+      total += batch->num_rows();
+    }
+    EXPECT_EQ(total, 8192);
+    ASSERT_GE(batch_rows.size(), 8u);
+    EXPECT_EQ(batch_rows[0], 256);
+    EXPECT_LT(batch_bytes[0], 64u * 1024u);
+    EXPECT_EQ(batch_rows[1], 1024);
+    EXPECT_LE(batch_bytes[1], 20u * 1024u * 1024u);
+    for (size_t bytes : batch_bytes) {
+      EXPECT_LE(bytes, 20u * 1024u * 1024u);
+    }
+    // Peak is ~48 MiB (16 MiB input batch + 32 MiB power-of-2 Take output
+    // buffer), far below unbatched single-batch materialization (~372 MiB).
+    EXPECT_LT(query_pool.max_memory(), 56LL * 1024 * 1024)
+        << "query_pool.max_memory=" << query_pool.max_memory();
+    EXPECT_EQ(query_pool.bytes_allocated(), 0);
+  }
+
+  // Case 3: Slow consumer — pull-based reader must not eagerly queue future
+  // batches while the consumer is paused; pending unconsumed bytes stay 0.
+  {
+    arrow::ProxyMemoryPool query_pool(arrow::default_memory_pool());
+    auto fetched_rows = std::make_shared<std::atomic<size_t>>(0);
+    auto node_res = make_interleaved_node(
+        4096, [](int) { return size_t{4096}; }, &query_pool, fetched_rows);
+    ASSERT_TRUE(node_res) << node_res.error().message();
+    auto reader = (*node_res)->make_reader();
+
+    std::shared_ptr<arrow::RecordBatch> batch;
+    ASSERT_TRUE(reader->ReadNext(&batch).ok());
+    ASSERT_TRUE(batch != nullptr);
+    EXPECT_EQ(batch->num_rows(), 256);
+    EXPECT_EQ(fetched_rows->load(std::memory_order_acquire), 256u);
+
+    // Pause as a slow consumer: zero background fetches may occur.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(fetched_rows->load(std::memory_order_acquire), 256u);
+
+    // Once caller releases its current batch, zero Arrow bytes remain queued.
+    batch.reset();
+    EXPECT_EQ(query_pool.bytes_allocated(), 0);
+
+    // Pulling the next batch materializes only the next adaptive chunk on
+    // demand (1,024 rows) and drains cleanly to 8,192 rows.
+    ASSERT_TRUE(reader->ReadNext(&batch).ok());
+    ASSERT_TRUE(batch != nullptr);
+    EXPECT_EQ(batch->num_rows(), 1024);
+    EXPECT_EQ(fetched_rows->load(std::memory_order_acquire), 1280u);
+
+    int64_t total = 256 + batch->num_rows();
+    for (;;) {
+      ASSERT_TRUE(reader->ReadNext(&batch).ok());
+      if (!batch) break;
+      total += batch->num_rows();
+    }
+    EXPECT_EQ(total, 8192);
+    EXPECT_EQ(fetched_rows->load(std::memory_order_acquire), 8192u);
+    EXPECT_EQ(query_pool.bytes_allocated(), 0);
   }
 }
 

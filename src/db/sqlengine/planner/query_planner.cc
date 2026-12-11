@@ -494,10 +494,13 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
       return tl::make_unexpected(merge_res.error());
     }
     auto merge = std::move(merge_res.value());
-    ac::Declaration node{"source",
-                         ac::SourceNodeOptions{merge->schema(), merge->gen(),
-                                               cp::Ordering::Implicit()}};
-    return std::make_shared<PlanInfo>(std::move(node), merge->schema());
+    auto schema = merge->schema();
+    return std::make_shared<PlanInfo>(
+        [merge = std::move(
+             merge)]() -> Result<std::unique_ptr<arrow::RecordBatchReader>> {
+          return merge->make_reader();
+        },
+        std::move(schema));
   }
   auto recall_node =
       std::make_shared<SegmentNode>(std::move(segment_plans), pool);
