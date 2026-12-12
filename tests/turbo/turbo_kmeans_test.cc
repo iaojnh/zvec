@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <ailego/pattern/scope_guard.h>
@@ -78,6 +80,141 @@ TEST(KmeansContext, ResetsWithinSingleRoundBudget) {
   check(turbo::NibbleKmeansContext<int32_t>{});
   check(turbo::NibbleInnerProductKmeansContext<int32_t>{});
 }
+
+namespace {
+
+class TestLloydMatrix : public ailego::LloydClusterMatrixStorage {
+ public:
+  int write(size_t offset, const void *data, size_t bytes) override {
+    write_usage = ailego::MemoryLimitPool::get_instance().external_used();
+    contents.resize(offset + bytes);
+    std::memcpy(contents.data() + offset, data, bytes);
+    return 0;
+  }
+  int read(size_t offset, void *out, size_t bytes) const override {
+    read_usage = ailego::MemoryLimitPool::get_instance().external_used();
+    if (offset > contents.size() || bytes > contents.size() - offset) return -1;
+    std::memcpy(out, contents.data() + offset, bytes);
+    return 0;
+  }
+  size_t write_usage{0};
+  mutable std::atomic<size_t> read_usage{0};
+  std::vector<char> contents;
+};
+
+TEST(LloydMatrix, ChargesOnlyLiveBatchesAndPreservesLayout) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  ailego::ThreadPool threads(1, false);
+  constexpr size_t dim = 256;
+  const size_t baseline = pool.external_used();
+  auto check = [&](auto &algorithm, size_t row_bytes, bool budgeted) {
+    using Algorithm = std::decay_t<decltype(algorithm)>;
+    using Store = typename Algorithm::StoreType;
+    const size_t batch = Algorithm::BatchCount * row_bytes;
+    auto matrix = std::make_shared<TestLloydMatrix>();
+    algorithm.set_budgeted(budgeted);
+    algorithm.set_feature_matrix_storage(matrix);
+    std::vector<Store> row(row_bytes / sizeof(Store));
+    for (size_t i = 0; i < row.size(); ++i) row[i] = static_cast<Store>(i % 7);
+    for (size_t i = 0; i < 2 * Algorithm::BatchCount; ++i) {
+      algorithm.append(row.data(), dim);
+    }
+    ASSERT_EQ(0, algorithm.matrix_status());
+    ASSERT_EQ(2 * batch, matrix->contents.size());
+    const size_t write = matrix->write_usage - baseline;
+    if (budgeted) {
+      EXPECT_GE(write, batch);
+      EXPECT_LT(write, 2 * batch);
+    } else {
+      EXPECT_EQ(0u, write);
+    }
+
+    algorithm.init_centroids(threads);
+    ASSERT_EQ(0, algorithm.matrix_status());
+    // The first read has released the writer and has no output rows yet.
+    EXPECT_EQ(write, matrix->read_usage.load() - baseline);
+    EXPECT_EQ(baseline, pool.external_used());
+    // On a second read in one K-MC2 task, both batches are still live.
+    using Generator =
+        turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool>;
+    typename Algorithm::ContainerType benches(dim);
+    ASSERT_TRUE(Generator::RandomSelectBenches(&algorithm, 2, &benches));
+    EXPECT_EQ(2 * write, matrix->read_usage.load() - baseline);
+    EXPECT_EQ(baseline, pool.external_used());
+    ASSERT_EQ(1u, algorithm.centroids().count());
+    EXPECT_EQ(0, std::memcmp(algorithm.centroids()[0], row.data(), row_bytes));
+    double cost = -1;
+    ASSERT_TRUE(algorithm.cluster_once(threads, &cost));
+    EXPECT_DOUBLE_EQ(0.0, cost);
+    EXPECT_EQ(2 * Algorithm::BatchCount, algorithm.context()[0].count());
+  };
+  for (bool budgeted : {false, true}) {
+    SCOPED_TRACE(budgeted);
+    {
+      turbo::NumericalKmeans<float, ailego::ThreadPool> dense(1, dim);
+      check(dense, dim * sizeof(float), budgeted);
+    }
+    {
+      turbo::NibbleKmeans<int32_t, ailego::ThreadPool> packed(1, dim);
+      check(packed, dim / 2, budgeted);
+    }
+    EXPECT_EQ(baseline, pool.external_used());
+  }
+}
+
+TEST(LloydMatrix, RejectsOverBudgetBatchesAndReleasesScratch) {
+  using Algorithm = turbo::NumericalKmeans<float, ailego::ThreadPool>;
+  constexpr size_t dim = 256;
+  constexpr size_t batch = Algorithm::BatchCount * dim * sizeof(float);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  ailego::ThreadPool threads(1, false);
+  const size_t baseline = pool.external_used();
+  std::array<float, dim> row{};
+  auto matrix = std::make_shared<TestLloydMatrix>();
+  {
+    Algorithm algorithm(1, dim);
+    algorithm.set_budgeted(true);
+    algorithm.set_feature_matrix_storage(matrix);
+    for (size_t i = 1; i < Algorithm::BatchCount; ++i)
+      algorithm.append(row.data(), dim);
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), batch / 2);
+    filler.add(pool.available() - batch / 2);
+    // Synchronous import propagates allocation failure to the training caller.
+    EXPECT_THROW(algorithm.append(row.data(), dim), std::bad_alloc);
+    EXPECT_TRUE(matrix->contents.empty());
+    EXPECT_EQ(0u, algorithm.feature_matrix_count());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+  {
+    Algorithm algorithm(1, dim);
+    algorithm.set_budgeted(true);
+    algorithm.set_feature_matrix_storage(matrix);
+    for (size_t i = 0; i < Algorithm::BatchCount; ++i)
+      algorithm.append(row.data(), dim);
+    algorithm.mutable_centroids()->append(row.data(), dim);
+    // With a supplied centroid, cluster_once must release the writer before
+    // reading. One batch fits after that release, but two do not.
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), batch / 2);
+    filler.add(pool.available() - batch / 2);
+    double cost = 0;
+    EXPECT_FALSE(algorithm.cluster_once(threads, &cost));
+    EXPECT_GT(matrix->read_usage.load(), 0u);
+    EXPECT_EQ(Algorithm::kWorkspaceNoMemory, algorithm.matrix_status());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+}  // namespace
 
 TEST(NumericalKmeans, MatrixAssignmentsMatchScalarWithNanAndTies) {
   using Context = turbo::NumericalKmeansContext<float, 4>;

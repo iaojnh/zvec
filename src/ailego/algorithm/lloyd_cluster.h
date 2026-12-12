@@ -56,14 +56,13 @@ struct RandomCentroidsGenerator {
     const auto &cache = owner->feature_cache();
     auto *centroids = owner->mutable_centroids();
 
-    ContainerType rows(cache.dimension());
-    ContainerType scratch(cache.dimension());
+    auto rows = owner->matrix_buffer();
+    auto scratch = owner->matrix_buffer();
     size_t m = owner->feature_matrix_count();
     size_t n = m + cache.count();
     size_t k = owner->k_value();
     std::mt19937 mt((std::random_device())());
 
-    rows.resize(BatchCount);
     centroids->reset(cache.dimension());
     centroids->reserve(k);
 
@@ -76,9 +75,9 @@ struct RandomCentroidsGenerator {
         const auto *block =
             owner->read_feature_matrix(i / BatchCount * BatchCount, &scratch);
         if (!block) return;
-        ContextType::MatrixReverseTranspose(block, cache.dimension(),
-                                            rows.data());
-        centroids->append(rows[i & (BatchCount - 1u)], cache.dimension());
+        owner->reverse_transpose(block, &rows);
+        centroids->append(owner->matrix_row(rows, i % BatchCount),
+                          cache.dimension());
       } else {
         centroids->append(cache[i - m], cache.dimension());
       }
@@ -131,14 +130,19 @@ class LloydCluster {
     feature_cache_.append(arr, dim);
 
     if (feature_cache_.count() == BatchCount) {
+      // Use the packed layout's byte size, including for nibble vectors.
+      matrix_batch_bytes_ = feature_cache_.bytes();
       if (matrix_storage_) {
-        matrix_write_buffer_.resize(BatchCount);
+        if (matrix_write_buffer_.empty()) {
+          matrix_write_buffer_ = matrix_buffer();
+          matrix_write_buffer_.resize(matrix_batch_bytes_ / sizeof(StoreType));
+        }
         ContextType::MatrixTranspose(feature_cache_.data(), dim,
                                      matrix_write_buffer_.data());
-        const size_t bytes = matrix_write_buffer_.bytes();
-        const int ret =
-            matrix_storage_->write(stored_matrix_count_ / BatchCount * bytes,
-                                   matrix_write_buffer_.data(), bytes);
+        const size_t offset =
+            stored_matrix_count_ / BatchCount * matrix_batch_bytes_;
+        const int ret = matrix_storage_->write(
+            offset, matrix_write_buffer_.data(), matrix_batch_bytes_);
         if (ret != 0) {
           record_matrix_error(ret);
           return;
@@ -159,7 +163,7 @@ class LloydCluster {
     k_value_ = k;
     feature_cache_.reset(dim);
     feature_matrix_.reset(dim);
-    reset_matrix_storage(dim);
+    reset_matrix_storage();
     centroids_.reset(dim);
     centroids_matrix_.reset(dim);
     context_.clear();
@@ -170,7 +174,7 @@ class LloydCluster {
     k_value_ = k;
     feature_cache_.reset(dim);
     feature_matrix_.reset(dim);
-    reset_matrix_storage(dim);
+    reset_matrix_storage();
     centroids_.reset(dim);
     centroids_matrix_.reset(dim);
     context_.clear();
@@ -180,6 +184,7 @@ class LloydCluster {
   //! Initialize centroids
   template <typename G = RandomCentroidsGenerator<LloydCluster, ThreadPoolType>>
   void init_centroids(ThreadPoolType &pool, const G &g = G()) {
+    release_matrix_writer();
     if (matrix_status() != 0) return;
     g(this, pool);
   }
@@ -187,6 +192,8 @@ class LloydCluster {
   //! Cluster one time
   template <typename ThreadPoolType>
   bool cluster_once(ThreadPoolType &pool, double *cost) {
+    // Callers supplying their own centroids skip init_centroids().
+    release_matrix_writer();
     if (matrix_status() != 0) return false;
     if (centroids_.empty()) {
       RandomCentroidsGenerator<LloydCluster, ThreadPoolType> g;
@@ -294,7 +301,7 @@ class LloydCluster {
       std::shared_ptr<LloydClusterMatrixStorage> storage) {
     ailego_assert_with(feature_matrix_count() == 0 && feature_cache_.empty(),
                        "Cannot replace a populated training matrix");
-    reset_matrix_storage(feature_cache_.dimension());
+    reset_matrix_storage();
     matrix_storage_ = std::move(storage);
   }
 
@@ -320,14 +327,31 @@ class LloydCluster {
     return matrix_error_.load(std::memory_order_relaxed);
   }
 
+  using MatrixBuffer = ConditionalBudgetedVector<StoreType>;
+
+  MatrixBuffer matrix_buffer() const {
+    // Reverse-transpose rows are workspace even with an in-memory matrix.
+    return MatrixBuffer(ConditionalBudgetedAllocator<StoreType>(budgeted_));
+  }
+
+  void reverse_transpose(const StoreType *block, MatrixBuffer *rows) const {
+    rows->resize(matrix_batch_bytes_ / sizeof(StoreType));
+    ContextType::MatrixReverseTranspose(block, feature_cache_.dimension(),
+                                        rows->data());
+  }
+
+  static const StoreType *matrix_row(const MatrixBuffer &rows, size_t index) {
+    return rows.data() + index * (rows.size() / BatchCount);
+  }
+
   // A returned external block belongs to the caller's scratch and survives
   // concurrent reads/eviction. No pointer to reclaimable storage escapes.
   const StoreType *read_feature_matrix(size_t index,
-                                       ContainerType *scratch) const {
+                                       MatrixBuffer *scratch) const {
     if (!matrix_storage_) return feature_matrix_[index];
     if (matrix_status() != 0) return nullptr;
-    scratch->resize(BatchCount);
-    const size_t bytes = scratch->bytes();
+    const size_t bytes = matrix_batch_bytes_;
+    scratch->resize(bytes / sizeof(StoreType));
     const int ret = matrix_storage_->read(index / BatchCount * bytes,
                                           scratch->data(), bytes);
     if (ret != 0) {
@@ -379,13 +403,12 @@ class LloydCluster {
   //! Cluster the matrix features
   void cluster_matrix_features(size_t first, size_t last) try {
     std::array<float, BatchCount * BatchCount> scores;
-    ContainerType rows(centroids_.dimension());
-    ContainerType scratch(centroids_.dimension());
+    auto rows = matrix_buffer();
+    auto scratch = matrix_buffer();
 
     std::array<float, BatchCount> nearest_scores;
     std::array<size_t, BatchCount> nearest_indexes;
 
-    rows.resize(BatchCount);
     for (size_t i = first * BatchCount; i != last * BatchCount;
          i += BatchCount) {
       size_t count = centroids_.count() / BatchCount * BatchCount;
@@ -426,11 +449,10 @@ class LloydCluster {
         }
       }  // end of for
 
-      ContextType::MatrixReverseTranspose(block, feature_cache_.dimension(),
-                                          rows.data());
+      reverse_transpose(block, &rows);
       for (size_t k = 0; k < BatchCount; ++k) {
-        context_[nearest_indexes[k]].append(rows[k], feature_cache_.dimension(),
-                                            nearest_scores[k]);
+        context_[nearest_indexes[k]].append(
+            matrix_row(rows, k), feature_cache_.dimension(), nearest_scores[k]);
       }
     }  // end of for
   } catch (const std::bad_alloc &) {
@@ -444,18 +466,26 @@ class LloydCluster {
                                           std::memory_order_relaxed);
   }
 
-  void reset_matrix_storage(size_t dim) {
+  void release_matrix_writer() {
+    if (!matrix_write_buffer_.empty()) {
+      MatrixBuffer().swap(matrix_write_buffer_);
+    }
+  }
+
+  void reset_matrix_storage() {
     matrix_storage_.reset();
     stored_matrix_count_ = 0;
     matrix_error_.store(0, std::memory_order_relaxed);
-    matrix_write_buffer_.reset(dim);
+    matrix_batch_bytes_ = 0;
+    release_matrix_writer();
   }
 
   //! Members
   size_t k_value_{0u};
   ContainerType feature_cache_{};
   ContainerType feature_matrix_{};
-  ContainerType matrix_write_buffer_{};
+  MatrixBuffer matrix_write_buffer_{};
+  size_t matrix_batch_bytes_{0};
   std::shared_ptr<LloydClusterMatrixStorage> matrix_storage_{};
   size_t stored_matrix_count_{0};
   mutable std::atomic<int> matrix_error_{0};

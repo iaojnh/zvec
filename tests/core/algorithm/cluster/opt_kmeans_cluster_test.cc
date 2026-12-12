@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <random>
 #include <string>
@@ -22,6 +23,7 @@
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/algorithm/kmeans.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/params.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/holder_cluster.h"
@@ -169,6 +171,7 @@ class StreamingTestHolder : public IndexHolder {
   }
   IndexHolder::Iterator::Pointer create_iterator() override {
     ++iterations;
+    if (on_iteration) on_iteration();
     if (fail_iterator) return nullptr;
     return IndexHolder::Iterator::Pointer(new Iterator(this));
   }
@@ -229,6 +232,7 @@ class StreamingTestHolder : public IndexHolder {
   size_t reads{0};
   size_t live_iterators{0};
   size_t null_at{std::numeric_limits<size_t>::max()};
+  std::function<void()> on_iteration;
   bool fail_iterator{false};
   float offset{0};
 };
@@ -279,6 +283,44 @@ class HolderTrainingTest : public ::testing::TestWithParam<HolderTrainingCase> {
 };
 
 }  // namespace
+
+TEST(OptKmeansCluster, ExternalMatrixBudgetFailureCanRetry) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  constexpr size_t batch =
+      zvec::turbo::NumericalKmeansContext<float>::BatchCount;
+  constexpr size_t dim = 1024;
+  auto holder = std::make_shared<StreamingTestHolder>(dim, batch + 1);
+  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  Params params;
+  params.set(CLUSTER_TRAINING_STORAGE_PATH, "./lloyd-matrix-training");
+  ASSERT_EQ(0, cluster->init(holder->meta_, params));
+  cluster->suggest(1);
+  auto fast = dynamic_cast<HolderCluster *>(cluster.get());
+  ASSERT_NE(nullptr, fast);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  IndexCluster::CentroidList result;
+  {
+    // After storage opens, leave room for one aligned row but not a batch.
+    MemoryReservation filler;
+    holder->on_iteration = [&] {
+      constexpr size_t remaining = batch * dim * sizeof(float) / 2;
+      ASSERT_GT(pool.available(), remaining);
+      filler.add(pool.available() - remaining);
+    };
+    EXPECT_EQ(IndexError_NoMemory,
+              fast->cluster_holder(threads, holder, result));
+    holder->on_iteration = nullptr;
+    EXPECT_EQ(batch, holder->reads);
+    EXPECT_TRUE(result.empty());
+  }
+  ASSERT_EQ(0, fast->cluster_holder(threads, holder, result));
+  ASSERT_EQ(1u, result.size());
+  EXPECT_EQ(holder->count(), result.front().follows());
+}
 
 TEST_P(HolderTrainingTest, MatchesMountedFeatures) {
   const auto &param = GetParam();
