@@ -83,7 +83,8 @@ DiskAnnIndexer::~DiskAnnIndexer() {
 }
 
 int DiskAnnIndexer::init(DiskAnnSearcherEntity &entity,
-                         turbo::Quantizer::Pointer quantizer) {
+                         turbo::Quantizer::Pointer quantizer,
+                         const IndexMetric::Pointer &measure) {
   node_record_reads_ = false;
 #if defined(__APPLE__)
   DiskAnnReadVector<float>().swap(cosine_inverse_norms_);
@@ -162,6 +163,13 @@ int DiskAnnIndexer::init(DiskAnnSearcherEntity &entity,
     return IndexError_InvalidArgument;
   }
   quantizer_ = std::move(quantizer);
+  // DiskANN trains cosine codebooks in L2 space. Only the reader knows
+  // whether navigation needs cosine ADC.
+  const turbo::PqInt8Quantizer *cosine_pq = nullptr;
+  if (DistCalculator::uses_cosine_adc(meta_, measure)) {
+    cosine_pq = dynamic_cast<const turbo::PqInt8Quantizer *>(quantizer_.get());
+  }
+  ailego::ConditionalBudgetedVector<float>().swap(cosine_centroid_norms_);
 
   entity_ = entity.clone();
   if (!entity_) {
@@ -291,14 +299,15 @@ int DiskAnnIndexer::init(DiskAnnSearcherEntity &entity,
     // Keep at least half for node payloads; large corpora fall back to fused
     // ADC.
     size_t norm_bytes = 0;
-    auto *pq = dynamic_cast<const turbo::PqInt8Quantizer *>(quantizer_.get());
-    if (pq && meta_.metric_name() == "Cosine" && entity.doc_cnt() > 0 &&
+    if (cosine_pq && entity.doc_cnt() > 0 &&
         entity.doc_cnt() <= cache_bytes / (2 * sizeof(float))) {
       try {
         cosine_inverse_norms_.resize(entity.doc_cnt());
-        if (pq->cosine_inverse_norms(quant_codes_, entity.doc_cnt(),
-                                     entity.pq_chunk_num(),
-                                     cosine_inverse_norms_.data())) {
+        if (cosine_pq->cosine_inverse_norms(
+                quant_codes_, entity.doc_cnt(), entity.pq_chunk_num(),
+                cosine_inverse_norms_.data())) {
+          // Per-document inverse norms replace the per-centroid table.
+          cosine_pq = nullptr;
           norm_bytes = cosine_inverse_norms_.capacity() * sizeof(float);
         } else {
           DiskAnnReadVector<float>().swap(cosine_inverse_norms_);
@@ -325,6 +334,14 @@ int DiskAnnIndexer::init(DiskAnnSearcherEntity &entity,
     if (ret != 0) {
       LOG_ERROR("setup io ctx error");
       return ret;
+    }
+  }
+
+  if (cosine_pq) {
+    try {
+      cosine_centroid_norms_ = cosine_pq->cosine_centroid_norms();
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
     }
   }
 
@@ -1360,7 +1377,8 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
 #endif
   dc.bind_quantizer(
       quantizer_.get(), quant_codes_, quant_code_size_, paged_quant_codes_,
-      storage_ ? storage_->vec_buffer_pool().get() : nullptr, norms);
+      storage_ ? storage_->vec_buffer_pool().get() : nullptr, norms,
+      cosine_centroid_norms_.data());
   const int quantize_status = dc.quantize_query(ctx->query_rotated());
   if (quantize_status != 0) return quantize_status;
 

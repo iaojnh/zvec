@@ -43,6 +43,15 @@ using namespace zvec::core;
 using namespace zvec::ailego;
 using zvec::turbo::DataType;
 
+namespace zvec::turbo {
+class PqInt8QuantizerTestAccess {
+ public:
+  static size_t sdc_entries(const PqInt8Quantizer &q) {
+    return q.dist_table_.size();
+  }
+};
+}  // namespace zvec::turbo
+
 // Reference squared Euclidean distance between two raw fp32 vectors.
 static float reference_sq_euclidean(const float *a, const float *b,
                                     size_t dim) {
@@ -1774,6 +1783,25 @@ TEST(PqInt8Quantizer, StreamingSamplePreservesLegacyOrder) {
   }
 }
 
+TEST(PqInt8Quantizer, EncodingDefersSdcUntilGraphBuild) {
+  using Access = turbo::PqInt8QuantizerTestAccess;
+  constexpr uint32_t kChunks = 4;
+  IndexMeta meta(IndexMeta::DT_FP32, 16);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  Params params;
+  params.set("num_chunk", kChunks);
+  params.set("thread_count", uint32_t{1});
+  turbo::PqInt8Quantizer q;
+  ASSERT_EQ(0, q.init(meta, params));
+  auto holder = make_random_holder(512, 16);
+  for (int round = 0; round < 2; ++round) {
+    ASSERT_EQ(0, q.train_for_encoding(holder, 1));
+    EXPECT_EQ(0U, Access::sdc_entries(q));
+    ASSERT_EQ(0, q.prepare_build());
+    EXPECT_EQ(kChunks * 256U * 256U, Access::sdc_entries(q));
+  }
+}
+
 TEST(PqInt8Quantizer, SkippingSdcPrecomputePreservesEncodingAndDistances) {
   constexpr size_t kDim = 17, kChunks = 4, kCount = 512;
   for (auto type : {IndexMeta::DT_FP32, IndexMeta::DT_FP16}) {
@@ -1980,6 +2008,8 @@ TEST(PqInt8Quantizer, DiskAnnCosineAdcMatchesReconstruction) {
     auto restored = std::make_shared<turbo::PqInt8Quantizer>();
     ASSERT_EQ(0, restored->init(meta, params));
     ASSERT_EQ(0, restored->deserialize(serialized));
+    const auto norms = restored->cosine_centroid_norms();
+    ASSERT_EQ(chunks * 256, norms.size());
     std::vector<uint8_t> codes(count * chunks);
     std::vector<const void *> rows;
     for (size_t i = 0; i < count; ++i) {
@@ -2007,7 +2037,8 @@ TEST(PqInt8Quantizer, DiskAnnCosineAdcMatchesReconstruction) {
       for (size_t i = 0; i < count; ++i)
         EXPECT_NEAR(actual[i], 1 + cached_norm_actual[i] * inverse_norms[i],
                     2e-5f);
-      ASSERT_TRUE(restored->quantize_cosine_query(input, lut.data()));
+      ASSERT_TRUE(restored->quantize_cosine_query(input, lut.data(), true,
+                                                  norms.data()));
       restored->cosine_distance_batch(rows.data(), lut.data(), count,
                                       restored_actual.data());
       for (size_t i = 0; i < count; ++i) {

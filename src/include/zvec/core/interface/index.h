@@ -268,10 +268,8 @@ class ZVEC_CORE_API Index {
                               const ailego::Params &converter_params = {});
   virtual int create_and_init_streamer(const BaseIndexParam &param) = 0;
 
-  //! Adjust the pipeline after storage opens, before the streamer reads it.
-  virtual int prepare_streamer_open(const StorageOptions & /*options*/) {
-    return 0;
-  }
+  //! Open the streamer on the candidate storage, or defer until training.
+  virtual int open_streamer(const StorageOptions &options);
 
  protected:
   int init_context_with_status();
@@ -595,7 +593,7 @@ class ZVEC_CORE_API HNSWIndex : public Index {
       const BaseIndexQueryParam::Pointer &search_param) override;
 
  private:
-  int prepare_streamer_open(const StorageOptions &options) override;
+  int open_streamer(const StorageOptions &options) override;
 
   HNSWIndexParam param_{};
   bool use_legacy_pipeline_{false};

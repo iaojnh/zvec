@@ -1094,8 +1094,8 @@ int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
     if (turbo_quantizer_->require_train()) {
       turbo_quantizer_->set_buffered_training(!training_storage_path_.empty(),
                                               training_storage_path_);
-      ret = turbo_quantizer_->train(source_holder_ ? source_holder_ : holder_,
-                                    thread_count_);
+      ret = turbo_quantizer_->train_for_encoding(
+          source_holder_ ? source_holder_ : holder_, thread_count_);
       ivf_check_with_msg(ret, "Failed to train Turbo IVF posting quantizer");
     }
     quantized_meta_ = turbo_quantizer_->meta();

@@ -68,13 +68,17 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
     return true;
   }
 
-  int train(IndexHolder::Pointer holder) override;
+  int train(IndexHolder::Pointer holder) override {
+    return train_impl(std::move(holder), use_sdc_table());
+  }
 
-  // Rebuild the centroid-pair table for SDC before graph inserts.
-  // Read-only ADC queries use their own LUT and do not need this table.
+  int train_for_encoding(IndexHolder::Pointer holder, int) override {
+    return train_impl(std::move(holder), /*precompute_sdc=*/false);
+  }
+
+  // A writable reopen can restore the codebook without a training session.
   int prepare_build() override {
-    return !buffered_training_ && dist_table_.empty() ? compute_dist_table()
-                                                      : 0;
+    return use_sdc_table() && dist_table_.empty() ? compute_dist_table() : 0;
   }
 
   size_t quantized_datapoint_vector_length() const override {
@@ -96,8 +100,11 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   // Optional cosine ADC for uncentered/unrotated codebooks. Its query LUT
   // uses two floats per centroid: negative dot/query norm and squared norm.
   // It does not change the regular metric, codes, or serialization format.
+  // A cosine reader can reuse these norms for the lifetime of its codebook.
+  ailego::ConditionalBudgetedVector<float> cosine_centroid_norms() const;
   bool quantize_cosine_query(const void *input, void *output,
-                             bool include_norms = true) const;
+                             bool include_norms = true,
+                             const float *centroid_norms = nullptr) const;
   bool cosine_inverse_norms(const uint8_t *codes, size_t count, size_t stride,
                             float *output) const;
   void cosine_distance_batch(const void *const *codes, const void *query_lut,
@@ -245,13 +252,24 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   template <typename T>
   void subtract_center(T *vec) const;
 
+  int train_impl(IndexHolder::Pointer holder, bool precompute_sdc);
+
+  // Buffer Pool targets score centroid pairs directly even after falling
+  // back to in-memory training or restoring a serialized codebook.
+  bool use_sdc_table() const {
+    return precompute_sdc_ && !budget_memory_ && !buffered_training_;
+  }
+
   //! Compute the centroid-to-centroid distance table for SDC.
   int compute_dist_table();
 
   //! Compute the squared norms of all sub-centroids ([num_chunk * 256]).
-  //! Only the precomputed residual table builder needs these temporary norms.
   void compute_sub_centroid_norms(float *norms) const;
-  void refresh_cosine_norms();
+
+  bool supports_cosine_adc() const {
+    return initialized_ && num_chunk_ && !use_zero_mean_ && !opq_.enabled() &&
+           centroid_ptrs_cache_.size() == num_chunk_;
+  }
 
   //! Build centroid_ptrs_cache_ from current centroids_.
   //! Called after train() and deserialize() when centroids are available.
@@ -319,7 +337,6 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   //! Global centroid (per-dimension mean) for zero-mean centering.
   //! Size: original_dim_ floats.  Only populated when use_zero_mean_ = true.
   ModelVector<float> centroid_{model_alloc<float>(false)};
-  ModelVector<float> sub_centroid_norms_{model_alloc<float>(false)};
 
   //! Centroid-to-centroid distance table for SDC:
   //! [num_chunk * kNumCentroids * kNumCentroids]

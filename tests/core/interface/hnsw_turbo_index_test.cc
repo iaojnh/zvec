@@ -30,6 +30,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/fp32_quantizer/fp32_quantizer.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/parallel/thread_pool.h>
@@ -2076,7 +2077,18 @@ TEST(HnswPqIndexTest, ReopenAndAddUsesDataCodes) {
   ASSERT_EQ(0, quantizer->init(raw, params));
   ASSERT_EQ(0, quantizer->train(holder));
   auto meta = quantizer->meta();
-  meta.set_quantizer("PqInt8Quantizer", 0, params);
+  static size_t restores;
+  class CountingPq : public turbo::PqInt8Quantizer {
+   public:
+    using PqInt8Quantizer::deserialize;
+    int deserialize(const void *data, size_t len) override {
+      ++restores;
+      return PqInt8Quantizer::deserialize(data, len);
+    }
+  };
+  ailego::Factory<turbo::Quantizer>::Register<CountingPq> register_pq(
+      "CountingHnswPq");
+  meta.set_quantizer("CountingHnswPq", 0, params);
   auto param = MakeParam(MetricType::kL2sq, QuantizerType::kNone);
   auto seed = IndexFactory::CreateAndInitIndex(*param);
   core::IndexStreamer::Pointer streamer =
@@ -2101,7 +2113,9 @@ TEST(HnswPqIndexTest, ReopenAndAddUsesDataCodes) {
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
   auto index = IndexFactory::CreateAndInitIndex(*param);
+  restores = 0;
   ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, false}));
+  EXPECT_EQ(1U, restores);
   ASSERT_EQ(0, index->add(VectorData{DenseVector{vectors[32].data()}}, 32));
   quantizer->quantize_data(vectors[32].data(), code.data());
   std::string expected;
@@ -2162,7 +2176,7 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
   EXPECT_EQ(graph_before, SearchRows(index.get(), vectors[11], false));
   EXPECT_NE(0, index->add(VectorData{DenseVector{vectors[0].data()}}, 300));
   ASSERT_EQ(0, index->close());
-  // A writable reopen must restore the SDC table before adding vectors.
+  // A writable reopen must support distances between codes during inserts.
   index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_EQ(0, index->open(pq_path, {storage_type, false}));
   EXPECT_EQ(before, SearchRows(index.get(), vectors[11], true));

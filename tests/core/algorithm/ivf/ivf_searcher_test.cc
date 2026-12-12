@@ -33,6 +33,7 @@
 #include "ivf_builder.h"
 #include "ivf_dumper.h"
 #include "ivf_streamer.h"
+#include "ivf_test_segment_storage.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -4809,6 +4810,85 @@ TEST_P(IVFTurboTest, BatchedQueriesMatchIndependentQueries) {
     EXPECT_EQ(type == turbo::QuantizeType::kFp16 ||
                   type == turbo::QuantizeType::kFp32,
               static_cast<bool>(ctx->entity()->many_distance()));
+  }
+}
+
+TEST_P(IVFTurboTest, QueryPreservesSegmentReadErrors) {
+  // Fail one segment after loading a real index. The search context clones
+  // the segment, so keep the fault switch shared for the retry.
+  class QuerySegment : public IndexSegmentStorage::Segment {
+   public:
+    explicit QuerySegment(const IndexStorage::Segment::Pointer &src)
+        : Segment(src, 0, src->data_size(), src->padding_size(),
+                  src->data_crc()) {}
+    IndexStorage::Segment::Pointer clone() override {
+      return shared_from_this();
+    }
+    size_t read(size_t off, IndexStorage::MemoryBlock &block,
+                size_t len) override {
+      if (error && !allow_one_read) return 0;
+      allow_one_read = false;
+      return Segment::read(off, block, len);
+    }
+    size_t read_scatter(size_t off, ScatterBlock &block, size_t len) override {
+      return error ? 0 : Segment::read_scatter(off, block, len);
+    }
+    size_t fetch(size_t off, void *out, size_t len) const override {
+      return error ? 0 : Segment::fetch(off, out, len);
+    }
+    int read_error() const override {
+      return error ? error : Segment::read_error();
+    }
+    int error{0};
+    bool allow_one_read{false};
+  };
+
+  auto file = open_storage("MMapFileReadStorage");
+  ASSERT_NE(nullptr, file);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  for (const auto &id : {IVF_INVERTED_META_SEG_ID, IVF_KEYS_SEG_ID,
+                         IVF_INVERTED_BODY_SEG_ID, IVF_MAPPING_SEG_ID,
+                         IVF_OFFSETS_SEG_ID}) {
+    SCOPED_TRACE(id);
+    auto storage = std::make_shared<test::TestSegmentStorage>();
+    storage->segments = file->get_all();
+    auto &segment = storage->segments.at(id);
+    auto fault = std::make_shared<QuerySegment>(segment);
+    segment = fault;
+    IVFSearcher searcher;
+    ASSERT_EQ(0, searcher.init(search_params()));
+    ASSERT_EQ(0, searcher.load(storage, nullptr));
+    auto ctx = searcher.create_context();
+    auto filtered = searcher.create_context();
+    ASSERT_NE(nullptr, ctx);
+    ASSERT_NE(nullptr, filtered);
+    ctx->set_topk(kTopK);
+    filtered->set_topk(kTopK);
+    filtered->set_filter([](uint64_t key) { return key == Key(1); });
+    for (int error :
+         {IndexError_NoMemory, IndexError_ReadData, IndexError_Success}) {
+      SCOPED_TRACE(error);
+      fault->error = error;
+      if (id != IVF_MAPPING_SEG_ID && id != IVF_OFFSETS_SEG_ID) {
+        EXPECT_EQ(error, searcher.search_impl(queries_.data(), qmeta, ctx));
+        EXPECT_EQ(error, searcher.search_bf_impl(queries_.data(), qmeta,
+                                                filtered));
+        EXPECT_EQ(error, searcher.search_bf_impl(queries_.data(), qmeta,
+                                                kQueryCount, ctx));
+      } else {
+        // Fail the second vector fetch to exercise partial-result cleanup.
+        fault->allow_one_read = id == IVF_OFFSETS_SEG_ID;
+        ctx->set_fetch_vector(true);
+        EXPECT_EQ(error, searcher.search_impl(queries_.data(), qmeta, ctx));
+        if (error) EXPECT_TRUE(ctx->result().empty());
+        ctx->set_fetch_vector(false);
+      }
+      if (id != IVF_INVERTED_META_SEG_ID) {
+        EXPECT_EQ(error, searcher.search_bf_by_p_keys_impl(
+                             queries_.data(), {{Key(7)}}, qmeta, 1, ctx));
+      }
+    }
+    EXPECT_FALSE(ctx->result().empty());
   }
 }
 

@@ -118,11 +118,9 @@ int PqInt8Quantizer::set_budget_memory(bool enabled) try {
                                       model_alloc<uint8_t>(enabled));
   ModelVector<float> next_centroid(centroid_.begin(), centroid_.end(),
                                    model_alloc<float>(enabled));
-  ModelVector<float> next_norms(sub_centroid_norms_.begin(),
-                                sub_centroid_norms_.end(),
-                                model_alloc<float>(enabled));
-  ModelVector<float> next_dist_table(dist_table_.begin(), dist_table_.end(),
-                                     model_alloc<float>(enabled));
+  // Entering the pool drops the optional SDC table. On leaving the pool,
+  // prepare_build() can rebuild it before graph inserts.
+  ModelVector<float> next_dist_table(model_alloc<float>(enabled));
   ModelVector<ModelVector<const void *>> next_cache(
       model_alloc<ModelVector<const void *>>(enabled));
   if (!centroid_ptrs_cache_.empty()) {
@@ -133,7 +131,6 @@ int PqInt8Quantizer::set_budget_memory(bool enabled) try {
   chunk_offsets_.swap(next_offsets);
   centroids_.swap(next_centroids);
   centroid_.swap(next_centroid);
-  sub_centroid_norms_.swap(next_norms);
   dist_table_.swap(next_dist_table);
   centroid_ptrs_cache_.swap(next_cache);
   budget_memory_ = enabled;
@@ -151,7 +148,6 @@ int PqInt8Quantizer::init(const IndexMeta &meta,
         .swap(centroid_ptrs_cache_);
     ModelVector<uint8_t>(model_alloc<uint8_t>()).swap(centroids_);
     ModelVector<float>(model_alloc<float>()).swap(centroid_);
-    ModelVector<float>(model_alloc<float>()).swap(sub_centroid_norms_);
     ModelVector<uint32_t>(model_alloc<uint32_t>()).swap(chunk_offsets_);
     ModelVector<float>(model_alloc<float>()).swap(dist_table_);
     opq_ = PqOpq{};
@@ -331,7 +327,8 @@ int PqInt8Quantizer::train_buffered(const IndexHolder::Pointer &holder,
       });
 }
 
-int PqInt8Quantizer::train(IndexHolder::Pointer holder) try {
+int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
+                                bool precompute_sdc) try {
   if (!initialized_ || !holder) {
     return kErrUnsupported;
   }
@@ -352,6 +349,9 @@ int PqInt8Quantizer::train(IndexHolder::Pointer holder) try {
     return kErrUnsupported;
   }
 
+  if (!precompute_sdc)
+    ModelVector<float>(model_alloc<float>()).swap(dist_table_);
+
   // Buffered builds retain bounded, pageable matrices. Mmap DiskANN builds
   // explicitly keep the upstream borrowed-sample/in-memory chunk path even
   // when another collection has initialized the process-wide memory pool.
@@ -366,9 +366,6 @@ int PqInt8Quantizer::train(IndexHolder::Pointer holder) try {
       if (!committed) opq_.reset_training();
     });
     build_centroid_ptrs_cache();
-    refresh_cosine_norms();
-    // Buffered training scores centroid pairs directly from the codebook.
-    ModelVector<float>(model_alloc<float>()).swap(dist_table_);
     committed = true;
     return 0;
   }
@@ -389,12 +386,7 @@ int PqInt8Quantizer::train(IndexHolder::Pointer holder) try {
           .swap(rows);
       lifetime.reset();
       build_centroid_ptrs_cache();
-      refresh_cosine_norms();
-      if (!precompute_sdc_) {
-        ModelVector<float>(model_alloc<float>()).swap(dist_table_);
-        return 0;
-      }
-      return compute_dist_table();
+      return precompute_sdc ? compute_dist_table() : 0;
     }
     if (ret != IndexError_NotImplemented) return ret;
   }
@@ -469,14 +461,11 @@ int PqInt8Quantizer::train(IndexHolder::Pointer holder) try {
 
   // Pre-build centroid pointer cache (needed by compute_dist_table).
   build_centroid_ptrs_cache();
-  refresh_cosine_norms();
 
   // Encoding and ADC do not need centroid-to-centroid distances.
-  if (precompute_sdc_) {
+  if (precompute_sdc) {
     int ret = compute_dist_table();
     if (ret != 0) return ret;
-  } else {
-    ModelVector<float>(model_alloc<float>()).swap(dist_table_);
   }
   committed = true;
 
@@ -568,6 +557,8 @@ void PqInt8Quantizer::build_centroid_ptrs_cache(
 }
 
 void PqInt8Quantizer::build_centroid_ptrs_cache() {
+  // OPQ updates the values in place. The pointers stay valid across rounds.
+  if (!centroid_ptrs_cache_.empty()) return;
   build_centroid_ptrs_cache(centroids_.data(), budget_memory_,
                             &centroid_ptrs_cache_);
 }
@@ -591,13 +582,14 @@ int PqInt8Quantizer::compute_dist_table() try {
   return core::IndexError_NoMemory;
 }
 
-void PqInt8Quantizer::refresh_cosine_norms() {
-  if (use_zero_mean_ || opq_.enabled()) {
-    ModelVector<float>(model_alloc<float>()).swap(sub_centroid_norms_);
-    return;
+ailego::ConditionalBudgetedVector<float>
+PqInt8Quantizer::cosine_centroid_norms() const {
+  ModelVector<float> norms(model_alloc<float>());
+  if (supports_cosine_adc()) {
+    norms.resize(static_cast<size_t>(num_chunk_) * kNumCentroids);
+    compute_sub_centroid_norms(norms.data());
   }
-  sub_centroid_norms_.resize(static_cast<size_t>(num_chunk_) * kNumCentroids);
-  compute_sub_centroid_norms(sub_centroid_norms_.data());
+  return norms;
 }
 
 void PqInt8Quantizer::compute_sub_centroid_norms(float *norms) const {
@@ -799,12 +791,10 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
   }
 }
 
-bool PqInt8Quantizer::quantize_cosine_query(const void *input, void *output,
-                                            bool include_norms) const {
-  if (!num_chunk_ || use_zero_mean_ || opq_.enabled() || !input || !output ||
-      sub_centroid_norms_.size() !=
-          static_cast<size_t>(num_chunk_) * kNumCentroids)
-    return false;
+bool PqInt8Quantizer::quantize_cosine_query(
+    const void *input, void *output, bool include_norms,
+    const float *centroid_norms) const {
+  if (!input || !output || !supports_cosine_adc()) return false;
   const auto *bytes = static_cast<const uint8_t *>(input);
   auto *lut = static_cast<float *>(output);
   float squared_norm = 0.0f;
@@ -828,28 +818,31 @@ bool PqInt8Quantizer::quantize_cosine_query(const void *input, void *output,
       lut[i] *= inverse_norm;
     return true;
   }
-  // Expand backward in the caller's double-sized buffer, without a temporary
-  // allocation. Keeping each dot/norm pair together halves code traversals.
+  // Standalone callers may not have a reader cache. Keep their scratch local
+  // so concurrent queries never mutate the shared codebook.
+  ModelVector<float> scratch(model_alloc<float>());
+  if (!centroid_norms) {
+    scratch = cosine_centroid_norms();
+    centroid_norms = scratch.data();
+  }
+  // Expand backward in the caller's double-sized buffer.
   for (size_t i = static_cast<size_t>(num_chunk_) * kNumCentroids; i-- > 0;) {
     lut[2 * i] = lut[i] * inverse_norm;
-    lut[2 * i + 1] = sub_centroid_norms_[i];
+    lut[2 * i + 1] = centroid_norms[i];
   }
   return true;
 }
 
 bool PqInt8Quantizer::cosine_inverse_norms(const uint8_t *codes, size_t count,
                                            size_t stride, float *output) const {
-  if (!num_chunk_ || use_zero_mean_ || opq_.enabled() || !codes || !output ||
-      stride < num_chunk_ ||
-      sub_centroid_norms_.size() !=
-          static_cast<size_t>(num_chunk_) * kNumCentroids)
-    return false;
+  if (!codes || !output || stride < num_chunk_) return false;
+  const auto norms = cosine_centroid_norms();
+  if (norms.empty()) return false;
   const void *batch[256];
   for (size_t first = 0; first < count; first += 256) {
     const size_t n = std::min<size_t>(256, count - first);
     for (size_t i = 0; i < n; ++i) batch[i] = codes + (first + i) * stride;
-    batch_adc_fn_(batch, sub_centroid_norms_.data(), n, num_chunk_,
-                  output + first, nullptr);
+    batch_adc_fn_(batch, norms.data(), n, num_chunk_, output + first, nullptr);
     for (size_t i = 0; i < n; ++i) {
       float &v = output[first + i];
       v = v > 0.0f ? 1.0f / std::sqrt(v) : 0.0f;
@@ -1531,13 +1524,14 @@ int PqInt8Quantizer::deserialize(const void *data, size_t len) try {
           .swap(centroid_ptrs_cache_);
       ModelVector<uint8_t>(model_alloc<uint8_t>()).swap(centroids_);
       ModelVector<float>(model_alloc<float>()).swap(centroid_);
-      ModelVector<float>(model_alloc<float>()).swap(sub_centroid_norms_);
       ModelVector<uint32_t>(model_alloc<uint32_t>()).swap(chunk_offsets_);
       ModelVector<float>(model_alloc<float>()).swap(dist_table_);
       opq_ = PqOpq{};
       opq_.set_budget_memory(budget_memory_);
     }
   });
+  // A new layout can move the codebook or change the chunk boundaries.
+  centroid_ptrs_cache_.clear();
   original_dim_ = payload.original_dim;
   num_chunk_ = payload.num_chunk;
   input_data_type_ = restored_data_type;
@@ -1558,9 +1552,7 @@ int PqInt8Quantizer::deserialize(const void *data, size_t len) try {
   int opq_ret = opq_.deserialize(payload.rotate_type, original_dim_, ptr,
                                  static_cast<size_t>(preprocessor_bytes));
   if (opq_ret != 0) return opq_ret;
-  // ADC search only needs the codebook and a query LUT. Release the SDC table;
-  // prepare_build() restores it before graph construction or inserts into a
-  // reopened writable index.
+  // ADC uses a query LUT. Only rebuild SDC on eligible writable opens.
   ModelVector<float>(model_alloc<float>()).swap(dist_table_);
 
   // Re-dispatch kernels and batch distance functions.
@@ -1575,7 +1567,6 @@ int PqInt8Quantizer::deserialize(const void *data, size_t len) try {
 
   // Pre-build centroid pointer cache for fast encode/search.
   build_centroid_ptrs_cache();
-  refresh_cosine_norms();
 
   initialized_ = true;
   return 0;
@@ -1596,7 +1587,6 @@ int PqInt8Quantizer::import_codebook(const void *data, size_t len) try {
   // SDC can compute directly from the newly imported centroids.
   ModelVector<float>(model_alloc<float>()).swap(dist_table_);
   build_centroid_ptrs_cache();
-  refresh_cosine_norms();
   initialized_ = true;
   return 0;
 } catch (const std::bad_alloc &) {

@@ -269,88 +269,69 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
   return ret;
 }
 
-int HNSWIndex::prepare_streamer_open(const StorageOptions &options) {
-  const bool target_uses_buffer_pool =
-      options.type == StorageOptions::StorageType::kBufferPool;
-  if (options.create_new) {
-    return turbo_quantizer_
-               ? turbo_quantizer_->set_budget_memory(target_uses_buffer_pool)
-               : 0;
-  }
+int HNSWIndex::open_streamer(const StorageOptions &options) {
+  auto open_configured = [&] {
+    if (turbo_quantizer_) {
+      const int ret = turbo_quantizer_->set_budget_memory(
+          options.type == StorageOptions::StorageType::kBufferPool);
+      if (ret != 0) return ret;
+    }
+    return Index::open_streamer(options);
+  };
+  if (options.create_new) return open_configured();
+
   core::IndexMeta persisted_meta;
   if (core::IndexHelper::DeserializeFromStorage(storage_.get(),
                                                 &persisted_meta) != 0) {
-    return pending_quantizer_training_ ? core::IndexError_InvalidFormat : 0;
+    return pending_quantizer_training_ ? core::IndexError_InvalidFormat
+                                        : Index::open_streamer(options);
   }
   if (persisted_meta.quantizer_name().empty()) {
     if (pending_quantizer_training_) return core::IndexError_InvalidFormat;
-    if (!turbo_quantizer_) {
-      return 0;
+    if (turbo_quantizer_) {
+      // Reuse normal initialization for old indexes without selecting Turbo.
+      use_legacy_pipeline_ = true;
+      const int ret = reset_build_pipeline(param_);
+      if (ret != 0) return ret;
     }
-    // Reuse normal initialization for old indexes, without selecting Turbo
-    // again.
-    turbo_quantizer_.reset();
-    streamer_.reset();
-    converter_.reset();
-    reformer_.reset();
-    metric_.reset();
-    proxima_index_meta_.clear();
-    use_legacy_pipeline_ = true;
-    return Index::init(param_);
+    return Index::open_streamer(options);
   }
-  // The persisted descriptor decides the search pipeline, including when a
-  // caller reopens an index with a different quantizer configuration: a
-  // trained quantizer (e.g. PQ) is restored from its serialized state, and
-  // the streamer is re-initialized on the persisted code layout.
-  bool matches_config = false;
-  if (turbo_quantizer_) {
-    const core::IndexMeta &config_meta = turbo_quantizer_->meta();
-    matches_config =
-        !turbo_quantizer_->require_train() &&
-        proxima_index_meta_.quantizer_name() ==
+  if (turbo_quantizer_ && !turbo_quantizer_->require_train()) {
+    const auto &config = turbo_quantizer_->meta();
+    if (proxima_index_meta_.quantizer_name() ==
             persisted_meta.quantizer_name() &&
-        config_meta.data_type() == persisted_meta.data_type() &&
-        config_meta.dimension() == persisted_meta.dimension() &&
-        config_meta.element_size() == persisted_meta.element_size();
-  }
-  if (matches_config) {
-    return turbo_quantizer_->set_budget_memory(target_uses_buffer_pool);
-  }
-
-  std::shared_ptr<zvec::turbo::Quantizer> restored;
-  int ret =
-      core::HnswStreamer::RestoreQuantizer(storage_, persisted_meta, &restored);
-  if (ret != 0) {
-    LOG_ERROR("Failed to restore turbo quantizer %s, ret=%d",
-              persisted_meta.quantizer_name().c_str(), ret);
-    return ret;
-  }
-  if (!restored) {
-    LOG_ERROR("Restored turbo quantizer %s is null",
-              persisted_meta.quantizer_name().c_str());
-    return core::IndexError_Runtime;
+        config.data_type() == persisted_meta.data_type() &&
+        config.dimension() == persisted_meta.dimension() &&
+        config.element_size() == persisted_meta.element_size()) {
+      return open_configured();
+    }
   }
 
+  // Open a fresh streamer on the persisted layout. It restores and validates
+  // the codebook once, then shares that same model with the interface.
+  turbo_quantizer_.reset();
+  proxima_index_meta_ = persisted_meta;
+  int ret = create_and_init_streamer(param_);
+  if (ret != 0) return ret;
+  auto *hnsw = dynamic_cast<core::HnswStreamer *>(streamer_.get());
+  if (!hnsw) return core::IndexError_Unsupported;
+  ret = streamer_->open(storage_, options.read_only);
+  if (ret != 0) return ret;
+  if (!hnsw->quantizer()) {
+    streamer_->close();
+    return core::IndexError_InvalidFormat;
+  }
+
+  turbo_quantizer_ = hnsw->quantizer();
   pending_quantizer_training_ = false;
-  turbo_quantizer_ = restored;
   converter_.reset();
   reformer_.reset();
   metric_.reset();
-  proxima_index_meta_ = persisted_meta;
   streamer_vector_meta_.set_meta(
       persisted_meta.data_type(), persisted_meta.dimension(),
       static_cast<uint32_t>(turbo_quantizer_->type()),
       persisted_meta.extra_meta_size());
   streamer_vector_meta_.set_meta_type(persisted_meta.meta_type());
-  LOG_INFO("Restored turbo quantizer %s from the persisted index meta",
-           persisted_meta.quantizer_name().c_str());
-  ret = streamer_->init(proxima_index_meta_, proxima_index_params_,
-                        turbo_quantizer_);
-  if (ret != 0) {
-    LOG_ERROR("Failed to re-init streamer with restored turbo quantizer %s",
-              persisted_meta.quantizer_name().c_str());
-    return ret;
-  }
   return 0;
 }
 

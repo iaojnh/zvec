@@ -150,6 +150,12 @@ class Quantizer {
     return train(holder);
   }
 
+  //! Encoding and ADC do not need distances between two encoded vectors.
+  virtual int train_for_encoding(IndexHolder::Pointer holder,
+                                 int thread_count) {
+    return train(std::move(holder), thread_count);
+  }
+
   //! Prepare derived state for graph construction before concurrent inserts.
   virtual int prepare_build() {
     return 0;

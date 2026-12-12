@@ -973,7 +973,7 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
                      "invalid id");
   IndexStorage::MemoryBlock meta_block;
   auto list_meta = this->inverted_list_meta(inverted_list_id, meta_block);
-  ivf_assert(list_meta, IndexError_ReadData);
+  ivf_assert(list_meta, inverted_meta_->read_error());
 
   IndexStorage::MemoryBlock data;
   const size_t block_vecs = header_.block_vector_count;
@@ -990,7 +990,9 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   if (row_major) {
     scatter_vector_.resize(packed_quantizer_ ? block_size : element_size);
   }
-  const auto norm_val = this->inverted_list_normalize_value(inverted_list_id);
+  float norm_val;
+  const int ret = inverted_list_normalize_value(inverted_list_id, &norm_val);
+  ivf_check_error_code(ret);
   for (size_t i = 0; i < list_meta->block_count; i += batch_size) {
     const size_t blocks = std::min(batch_size, list_meta->block_count - i);
     //! Read keys
@@ -999,9 +1001,7 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
     IndexStorage::MemoryBlock keys_block;
     auto keys =
         get_keys(list_meta->id_offset + i * block_vecs, items, keys_block);
-    if (!keys) {
-      return IndexError_ReadData;
-    }
+    if (!keys) return keys_->read_error();
 
     //! Read vectors after keys. A resident scatter read pins no pages while a
     //! second segment is faulted into a small buffer pool.
@@ -1014,11 +1014,11 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
     if (row_major) {
       if (inverted_->read_scatter(off, scatter_data, size) != size) {
         LOG_ERROR("Failed to scatter-read block, off=%zu, size=%zu", off, size);
-        return IndexError_ReadData;
+        return inverted_->read_error();
       }
     } else if (inverted_->read(off, data, size) != size) {
       LOG_ERROR("Failed to read block, off=%zu, size=%zu", off, size);
-      return IndexError_ReadData;
+      return inverted_->read_error();
     }
     ScatterCursor scatter_cursor(scatter_data);
 
@@ -1106,7 +1106,7 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
                      "invalid id");
   IndexStorage::MemoryBlock meta_block;
   auto list_meta = inverted_list_meta(inverted_list_id, meta_block);
-  ivf_assert(list_meta, IndexError_ReadData);
+  ivf_assert(list_meta, inverted_meta_->read_error());
 
   IndexStorage::MemoryBlock data;
   const size_t block_vecs = header_.block_vector_count;
@@ -1123,7 +1123,9 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   if (row_major) {
     scatter_vector_.resize(packed_quantizer_ ? block_size : element_size);
   }
-  const auto norm_val = this->inverted_list_normalize_value(inverted_list_id);
+  float norm_val;
+  const int ret = inverted_list_normalize_value(inverted_list_id, &norm_val);
+  ivf_check_error_code(ret);
   for (size_t i = 0; i < list_meta->block_count; i += batch_size) {
     const size_t blocks = std::min(batch_size, list_meta->block_count - i);
     //! Read keys
@@ -1132,9 +1134,7 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
     IndexStorage::MemoryBlock keys_block;
     auto keys =
         get_keys(list_meta->id_offset + i * block_vecs, items, keys_block);
-    if (!keys) {
-      return IndexError_ReadData;
-    }
+    if (!keys) return keys_->read_error();
 
     //! Read vectors after keys so scatter-page pins cover computation only.
     const size_t off = list_meta->offset + i * block_size;
@@ -1146,11 +1146,11 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
     if (row_major) {
       if (inverted_->read_scatter(off, scatter_data, size) != size) {
         LOG_ERROR("Failed to scatter-read block, off=%zu, size=%zu", off, size);
-        return IndexError_ReadData;
+        return inverted_->read_error();
       }
     } else if (inverted_->read(off, data, size) != size) {
       LOG_ERROR("Failed to read block, off=%zu, size=%zu", off, size);
-      return IndexError_ReadData;
+      return inverted_->read_error();
     }
     ScatterCursor scatter_cursor(scatter_data);
 
@@ -1220,7 +1220,7 @@ int IVFEntity::search_many(
     uint32_t *scan_count) const {
   IndexStorage::MemoryBlock meta_block;
   const auto list_meta = inverted_list_meta(inverted_list_id, meta_block);
-  ivf_assert(list_meta, IndexError_ReadData);
+  ivf_assert(list_meta, inverted_meta_->read_error());
   const size_t block_vecs = header_.block_vector_count;
   const size_t block_size = header_.block_size;
   const size_t element_size = meta_.element_size();
@@ -1254,7 +1254,9 @@ int IVFEntity::search_many(
                   distances.data() + q * block_vecs + offset);
     }
   };
-  const auto norm = inverted_list_normalize_value(inverted_list_id);
+  float norm;
+  const int ret = inverted_list_normalize_value(inverted_list_id, &norm);
+  ivf_check_error_code(ret);
   for (size_t i = 0; i < list_meta->block_count; i += kBatchBlocks) {
     const size_t blocks = std::min(kBatchBlocks, list_meta->block_count - i);
     const size_t items =
@@ -1262,7 +1264,7 @@ int IVFEntity::search_many(
     IndexStorage::MemoryBlock keys_block;
     const auto keys =
         get_keys(list_meta->id_offset + i * block_vecs, items, keys_block);
-    if (!keys) return IndexError_ReadData;
+    if (!keys) return keys_->read_error();
     // Keep the existing key-before-vector pin lifetime for paged storage.
     const size_t off = list_meta->offset + i * block_size;
     const size_t size = posting_read_size(off, blocks, items);
@@ -1271,7 +1273,7 @@ int IVFEntity::search_many(
     IndexStorage::MemoryBlock column_data;
     if (row_major ? inverted_->read_scatter(off, data, size) != size
                   : inverted_->read(off, column_data, size) != size) {
-      return IndexError_ReadData;
+      return inverted_->read_error();
     }
     ScatterCursor cursor(data);
     for (size_t b = 0; b < blocks; ++b) {
@@ -1332,7 +1334,7 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
     if (id >= vector_count()) continue;
     InvertedVecLocation loc(0, false);
     if (offsets_->fetch(id * sizeof(loc), &loc, sizeof(loc)) != sizeof(loc)) {
-      return IndexError_ReadData;
+      return offsets_->read_error();
     }
     if (loc.column_major) return IndexError_InvalidFormat;
     float score = 0;
@@ -1346,7 +1348,7 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
       if (block != cached_block) {
         if (inverted_->read(block, data, header_.block_size) !=
             header_.block_size) {
-          return IndexError_ReadData;
+          return inverted_->read_error();
         }
         query_features_distance(nullptr, data.data(),
                                 header_.block_vector_count, distances.data());
@@ -1357,7 +1359,7 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
     } else {
       if (inverted_->read(loc.offset, data, meta_.element_size()) !=
           meta_.element_size()) {
-        return IndexError_ReadData;
+        return inverted_->read_error();
       }
       query_features_distance(nullptr, data.data(), 1, &score);
       ++(*stats->mutable_dist_calced_count());
@@ -1463,7 +1465,7 @@ int IVFEntity::key_normalize_value(uint32_t id, float *value) const {
       list = inverted_list_meta(--list_id, meta_block);
     }
     if (!list) {
-      return IndexError_ReadData;
+      return inverted_meta_->read_error();
     }
     if (list->vector_count == 0) {
       begin = mid + 1;
@@ -1474,13 +1476,7 @@ int IVFEntity::key_normalize_value(uint32_t id, float *value) const {
     } else if (id - list->id_offset >= list->vector_count) {
       begin = mid + 1;
     } else {
-      InvertedIntegerQuantizerParams params;
-      if (integer_quantizer_params_->fetch(list_id * sizeof(params), &params,
-                                           sizeof(params)) != sizeof(params)) {
-        return IndexError_ReadData;
-      }
-      *value = convert_to_normalize_value(params.scale);
-      return 0;
+      return inverted_list_normalize_value(list_id, value);
     }
   }
   return IndexError_InvalidFormat;
@@ -1492,7 +1488,7 @@ int IVFEntity::get_vector(size_t id, IndexStorage::MemoryBlock &block) const {
     size_t off = id * element_size;
     if (features_->read(off, block, element_size) != element_size) {
       LOG_ERROR("Failed to read segment, off=%zu size=%zu", off, element_size);
-      return IndexError_Runtime;
+      return features_->read_error();
     }
     return 0;
   }
@@ -1510,7 +1506,7 @@ int IVFEntity::read_posting_vector(size_t id,
   size_t size = sizeof(InvertedVecLocation);
   if (offsets_->read(id * size, data_block, size) != size) {
     LOG_ERROR("Failed to read offsets segment, id=%zu", id);
-    return IndexError_ReadData;
+    return offsets_->read_error();
   }
   const auto loc = *static_cast<const InvertedVecLocation *>(data_block.data());
   data_block.reset();
@@ -1524,7 +1520,7 @@ int IVFEntity::read_posting_vector(size_t id,
     if (inverted_->read(loc.offset, vector_block, rd_size) != rd_size) {
       LOG_ERROR("Failed to read data, off=%zu size=%zu",
                 static_cast<size_t>(loc.offset), rd_size);
-      return IndexError_ReadData;
+      return inverted_->read_error();
     }
     for (size_t c = 0; c < cols; ++c) {
       vector_.replace(
@@ -1539,7 +1535,7 @@ int IVFEntity::read_posting_vector(size_t id,
         meta_.element_size()) {
       LOG_ERROR("Failed to read data, off=%zu size=%u",
                 static_cast<size_t>(loc.offset), meta_.element_size());
-      return IndexError_ReadData;
+      return inverted_->read_error();
     }
     return 0;
   }
@@ -1565,19 +1561,16 @@ int IVFEntity::key_to_id(uint64_t key, uint32_t *id) const {
     if (ailego_unlikely(mapping_->read(idx * sizeof(uint32_t), data,
                                        sizeof(uint32_t)) != sizeof(uint32_t))) {
       LOG_ERROR("Failed to read mapping segment, idx=%u", idx);
-      return IndexError_ReadData;
+      return mapping_->read_error();
     }
     IndexStorage::MemoryBlock key_block;
     uint32_t local_id = *reinterpret_cast<const uint32_t *>(data.data());
     if (local_id >= vector_count()) {
       return IndexError_InvalidFormat;
     }
-    if (ailego_unlikely(keys_->read(local_id * sizeof(uint64_t), key_block,
-                                    sizeof(uint64_t)) != sizeof(uint64_t))) {
-      LOG_ERROR("Read key from segment failed");
-      return IndexError_ReadData;
-    }
-    const auto mkey = *static_cast<const uint64_t *>(key_block.data());
+    const auto *key_data = get_keys(local_id, 1, key_block);
+    if (!key_data) return keys_->read_error();
+    const auto mkey = *key_data;
     if (mkey < key) {
       start = idx + 1;
     } else if (mkey > key) {

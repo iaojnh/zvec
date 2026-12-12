@@ -117,11 +117,11 @@ class IVFEntity {
   //! Retrieve the primary keys by local id in heap
   int retrieve_keys(IndexDocumentHeap *heap) const {
     for (auto &it : heap->mutable_container()) {
-      uint64_t key = this->get_key(it.index());
-      if (key == kInvalidKey) {
-        return IndexError_ReadData;
-      }
-      it.set_key(key);
+      IndexStorage::MemoryBlock data;
+      const auto *key = get_keys(it.index(), 1, data);
+      if (!key) return keys_->read_error();
+      if (*key == kInvalidKey) return IndexError_ReadData;
+      it.set_key(*key);
     }
 
     return 0;
@@ -215,14 +215,8 @@ class IVFEntity {
   //! Retrieve the key by local id
   uint64_t get_key(size_t id) const {
     IndexStorage::MemoryBlock data;
-    const size_t offset = id * sizeof(uint64_t);
-    const size_t size = sizeof(uint64_t);
-    if (keys_->read(offset, data, size) != size) {
-      LOG_ERROR("Failed to read key, id=%zu", id);
-      return kInvalidKey;
-    }
-
-    return *static_cast<const uint64_t *>(data.data());
+    const auto *key = get_keys(id, 1, data);
+    return key ? *key : kInvalidKey;
   }
 
   //! Test whether the sorted-rank to local-id mapping is available.
@@ -281,30 +275,18 @@ class IVFEntity {
   }
 
   //! Retrieve the value for each inverted list to multiply for normalizing
-  float inverted_list_normalize_value(size_t inverted_list_id) const {
-    if (quantizer_) {
-      return 1.0f;
+  int inverted_list_normalize_value(size_t id, float *value) const {
+    if (quantizer_ || !integer_quantizer_params_) {
+      *value = quantizer_ ? 1.0f : norm_value_;
+      return 0;
     }
-    if (norm_value_ != 0.0f) {
-      return norm_value_;
+    InvertedIntegerQuantizerParams params;
+    if (integer_quantizer_params_->fetch(id * sizeof(params), &params,
+                                         sizeof(params)) != sizeof(params)) {
+      return integer_quantizer_params_->read_error();
     }
-
-    // ailego_assert_with(integer_quantizer_params_, "nullptr");
-    if (integer_quantizer_params_ != nullptr) {
-      IndexStorage::MemoryBlock data;
-      size_t size = sizeof(InvertedIntegerQuantizerParams);
-      size_t off = inverted_list_id * size;
-      if (integer_quantizer_params_->read(off, data, size) != size) {
-        LOG_ERROR("Failed to read data from segment, off=%zu", off);
-        return 1.0f;
-      }
-      auto scale =
-          static_cast<const InvertedIntegerQuantizerParams *>(data.data())
-              ->scale;
-      return this->convert_to_normalize_value(scale);
-    }
-
-    return 1.0f;
+    *value = convert_to_normalize_value(params.scale);
+    return 0;
   }
 
   //! Check whether the feature segment exist
