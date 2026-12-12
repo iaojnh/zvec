@@ -278,11 +278,9 @@ class ZVEC_CORE_API Index {
   bool init_context();
   core::IndexContext::Pointer &acquire_context();
 
-  struct DiskAnnContextRegistry;
-  struct ThreadDiskAnnContexts;
-  struct ThreadOwnedContexts;
-  static ThreadDiskAnnContexts &thread_diskann_contexts();
-  static ThreadOwnedContexts &thread_owned_contexts();
+  struct QueryContextRegistry;
+  struct ThreadQueryContexts;
+  static ThreadQueryContexts &thread_query_contexts(bool diskann);
 
   class QueryContext {
    public:
@@ -302,14 +300,13 @@ class ZVEC_CORE_API Index {
     }
 
    private:
-    Index &index_;
-    std::shared_ptr<DiskAnnContextRegistry> registry_;
+    ThreadQueryContexts *cache_{nullptr};
+    std::shared_ptr<QueryContextRegistry> registry_;
     std::shared_ptr<const std::atomic<bool>> session_;
     core::IndexContext::Pointer owned_;
     core::IndexContext::Pointer *context_{&owned_};
     int status_{core::IndexError_Runtime};
     bool reusable_{false};
-    bool is_diskann_{false};
   };
 
   int add_with_context(const VectorData &vector, uint32_t doc_id,
@@ -323,8 +320,8 @@ class ZVEC_CORE_API Index {
  private:
   bool restore_before_open_{false};
 
-  std::shared_ptr<DiskAnnContextRegistry> diskann_contexts_;
-  std::shared_ptr<DiskAnnContextRegistry> owned_query_contexts_;
+  std::shared_ptr<QueryContextRegistry> diskann_contexts_;
+  std::shared_ptr<QueryContextRegistry> owned_query_contexts_;
 
  protected:
   int reset_build_pipeline(const BaseIndexParam &param);
@@ -337,7 +334,7 @@ class ZVEC_CORE_API Index {
   static int allocate_open_session(
       std::shared_ptr<std::atomic<bool>> *out) noexcept;
   static int allocate_query_context_registry(
-      std::shared_ptr<DiskAnnContextRegistry> *out) noexcept;
+      std::shared_ptr<QueryContextRegistry> *out) noexcept;
   static int normalize_read_status(int status) noexcept {
     if (status == core::IndexError_NoMemory ||
         status == core::IndexError_Busy) {
@@ -347,7 +344,7 @@ class ZVEC_CORE_API Index {
   }
   void commit_open_session(
       std::shared_ptr<std::atomic<bool>> next_session,
-      std::shared_ptr<DiskAnnContextRegistry> next_contexts = nullptr) noexcept;
+      std::shared_ptr<QueryContextRegistry> next_contexts = nullptr) noexcept;
   void end_open_session() noexcept;
   void clear_owned_query_contexts() noexcept;
 
@@ -549,7 +546,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
 
   enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
 
-  int reset_builder();
+  int reset_builder(const std::shared_ptr<turbo::Quantizer> &quantizer);
   int dump_and_open();
 
   BuildStage build_stage_{BuildStage::kCollecting};

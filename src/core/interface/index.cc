@@ -278,109 +278,63 @@ core::IndexContext::Pointer &Index::acquire_context() {
   return context_list[context_index_];
 }
 
-// An idle DiskANN context belongs to its index and thread. Active contexts
-// are owned by individual calls, including calls made from a query callback.
-struct Index::DiskAnnContextRegistry {
+// Each thread caches its last DiskANN reader and its last Buffer Pool
+// IVF/HNSW reader. The registry lets close() release all idle contexts even
+// when the worker threads outlive the index.
+struct Index::QueryContextRegistry {
   std::mutex mutex;
   std::map<std::thread::id, core::IndexContext::Pointer> idle;
 };
 
-struct Index::ThreadDiskAnnContexts {
-  std::weak_ptr<DiskAnnContextRegistry> latest;
+struct Index::ThreadQueryContexts {
+  std::weak_ptr<QueryContextRegistry> latest;
 
-  void release(const std::shared_ptr<DiskAnnContextRegistry> &registry) {
+  void release(const std::shared_ptr<QueryContextRegistry> &registry) {
     std::lock_guard<std::mutex> lock(registry->mutex);
     registry->idle.erase(std::this_thread::get_id());
   }
 
-  ~ThreadDiskAnnContexts() {
+  ~ThreadQueryContexts() {
     if (auto owner = latest.lock()) release(owner);
   }
 };
 
-Index::ThreadDiskAnnContexts &Index::thread_diskann_contexts() {
-  thread_local ThreadDiskAnnContexts cache;
-  return cache;
+Index::ThreadQueryContexts &Index::thread_query_contexts(bool diskann) {
+  thread_local ThreadQueryContexts diskann_cache;
+  thread_local ThreadQueryContexts buffer_cache;
+  return diskann ? diskann_cache : buffer_cache;
 }
 
-struct Index::ThreadOwnedContexts {
-  std::vector<std::weak_ptr<DiskAnnContextRegistry>> registries;
-
-  void track(const std::shared_ptr<DiskAnnContextRegistry> &registry) {
-    registries.erase(
-        std::remove_if(registries.begin(), registries.end(),
-                       [&](const std::weak_ptr<DiskAnnContextRegistry> &w) {
-                         auto locked = w.lock();
-                         return !locked || locked == registry;
-                       }),
-        registries.end());
-    registries.push_back(registry);
-  }
-
-  ~ThreadOwnedContexts() {
-    const auto tid = std::this_thread::get_id();
-    for (const auto &weak : registries) {
-      if (auto registry = weak.lock()) {
-        std::lock_guard<std::mutex> lock(registry->mutex);
-        registry->idle.erase(tid);
-      }
-    }
-  }
-};
-
-Index::ThreadOwnedContexts &Index::thread_owned_contexts() {
-  thread_local ThreadOwnedContexts cache;
-  return cache;
-}
-
-Index::QueryContext::QueryContext(Index &index) : index_(index) {
-  if (index_.diskann_contexts_) {
-    registry_ = index_.diskann_contexts_;
-    is_diskann_ = true;
-  } else if (index_.owned_query_contexts_) {
-    registry_ = index_.owned_query_contexts_;
-  }
+Index::QueryContext::QueryContext(Index &index) {
+  registry_ = index.diskann_contexts_ ? index.diskann_contexts_
+                                      : index.owned_query_contexts_;
   if (!registry_) {
-    status_ = index_.init_context_with_status();
-    context_ = &context_list[index_.context_index_];
+    status_ = index.init_context_with_status();
+    context_ = &context_list[index.context_index_];
     return;
   }
-  session_ = index_.open_session_;
-  if (is_diskann_) {
-    auto &cache = Index::thread_diskann_contexts();
-    if (auto previous = cache.latest.lock();
-        previous && previous != registry_) {
-      cache.release(previous);
-    }
-    cache.latest = registry_;
-  } else {
-    try {
-      Index::thread_owned_contexts().track(registry_);
-    } catch (const std::bad_alloc &) {
-      status_ = core::IndexError_NoMemory;
-      return;
-    }
+  session_ = index.open_session_;
+  cache_ = &Index::thread_query_contexts(index.diskann_contexts_ != nullptr);
+  if (auto previous = cache_->latest.lock();
+      previous && previous != registry_) {
+    cache_->release(previous);
   }
+  cache_->latest = registry_;
   {
     std::lock_guard<std::mutex> lock(registry_->mutex);
     auto slot = registry_->idle.find(std::this_thread::get_id());
     if (slot != registry_->idle.end()) owned_ = std::move(slot->second);
   }
-  status_ = owned_ ? 0 : index_.streamer_->create_context_with_status(owned_);
+  status_ = owned_ ? 0 : index.streamer_->create_context_with_status(owned_);
 }
 
 Index::QueryContext::~QueryContext() {
   if (!reusable_ || !owned_ || !registry_) return;
-  if (is_diskann_) {
-    if (Index::thread_diskann_contexts().latest.lock() != registry_) return;
-  } else if (session_ && !session_->load(std::memory_order_acquire)) {
-    return;
-  }
+  // A nested query may have selected a different reader while we were active.
+  if (cache_->latest.lock() != registry_) return;
   try {
     std::lock_guard<std::mutex> lock(registry_->mutex);
-    if (!is_diskann_ && session_ && !session_->load(std::memory_order_acquire)) {
-      return;
-    }
+    if (session_ && !session_->load(std::memory_order_acquire)) return;
     auto &slot = registry_->idle[std::this_thread::get_id()];
     if (!slot) slot = std::move(owned_);
   } catch (const std::bad_alloc &) {
@@ -657,7 +611,7 @@ int Index::init(const BaseIndexParam &param) {
   param_ = param;  // will lose the original type info
   if (param.index_type == IndexType::kDiskAnn && !diskann_contexts_) {
     try {
-      diskann_contexts_ = std::make_shared<DiskAnnContextRegistry>();
+      diskann_contexts_ = std::make_shared<QueryContextRegistry>();
     } catch (const std::bad_alloc &) {
       return core::IndexError_NoMemory;
     }
@@ -839,10 +793,13 @@ int Index::open_with_session(
   auto saved_streamer_meta = streamer_vector_meta_;
   const bool saved_pending_quantizer_training = pending_quantizer_training_;
   const size_t saved_context_index = context_index_;
+  bool opened_streamer = false;
   bool committed = false;
   AILEGO_DEFER([&] {
     if (committed) return;
-    if (streamer_ && streamer_ != saved_streamer) {
+    // First open can reuse the initialized streamer. Roll it back before
+    // closing its storage if a later step (e.g. context creation) fails.
+    if (opened_streamer) {
       streamer_->close();
     }
     if (next_storage) {
@@ -876,6 +833,7 @@ int Index::open_with_session(
       LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
+    opened_streamer = true;
   }
 
   // If a converter exists but reformer was not created during init() because
@@ -925,7 +883,7 @@ int Index::open_with_session(
     }
   }
 
-  std::shared_ptr<DiskAnnContextRegistry> next_owned_contexts;
+  std::shared_ptr<QueryContextRegistry> next_owned_contexts;
   const bool use_owned_contexts =
       storage_options.type == StorageOptions::StorageType::kBufferPool &&
       (param_.index_type == IndexType::kHNSW ||
@@ -991,10 +949,10 @@ int Index::allocate_open_session(
 }
 
 int Index::allocate_query_context_registry(
-    std::shared_ptr<DiskAnnContextRegistry> *out) noexcept {
+    std::shared_ptr<QueryContextRegistry> *out) noexcept {
   if (!out) return core::IndexError_InvalidArgument;
   try {
-    *out = std::make_shared<DiskAnnContextRegistry>();
+    *out = std::make_shared<QueryContextRegistry>();
     return 0;
   } catch (const std::bad_alloc &) {
     return core::IndexError_NoMemory;
@@ -1010,7 +968,7 @@ void Index::clear_owned_query_contexts() noexcept {
 
 void Index::commit_open_session(
     std::shared_ptr<std::atomic<bool>> next_session,
-    std::shared_ptr<DiskAnnContextRegistry> next_contexts) noexcept {
+    std::shared_ptr<QueryContextRegistry> next_contexts) noexcept {
   end_open_session();
   dumped_doc_count_.reset();
   open_session_ = std::move(next_session);
@@ -1117,6 +1075,8 @@ int Index::flush() {
     return core::IndexError_Runtime;
   }
   if (buffered_input_ && !is_trained_) return buffered_input_->flush();
+  // A published IVF build can still be waiting for train() to reopen it.
+  if (!streamer_) return core::IndexError_NoReady;
   if (const int ret = streamer_->flush(0); ailego_unlikely(ret != 0)) {
     LOG_ERROR("Failed to flush streamer");
     return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
@@ -1371,10 +1331,11 @@ int Index::_dense_fetch(const uint32_t doc_id,
 
   if (turbo_quantizer_ != nullptr) {
     // Decode the quantizer's stored layout back to the original vector format.
-    if (turbo_quantizer_->dequantize(vector, streamer_vector_meta_,
-                                     &out_vector_buffer) != 0) {
+    ret = turbo_quantizer_->dequantize(vector, streamer_vector_meta_,
+                                       &out_vector_buffer);
+    if (ret != 0) {
       LOG_ERROR("Failed to dequantize vector");
-      return core::IndexError_Runtime;
+      return normalize_read_status(ret);
     }
   } else if (reformer_ != nullptr) {
     if (reformer_->revert(vector, streamer_vector_meta_, &out_vector_buffer) !=
@@ -1737,6 +1698,8 @@ int Index::_collect_dense_result(
     // External HNSW vectors are already in the caller's input layout. They
     // are not stored quantizer codes and therefore must not be dequantized.
     if (context->fetch_vector() && !param_.use_external_vector) {
+      result->reverted_vector_list_.clear();
+      result->group_reverted_vector_list_.clear();
       int revert_err = 0;
       auto revert_one = [&](const void *vec, std::vector<std::string> *out) {
         if (revert_err) return;
@@ -1745,10 +1708,11 @@ int Index::_collect_dense_result(
           return;
         }
         std::string reverted_vector;
-        if (turbo_quantizer_->dequantize(vec, streamer_vector_meta_,
-                                         &reverted_vector) != 0) {
+        const int ret = turbo_quantizer_->dequantize(
+            vec, streamer_vector_meta_, &reverted_vector);
+        if (ret != 0) {
           LOG_ERROR("Failed to dequantize vector");
-          revert_err = core::IndexError_Runtime;
+          revert_err = normalize_read_status(ret);
           return;
         }
         out->push_back(std::move(reverted_vector));

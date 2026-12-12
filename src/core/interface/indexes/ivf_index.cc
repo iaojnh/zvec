@@ -114,8 +114,9 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
     LOG_ERROR("Failed to init builder");
     return core::IndexError_Runtime;
   }
-  if (ailego_unlikely(streamer_->init(real_meta, proxima_index_params_,
-                                      ivf_quantizer_) != 0)) {
+  // Only the builder needs the training model. The reader restores its own
+  // from disk, so this placeholder must not pin a superseded codebook.
+  if (ailego_unlikely(streamer_->init(real_meta, proxima_index_params_) != 0)) {
     LOG_ERROR("Failed to init streamer");
     return core::IndexError_Runtime;
   }
@@ -224,7 +225,7 @@ int IVFIndex::open(const std::string &file_path,
       session_ret != 0) {
     return session_ret;
   }
-  std::shared_ptr<DiskAnnContextRegistry> next_owned_contexts;
+  std::shared_ptr<QueryContextRegistry> next_owned_contexts;
   if (storage_options.type == StorageOptions::StorageType::kBufferPool) {
     const int reg_ret = allocate_query_context_registry(&next_owned_contexts);
     if (reg_ret != 0) return reg_ret;
@@ -352,7 +353,7 @@ int IVFIndex::train() try {
   if (buffered_input_) buffered_input_->reset_status();
   if (build_stage_ == BuildStage::kCollecting) {
     if (!builder_ || buffered_input_ || target_uses_buffer_pool_) {
-      const int ret = reset_builder();
+      const int ret = reset_builder(ivf_quantizer_);
       if (ret != 0) return ret;
     }
     int ret = generate_holder();
@@ -389,7 +390,7 @@ int IVFIndex::train() try {
   return core::IndexError_NoMemory;
 }
 
-int IVFIndex::reset_builder() {
+int IVFIndex::reset_builder(const turbo::Quantizer::Pointer &quantizer) {
   auto next_builder = core::IndexFactory::CreateBuilder("IVFBuilder");
   if (!next_builder) {
     return core::IndexError_NoExist;
@@ -400,7 +401,7 @@ int IVFIndex::reset_builder() {
     params.set(core::CLUSTER_TRAINING_STORAGE_PATH, file_path_ + ".train");
   int ret =
       next_builder->init(converter_ ? converter_->meta() : proxima_index_meta_,
-                         params, ivf_quantizer_);
+                         params, quantizer);
   if (ret != 0) {
     return ret;
   }
@@ -479,10 +480,11 @@ int IVFIndex::_dense_fetch(const uint32_t doc_id,
     if (ivf_quantizer_) {
       auto provider = streamer_->create_provider();
       if (!provider) return core::IndexError_NoReady;
-      const void *vector = provider->get_vector(doc_id);
-      if (!vector) return core::IndexError_NoExist;
+      core::IndexStorage::MemoryBlock vector;
+      const int ret = provider->get_vector(doc_id, vector);
+      if (ret != 0) return ret;
       DenseVectorBuffer buffer;
-      buffer.data.assign(static_cast<const char *>(vector),
+      buffer.data.assign(static_cast<const char *>(vector.data()),
                          input_vector_meta_.element_size());
       vector_data_buffer->vector_buffer = std::move(buffer);
       return 0;
@@ -528,10 +530,12 @@ int IVFIndex::_collect_dense_result(
   result->reverted_vector_list_.clear();
   result->reverted_vector_list_.reserve(result->doc_list_.size());
   for (const auto &doc : result->doc_list_) {
-    const void *vector = provider->get_vector(doc.key());
-    if (!vector) return core::IndexError_ReadData;
+    core::IndexStorage::MemoryBlock vector;
+    ret = provider->get_vector(doc.key(), vector);
+    if (ret != 0) return ret;
     result->reverted_vector_list_.emplace_back(
-        static_cast<const char *>(vector), input_vector_meta_.element_size());
+        static_cast<const char *>(vector.data()),
+        input_vector_meta_.element_size());
   }
   return 0;
 }
@@ -590,6 +594,20 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
         "Cannot merge into a trained or published IVF index; use a new target");
     return core::IndexError_Unsupported;
   }
+  // build() trains in place. A pending dump must retain its original codebook
+  // and rotation until the replacement build succeeds.
+  auto quantizer = ivf_quantizer_;
+  if (build_stage_ == BuildStage::kBuilt && quantizer &&
+      quantizer->require_train()) {
+    quantizer = core::IndexFactory::CreateQuantizer(
+        proxima_index_meta_.quantizer_name());
+    if (!quantizer) return core::IndexError_NoExist;
+    int ret = quantizer->set_budget_memory(target_uses_buffer_pool_);
+    if (ret != 0) return ret;
+    ret = quantizer->init(proxima_index_meta_,
+                          proxima_index_meta_.quantizer_params());
+    if (ret != 0) return ret;
+  }
   // A new merge (including a retry) rebuilds from its explicit inputs. Keep any
   // previously built output intact if the replacement merge fails before build
   // completes.
@@ -602,7 +620,7 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
       build_stage_ = previous_stage;
     }
   });
-  int ret = reset_builder();
+  int ret = reset_builder(quantizer);
   if (ret != 0) {
     return ret;
   }
@@ -613,6 +631,7 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   }
   committed = true;
   previous_builder.reset();
+  ivf_quantizer_ = std::move(quantizer);
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
   if (buffered_input_) buffered_input_->reset_status();
