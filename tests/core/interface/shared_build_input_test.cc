@@ -451,6 +451,77 @@ TEST_F(SharedBuildInputTest, BufferPoolWorkersKeepOnlyLastIdleContext) {
   ASSERT_EQ(0, ivf->close());
 }
 
+TEST_F(SharedBuildInputTest, BufferPoolIvfRebindDropsOldQueryAndReader) {
+  using namespace core_interface;
+  struct Probe : IVFIndex {
+    using Index::QueryContext;
+  };
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  auto build = [&](uint32_t dim, uint32_t count) {
+    auto param = IVFIndexParamBuilder()
+                     .with_data_type(DataType::DT_FP32)
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_dimension(dim)
+                     .with_n_list(4)
+                     .build();
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    const auto path = directory_ / (std::to_string(dim) + ".ivf");
+    EXPECT_EQ(0, index->open(ailego::FileHelper::PathToUtf8(path), {bp, true}));
+    for (uint32_t i = 0; i < count; ++i) {
+      auto row = make_row(dim, i);
+      EXPECT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+    }
+    EXPECT_EQ(0, index->train());
+    return index;
+  };
+  auto a = build(16, 32);
+  auto b = build(32, 64);
+  std::weak_ptr<core::IVFEntity> old_entity;
+  const void *heap = nullptr;
+  {
+    Probe::QueryContext owned(*a);
+    ASSERT_EQ(0, owned.status());
+    auto *ctx = dynamic_cast<core::IVFSearcherContext *>(owned.get().get());
+    ASSERT_NE(nullptr, ctx);
+    old_entity = ctx->entity();
+    ctx->set_filter([](uint64_t) { return true; });
+    ctx->set_fetch_vector(true);
+    ctx->set_threshold(0.0f);
+    ctx->set_topk(256);
+    ailego::Params params;
+    params.set(core::PARAM_IVF_SEARCHER_NPROBE, 4u);
+    params.set(core::PARAM_IVF_SEARCHER_SCAN_RATIO, 0.75f);
+    ASSERT_EQ(0, ctx->update(params));
+    heap = ctx->result_heap()->container().data();
+    owned.keep_on_success(0);
+  }
+  {
+    Probe::QueryContext owned(*b);
+    ASSERT_EQ(0, owned.status());
+    auto *ctx = dynamic_cast<core::IVFSearcherContext *>(owned.get().get());
+    ASSERT_NE(nullptr, ctx);
+    EXPECT_TRUE(old_entity.expired());
+    EXPECT_EQ(64u, ctx->entity()->vector_count());
+    EXPECT_EQ(heap, ctx->result_heap()->container().data());
+    EXPECT_FALSE(ctx->filter().is_valid());
+    EXPECT_FALSE(ctx->threshold_set());
+    EXPECT_FALSE(ctx->fetch_vector());
+    EXPECT_EQ(0u, ctx->topk());
+    EXPECT_FLOAT_EQ(0.1f, ctx->scan_ratio());
+    EXPECT_EQ(1000u, ctx->bruteforce_threshold());
+    owned.keep_on_success(0);
+  }
+  ASSERT_EQ(0, a->close());
+  auto query = std::make_shared<IVFQueryParam>();
+  query->topk = 1;
+  const auto row = make_row(32, 53);
+  int64_t id = -1;
+  ASSERT_EQ(0, b->search_internal_ids(VectorData{DenseVector{row.data()}},
+                                      query, &id, nullptr));
+  EXPECT_EQ(53, id);
+  ASSERT_EQ(0, b->close());
+}
+
 TEST_F(SharedBuildInputTest, FailedMergePreservesDirectInputAndRetriesCleanly) {
   using namespace core_interface;
   static constexpr uint32_t kDim = 16;

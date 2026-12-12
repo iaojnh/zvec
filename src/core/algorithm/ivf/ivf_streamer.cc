@@ -326,12 +326,18 @@ IndexSearcher::Context::Pointer IVFStreamer::create_context() const {
 
 int IVFStreamer::create_context_with_status(Context::Pointer &context) const
     try {
-  context.reset();
+  auto idle = std::move(context);
   if (searcher_state_ != STATE_LOADED) {
     LOG_ERROR("Load the index first before create context");
     return IndexError_NoReady;
   }
 
+  auto *reused = dynamic_cast<IVFSearcherContext *>(idle.get());
+  if (reused) {
+    reused->reset();
+  } else {
+    idle.reset();
+  }
   auto entity = entity_->clone();
   if (!entity) {
     LOG_ERROR("Failed to clone IVFEntity");
@@ -344,6 +350,12 @@ int IVFStreamer::create_context_with_status(Context::Pointer &context) const
     return IndexError_NoMemory;
   }
 
+  if (reused) {
+    const int ret = reused->update_context(entity, centroid_index_ctx, params_,
+                                           magic_);
+    if (ret == 0) context = std::move(idle);
+    return ret;
+  }
   std::unique_ptr<IVFSearcherContext> ctx(
       new (std::nothrow) IVFSearcherContext(entity, centroid_index_ctx));
   if (!ctx) {
