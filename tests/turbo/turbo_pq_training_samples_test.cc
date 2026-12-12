@@ -619,6 +619,7 @@ TEST(PqTrainingSamples, DeserializeClearsZeroMeanAndRejectsUninitialized) {
   plain_params.set("thread_count", uint32_t{1});
   ailego::Params centered_params = plain_params;
   centered_params.set("use_zero_mean", true);
+  centered_params.set("num_chunk", uint32_t{8});
 
   auto source = MakeSource<IndexMeta::DT_FP32>(64, 16);
   std::array<float, 16> sample{};
@@ -636,7 +637,9 @@ TEST(PqTrainingSamples, DeserializeClearsZeroMeanAndRejectsUninitialized) {
     std::string blob;
     ASSERT_EQ(0, trained.serialize(&blob));
 
+    // Populate the pointer cache with a different layout before replacing it.
     ASSERT_EQ(0, restored.init(meta, centered_params));
+    ASSERT_EQ(0, restored.train_for_encoding(source, 1));
     EXPECT_NE(0, restored.deserialize(nullptr, blob.size()));
     ASSERT_EQ(0, restored.deserialize(blob));
 
@@ -732,6 +735,49 @@ TEST(PqTrainingSamples, RejectsUnknownCountAndFp16OpqBlob) {
   check_reject(pq8);
   check_reject(pq4);
   check_reject(fast_pq4);
+}
+
+TEST(PqTrainingSamples, Pq8L2RestoresWithoutCosineTables) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(32 * 1024 * 1024));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  constexpr uint32_t kChunks = 128;
+  constexpr size_t kEntries = kChunks * 256;
+  IndexMeta meta(IndexMeta::DT_FP32, kChunks);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", kChunks);
+  std::vector<float> book(kEntries, 1.0f);
+  PqInt8Quantizer source;
+  ASSERT_EQ(0, source.init(meta, params));
+  const size_t bytes = book.size() * sizeof(float);
+  ASSERT_EQ(0, source.import_codebook(book.data(), bytes));
+  std::string model;
+  ASSERT_EQ(0, source.serialize(&model));
+
+  // Fit the codebook, pointers and chunk metadata, but not another float
+  // per centroid. Cover both current and legacy codebooks and heap migration.
+  constexpr size_t kHeadroom =
+      kEntries * (sizeof(float) + sizeof(void *)) + 64 * 1024;
+  ailego::MemoryReservation filler;
+  ASSERT_GT(pool.capacity(), pool.used() + kHeadroom);
+  filler.add(pool.capacity() - pool.used() - kHeadroom);
+  for (bool legacy : {false, true}) {
+    PqInt8Quantizer q;
+    ASSERT_EQ(0, q.set_budget_memory(true));
+    ASSERT_EQ(0, q.init(meta, params));
+    ASSERT_EQ(0, legacy ? q.import_codebook(book.data(), bytes)
+                        : q.deserialize(model));
+    // Replacing values in place must not allocate a second pointer table.
+    ASSERT_EQ(0, q.import_codebook(book.data(), bytes));
+    ASSERT_EQ(0, q.prepare_build());
+    std::array<uint8_t, kChunks> code{};
+    EXPECT_FLOAT_EQ(0.0f, q.calc_distance_dp_dp(code.data(), code.data()));
+  }
+  ASSERT_EQ(0, source.set_budget_memory(true));
 }
 
 TEST(PqTrainingSamples, SetBudgetMemoryRollsBackMidMigrationAndPreservesModel) {

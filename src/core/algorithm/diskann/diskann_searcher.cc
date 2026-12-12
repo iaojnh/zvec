@@ -157,7 +157,7 @@ int DiskAnnSearcher::load(IndexStorage::Pointer storage,
 
   diskann_indexer_ = std::make_shared<DiskAnnIndexer>(meta_);
 
-  int res = diskann_indexer_->init(entity_, std::move(quantizer));
+  int res = diskann_indexer_->init(entity_, std::move(quantizer), measure);
   if (res != 0) {
     return res;
   }

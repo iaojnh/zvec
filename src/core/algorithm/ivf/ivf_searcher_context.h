@@ -230,13 +230,13 @@ class IVFSearcherContext : public IndexSearcher::Context {
     return stats_vec_[idx];
   }
 
-  void topk_to_result(uint32_t idx) {
-    topk_to_result(idx, result_heap_);
+  int topk_to_result(uint32_t idx) {
+    return topk_to_result(idx, result_heap_);
   }
 
-  void topk_to_result(uint32_t idx, IndexDocumentHeap &heap) {
+  int topk_to_result(uint32_t idx, IndexDocumentHeap &heap) {
     if (ailego_unlikely(heap.size() == 0)) {
-      return;
+      return 0;
     }
 
     ailego_assert_with(idx < results_.size(), "invalid idx");
@@ -252,12 +252,17 @@ class IVFSearcherContext : public IndexSearcher::Context {
       key_t key = heap[i].key();
       if (fetch_vector_) {
         IndexStorage::MemoryBlock block;
-        entity_->get_vector_by_key(key, block);
+        const int ret = entity_->get_vector_by_key(key, block);
+        if (ret != 0) {
+          clear_results();
+          return ret;
+        }
         results_[idx].emplace_back(key, score, key, block);
       } else {
         results_[idx].emplace_back(key, score);
       }
     }
+    return 0;
   }
 
  private:

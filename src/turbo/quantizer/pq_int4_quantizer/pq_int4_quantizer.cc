@@ -224,6 +224,8 @@ void PqInt4Quantizer::build_centroid_ptrs_cache(
 }
 
 void PqInt4Quantizer::build_centroid_ptrs_cache() {
+  // OPQ updates the values in place. The pointers stay valid across rounds.
+  if (!centroid_ptrs_cache_.empty()) return;
   build_centroid_ptrs_cache(centroids_.data(), budget_memory_,
                             &centroid_ptrs_cache_);
 }
@@ -288,7 +290,8 @@ void PqInt4Quantizer::train_subquantizer(const T *data, size_t num,
   }
 }
 
-int PqInt4Quantizer::train(IndexHolder::Pointer holder) try {
+int PqInt4Quantizer::train_impl(IndexHolder::Pointer holder,
+                                bool precompute_sdc) try {
   if (!initialized_ || !holder) {
     return kErrUnsupported;
   }
@@ -308,6 +311,10 @@ int PqInt4Quantizer::train(IndexHolder::Pointer holder) try {
       std::min(input_count, static_cast<size_t>(kMaxTrainVectors));
   if (num > std::numeric_limits<size_t>::max() / vec_bytes)
     return kErrUnsupported;
+
+  // A reused quantizer may still own a table for the previous codebook.
+  if (!precompute_sdc)
+    ModelVector<float>(model_alloc<float>()).swap(dist_table_);
 
   if (buffered_training_ &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0) {
@@ -340,7 +347,7 @@ int PqInt4Quantizer::train(IndexHolder::Pointer holder) try {
       if (!committed) opq_.reset_training();
     });
     build_centroid_ptrs_cache();
-    compute_dist_table();
+    if (precompute_sdc) compute_dist_table();
     committed = true;
     return 0;
   }
@@ -411,12 +418,11 @@ int PqInt4Quantizer::train(IndexHolder::Pointer holder) try {
 
   train_all_chunks(all_data.data(), num, data_stride, kMaxKmeansIters,
                    budget_memory_);
+  ailego::ConditionalBudgetedVector<uint8_t>(all_data.get_allocator())
+      .swap(all_data);
 
-  // Pre-build centroid pointer cache (needed by compute_dist_table).
   build_centroid_ptrs_cache();
-
-  // Pre-compute SDC dist_table.
-  compute_dist_table();
+  if (precompute_sdc) compute_dist_table();
   committed = true;
 
   return 0;
@@ -1296,6 +1302,8 @@ int PqInt4Quantizer::deserialize(const void *data, size_t len) try {
       opq_.set_budget_memory(budget_memory_);
     }
   });
+  // A new layout can move the codebook or change the chunk boundaries.
+  centroid_ptrs_cache_.clear();
   original_dim_ = payload.original_dim;
   num_chunk_ = payload.num_chunk;
   sub_dim_ = payload.chunk_dim;

@@ -22,6 +22,7 @@
 #include <ailego/pattern/defer.h>
 #include <magic_enum/magic_enum.hpp>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
@@ -687,6 +688,14 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
   return open_with_session(file_path, storage_options, std::move(next_session));
 }
 
+int Index::open_streamer(const StorageOptions &options) {
+  if (pending_quantizer_training_) return 0;
+  if (!streamer_) return core::IndexError_Runtime;
+  const int ret = streamer_->open(storage_, options.read_only);
+  if (ret == 0 || ret == core::IndexError_NoMemory) return ret;
+  return core::IndexError_Runtime;
+}
+
 int Index::open_with_session(
     const std::string &file_path, StorageOptions storage_options,
     std::shared_ptr<std::atomic<bool>> next_session) try {
@@ -827,22 +836,13 @@ int Index::open_with_session(
   });
 
   storage_ = next_storage;
-  ret = prepare_streamer_open(storage_options);
+  ret = open_streamer(storage_options);
   if (ret != 0) {
+    LOG_ERROR("Failed to open streamer, path: %s, ret=%d", file_path.c_str(),
+              ret);
     return ret;
   }
-  if (!pending_quantizer_training_) {
-    if (streamer_ == nullptr) {
-      LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
-      return core::IndexError_Runtime;
-    }
-    ret = streamer_->open(storage_, storage_options.read_only);
-    if (ret != 0) {
-      LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
-      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
-    }
-    opened_streamer = true;
-  }
+  opened_streamer = !pending_quantizer_training_;
 
   // If a converter exists but reformer was not created during init() because
   // its params are only available after training, create it now from the
@@ -1275,21 +1275,22 @@ int Index::search_with_context(const VectorData &vector_data,
     try {
       context->set_topk(coarse_topk);
       context->set_fetch_vector(false);  // no need to fetch vector
-      ailego::BudgetedStringWorkspace transformed_vector;
-      const void *query = nullptr;
-      core::IndexQueryMeta query_meta;
-      ret = _prepare_dense_query(vector_data, &transformed_vector, &query,
-                                 &query_meta);
-      if (ret != 0) {
-        context->reset();
-        return ret;
-      }
-      // Refine replaces the coarse scores; only candidate membership and order
-      // cross this boundary, not document/vector materialization or
-      // normalization.
+      // Only candidate keys cross into refinement. Release the coarse query
+      // and its LUT reservation before the reference index reads any rows.
       std::vector<std::vector<uint64_t>> keys(1);
-      ret = _execute_dense_search(query, query_meta, search_param, context,
-                                  &keys[0]);
+      {
+        ailego::BudgetedStringWorkspace transformed_vector;
+        const void *query = nullptr;
+        core::IndexQueryMeta query_meta;
+        ret = _prepare_dense_query(vector_data, &transformed_vector, &query,
+                                   &query_meta);
+        if (ret != 0) {
+          context->reset();
+          return ret;
+        }
+        ret = _execute_dense_search(query, query_meta, search_param, context,
+                                    &keys[0]);
+      }
       if (ret != 0) {
         LOG_ERROR("Failed to search");
         if (context) context->reset();
@@ -2065,8 +2066,26 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       LOG_ERROR("No vectors available to train quantization");
       return core::IndexError_InvalidArgument;
     }
+    const bool buffered_pq = pending_quantizer_training_ && budget_build_input;
+    if (buffered_pq) {
+      // OPQ workspaces and PQ8's SDC table can exceed the sample size.
+      turbo_quantizer_->set_buffered_training(
+          true, storage_->file_path() + ".train");
+    }
     int ret = pending_quantizer_training_ ? turbo_quantizer_->train(holder)
                                           : converter_->train(holder);
+    if (buffered_pq && ret == core::IndexError_NoMemory && !holder->error()) {
+      // The writable scratch file can itself exhaust a tiny budget. Only
+      // retry if the entire input fits in its fixed metadata budget. No
+      // graph nodes have been added yet and the holder supports replay.
+      const size_t metadata =
+          ailego::VecBufferPool::metadata_bytes_for_page_count(1, true);
+      const size_t row_bytes = holder->element_size();
+      if (row_bytes && holder->count() <= metadata / row_bytes) {
+        turbo_quantizer_->set_buffered_training(false);
+        ret = turbo_quantizer_->train(holder);
+      }
+    }
     if (holder->error() != 0) return holder->error();
     if (ret != 0) {
       LOG_ERROR("Failed to train quantization from merge sources");

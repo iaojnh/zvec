@@ -48,23 +48,54 @@ void BindTurboDistances(TurboQuantizer::Pointer quantizer,
 
 const std::string HNSW_TURBO_QUANTIZER_SEG_ID = "hnsw.turbo_quantizer";
 
-int DumpTurboQuantizerSegment(const IndexStorage::Pointer &storage,
-                              const zvec::turbo::Quantizer &quantizer) {
-  if (!quantizer.require_train()) return 0;
-  std::string state;
-  int ret = quantizer.serialize(&state);
+// Both HNSW writers checksum only the persisted model, excluding alignment
+// padding. Consume each chunk while the quantizer still owns its bytes.
+template <typename Write>
+int WriteQuantizerState(const TurboQuantizer &quantizer, size_t size,
+                         const Write &write, uint32_t *crc) try {
+  size_t offset = 0;
+  *crc = 0;
+  const int ret =
+      quantizer.serialize_to([&](const void *data, size_t bytes) -> int {
+        if (bytes > size - offset) return IndexError_InvalidLength;
+        const int status = write(offset, data, bytes);
+        if (status != 0) return status;
+        *crc = ailego::Crc32c::Hash(data, bytes, *crc);
+        offset += bytes;
+        return 0;
+      });
   if (ret != 0) return ret;
-  if (state.empty()) return IndexError_InvalidFormat;
-  ret = storage->append(HNSW_TURBO_QUANTIZER_SEG_ID,
-                        (state.size() + 31u) & ~size_t(31u));
+  return offset == size ? 0 : IndexError_InvalidLength;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+int DumpTurboQuantizerSegment(const IndexStorage::Pointer &storage,
+                              const TurboQuantizer &quantizer) {
+  if (!quantizer.require_train()) return 0;
+  const size_t size = quantizer.serialized_size();
+  if (!size) return IndexError_InvalidFormat;
+  if (size > SIZE_MAX - 31u) return IndexError_Overflow;
+  int ret = storage->append(HNSW_TURBO_QUANTIZER_SEG_ID,
+                            (size + 31u) & ~size_t(31u));
   if (ret != 0) return ret;
   auto segment = storage->get(HNSW_TURBO_QUANTIZER_SEG_ID);
-  if (!segment ||
-      segment->write(0, state.data(), state.size()) != state.size() ||
-      segment->resize(state.size()) != state.size()) {
-    return IndexError_WriteData;
+  if (!segment) return IndexError_WriteData;
+  uint32_t crc = 0;
+  ret = WriteQuantizerState(
+      quantizer, size,
+      [&](size_t offset, const void *data, size_t bytes) {
+        return segment->write(offset, data, bytes) == bytes
+                   ? 0
+                   : segment->write_error();
+      },
+      &crc);
+  if (ret != 0 || segment->resize(size) != size) {
+    // A partial payload must never be mistaken for a trained codebook.
+    segment->resize(0);
+    return ret != 0 ? ret : IndexError_WriteData;
   }
-  segment->update_data_crc(ailego::Crc32c::Hash(state.data(), state.size(), 0));
+  segment->update_data_crc(crc);
   return 0;
 }
 
@@ -126,7 +157,7 @@ int HnswStreamer::RestoreQuantizer(
     IndexStorage::MemoryBlock block;
     const size_t size = segment->data_size();
     if (segment->read(0, block, size) != size) {
-      return IndexError_ReadData;
+      return segment->read_error();
     }
     if (segment->data_crc() &&
         ailego::Crc32c::Hash(block.data(), size, 0) != segment->data_crc()) {
@@ -870,18 +901,22 @@ int HnswStreamer::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
   if (quantizer_ && quantizer_->require_train()) {
-    std::string state;
-    ret = quantizer_->serialize(&state);
+    const size_t size = quantizer_->serialized_size();
+    if (!size) return IndexError_InvalidFormat;
+    uint32_t crc = 0;
+    ret = WriteQuantizerState(
+        *quantizer_, size,
+        [&](size_t, const void *data, size_t bytes) {
+          return dumper->write(data, bytes) == bytes ? 0 : IndexError_WriteData;
+        },
+        &crc);
     if (ret != 0) return ret;
-    if (state.empty()) return IndexError_InvalidFormat;
-    const size_t size = state.size();
-    const uint32_t crc = ailego::Crc32c::Hash(state.data(), size, 0);
-    state.resize((size + 31u) & ~size_t(31u));
-    if (dumper->write(state.data(), state.size()) != state.size()) {
+    constexpr char zeros[32]{};
+    const size_t padding = (32 - size % 32) % 32;
+    if (padding && dumper->write(zeros, padding) != padding) {
       return IndexError_WriteData;
     }
-    ret = dumper->append(HNSW_TURBO_QUANTIZER_SEG_ID, size, state.size() - size,
-                         crc);
+    ret = dumper->append(HNSW_TURBO_QUANTIZER_SEG_ID, size, padding, crc);
     if (ret != 0) return ret;
   }
   return entity_->dump(dumper);

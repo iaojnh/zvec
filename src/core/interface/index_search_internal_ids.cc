@@ -188,18 +188,18 @@ int Index::_search_refine_internal_ids(
   context->set_topk(coarse_topk);
   context->set_fetch_vector(false);
 
-  // Keep query buffers call-local so budgeted LUT reservations never linger in
-  // thread-local storage after a search returns.
-  ailego::BudgetedStringWorkspace coarse_query_storage;
-  ailego::BudgetedStringWorkspace reference_query_storage;
   thread_local std::vector<uint64_t> keys;
-  const void *query = nullptr;
-  core::IndexQueryMeta query_meta;
-  ret = _prepare_dense_query(vector_data, &coarse_query_storage, &query,
-                             &query_meta);
-  if (ret == 0) {
-    ret =
-        _execute_dense_search(query, query_meta, search_param, context, &keys);
+  {
+    // Release the coarse LUT before either Flat refinement path runs.
+    ailego::BudgetedStringWorkspace coarse_query_storage;
+    const void *query = nullptr;
+    core::IndexQueryMeta query_meta;
+    ret = _prepare_dense_query(vector_data, &coarse_query_storage, &query,
+                               &query_meta);
+    if (ret == 0) {
+      ret = _execute_dense_search(query, query_meta, search_param, context,
+                                  &keys);
+    }
   }
   if (ret == 0) {
     QueryContext reference_acquired(*reference);
@@ -213,6 +213,9 @@ int Index::_search_refine_internal_ids(
       reference_context->reset_filter();
       reference_context->reset_threshold();
       _set_group_by_on_context(search_param, reference_context);
+      ailego::BudgetedStringWorkspace reference_query_storage;
+      const void *query = nullptr;
+      core::IndexQueryMeta query_meta;
       ret = reference->_prepare_dense_query(
           vector_data, &reference_query_storage, &query, &query_meta);
       if (ret == 0) {

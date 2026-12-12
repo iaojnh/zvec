@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_framework.h>
 #include "diskann_context.h"
 #include "diskann_file_reader.h"
@@ -39,7 +40,8 @@ class DiskAnnIndexer {
   //! the searcher/streamer (see
   //! DiskAnnSearcherEntity::read_pq_quantizer_meta_buffer).
   //! Any turbo::Quantizer works here; PQ is just the current default.
-  int init(DiskAnnSearcherEntity &entity, turbo::Quantizer::Pointer quantizer);
+  int init(DiskAnnSearcherEntity &entity, turbo::Quantizer::Pointer quantizer,
+           const IndexMetric::Pointer &measure = nullptr);
 
   int configure_cache(uint32_t cache_node_num);
 
@@ -149,6 +151,7 @@ class DiskAnnIndexer {
   std::shared_ptr<AlignedFileReader> reader_{nullptr};
 
   turbo::Quantizer::Pointer quantizer_;
+  ailego::ConditionalBudgetedVector<float> cosine_centroid_norms_;
   const uint8_t *quant_codes_{nullptr};
   IndexStorage::Segment::Pointer paged_quant_codes_;
 

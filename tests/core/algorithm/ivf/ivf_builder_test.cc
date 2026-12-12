@@ -22,6 +22,7 @@
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <turbo/quantizer/pq_int4_quantizer/pq_int4_quantizer.h>
 #include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
@@ -1273,6 +1274,40 @@ TEST_F(IVFBuilderTest, RelativeWorkspaceTrainsWideVectorsBesideTheIndex) {
   auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
   ASSERT_EQ(0, builder.train(threads, holder_));
   EXPECT_EQ(20u, builder.centroid_index()->centroids_count());
+}
+
+TEST_F(IVFBuilderTest, Pq4DefersCentroidPairTableUntilGraphBuild) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64U << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr uint32_t kChunks = 4;
+  constexpr size_t kTableBytes = kChunks * 16 * 16 * sizeof(float);
+  Params params;
+  params.set("num_chunk", kChunks);
+  params.set("thread_count", 1U);
+  index_meta_.set_quantizer("PqInt4Quantizer", 0, params);
+  auto pq = std::make_shared<zvec::turbo::PqInt4Quantizer>();
+  ASSERT_EQ(0, pq->init(index_meta_, params));
+  prepare_index_holder(0, 64);
+  params_.set(CLUSTER_BUDGET_WORKSPACE, true);
+  for (bool buffered : {false, true}) {
+    SCOPED_TRACE(buffered);
+    if (buffered)
+      params_.set(CLUSTER_TRAINING_STORAGE_PATH,
+                  IVFUtility::GenerateRandomPath("ivf-pq4-training"));
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_, pq));
+    ASSERT_EQ(0, builder.train(threads_, holder_));
+    ASSERT_EQ(0, builder.build(threads_, holder_));
+
+    // Only graph construction should allocate the SDC table, even when
+    // retraining a quantizer that already held one for an older codebook.
+    const auto before = pool.external_used();
+    ASSERT_EQ(0, pq->prepare_build());
+    EXPECT_GE(pool.external_used(), before + kTableBytes);
+  }
 }
 
 TEST_F(IVFBuilderTest, FailedPostingPqWorkspaceCanBeRetried) {

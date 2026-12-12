@@ -102,7 +102,11 @@ class HnswStreamer : public IndexStreamer {
     return quantizer_ != nullptr;
   }
 
-  //! Reconstruct the persisted quantizer, sharing it with the interface layer.
+  const std::shared_ptr<zvec::turbo::Quantizer> &quantizer() const {
+    return quantizer_;
+  }
+
+  //! Reconstruct and validate the persisted quantizer.
   static int RestoreQuantizer(
       const IndexStorage::Pointer &storage, const IndexMeta &meta,
       std::shared_ptr<zvec::turbo::Quantizer> *quantizer);

@@ -72,7 +72,13 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
     return true;
   }
 
-  int train(IndexHolder::Pointer holder) override;
+  int train(IndexHolder::Pointer holder) override {
+    return train_impl(std::move(holder), /*precompute_sdc=*/true);
+  }
+
+  int train_for_encoding(IndexHolder::Pointer holder, int) override {
+    return train_impl(std::move(holder), /*precompute_sdc=*/false);
+  }
 
   // Rebuild the centroid-pair table for SDC before graph inserts.
   // Read-only ADC queries use their own LUT and do not need this table.
@@ -167,6 +173,8 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   int deserialize(const void *data, size_t len) override;
 
  private:
+  int train_impl(IndexHolder::Pointer holder, bool precompute_sdc);
+
   template <typename T>
   using ModelVector = ailego::ConditionalBudgetedVector<T>;
 

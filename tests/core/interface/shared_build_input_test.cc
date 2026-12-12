@@ -1137,6 +1137,85 @@ TEST_F(SharedBuildInputTest, BufferPoolIvfOpqHonorsFourMatrixSolverBudget) {
   ASSERT_EQ(0, target->close());
 }
 
+TEST_F(SharedBuildInputTest, BufferPoolHnswPqTrainingBudget) {
+  using namespace core_interface;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  auto check = [&](const PqQuantizerParam &pq, uint32_t dim, uint32_t count,
+                   size_t headroom) {
+    const auto name = "pq" + std::to_string(pq.num_bits) + "_" +
+                      std::to_string(count) + "_" + std::to_string(headroom);
+    SCOPED_TRACE(name);
+    auto source = build_flat_source(directory_ / (name + ".flat"), dim, count,
+                                    1.0F, bp);
+    auto param = HNSWIndexParamBuilder()
+                     .with_data_type(DataType::DT_FP32)
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_dimension(dim)
+                     .with_m(8)
+                     .with_ef_construction(16)
+                     .with_quantizer_param(pq)
+                     .build();
+    const auto path =
+        ailego::FileHelper::PathToUtf8(directory_ / (name + ".hnsw"));
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(path, {bp, true}));
+    {
+      ailego::MemoryReservation filler;
+      reserve_native_headroom(&filler, headroom);
+      ASSERT_EQ(0, target->merge({source}, {}));
+      ASSERT_EQ(count, target->get_doc_count());
+      ASSERT_EQ(0, target->flush());
+    }
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+    ASSERT_EQ(0, target->open(path, {bp, false, true}));
+    ASSERT_EQ(count, target->get_doc_count());
+    const auto row = make_row(dim, 3, 1.0F);
+    auto query = HNSWQueryParamBuilder().with_topk(5).with_ef_search(32).build();
+    SearchResult result;
+    ASSERT_EQ(0, target->search(VectorData{DenseVector{row.data()}}, query,
+                                &result));
+    EXPECT_EQ(5u, result.doc_list_.size());
+    ASSERT_EQ(0, target->close());
+
+    // Restore a fresh quantizer with less room than the 64-chunk PQ8 table.
+    auto writer = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, writer);
+    ailego::MemoryReservation filler;
+    reserve_native_headroom(&filler, 10UL << 20);
+    ASSERT_EQ(0, writer->open(path, {bp, false}));
+    ASSERT_EQ(0, writer->add(VectorData{DenseVector{row.data()}}, count));
+    EXPECT_EQ(count + 1, writer->get_doc_count());
+    ASSERT_EQ(0, writer->close());
+  };
+
+  // The 16 MiB sample cannot fit in the remaining 12 MiB.
+  for (int bits : {4, 8}) {
+    check(PqQuantizerParam(16, bits), 1024, 4096, 12UL << 20);
+  }
+
+  // The 6 MiB sample fits, but OPQ needs three copies on the heap path.
+  PqQuantizerParam opq(16, 4, /*rotate=*/true);
+  opq.opq_iter = opq.opq_pq_iter = 1;
+  check(opq, 256, 6144, 12UL << 20);
+
+  // A 64-chunk PQ8 SDC table would cost 16 MiB even for a tiny sample.
+  check(PqQuantizerParam(64, 8), 256, 6144, 12UL << 20);
+  check(PqQuantizerParam(64, 8), 128, 512, 8UL << 20);
+  // Leave only the scratch file metadata budget, with no room for its
+  // first page. Heap training must still use direct codebook distances.
+  const size_t metadata =
+      ailego::VecBufferPool::metadata_bytes_for_page_count(1, true);
+  check(PqQuantizerParam(64, 8), 128, 512, metadata);
+
+  // A 128 KiB input fits in memory even if the scratch store either cannot
+  // open or has almost no room for training after opening.
+  const size_t scratch = ailego::PoolPayloadBudget::storage_metadata_bytes(1);
+  check(PqQuantizerParam(16, 4), 256, 128, 2UL << 20);
+  check(PqQuantizerParam(16, 4), 256, 128, scratch + ailego::kVectorPageSize);
+}
+
 TEST_F(SharedBuildInputTest, BufferPoolHnswPqEncodeBudgetDenialIsRetryable) {
   using namespace core_interface;
   static constexpr auto mmap = StorageOptions::StorageType::kMMAP;
@@ -1659,6 +1738,119 @@ TEST_F(SharedBuildInputTest,
   hnsw_q->topk = 5;
   hnsw_q->ef_search = 16;
   verify_query_lut(*hnsw_param, hnsw_path, hnsw_q);
+}
+
+TEST_F(SharedBuildInputTest, IvfPqColdReadPreservesNoMemoryAndCanRetry) {
+  using namespace core_interface;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t kDim = 256;
+  auto param = IVFIndexParamBuilder()
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_dimension(kDim)
+                   .with_n_list(2)
+                   .with_n_iters(1)
+                   .with_quantizer_param(PqQuantizerParam(kDim, 4, false))
+                   .build();
+  const auto path = ailego::FileHelper::PathToUtf8(directory_ / "cold.ivf");
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {mmap, true}));
+  for (uint32_t id = 0; id < 640; ++id) {
+    const auto row = make_row(kDim, id);
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, index->train());
+  ASSERT_EQ(0, index->close());
+
+  auto reader = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, reader->open(path, {bp, false, true}));
+  auto query = std::make_shared<IVFQueryParam>();
+  query->is_linear = true;
+  query->topk = 5;
+  const auto row = make_row(kDim, 7);
+  const VectorData vector{DenseVector{row.data()}};
+  SearchResult result;
+  {
+    // The 16 KiB LUT fits even during reservation. At least one list has
+    // 320 codes, so its cold 10-block read requires 320 * 128 = 40 KiB.
+    ailego::MemoryReservation filler;
+    reserve_native_headroom(&filler, 36UL << 10);
+    EXPECT_EQ(core::IndexError_NoMemory, reader->search(vector, query, &result));
+    EXPECT_TRUE(result.doc_list_.empty());
+  }
+  ASSERT_EQ(0, reader->search(vector, query, &result));
+  EXPECT_EQ(5U, result.doc_list_.size());
+  ASSERT_EQ(0, reader->close());
+}
+
+TEST_F(SharedBuildInputTest, HnswPqReleasesQueryLutBeforeFlatRefinement) {
+  using namespace core_interface;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t kDim = 16384;
+  constexpr uint32_t kChunks = 32;
+  constexpr size_t kTopk = 3;
+  auto flat = build_flat_source(directory_ / "refine.flat", kDim, 32, 1.0F, bp);
+  auto param = HNSWIndexParamBuilder()
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_dimension(kDim)
+                   .with_m(8)
+                   .with_ef_construction(16)
+                   .with_quantizer_param(PqQuantizerParam(kChunks, 8))
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const auto path = ailego::FileHelper::PathToUtf8(directory_ / "refine.hnsw");
+  ASSERT_EQ(0, index->open(path, {bp, true}));
+  ASSERT_EQ(0, index->merge({flat}, {}));
+  ASSERT_EQ(0, index->flush());
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(path, {bp, false, true}));
+
+  auto refiner = std::make_shared<RefinerParam>();
+  refiner->reference_index = flat;
+  refiner->scale_factor_ = 4.0F;
+  auto params = HNSWQueryParamBuilder()
+                    .with_topk(kTopk)
+                    .with_ef_search(16)
+                    .with_refiner_param(refiner)
+                    .build();
+  const auto row = make_row(kDim, 0, 1.0F);
+  const VectorData query{DenseVector{row.data()}};
+  SearchResult expected;
+  ASSERT_EQ(0, index->search(query, params, &expected));
+  ASSERT_EQ(kTopk, expected.doc_list_.size());
+
+  // Allow the 32 KiB PQ8 LUT (including its temporary reserve charge) or a
+  // 64 KiB Flat row spanning multiple pages, but not both at the same time.
+  {
+    ailego::MemoryReservation filler;
+    reserve_native_headroom(&filler, 80UL << 10);
+    SearchResult result;
+    ASSERT_EQ(0, index->search(query, params, &result));
+    ASSERT_EQ(kTopk, result.doc_list_.size());
+    for (size_t i = 0; i < kTopk; ++i) {
+      EXPECT_EQ(expected.doc_list_[i].key(), result.doc_list_[i].key());
+      EXPECT_FLOAT_EQ(expected.doc_list_[i].score(),
+                      result.doc_list_[i].score());
+    }
+  }
+  {
+    ailego::MemoryReservation filler;
+    reserve_native_headroom(&filler, 80UL << 10);
+    std::array<int64_t, kTopk> ids{};
+    std::array<float, kTopk> scores{};
+    ASSERT_EQ(0, index->search_internal_ids(query, params, ids.data(),
+                                            scores.data()));
+    for (size_t i = 0; i < kTopk; ++i) {
+      EXPECT_EQ(static_cast<int64_t>(expected.doc_list_[i].key()), ids[i]);
+      EXPECT_FLOAT_EQ(expected.doc_list_[i].score(), scores[i]);
+    }
+  }
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, flat->close());
 }
 
 TEST_F(SharedBuildInputTest,
