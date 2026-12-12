@@ -14,12 +14,78 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
+#include <zvec/ailego/buffer/memory_reservation.h>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/turbo/turbo.h>
 
 namespace zvec {
 namespace turbo {
+
+using SerializationSink = std::function<int(const void *, size_t)>;
+
+inline int WriteSerialized(const SerializationSink &sink, const void *data,
+                           size_t bytes) {
+  if (!sink) return core::IndexError_InvalidArgument;
+  const auto *p = static_cast<const char *>(data);
+  while (bytes) {
+    const size_t n = std::min<size_t>(bytes, 64 * 1024);
+    const int ret = sink(p, n);
+    if (ret != 0) return ret;
+    p += n;
+    bytes -= n;
+  }
+  return 0;
+}
+
+// Admit the string during serialization and publish it only after emission
+// succeeds.
+template <typename Emit>
+int SerializeString(size_t bytes, const Emit &emit, std::string *out,
+                    bool budgeted = false) try {
+  if (!out) return core::IndexError_InvalidArgument;
+  ailego::MemoryReservation reservation;
+  if (budgeted) {
+    reservation.add_array(bytes, 2);
+    reservation.add(32);
+  }
+  std::string candidate(bytes, '\0');
+  size_t offset = 0;
+  int ret = emit([&](const void *data, size_t n) -> int {
+    if (n > bytes - offset) return core::IndexError_InvalidLength;
+    if (n) std::memcpy(candidate.data() + offset, data, n);
+    offset += n;
+    return 0;
+  });
+  if (ret != 0) return ret;
+  if (offset != bytes) return core::IndexError_InvalidLength;
+  out->swap(candidate);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+}
+
+// A sizing hint, not a reservation: BudgetedAllocator still arbitrates
+// concurrent allocations. Leave room for I/O pages and nested workspaces.
+inline size_t TrainingTileRows(size_t rows, size_t row_bytes,
+                               size_t simultaneous_buffers,
+                               size_t byte_limit = 256 * 1024) {
+  if (!rows || !row_bytes || !simultaneous_buffers) return 0;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  size_t available = pool.capacity();
+  if (available) {
+    for (size_t fixed : {pool.metadata_used(), pool.external_used()})
+      available = fixed >= available ? 0 : available - fixed;
+    constexpr size_t kIoReserve = 64 * 1024;
+    available = available > kIoReserve ? available - kIoReserve : 0;
+    byte_limit = std::min(byte_limit, available / simultaneous_buffers / 2);
+  }
+  return std::min(rows, std::max<size_t>(1, byte_limit / row_bytes));
+}
 
 //! Magic number ('ROTR') stamped at the start of a serialized rotator blob.
 constexpr uint32_t kRotatorMagic = 0x52544F52u;

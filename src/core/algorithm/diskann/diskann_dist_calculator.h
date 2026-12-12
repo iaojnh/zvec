@@ -35,6 +35,12 @@ class DistCalculator {
   typedef std::shared_ptr<DistCalculator> Pointer;
 
  public:
+  static bool uses_cosine_adc(const IndexMeta &meta,
+                              const IndexMetric::Pointer &measure) {
+    return meta.metric_name() == "Cosine" &&
+           (!measure || measure->name() == "Cosine");
+  }
+
   //! Constructor
   DistCalculator(const DiskAnnEntity *entity, const IndexMeta &meta,
                  const IndexMetric::Pointer &measure,
@@ -128,7 +134,9 @@ class DistCalculator {
                       uint32_t code_size,
                       IndexStorage::Segment::Pointer paged_codes = nullptr,
                       ailego::VecBufferPool *pool = nullptr,
-                      const float *inverse_norms = nullptr) {
+                      const float *inverse_norms = nullptr,
+                      const float *centroid_norms = nullptr) {
+    centroid_norms_ = centroid_norms;
     inverse_norms_ = inverse_norms;
     quantizer_ = quantizer;
     quant_codes_ = codes;
@@ -145,8 +153,9 @@ class DistCalculator {
     quant_query_scratch_.resize(quantizer_->quantized_query_vector_length() *
                                 (cosine_pq_ && !inverse_norms_ ? 2 : 1));
     if (cosine_pq_ &&
-        cosine_pq_->quantize_cosine_query(
-            query_rotated, quant_query_scratch_.data(), !inverse_norms_)) {
+        cosine_pq_->quantize_cosine_query(query_rotated,
+                                          quant_query_scratch_.data(),
+                                          !inverse_norms_, centroid_norms_)) {
       return 0;
     }
     cosine_pq_ = nullptr;
@@ -245,8 +254,7 @@ class DistCalculator {
   void bind_distance(const IndexMeta &meta, const IndexMetric::Pointer &measure,
                      const turbo::Quantizer::Pointer &external_quantizer) {
     data_quantizer_.reset();
-    cosine_metric_ =
-        meta.metric_name() == "Cosine" && measure->name() == "Cosine";
+    cosine_metric_ = uses_cosine_adc(meta, measure);
 
     // load(storage, metric) and IndexFlow can override the persisted metric.
     // A quantizer chosen for that persisted metric must not replace the
@@ -321,6 +329,7 @@ class DistCalculator {
   const turbo::PqInt8Quantizer *cosine_pq_{nullptr};
   bool cosine_metric_{false};
   const float *inverse_norms_{nullptr};
+  const float *centroid_norms_{nullptr};
   const uint8_t *quant_codes_{nullptr};
   uint32_t quant_code_size_{0};
 

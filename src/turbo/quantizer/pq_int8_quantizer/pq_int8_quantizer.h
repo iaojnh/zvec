@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_meta.h>
@@ -45,6 +46,8 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   int init(const IndexMeta &meta, const ailego::Params &params) override;
 
+  int set_budget_memory(bool enabled) override;
+
   const IndexMeta &meta() const override {
     return meta_;
   }
@@ -65,13 +68,17 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
     return true;
   }
 
-  int train(IndexHolder::Pointer holder) override;
+  int train(IndexHolder::Pointer holder) override {
+    return train_impl(std::move(holder), use_sdc_table());
+  }
 
-  // Rebuild the centroid-pair table for SDC before graph inserts.
-  // Read-only ADC queries use their own LUT and do not need this table.
+  int train_for_encoding(IndexHolder::Pointer holder, int) override {
+    return train_impl(std::move(holder), /*precompute_sdc=*/false);
+  }
+
+  // A writable reopen can restore the codebook without a training session.
   int prepare_build() override {
-    if (dist_table_.empty()) compute_dist_table();
-    return 0;
+    return use_sdc_table() && dist_table_.empty() ? compute_dist_table() : 0;
   }
 
   size_t quantized_datapoint_vector_length() const override {
@@ -84,13 +91,20 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   void quantize_data(const void *input, void *output) const override;
 
+  int prepare_encode_workspace(QuantizeWorkspace &workspace) const override;
+  int quantize_data(const void *input, void *output,
+                    QuantizeWorkspace &workspace) const override;
+
   void quantize_query(const void *input, void *output) const override;
 
   // Optional cosine ADC for uncentered/unrotated codebooks. Its query LUT
   // uses two floats per centroid: negative dot/query norm and squared norm.
   // It does not change the regular metric, codes, or serialization format.
+  // A cosine reader can reuse these norms for the lifetime of its codebook.
+  ailego::ConditionalBudgetedVector<float> cosine_centroid_norms() const;
   bool quantize_cosine_query(const void *input, void *output,
-                             bool include_norms = true) const;
+                             bool include_norms = true,
+                             const float *centroid_norms = nullptr) const;
   bool cosine_inverse_norms(const uint8_t *codes, size_t count, size_t stride,
                             float *output) const;
   void cosine_distance_batch(const void *const *codes, const void *query_lut,
@@ -131,9 +145,13 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   int dequantize(const void *in, const IndexQueryMeta &qmeta,
                  std::string *out) const override;
+  int dequantize(const void *in, const IndexQueryMeta &qmeta, std::string *out,
+                 QuantizeWorkspace &workspace) const override;
 
   DistanceImpl distance(const void *query,
                         const IndexQueryMeta &qmeta) const override;
+  DistanceImpl distance_borrowed(const void *query,
+                                 const IndexQueryMeta &qmeta) const override;
 
   DistanceImpl sym_distance(const void *query,
                             const IndexQueryMeta &qmeta) const;
@@ -152,6 +170,8 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   }
 
   int serialize(std::string *out) const override;
+  size_t serialized_size() const override;
+  int serialize_to(const SerializationSink &sink) const override;
 
   int deserialize(std::string &in) override;
 
@@ -163,6 +183,23 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   int import_codebook(const void *data, size_t len) override;
 
  private:
+  // Test access must preserve member access levels: MSVC encodes them in
+  // out-of-line member symbols.
+  friend class PqInt8QuantizerTestAccess;
+
+  template <typename T>
+  using ModelVector = ailego::ConditionalBudgetedVector<T>;
+
+  template <typename T>
+  ailego::ConditionalBudgetedAllocator<T> model_alloc(bool budgeted) const {
+    return ailego::ConditionalBudgetedAllocator<T>(budgeted);
+  }
+
+  template <typename T>
+  ailego::ConditionalBudgetedAllocator<T> model_alloc() const {
+    return model_alloc<T>(budget_memory_);
+  }
+
   //! Match legacy DiskAnn chunking: distribute the remainder to leading chunks.
   //! original_dim_ and num_chunk_ must satisfy 1 <= num_chunk_ <=
   //! original_dim_.
@@ -179,12 +216,17 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   //! iterations (the OPQ loop trains with a smaller cap per round).
   template <typename T>
   void train_chunk(const T *data, size_t num, size_t stride, size_t sub_idx,
-                   uint32_t max_iters, const void *const *rows);
+                   uint32_t max_iters, const void *const *rows,
+                   bool budget_workspace);
 
   //! Train every chunk of \p data in parallel (one KMeans per chunk).
   //! This is OPQ step 2: fix the rotation matrix, train the codebook.
   void train_all_chunks(const void *data, size_t num, size_t stride,
-                        uint32_t max_iters, const void *const *rows = nullptr);
+                        uint32_t max_iters, bool budget_workspace,
+                        const void *const *rows = nullptr);
+
+  template <class T>
+  int train_buffered(const IndexHolder::Pointer &holder, size_t num);
 
   //! Encode \p rotated with the current codebook and write the reconstruction
   //! back into \p x_hat (num * original_dim floats, rotated space).  Returns
@@ -210,16 +252,31 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   template <typename T>
   void subtract_center(T *vec) const;
 
+  int train_impl(IndexHolder::Pointer holder, bool precompute_sdc);
+
+  // Buffer Pool targets score centroid pairs directly even after falling
+  // back to in-memory training or restoring a serialized codebook.
+  bool use_sdc_table() const {
+    return precompute_sdc_ && !budget_memory_ && !buffered_training_;
+  }
+
   //! Compute the centroid-to-centroid distance table for SDC.
-  void compute_dist_table();
+  int compute_dist_table();
 
   //! Compute the squared norms of all sub-centroids ([num_chunk * 256]).
-  //! Called after train() and deserialize() when centroids are available.
-  void compute_sub_centroid_norms();
+  void compute_sub_centroid_norms(float *norms) const;
+
+  bool supports_cosine_adc() const {
+    return initialized_ && num_chunk_ && !use_zero_mean_ && !opq_.enabled() &&
+           centroid_ptrs_cache_.size() == num_chunk_;
+  }
 
   //! Build centroid_ptrs_cache_ from current centroids_.
   //! Called after train() and deserialize() when centroids are available.
   void build_centroid_ptrs_cache();
+  void build_centroid_ptrs_cache(
+      const uint8_t *base, bool budgeted,
+      ModelVector<ModelVector<const void *>> *out) const;
 
   //! Re-dispatch kernels and batch distance functions (init/deserialize).
   //! Yields kErrUnsupported if any of them is unavailable for the configured
@@ -257,8 +314,8 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   //! from all vectors (train, encode, query) and added back on dequantize.
   bool use_zero_mean_{false};
 
-  //! Precompute the SDC table after training (default). ADC-only builders
-  //! can opt out; SDC then computes distances directly from the codebook.
+  //! Encoding-only builders can skip the SDC table. The default preserves
+  //! symmetric PQ distance support for other build-time consumers.
   bool precompute_sdc_{true};
 
   //! Set by a successful init().  deserialize() requires it: the metric policy
@@ -269,33 +326,28 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   IndexMeta meta_{};
   uint32_t original_dim_{0};
   uint32_t num_chunk_{0};
-  std::vector<uint32_t> chunk_offsets_;
+  ModelVector<uint32_t> chunk_offsets_{model_alloc<uint32_t>(false)};
 
   //! Centroids stored as raw bytes in the original data type:
   //! consecutive [kNumCentroids][chunk_dim(m)] blocks, totaling
   //! kNumCentroids * original_dim_ * sizeof(T) bytes.
   //! T = float for kFp32, ailego::Float16 for kFp16.
-  std::vector<uint8_t> centroids_;
+  ModelVector<uint8_t> centroids_{model_alloc<uint8_t>(false)};
 
   //! Global centroid (per-dimension mean) for zero-mean centering.
   //! Size: original_dim_ floats.  Only populated when use_zero_mean_ = true.
-  std::vector<float> centroid_;
+  ModelVector<float> centroid_{model_alloc<float>(false)};
 
   //! Centroid-to-centroid distance table for SDC:
   //! [num_chunk * kNumCentroids * kNumCentroids]
-  std::vector<float> dist_table_;
-
-  //! Squared norms of the sub-centroids: [num_chunk * kNumCentroids],
-  //! entry [m * 256 + j] = ||c_m[j]||^2.  Used by the precomputed
-  //! residual distance table (build_centroid_distance_table /
-  //! quantize_precomputed_query).
-  std::vector<float> sub_centroid_norms_;
+  ModelVector<float> dist_table_{model_alloc<float>(false)};
 
   //! Pre-built centroid pointer arrays for each chunk.
   //! Layout: centroid_ptrs_cache_[sub_idx][centroid_idx] = pointer to centroid.
   //! Built once during init/deserialize, reused by compute_dist_table
   //! and quantize_query to avoid repeated allocations.
-  std::vector<std::vector<const void *>> centroid_ptrs_cache_;
+  ModelVector<ModelVector<const void *>> centroid_ptrs_cache_{
+      model_alloc<ModelVector<const void *>>(false)};
 
   //! ISA-dispatched kernel function pointers (ADC / SDC / Batch ADC).
   CodebookAsymmetricDistanceFunc adc_fn_{nullptr};

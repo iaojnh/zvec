@@ -12,9 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <random>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 
@@ -33,13 +40,227 @@ using SmallInnerProductKmeans =
 using SmallInnerProductKmc2Generator =
     turbo::Kmc2CentroidsGenerator<SmallInnerProductKmeans, ailego::ThreadPool>;
 
+TEST(KmeansContext, ResetsWithinSingleRoundBudget) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+  ailego::MemoryReservation filler;
+  ASSERT_GT(pool.available(), 192UL << 10);
+  filler.add(pool.available() - (192UL << 10));
+  const size_t baseline = pool.external_used();
+
+  auto check = [&](auto context) {
+    // One set of double accumulators needs 128 KiB. Two cannot coexist.
+    constexpr size_t kDim = 2048;
+    constexpr size_t kClusters = 8;
+    using Store = typename decltype(context)::StoreType;
+    std::array<Store, kDim> row{};
+    row.fill(1);
+    ASSERT_NO_THROW(context.reset(kClusters, kDim, true));
+    const size_t used = pool.external_used();
+    ASSERT_GE(used - baseline, kClusters * kDim * sizeof(double));
+    for (size_t round = 0; round < 3; ++round) {
+      context[0].append(row.data(), kDim, 3.0f);
+      ASSERT_NO_THROW(context.reset(kClusters, kDim, true));
+      EXPECT_EQ(used, pool.external_used());
+      EXPECT_EQ(0u, context[0].count());
+      EXPECT_DOUBLE_EQ(0.0, context[0].cost());
+      std::array<Store, kDim> zero{};
+      context[0].append(zero.data(), kDim, 0.0f);
+      context[0].centroid(zero.data(), kDim);
+      EXPECT_EQ(Store{}, zero[0]);
+    }
+    context.reset(kClusters, kDim, false);
+    EXPECT_EQ(baseline, pool.external_used());
+  };
+  check(turbo::NumericalKmeansContext<float>{});
+  check(turbo::NumericalInnerProductKmeansContext<float>{});
+  check(turbo::NibbleKmeansContext<int32_t>{});
+  check(turbo::NibbleInnerProductKmeansContext<int32_t>{});
+}
+
+namespace {
+
+class TestLloydMatrix : public ailego::LloydClusterMatrixStorage {
+ public:
+  int write(size_t offset, const void *data, size_t bytes) override {
+    write_usage = ailego::MemoryLimitPool::get_instance().external_used();
+    contents.resize(offset + bytes);
+    std::memcpy(contents.data() + offset, data, bytes);
+    return 0;
+  }
+  int read(size_t offset, void *out, size_t bytes) const override {
+    read_usage = ailego::MemoryLimitPool::get_instance().external_used();
+    if (offset > contents.size() || bytes > contents.size() - offset) return -1;
+    std::memcpy(out, contents.data() + offset, bytes);
+    return 0;
+  }
+  size_t write_usage{0};
+  mutable std::atomic<size_t> read_usage{0};
+  std::vector<char> contents;
+};
+
+TEST(LloydMatrix, ChargesOnlyLiveBatchesAndPreservesLayout) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  ailego::ThreadPool threads(1, false);
+  constexpr size_t dim = 256;
+  const size_t baseline = pool.external_used();
+  auto check = [&](auto &algorithm, size_t row_bytes, bool budgeted) {
+    using Algorithm = std::decay_t<decltype(algorithm)>;
+    using Store = typename Algorithm::StoreType;
+    const size_t batch = Algorithm::BatchCount * row_bytes;
+    auto matrix = std::make_shared<TestLloydMatrix>();
+    algorithm.set_budgeted(budgeted);
+    algorithm.set_feature_matrix_storage(matrix);
+    std::vector<Store> row(row_bytes / sizeof(Store));
+    for (size_t i = 0; i < row.size(); ++i) row[i] = static_cast<Store>(i % 7);
+    for (size_t i = 0; i < 2 * Algorithm::BatchCount; ++i) {
+      algorithm.append(row.data(), dim);
+    }
+    ASSERT_EQ(0, algorithm.matrix_status());
+    ASSERT_EQ(2 * batch, matrix->contents.size());
+    const size_t write = matrix->write_usage - baseline;
+    if (budgeted) {
+      EXPECT_GE(write, batch);
+      EXPECT_LT(write, 2 * batch);
+    } else {
+      EXPECT_EQ(0u, write);
+    }
+
+    algorithm.init_centroids(threads);
+    ASSERT_EQ(0, algorithm.matrix_status());
+    // The first read has released the writer and has no output rows yet.
+    EXPECT_EQ(write, matrix->read_usage.load() - baseline);
+    EXPECT_EQ(baseline, pool.external_used());
+    // On a second read in one K-MC2 task, both batches are still live.
+    using Generator =
+        turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool>;
+    typename Algorithm::ContainerType benches(dim);
+    ASSERT_TRUE(Generator::RandomSelectBenches(&algorithm, 2, &benches));
+    EXPECT_EQ(2 * write, matrix->read_usage.load() - baseline);
+    EXPECT_EQ(baseline, pool.external_used());
+    ASSERT_EQ(1u, algorithm.centroids().count());
+    EXPECT_EQ(0, std::memcmp(algorithm.centroids()[0], row.data(), row_bytes));
+    double cost = -1;
+    ASSERT_TRUE(algorithm.cluster_once(threads, &cost));
+    EXPECT_DOUBLE_EQ(0.0, cost);
+    EXPECT_EQ(2 * Algorithm::BatchCount, algorithm.context()[0].count());
+  };
+  for (bool budgeted : {false, true}) {
+    SCOPED_TRACE(budgeted);
+    {
+      turbo::NumericalKmeans<float, ailego::ThreadPool> dense(1, dim);
+      check(dense, dim * sizeof(float), budgeted);
+    }
+    {
+      turbo::NibbleKmeans<int32_t, ailego::ThreadPool> packed(1, dim);
+      check(packed, dim / 2, budgeted);
+    }
+    EXPECT_EQ(baseline, pool.external_used());
+  }
+}
+
+TEST(LloydMatrix, RejectsOverBudgetBatchesAndReleasesScratch) {
+  using Algorithm = turbo::NumericalKmeans<float, ailego::ThreadPool>;
+  constexpr size_t dim = 256;
+  constexpr size_t batch = Algorithm::BatchCount * dim * sizeof(float);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  ailego::ThreadPool threads(1, false);
+  const size_t baseline = pool.external_used();
+  std::array<float, dim> row{};
+  auto matrix = std::make_shared<TestLloydMatrix>();
+  {
+    Algorithm algorithm(1, dim);
+    algorithm.set_budgeted(true);
+    algorithm.set_feature_matrix_storage(matrix);
+    for (size_t i = 1; i < Algorithm::BatchCount; ++i)
+      algorithm.append(row.data(), dim);
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), batch / 2);
+    filler.add(pool.available() - batch / 2);
+    // Synchronous import propagates allocation failure to the training caller.
+    EXPECT_THROW(algorithm.append(row.data(), dim), std::bad_alloc);
+    EXPECT_TRUE(matrix->contents.empty());
+    EXPECT_EQ(0u, algorithm.feature_matrix_count());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+  {
+    Algorithm algorithm(1, dim);
+    algorithm.set_budgeted(true);
+    algorithm.set_feature_matrix_storage(matrix);
+    for (size_t i = 0; i < Algorithm::BatchCount; ++i)
+      algorithm.append(row.data(), dim);
+    algorithm.mutable_centroids()->append(row.data(), dim);
+    // With a supplied centroid, cluster_once must release the writer before
+    // reading. One batch fits after that release, but two do not.
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), batch / 2);
+    filler.add(pool.available() - batch / 2);
+    double cost = 0;
+    EXPECT_FALSE(algorithm.cluster_once(threads, &cost));
+    EXPECT_GT(matrix->read_usage.load(), 0u);
+    EXPECT_EQ(Algorithm::kWorkspaceNoMemory, algorithm.matrix_status());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+}  // namespace
+
+TEST(NumericalKmeans, MatrixAssignmentsMatchScalarWithNanAndTies) {
+  using Context = turbo::NumericalKmeansContext<float, 4>;
+  using Algorithm = ailego::LloydCluster<float, ailego::ThreadPool, Context,
+                                         ailego::NumericalVectorArray<float>>;
+  ailego::ThreadPool pool(1, false);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  // Duplicate centers occur within and across centroid blocks. The final
+  // center also exercises the non-transposed trailing-center path.
+  const float centers[] = {nan, 0.0f, 0.0f, 2.0f, nan, 2.0f, 4.0f, nan, 8.0f};
+  const float features[] = {
+      0.0f, 1.0f, nan,  3.0f, -0.0f, 2.0f,
+      5.0f, 8.0f, 9.0f, inf,  -inf,  std::numeric_limits<float>::max(),
+      0.0f};
+  std::array<size_t, 9> expected{};
+  double expected_cost = 0.0;
+  for (float feature : features) {
+    Algorithm scalar(9, 1);
+    for (float center : centers) scalar.mutable_centroids()->append(&center, 1);
+    scalar.append(&feature, 1);
+    double cost = 0.0;
+    ASSERT_TRUE(scalar.cluster_once(pool, &cost));
+    expected_cost += cost;
+    for (size_t i = 0; i < expected.size(); ++i)
+      expected[i] += scalar.context()[i].count();
+  }
+  EXPECT_EQ((std::array<size_t, 9>{4, 4, 0, 2, 0, 0, 1, 0, 2}), expected);
+  Algorithm matrix(9, 1);
+  for (float center : centers) matrix.mutable_centroids()->append(&center, 1);
+  for (float feature : features) matrix.append(&feature, 1);
+  double cost = 0.0;
+  ASSERT_TRUE(matrix.cluster_once(pool, &cost));
+  EXPECT_DOUBLE_EQ(expected_cost, cost);
+  for (size_t i = 0; i < expected.size(); ++i)
+    EXPECT_EQ(expected[i], matrix.context()[i].count()) << "centroid=" << i;
+}
+
 TEST(NumericalInnerProductKmeans, Kmc2UsesCosineWeightForNormalizedVectors) {
   SmallInnerProductKmeans kmeans(1, 2, true);
   const float centroid[] = {1.0f, 0.0f};
   const float feature[] = {0.6f, 0.8f};
   kmeans.mutable_centroids()->append(centroid, 2);
 
-  std::vector<float> centroid_norms;
+  ailego::ConditionalBudgetedVector<float> centroid_norms(
+      ailego::ConditionalBudgetedAllocator<float>(false));
   SmallInnerProductKmc2Generator::UpdateCentroidNorms(&kmeans, &centroid_norms);
   float weight = 0.0f;
   SmallInnerProductKmc2Generator::UpdateBenchScores(
@@ -54,7 +275,8 @@ TEST(NumericalInnerProductKmeans, Kmc2UsesNonNegativeWeightForRawVectors) {
   const float feature[] = {6.0f, 8.0f};
   kmeans.mutable_centroids()->append(centroid, 2);
 
-  std::vector<float> centroid_norms;
+  ailego::ConditionalBudgetedVector<float> centroid_norms(
+      ailego::ConditionalBudgetedAllocator<float>(false));
   SmallInnerProductKmc2Generator::UpdateCentroidNorms(&kmeans, &centroid_norms);
   float weight = 0.0f;
   SmallInnerProductKmc2Generator::UpdateBenchScores(
@@ -71,7 +293,8 @@ TEST(NumericalInnerProductKmeans, Kmc2NormalizesEachCandidateCentroid) {
     kmeans.mutable_centroids()->append(centroid, 2);
   }
 
-  std::vector<float> centroid_norms;
+  ailego::ConditionalBudgetedVector<float> centroid_norms(
+      ailego::ConditionalBudgetedAllocator<float>(false));
   SmallInnerProductKmc2Generator::UpdateCentroidNorms(&kmeans, &centroid_norms);
   float weight = 0.0f;
   SmallInnerProductKmc2Generator::UpdateBenchScores(
@@ -111,7 +334,8 @@ TEST(NumericalInnerProductKmeans, Afkmc2UsesNonNegativeWeightForRawVectors) {
 
 TEST(NumericalInnerProductKmeans,
      Afkmc2UsesUniformProbabilitiesForZeroWeights) {
-  std::vector<float> probabilities = {0.0f, 0.0f};
+  ailego::ConditionalBudgetedVector<float> probabilities(
+      {0.0f, 0.0f}, ailego::ConditionalBudgetedAllocator<float>(false));
 
   SmallInnerProductKmc2Generator::NormalizeProbabilities(&probabilities);
 
@@ -126,7 +350,8 @@ TEST(NumericalInnerProductKmeans, NonSphericalKmc2KeepsInnerProductScore) {
   const float feature[] = {0.6f, 0.8f};
   kmeans.mutable_centroids()->append(centroid, 2);
 
-  std::vector<float> centroid_norms;
+  ailego::ConditionalBudgetedVector<float> centroid_norms(
+      ailego::ConditionalBudgetedAllocator<float>(false));
   SmallInnerProductKmc2Generator::UpdateCentroidNorms(&kmeans, &centroid_norms);
   float weight = 0.0f;
   SmallInnerProductKmc2Generator::UpdateBenchScores(
@@ -305,6 +530,7 @@ TEST(NibbleKmeans, INT4_General) {
 
   auto &cluster1 = kmeans1.context().clusters();
   auto &cluster2 = kmeans2.context().clusters();
+  ASSERT_EQ(cluster1.size(), cluster2.size());
   for (size_t i = 0; i < cluster1.size(); ++i) {
     // printf("(%zu) INT8 %f: %zu\n", i, cluster1[i].cost(),
     //        cluster1[i].count());

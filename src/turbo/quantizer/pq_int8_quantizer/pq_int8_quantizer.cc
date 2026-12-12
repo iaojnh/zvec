@@ -19,12 +19,18 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <vector>
+#include <ailego/pattern/defer.h>
+#include <ailego/pattern/scope_guard.h>
 #include <turbo/algorithm/kmeans.h>
 #include <turbo/norm/normalizer.h>
-#include <zvec/ailego/internal/platform.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_threads.h>
+#include "core/utility/budgeted_input_policy.h"
+#include "quantizer/common/pq_buffered_training.h"
 #include "quantizer/common/pq_training_samples.h"
 
 namespace zvec {
@@ -103,8 +109,55 @@ int PqInt8Quantizer::setup_functions() {
   return 0;
 }
 
-int PqInt8Quantizer::init(const IndexMeta &meta, const ailego::Params &params) {
+int PqInt8Quantizer::set_budget_memory(bool enabled) try {
+  if (enabled == budget_memory_) return 0;
+  ModelVector<uint32_t> next_offsets(chunk_offsets_.begin(),
+                                     chunk_offsets_.end(),
+                                     model_alloc<uint32_t>(enabled));
+  ModelVector<uint8_t> next_centroids(centroids_.begin(), centroids_.end(),
+                                      model_alloc<uint8_t>(enabled));
+  ModelVector<float> next_centroid(centroid_.begin(), centroid_.end(),
+                                   model_alloc<float>(enabled));
+  // Entering the pool drops the optional SDC table. On leaving the pool,
+  // prepare_build() can rebuild it before graph inserts.
+  ModelVector<float> next_dist_table(model_alloc<float>(enabled));
+  ModelVector<ModelVector<const void *>> next_cache(
+      model_alloc<ModelVector<const void *>>(enabled));
+  if (!centroid_ptrs_cache_.empty()) {
+    build_centroid_ptrs_cache(next_centroids.data(), enabled, &next_cache);
+  }
+  const int ret = opq_.set_budget_memory(enabled);
+  if (ret != 0) return ret;
+  chunk_offsets_.swap(next_offsets);
+  centroids_.swap(next_centroids);
+  centroid_.swap(next_centroid);
+  dist_table_.swap(next_dist_table);
+  centroid_ptrs_cache_.swap(next_cache);
+  budget_memory_ = enabled;
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+}
+
+int PqInt8Quantizer::init(const IndexMeta &meta,
+                          const ailego::Params &params) try {
   initialized_ = false;
+  auto clear_model = [this] {
+    ModelVector<ModelVector<const void *>>(
+        model_alloc<ModelVector<const void *>>())
+        .swap(centroid_ptrs_cache_);
+    ModelVector<uint8_t>(model_alloc<uint8_t>()).swap(centroids_);
+    ModelVector<float>(model_alloc<float>()).swap(centroid_);
+    ModelVector<uint32_t>(model_alloc<uint32_t>()).swap(chunk_offsets_);
+    ModelVector<float>(model_alloc<float>()).swap(dist_table_);
+    opq_ = PqOpq{};
+    opq_.set_budget_memory(budget_memory_);
+  };
+  clear_model();
+  auto rollback = ailego::ScopeGuard::Make([&] {
+    if (!initialized_) clear_model();
+  });
+  if (!init_buffered_training(params)) return kErrUnsupported;
   meta_ = meta;
 
   // Map core IndexMeta::DataType to turbo DataType.
@@ -129,6 +182,7 @@ int PqInt8Quantizer::init(const IndexMeta &meta, const ailego::Params &params) {
   }
 
   num_chunk_ = nsq;
+
   setup_chunk_offsets();
 
   // Pre-allocate centroids as raw bytes in the original data type.
@@ -146,10 +200,10 @@ int PqInt8Quantizer::init(const IndexMeta &meta, const ailego::Params &params) {
   params.get("epsilon", &epsilon_);
   params.get("use_zero_mean", &use_zero_mean_);
   precompute_sdc_ = true;
-  params.get("precompute_sdc", &precompute_sdc_);
-  // Reinitialization must release a previously trained table, including its
-  // capacity, before allocating training samples for the new codebook.
-  std::vector<float>().swap(dist_table_);
+  if (params.has("precompute_sdc") &&
+      !params.get<bool>("precompute_sdc", &precompute_sdc_)) {
+    return kErrUnsupported;
+  }
 
   int opq_ret = opq_.init(original_dim_, input_data_type_, params);
   if (opq_ret != 0) return opq_ret;
@@ -165,6 +219,8 @@ int PqInt8Quantizer::init(const IndexMeta &meta, const ailego::Params &params) {
   meta_.set_extra_meta_size(extra_meta_size_);
   initialized_ = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 void PqInt8Quantizer::setup_chunk_offsets() {
@@ -185,7 +241,8 @@ void PqInt8Quantizer::setup_chunk_offsets() {
 template <typename T>
 void PqInt8Quantizer::train_chunk(const T *data, size_t num, size_t stride,
                                   size_t sub_idx, uint32_t max_iters,
-                                  const void *const *rows) {
+                                  const void *const *rows,
+                                  bool budget_workspace) {
   const size_t k = kNumCentroids;
   const size_t d = chunk_dim(sub_idx);
   const size_t offset = chunk_offsets_[sub_idx];
@@ -194,6 +251,7 @@ void PqInt8Quantizer::train_chunk(const T *data, size_t num, size_t stride,
   // Non-spherical L2 KMeans: the PQ codebook must minimize L2 reconstruction
   // error, so centroids are the true (magnitude-preserving) means.
   turbo::NumericalKmeans<T, SingleQueueIndexThreads> algorithm(k, d);
+  algorithm.set_budgeted(budget_workspace);
 
   // Append sub-vectors (NumericalKmeans handles transpose internally)
   for (size_t i = 0; i < num; ++i) {
@@ -230,6 +288,9 @@ void PqInt8Quantizer::train_chunk(const T *data, size_t num, size_t stride,
     }
   }
 
+  // Workspace failures in nested KMeans tasks are recorded instead of thrown.
+  if (algorithm.matrix_status() != 0) throw std::bad_alloc();
+
   // Extract centroids into the flat centroids_ byte buffer
   const auto &cents = algorithm.centroids();
   for (size_t c = 0; c < cents.count(); ++c) {
@@ -237,15 +298,46 @@ void PqInt8Quantizer::train_chunk(const T *data, size_t num, size_t stride,
   }
 }
 
-int PqInt8Quantizer::train(IndexHolder::Pointer holder) {
-  if (!holder) {
+template <class T>
+int PqInt8Quantizer::train_buffered(const IndexHolder::Pointer &holder,
+                                    size_t num) {
+  const PqBufferedTrainingOptions options{
+      "PqInt8Quantizer",
+      original_dim_,
+      ModelVector<uint32_t>(chunk_offsets_.begin(), chunk_offsets_.end(),
+                            model_alloc<uint32_t>(true)),
+      kNumCentroids,
+      kMaxTrainVectors,
+      kMaxKmeansIters,
+      thread_count_,
+      markov_chain_length_,
+      epsilon_,
+      meta_.metric_name() == "Cosine",
+      use_zero_mean_,
+      training_scratch_prefix_};
+  return TrainPqBuffered<T>(
+      holder, num, options, centroids_, centroid_, opq_,
+      [this]() { build_centroid_ptrs_cache(); },
+      [this](const float *rotated, size_t count, float *out) {
+        double error = 0.0;
+        pq_reconstruct_batch<kNumCentroids>(
+            rotated, count, original_dim_, centroid_ptrs_cache_, l2_batch_fn_,
+            [this](size_t m) { return chunk_dim(m); }, out, &error);
+        return error;
+      });
+}
+
+int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
+                                bool precompute_sdc) try {
+  if (!initialized_ || !holder) {
     return kErrUnsupported;
   }
 
   const size_t input_count = holder->count();
   const uint32_t elem_size = element_size();
   const size_t vec_bytes = static_cast<size_t>(original_dim_) * elem_size;
-  if (!input_count || holder->dimension() != original_dim_ ||
+  if (!input_count || input_count == static_cast<size_t>(-1) ||
+      holder->dimension() != original_dim_ ||
       holder->element_size() != vec_bytes ||
       holder->data_type() != (input_data_type_ == DataType::kFp16
                                   ? IndexMeta::DataType::DT_FP16
@@ -257,39 +349,53 @@ int PqInt8Quantizer::train(IndexHolder::Pointer holder) {
     return kErrUnsupported;
   }
 
-  auto finish_training = [this]() {
-    // ADC-only consumers do not need the quadratic centroid-pair table.
-    build_centroid_ptrs_cache();
-    if (precompute_sdc_) compute_dist_table();
-    compute_sub_centroid_norms();
-    return 0;
-  };
+  if (!precompute_sdc)
+    ModelVector<float>(model_alloc<float>()).swap(dist_table_);
 
-  // Ordinary L2/IP training only reads the samples. KMeans copies each
-  // chunk's sub-vectors into its own small matrix; a full-width sample copy
-  // is unnecessary when the source can guarantee stable addresses.
+  // Buffered builds retain bounded, pageable matrices. Mmap DiskANN builds
+  // explicitly keep the upstream borrowed-sample/in-memory chunk path even
+  // when another collection has initialized the process-wide memory pool.
+  if (buffered_training_ &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+    int ret = input_data_type_ == DataType::kFp16
+                  ? train_buffered<ailego::Float16>(holder, num)
+                  : train_buffered<float>(holder, num);
+    if (ret != 0) return ret;
+    bool committed = false;
+    auto rollback_opq = ailego::ScopeGuard::Make([&] {
+      if (!committed) opq_.reset_training();
+    });
+    build_centroid_ptrs_cache();
+    committed = true;
+    return 0;
+  }
+
+  const bool budget_samples =
+      budget_memory_ || core::ShouldBudgetWorkspace(holder.get());
   if (!opq_.enabled() && !use_zero_mean_ && meta_.metric_name() != "Cosine") {
-    std::vector<const void *> rows;
+    ailego::ConditionalBudgetedVector<const void *> rows{
+        ailego::ConditionalBudgetedAllocator<const void *>(budget_samples)};
     std::shared_ptr<const void> lifetime;
     int ret = BorrowPqTrainingSamples(holder, kMaxTrainVectors, vec_bytes,
-                                      &rows, &lifetime);
+                                      &rows, &lifetime, budget_samples);
     if (ret == 0) {
       holder.reset();
-      train_all_chunks(nullptr, num, 0, kMaxKmeansIters, rows.data());
-      // All workers have joined; the learned centroids own their data.
-      std::vector<const void *>().swap(rows);
+      train_all_chunks(nullptr, num, 0, kMaxKmeansIters, budget_memory_,
+                       rows.data());
+      ailego::ConditionalBudgetedVector<const void *>(rows.get_allocator())
+          .swap(rows);
       lifetime.reset();
-      return finish_training();
+      build_centroid_ptrs_cache();
+      return precompute_sdc ? compute_dist_table() : 0;
     }
     if (ret != IndexError_NotImplemented) return ret;
   }
 
-  std::vector<uint8_t> all_data;
-  if (const int ret = CollectPqTrainingSamplesStatus(holder, kMaxTrainVectors,
-                                                     vec_bytes, &all_data);
-      ret != 0) {
-    return ret;
-  }
+  ailego::ConditionalBudgetedVector<uint8_t> all_data{
+      ailego::ConditionalBudgetedAllocator<uint8_t>(budget_samples)};
+  int input_status = ReadPqTrainingSamples(holder, kMaxTrainVectors, vec_bytes,
+                                           &all_data, budget_samples);
+  if (input_status != 0) return input_status;
   holder.reset();
 
   size_t data_stride = original_dim_ * elem_size;
@@ -328,23 +434,49 @@ int PqInt8Quantizer::train(IndexHolder::Pointer holder) {
     }
   }
 
-  opq_.train(
+  const int opq_status = opq_.train(
       all_data.data(), num, "PqInt8Quantizer",
       [&](uint32_t max_iters) {
-        train_all_chunks(all_data.data(), num, data_stride, max_iters);
+        train_all_chunks(all_data.data(), num, data_stride, max_iters,
+                         budget_memory_);
         build_centroid_ptrs_cache();
       },
       [this](const float *rotated, size_t count, float *x_hat) {
         return encode_reconstruct_batch(rotated, count, x_hat);
-      });
+      },
+      budget_memory_);
+  if (opq_status != 0) return opq_status;
+  bool committed = false;
+  auto rollback_opq = ailego::ScopeGuard::Make([&] {
+    if (!committed) opq_.reset_training();
+  });
 
-  train_all_chunks(all_data.data(), num, data_stride, kMaxKmeansIters);
+  train_all_chunks(all_data.data(), num, data_stride, kMaxKmeansIters,
+                   budget_memory_);
 
-  return finish_training();
+  // Training tasks have joined and the codebook owns its centroids. Do not
+  // overlap the sampled vectors with the large derived SDC table below.
+  ailego::ConditionalBudgetedVector<uint8_t>(all_data.get_allocator())
+      .swap(all_data);
+
+  // Pre-build centroid pointer cache (needed by compute_dist_table).
+  build_centroid_ptrs_cache();
+
+  // Encoding and ADC do not need centroid-to-centroid distances.
+  if (precompute_sdc) {
+    int ret = compute_dist_table();
+    if (ret != 0) return ret;
+  }
+  committed = true;
+
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 void PqInt8Quantizer::train_all_chunks(const void *data, size_t num,
                                        size_t stride, uint32_t max_iters,
+                                       bool budget_workspace,
                                        const void *const *rows) {
   // Create thread pool.
   auto threads =
@@ -353,20 +485,30 @@ void PqInt8Quantizer::train_all_chunks(const void *data, size_t num,
 
   // Distribute chunks across threads, dispatched by data type.
   std::atomic<size_t> finished{0};
+  std::atomic<bool> no_memory{false};
+  // Join already submitted workers if a later task submission fails.
+  AILEGO_DEFER([&] { task_group->wait_finish(); });
   size_t pool_count = threads->count();
 
   auto submit_training = [&](const auto *typed_data) {
     using T = std::remove_const_t<std::remove_pointer_t<decltype(typed_data)>>;
     for (size_t i = 0; i < pool_count; ++i) {
-      task_group->submit(
-          ailego::Closure::New([this, typed_data, num, stride, rows, i,
-                                pool_count, max_iters, &finished]() {
-            for (uint32_t m = static_cast<uint32_t>(i); m < num_chunk_;
-                 m += static_cast<uint32_t>(pool_count)) {
-              train_chunk<T>(typed_data, num, stride, m, max_iters, rows);
-              finished++;
-            }
-          }));
+      task_group->submit(ailego::Closure::New([this, typed_data, num, stride,
+                                               rows, i, pool_count, max_iters,
+                                               budget_workspace, &finished,
+                                               &no_memory]() {
+        try {
+          for (uint32_t m = static_cast<uint32_t>(i); m < num_chunk_;
+               m += static_cast<uint32_t>(pool_count)) {
+            if (no_memory.load(std::memory_order_relaxed)) break;
+            train_chunk<T>(typed_data, num, stride, m, max_iters, rows,
+                           budget_workspace);
+            finished++;
+          }
+        } catch (const std::bad_alloc &) {
+          no_memory.store(true, std::memory_order_relaxed);
+        }
+      }));
     }
   };
 
@@ -382,6 +524,7 @@ void PqInt8Quantizer::train_all_chunks(const void *data, size_t num,
   }
 
   task_group->wait_finish();
+  if (no_memory.load(std::memory_order_relaxed)) throw std::bad_alloc();
 }
 
 float PqInt8Quantizer::encode_reconstruct_batch(const float *rotated,
@@ -392,71 +535,106 @@ float PqInt8Quantizer::encode_reconstruct_batch(const float *rotated,
       [this](size_t m) { return chunk_dim(m); }, x_hat);
 }
 
-void PqInt8Quantizer::build_centroid_ptrs_cache() {
+void PqInt8Quantizer::build_centroid_ptrs_cache(
+    const uint8_t *base, bool budgeted,
+    ModelVector<ModelVector<const void *>> *out) const {
   const size_t k = kNumCentroids;
   const size_t type_size = element_size();
-  const uint8_t *base = centroids_.data();
 
-  centroid_ptrs_cache_.resize(num_chunk_);
+  ModelVector<ModelVector<const void *>> next(
+      model_alloc<ModelVector<const void *>>(budgeted));
+  next.reserve(num_chunk_);
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const size_t d = chunk_dim(m);
     const size_t offset = chunk_offsets_[m];
-    auto &ptrs = centroid_ptrs_cache_[m];
-    ptrs.resize(k);
+    next.emplace_back(k, nullptr, model_alloc<const void *>(budgeted));
+    auto &ptrs = next.back();
     for (size_t c = 0; c < k; ++c) {
       ptrs[c] = base + (offset * k + c * d) * type_size;
     }
   }
+  out->swap(next);
 }
 
-void PqInt8Quantizer::compute_dist_table() {
-  const size_t k = kNumCentroids;
-  dist_table_.resize(static_cast<size_t>(num_chunk_) * k * k, 0.0f);
+void PqInt8Quantizer::build_centroid_ptrs_cache() {
+  // OPQ updates the values in place. The pointers stay valid across rounds.
+  if (!centroid_ptrs_cache_.empty()) return;
+  build_centroid_ptrs_cache(centroids_.data(), budget_memory_,
+                            &centroid_ptrs_cache_);
+}
 
-  // Centroid-to-centroid distances via the metric-aware batch_fn_:
-  // L2:  dist_table[m][i][j] = ||c_m[i] - c_m[j]||^2
-  // IP:  dist_table[m][i][j] = -dot(c_m[i], c_m[j])
-  // Cosine: centroids trained on normalized data, uses L2.
+int PqInt8Quantizer::compute_dist_table() try {
+  constexpr size_t k = kNumCentroids;
+  const size_t count = static_cast<size_t>(num_chunk_) * k * k;
+  ModelVector<float> table(count, 0.0f, model_alloc<float>());
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const size_t d = chunk_dim(m);
-    float *table_m = dist_table_.data() + m * k * k;
-
-    // Use pre-built centroid pointer cache.
-    // const_cast: .data() returns const void* const* but batch_fn_
-    // expects const void**.  The kernel never modifies the pointer array.
-    const auto &centroid_ptrs = centroid_ptrs_cache_[m];
-    const void *centroid_i = centroid_ptrs[0];
-    for (uint32_t i = 0; i < k; ++i) {
-      batch_fn_(const_cast<const void **>(centroid_ptrs.data()),
-                reinterpret_cast<const uint8_t *>(centroid_i) +
-                    static_cast<size_t>(i) * d * element_size(),
-                k, d, table_m + i * k, nullptr);
+    const auto &ptrs = centroid_ptrs_cache_[m];
+    for (size_t i = 0; i < k; ++i) {
+      const size_t offset = (static_cast<size_t>(m) * k + i) * k;
+      batch_fn_(const_cast<const void **>(ptrs.data()), ptrs[i], k, d,
+                table.data() + offset, nullptr);
     }
   }
+  dist_table_.swap(table);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
-void PqInt8Quantizer::compute_sub_centroid_norms() {
+ailego::ConditionalBudgetedVector<float>
+PqInt8Quantizer::cosine_centroid_norms() const {
+  ModelVector<float> norms(model_alloc<float>());
+  if (supports_cosine_adc()) {
+    norms.resize(static_cast<size_t>(num_chunk_) * kNumCentroids);
+    compute_sub_centroid_norms(norms.data());
+  }
+  return norms;
+}
+
+void PqInt8Quantizer::compute_sub_centroid_norms(float *norms) const {
   const size_t k = kNumCentroids;
-  sub_centroid_norms_.resize(static_cast<size_t>(num_chunk_) * k);
 
   // ||c_m[j]||^2 = dist(zero, c_m[j]): reuse the L2 batch kernel with a
   // zero query vector instead of hand-rolling a norm loop.
-  std::vector<uint8_t> zero(chunk_dim(0) * element_size(), 0);
+  ModelVector<uint8_t> zero(chunk_dim(0) * element_size(), 0,
+                            model_alloc<uint8_t>());
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const auto &centroid_ptrs = centroid_ptrs_cache_[m];
     // const_cast: see compute_dist_table for rationale.
     l2_batch_fn_(const_cast<const void **>(centroid_ptrs.data()), zero.data(),
-                 k, chunk_dim(m), sub_centroid_norms_.data() + m * k, nullptr);
+                 k, chunk_dim(m), norms + m * k, nullptr);
   }
 }
 
 void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
+  QuantizeWorkspace workspace;
+  workspace.set_budgeted(budget_memory_);
+  const int ret = quantize_data(input, output, workspace);
+  if (ret == core::IndexError_NoMemory) throw std::bad_alloc();
+  if (ret != 0) throw std::runtime_error("Quantization failed");
+}
+
+int PqInt8Quantizer::prepare_encode_workspace(
+    QuantizeWorkspace &workspace) const try {
+  workspace.set_budgeted(budget_memory_);
+  const size_t vec_bytes = static_cast<size_t>(original_dim_) * element_size();
+  if (meta_.metric_name() == "Cosine") workspace.normalized.resize(vec_bytes);
+  if (use_zero_mean_) workspace.centered.resize(vec_bytes);
+  if (opq_.enabled()) workspace.rotated.resize(original_dim_);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+}
+
+int PqInt8Quantizer::quantize_data(const void *input, void *output,
+                                   QuantizeWorkspace &workspace) const try {
   uint8_t *code = reinterpret_cast<uint8_t *>(output);
   const uint32_t elem_size = element_size();
 
   // For Cosine: normalize FIRST (codebook is trained in normalized space);
   // the original norm is stored after the PQ code for dequantize().
-  std::vector<uint8_t> norm_vec_storage;
+  auto &norm_vec_storage = workspace.normalized;
   float vec_norm = 0.0f;
   const void *vec = input;
 
@@ -479,7 +657,7 @@ void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
   }
 
   // Zero-mean centering: subtract centroid before encoding.
-  std::vector<uint8_t> centered_vec_storage;
+  auto &centered_vec_storage = workspace.centered;
   if (use_zero_mean_) {
     centered_vec_storage.resize(original_dim_ * elem_size);
     std::memcpy(centered_vec_storage.data(), vec, original_dim_ * elem_size);
@@ -498,8 +676,7 @@ void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
   }
 
   // OPQ: rotate last, mirroring train().
-  std::vector<float> rotated_vec_storage;
-  vec = opq_.apply(vec, &rotated_vec_storage);
+  vec = opq_.apply(vec, &workspace.rotated);
 
   // Encode with L2-only batch distance (search-metric independent),
   // fusing argmin into the distance loop.
@@ -535,6 +712,9 @@ void PqInt8Quantizer::quantize_data(const void *input, void *output) const {
   if (meta_.metric_name() == "Cosine") {
     std::memcpy(code + num_chunk_, &vec_norm, sizeof(vec_norm));
   }
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
@@ -543,7 +723,7 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
 
   // For Cosine: normalize FIRST (Cosine uses an L2 LUT on normalized data),
   // consistent with train() / quantize_data().
-  std::vector<uint8_t> norm_query_storage;
+  ModelVector<uint8_t> norm_query_storage(model_alloc<uint8_t>());
   const void *query = input;
 
   if (meta_.metric_name() == "Cosine") {
@@ -564,7 +744,7 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
   }
 
   // Zero-mean centering: subtract centroid before LUT computation.
-  std::vector<uint8_t> centered_query_storage;
+  ModelVector<uint8_t> centered_query_storage(model_alloc<uint8_t>());
   if (use_zero_mean_) {
     centered_query_storage.resize(original_dim_ * elem_size);
     std::memcpy(centered_query_storage.data(), query,
@@ -585,7 +765,7 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
   }
 
   // OPQ: rotate last, exactly as quantize_data() does.
-  std::vector<float> rotated_query_storage;
+  ModelVector<float> rotated_query_storage(model_alloc<float>());
   query = opq_.apply(query, &rotated_query_storage);
 
   // LUT[m][j] = distance(q_m, c_m[j]) via the metric-aware batch_fn_.
@@ -611,12 +791,10 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
   }
 }
 
-bool PqInt8Quantizer::quantize_cosine_query(const void *input, void *output,
-                                            bool include_norms) const {
-  if (!num_chunk_ || use_zero_mean_ || opq_.enabled() || !input || !output ||
-      sub_centroid_norms_.size() !=
-          static_cast<size_t>(num_chunk_) * kNumCentroids)
-    return false;
+bool PqInt8Quantizer::quantize_cosine_query(
+    const void *input, void *output, bool include_norms,
+    const float *centroid_norms) const {
+  if (!input || !output || !supports_cosine_adc()) return false;
   const auto *bytes = static_cast<const uint8_t *>(input);
   auto *lut = static_cast<float *>(output);
   float squared_norm = 0.0f;
@@ -640,28 +818,31 @@ bool PqInt8Quantizer::quantize_cosine_query(const void *input, void *output,
       lut[i] *= inverse_norm;
     return true;
   }
-  // Expand backward in the caller's double-sized buffer, without a temporary
-  // allocation. Keeping each dot/norm pair together halves code traversals.
+  // Standalone callers may not have a reader cache. Keep their scratch local
+  // so concurrent queries never mutate the shared codebook.
+  ModelVector<float> scratch(model_alloc<float>());
+  if (!centroid_norms) {
+    scratch = cosine_centroid_norms();
+    centroid_norms = scratch.data();
+  }
+  // Expand backward in the caller's double-sized buffer.
   for (size_t i = static_cast<size_t>(num_chunk_) * kNumCentroids; i-- > 0;) {
     lut[2 * i] = lut[i] * inverse_norm;
-    lut[2 * i + 1] = sub_centroid_norms_[i];
+    lut[2 * i + 1] = centroid_norms[i];
   }
   return true;
 }
 
 bool PqInt8Quantizer::cosine_inverse_norms(const uint8_t *codes, size_t count,
                                            size_t stride, float *output) const {
-  if (!num_chunk_ || use_zero_mean_ || opq_.enabled() || !codes || !output ||
-      stride < num_chunk_ ||
-      sub_centroid_norms_.size() !=
-          static_cast<size_t>(num_chunk_) * kNumCentroids)
-    return false;
+  if (!codes || !output || stride < num_chunk_) return false;
+  const auto norms = cosine_centroid_norms();
+  if (norms.empty()) return false;
   const void *batch[256];
   for (size_t first = 0; first < count; first += 256) {
     const size_t n = std::min<size_t>(256, count - first);
     for (size_t i = 0; i < n; ++i) batch[i] = codes + (first + i) * stride;
-    batch_adc_fn_(batch, sub_centroid_norms_.data(), n, num_chunk_,
-                  output + first, nullptr);
+    batch_adc_fn_(batch, norms.data(), n, num_chunk_, output + first, nullptr);
     for (size_t i = 0; i < n; ++i) {
       float &v = output[first + i];
       v = v > 0.0f ? 1.0f / std::sqrt(v) : 0.0f;
@@ -733,7 +914,8 @@ void PqInt8Quantizer::calc_distance_dp_query_batch(const void *const *dp_list,
 float PqInt8Quantizer::calc_distance_dp_query_unquantized(
     const void *dp, const void *query) const {
   // Build LUT on the fly, then use ADC.
-  std::vector<float> lut(static_cast<size_t>(num_chunk_) * kNumCentroids);
+  ModelVector<float> lut(static_cast<size_t>(num_chunk_) * kNumCentroids, 0.0f,
+                         model_alloc<float>());
   quantize_query(query, lut.data());
   float d = 0.0f;
   adc_fn_(reinterpret_cast<const uint8_t *>(dp), lut.data(), num_chunk_, &d);
@@ -743,7 +925,8 @@ float PqInt8Quantizer::calc_distance_dp_query_unquantized(
 void PqInt8Quantizer::calc_distance_dp_query_batch_unquantized(
     const void *const *dp_list, int dp_num, const void *query,
     float *dist_list) const {
-  std::vector<float> lut(static_cast<size_t>(num_chunk_) * kNumCentroids);
+  ModelVector<float> lut(static_cast<size_t>(num_chunk_) * kNumCentroids, 0.0f,
+                         model_alloc<float>());
   quantize_query(query, lut.data());
   // Use ISA-dispatched batch4 ADC kernel (4-way ILP + SIMD gather).
   // const_cast: see calc_distance_dp_query_batch for rationale.
@@ -774,7 +957,8 @@ float PqInt8Quantizer::calc_distance_dp_dp(const void *dp1,
 }
 
 int PqInt8Quantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
-                              std::string *out, IndexQueryMeta *ometa) const {
+                              std::string *out,
+                              IndexQueryMeta *ometa) const try {
   // Validate unit_size against the input data type.
   size_t expected_unit = 0;
   switch (input_data_type_) {
@@ -799,11 +983,14 @@ int PqInt8Quantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
   ometa->set_meta(IndexMeta::DataType::DT_FP32, original_dim_,
                   static_cast<uint32_t>(type_), 0);
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int PqInt8Quantizer::build_centroid_distance_table(const void *centroids,
                                                    size_t centroid_num,
-                                                   std::string *table) const {
+                                                   std::string *table) const
+    try {
   //! The three-term decomposition below is pure L2 algebra.  IVF forces the
   //! residual meta's metric to L2 on both the build and the restore side, so
   //! any other metric here means that contract was broken.
@@ -817,7 +1004,8 @@ int PqInt8Quantizer::build_centroid_distance_table(const void *centroids,
     return kErrUnsupported;
   }
   if (centroids == nullptr || centroid_num == 0 || table == nullptr ||
-      num_chunk_ == 0 || centroids_.empty() || sub_centroid_norms_.empty()) {
+      num_chunk_ == 0 || centroids_.empty() ||
+      centroid_ptrs_cache_.size() != num_chunk_) {
     return kErrInvalidArgument;
   }
 
@@ -825,18 +1013,21 @@ int PqInt8Quantizer::build_centroid_distance_table(const void *centroids,
   //! Mimic faiss precomputed_table_max_bytes: refuse oversized tables so
   //! the caller can fall back to the per-list path.
   const size_t kMaxTableBytes = 1ULL << 30;
-  if (centroid_num * row_floats * sizeof(float) > kMaxTableBytes) {
+  if (!row_floats ||
+      centroid_num > kMaxTableBytes / sizeof(float) / row_floats) {
     return kErrUnsupported;
   }
 
+  ModelVector<float> norms(row_floats, 0.0f, model_alloc<float>());
+  compute_sub_centroid_norms(norms.data());
   table->resize(centroid_num * row_floats * sizeof(float));
   float *tab = reinterpret_cast<float *>(&(*table)[0]);
   const uint32_t elem_size = element_size();
 
   auto build_for_type = [&](auto *typed_dummy) {
     using T = std::remove_pointer_t<decltype(typed_dummy)>;
-    std::vector<T> buf(original_dim_);
-    std::vector<float> rotated;
+    ModelVector<T> buf(original_dim_, T{}, model_alloc<T>());
+    ModelVector<float> rotated(model_alloc<float>());
     float dists[kNumCentroids];
     const T *src = reinterpret_cast<const T *>(centroids);
     for (size_t i = 0; i < centroid_num; ++i) {
@@ -863,7 +1054,7 @@ int PqInt8Quantizer::build_centroid_distance_table(const void *centroids,
             const_cast<const void **>(centroid_ptrs.data()),
             buf_bytes + static_cast<size_t>(chunk_offsets_[m]) * elem_size,
             kNumCentroids, chunk_dim(m), dists, nullptr);
-        const float *rn = sub_centroid_norms_.data() + m * kNumCentroids;
+        const float *rn = norms.data() + m * kNumCentroids;
         float *out_m = row + m * kNumCentroids;
         for (uint32_t j = 0; j < kNumCentroids; ++j) {
           out_m[j] = rn[j] - 2.0f * dists[j];
@@ -883,12 +1074,15 @@ int PqInt8Quantizer::build_centroid_distance_table(const void *centroids,
       return kErrUnsupported;
   }
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int PqInt8Quantizer::quantize_precomputed_query(const void *query,
                                                 const IndexQueryMeta &qmeta,
                                                 std::string *out,
-                                                IndexQueryMeta *ometa) const {
+                                                IndexQueryMeta *ometa) const
+    try {
   //! Same L2-only contract as build_centroid_distance_table().
   if (meta_.metric_name() != "SquaredEuclidean") {
     return kErrUnsupported;
@@ -920,7 +1114,7 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
   //! Preprocessing mirrors quantize_query() so the query lands in the same
   //! space as the codebook: Cosine normalization only (inert on the residual
   //! path, whose metric is intrinsically L2); zero-mean is gated out above.
-  std::vector<uint8_t> norm_query_storage;
+  ModelVector<uint8_t> norm_query_storage(model_alloc<uint8_t>());
   const void *prep = query;
   if (meta_.metric_name() == "Cosine") {
     norm_query_storage.resize(original_dim_ * elem_size);
@@ -939,7 +1133,7 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
     prep = norm_query_storage.data();
   }
 
-  std::vector<uint8_t> centered_query_storage;
+  ModelVector<uint8_t> centered_query_storage(model_alloc<uint8_t>());
   if (use_zero_mean_) {
     centered_query_storage.resize(original_dim_ * elem_size);
     std::memcpy(centered_query_storage.data(), prep, original_dim_ * elem_size);
@@ -960,7 +1154,7 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
 
   //! Rotation closes the preprocessing chain here as well, keeping this path
   //! in lockstep with quantize_query().
-  std::vector<float> rotated_query_storage;
+  ModelVector<float> rotated_query_storage(model_alloc<float>());
   prep = opq_.apply(prep, &rotated_query_storage);
 
   //! term3 LUT: -2<q^m, c_m[j]>.  The IP kernel returns the negated inner
@@ -988,6 +1182,8 @@ int PqInt8Quantizer::quantize_precomputed_query(const void *query,
   ometa->set_meta(IndexMeta::DataType::DT_FP32, original_dim_,
                   static_cast<uint32_t>(type_), 0);
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int PqInt8Quantizer::merge_query_distance_table(
@@ -1014,6 +1210,14 @@ int PqInt8Quantizer::merge_query_distance_table(
 
 int PqInt8Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
                                 std::string *out) const {
+  QuantizeWorkspace workspace;
+  workspace.set_budgeted(budget_memory_);
+  return dequantize(in, qmeta, out, workspace);
+}
+
+int PqInt8Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
+                                std::string *out,
+                                QuantizeWorkspace &workspace) const try {
   (void)qmeta;
   const uint8_t *code = reinterpret_cast<const uint8_t *>(in);
   size_t byte_size = static_cast<size_t>(original_dim_) * sizeof(float);
@@ -1051,8 +1255,10 @@ int PqInt8Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
 
   // Undo the rotation first: codes live in the rotated space.
   if (opq_.enabled()) {
-    std::vector<float> rotated(result, result + original_dim_);
-    opq_.rotate_inverse(rotated.data(), result);
+    workspace.rotated.resize(original_dim_);
+    std::memcpy(workspace.rotated.data(), result,
+                static_cast<size_t>(original_dim_) * sizeof(float));
+    opq_.rotate_inverse(workspace.rotated.data(), result);
   }
 
   // Undo zero-mean centering: add the centroid back FIRST (centering was
@@ -1073,6 +1279,8 @@ int PqInt8Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
     }
   }
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 DistanceImpl PqInt8Quantizer::distance(const void *query,
@@ -1092,6 +1300,13 @@ DistanceImpl PqInt8Quantizer::distance(const void *query,
 
   return DistanceImpl(std::move(adc_func), std::move(batch_func),
                       std::move(lut_storage), static_cast<size_t>(num_chunk_));
+}
+
+DistanceImpl PqInt8Quantizer::distance_borrowed(
+    const void *query, const IndexQueryMeta &qmeta) const {
+  (void)qmeta;
+  return DistanceImpl::Borrowed(adc_fn_, batch_adc_fn_, query,
+                                static_cast<size_t>(num_chunk_));
 }
 
 DistanceImpl PqInt8Quantizer::sym_distance(const void *query,
@@ -1139,7 +1354,22 @@ DistanceImpl PqInt8Quantizer::sym_distance(const void *query,
 // ---------------------------------------------------------------------------
 int PqInt8Quantizer::serialize(std::string *out) const {
   if (!out || !initialized_) return kErrUnsupported;
+  return SerializeString(
+      serialized_size(),
+      [this](const auto &sink) { return serialize_to(sink); }, out,
+      budget_memory_);
+}
 
+size_t PqInt8Quantizer::serialized_size() const {
+  if (!initialized_) return 0;
+  return sizeof(QuantizerSerHeader) + sizeof(PqInt8SerPayload) +
+         centroids_.size() +
+         (use_zero_mean_ ? centroid_.size() * sizeof(float) : 0) +
+         opq_.serialized_size();
+}
+
+int PqInt8Quantizer::serialize_to(const SerializationSink &sink) const {
+  if (!sink || !initialized_) return kErrUnsupported;
   QuantizerSerHeader hdr{};
   hdr.magic = kQuantizerMagic;
   hdr.version = original_dim_ % num_chunk_ == 0 ? kQuantizerSerVersion
@@ -1158,36 +1388,22 @@ int PqInt8Quantizer::serialize(std::string *out) const {
   payload.input_data_type = static_cast<uint8_t>(input_data_type_);
   payload.rotate_type = opq_.rotate_type();
 
-  // The rotator blob is self-describing (RotatorSerHeader + matrix), so the
-  // payload only needs the type tag to know whether one follows.
-  std::string preprocessor_blob;
-  int opq_ret = opq_.serialize(&preprocessor_blob);
-  if (opq_ret != 0) return opq_ret;
 
-  size_t centroids_bytes = centroids_.size();
-  size_t centroid_bytes = use_zero_mean_ ? centroid_.size() * sizeof(float) : 0;
+  const size_t centroids_bytes = centroids_.size();
+  const size_t centroid_bytes =
+      use_zero_mean_ ? centroid_.size() * sizeof(float) : 0;
   const uint64_t payload_bytes = uint64_t{sizeof(payload)} + centroids_bytes +
-                                 centroid_bytes + preprocessor_blob.size();
-  if (payload_bytes > std::numeric_limits<uint32_t>::max()) {
+                                 centroid_bytes + opq_.serialized_size();
+  if (payload_bytes > std::numeric_limits<uint32_t>::max())
     return kErrUnsupported;
-  }
   hdr.payload_size = static_cast<uint32_t>(payload_bytes);
-
-  out->clear();
-  out->append(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
-  out->append(reinterpret_cast<const char *>(&payload), sizeof(payload));
-  out->append(reinterpret_cast<const char *>(centroids_.data()),
-              centroids_bytes);
-  // Append zero-mean centroid for centering support.
-  if (use_zero_mean_) {
-    out->append(reinterpret_cast<const char *>(centroid_.data()),
-                centroid_bytes);
-  }
-  out->append(preprocessor_blob);
-  // dist_table_ is NOT serialized: it is a build-phase-only derivative of the
-  // codebook (used by SDC), recomputable on demand and unneeded after
-  // deserialization (search uses ADC).
-  return 0;
+  int ret = sink(&hdr, sizeof(hdr));
+  if (ret == 0) ret = sink(&payload, sizeof(payload));
+  if (ret == 0) ret = WriteSerialized(sink, centroids_.data(), centroids_bytes);
+  if (ret == 0 && centroid_bytes)
+    ret = WriteSerialized(sink, centroid_.data(), centroid_bytes);
+  if (ret == 0) ret = opq_.serialize_to(sink);
+  return ret;
 }
 
 int PqInt8Quantizer::deserialize(std::string &in) {
@@ -1199,7 +1415,7 @@ int PqInt8Quantizer::deserialize(std::string &in) {
 //! meta_ and is intentionally NOT restored from hdr.metric: load paths (e.g.
 //! IVFResidualCodec) own the metric via the persisted IndexMeta and may even
 //! rewrite it before init().
-int PqInt8Quantizer::deserialize(const void *data, size_t len) {
+int PqInt8Quantizer::deserialize(const void *data, size_t len) try {
   if (!initialized_ || data == nullptr) return kErrUnsupported;
   if (len < sizeof(QuantizerSerHeader) + sizeof(PqInt8SerPayload)) {
     return kErrUnsupported;
@@ -1300,6 +1516,22 @@ int PqInt8Quantizer::deserialize(const void *data, size_t len) {
   const size_t centroids_bytes = static_cast<size_t>(centroids_bytes64);
   const size_t centroid_bytes = static_cast<size_t>(centroid_bytes64);
 
+  initialized_ = false;
+  auto rollback = ailego::ScopeGuard::Make([&] {
+    if (!initialized_) {
+      ModelVector<ModelVector<const void *>>(
+          model_alloc<ModelVector<const void *>>())
+          .swap(centroid_ptrs_cache_);
+      ModelVector<uint8_t>(model_alloc<uint8_t>()).swap(centroids_);
+      ModelVector<float>(model_alloc<float>()).swap(centroid_);
+      ModelVector<uint32_t>(model_alloc<uint32_t>()).swap(chunk_offsets_);
+      ModelVector<float>(model_alloc<float>()).swap(dist_table_);
+      opq_ = PqOpq{};
+      opq_.set_budget_memory(budget_memory_);
+    }
+  });
+  // A new layout can move the codebook or change the chunk boundaries.
+  centroid_ptrs_cache_.clear();
   original_dim_ = payload.original_dim;
   num_chunk_ = payload.num_chunk;
   input_data_type_ = restored_data_type;
@@ -1310,19 +1542,18 @@ int PqInt8Quantizer::deserialize(const void *data, size_t len) {
 
   // Restore zero-mean centroid if centering was enabled.
   use_zero_mean_ = payload.use_zero_mean != 0;
-  centroid_.clear();
   if (use_zero_mean_) {
     centroid_.resize(original_dim_);
     std::memcpy(centroid_.data(), ptr, centroid_bytes);
     ptr += centroid_bytes;
+  } else {
+    ModelVector<float>(model_alloc<float>()).swap(centroid_);
   }
   int opq_ret = opq_.deserialize(payload.rotate_type, original_dim_, ptr,
                                  static_cast<size_t>(preprocessor_bytes));
   if (opq_ret != 0) return opq_ret;
-  // ADC search only needs the codebook and a query LUT. Release the SDC table;
-  // prepare_build() restores it before graph construction or inserts into a
-  // reopened writable index.
-  std::vector<float>().swap(dist_table_);
+  // ADC uses a query LUT. Only rebuild SDC on eligible writable opens.
+  ModelVector<float>(model_alloc<float>()).swap(dist_table_);
 
   // Re-dispatch kernels and batch distance functions.
   if (setup_functions() != 0) {
@@ -1337,27 +1568,29 @@ int PqInt8Quantizer::deserialize(const void *data, size_t len) {
   // Pre-build centroid pointer cache for fast encode/search.
   build_centroid_ptrs_cache();
 
-  // Pre-compute sub-centroid norms for the precomputed residual table.
-  compute_sub_centroid_norms();
-
+  initialized_ = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
-int PqInt8Quantizer::import_codebook(const void *data, size_t len) {
+int PqInt8Quantizer::import_codebook(const void *data, size_t len) try {
   // init() owns the geometry, so the codebook size is fully determined; a
   // mismatch means the caller repacked against a different layout.
   if (!initialized_ || data == nullptr) return kErrUnsupported;
   if (len != centroids_.size()) return kErrUnsupported;
 
+  initialized_ = false;
   std::memcpy(centroids_.data(), data, len);
 
   // Discard derivatives of the old codebook, including an allocated SDC table.
   // SDC can compute directly from the newly imported centroids.
-  std::vector<float>().swap(dist_table_);
+  ModelVector<float>(model_alloc<float>()).swap(dist_table_);
   build_centroid_ptrs_cache();
-  compute_sub_centroid_norms();
-
+  initialized_ = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 INDEX_FACTORY_REGISTER_QUANTIZER(PqInt8Quantizer);

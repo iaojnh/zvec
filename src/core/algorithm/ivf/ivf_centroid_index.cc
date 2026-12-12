@@ -353,9 +353,8 @@ uint32_t IVFCentroidIndex::transform_and_search_nearest_centroid(
   return static_cast<uint32_t>(ctx->result()[0].key());
 }
 
-IndexHolder::Pointer IVFCentroidIndex::quantize_holder(
-    const IndexHolder::Pointer &holder) {
-  auto input = holder;
+int IVFCentroidIndex::quantize_holder(IndexHolder::Pointer *holder) {
+  auto input = *holder;
   if (meta_.reformer_name() == kMipsReformerName &&
       meta_.metric_name() == kL2MetricName &&
       (quantizer_class_ == kInt8QuantizerName ||
@@ -364,7 +363,7 @@ IndexHolder::Pointer IVFCentroidIndex::quantize_holder(
     auto reverse = IndexFactory::CreateConverter(kMipsRevConverterName);
     if (!reverse) {
       LOG_ERROR("Failed to create converter %s", kMipsRevConverterName);
-      return nullptr;
+      return IndexError_NoExist;
     }
     ailego::Params params;
     auto p = meta_.reformer_params();
@@ -379,12 +378,12 @@ IndexHolder::Pointer IVFCentroidIndex::quantize_holder(
     int ret = reverse->init(meta_, params);
     if (ret != 0) {
       LOG_ERROR("Fail to init converter %s", kMipsRevConverterName);
-      return nullptr;
+      return ret;
     }
-    ret = IndexConverter::TrainAndTransform(reverse, holder);
+    ret = IndexConverter::TrainAndTransform(reverse, input);
     if (ret != 0) {
       LOG_ERROR("Fail to transform converter %s", kMipsRevConverterName);
-      return nullptr;
+      return ret;
     }
     input = reverse->result();
     meta_ = reverse->meta();
@@ -395,22 +394,25 @@ IndexHolder::Pointer IVFCentroidIndex::quantize_holder(
   auto converter = IndexFactory::CreateConverter(quantizer_class_);
   if (!converter) {
     LOG_ERROR("Failed to create converter %s", quantizer_class_.c_str());
-    return nullptr;
+    return IndexError_NoExist;
   }
   int ret = converter->init(meta_, quantizer_params_);
   if (ret != 0) {
     LOG_ERROR("Fail to init converter %s", quantizer_class_.c_str());
-    return nullptr;
+    return ret;
   }
 
   ret = IndexConverter::TrainAndTransform(converter, input);
   if (ret != 0) {
     LOG_ERROR("Fail to tranform converter %s", quantizer_class_.c_str());
-    return nullptr;
+    return ret;
   }
 
   meta_ = converter->meta();
-  return converter->result();
+  auto result = converter->result();
+  if (!result) return IndexError_Runtime;
+  *holder = std::move(result);
+  return 0;
 }
 
 int IVFCentroidIndex::build_index(
@@ -444,10 +446,8 @@ int IVFCentroidIndex::build_index(
   //   builder_params_.set(hc::PARAM_GC_BUILDER_CENTROID_COUNT, count);
   // }
   if (!quantizer_class_.empty()) {
-    holder = this->quantize_holder(holder);
-    if (!holder) {
-      return IndexError_Runtime;
-    }
+    const int ret = quantize_holder(&holder);
+    if (ret != 0) return ret;
   }
 
   const auto name = builder_class_.c_str();
@@ -476,7 +476,7 @@ int IVFCentroidIndex::build_index(
   return 0;
 }
 
-int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list) {
+int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list) try {
   index_building_ = true;
   //! Build and dump the index
   IndexDumper::Pointer dumper = IndexFactory::CreateDumper("MemoryDumper");
@@ -531,6 +531,8 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list) {
                      IndexError::What(ret));
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFCentroidIndex::load(const IndexStorage::Pointer &container,

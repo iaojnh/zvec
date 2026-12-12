@@ -114,6 +114,8 @@ int HNSWIndex::open(const std::string &file_path,
     return session_ret;
   }
   if (!is_open_) {
+    const int restore_ret = restore_build_pipeline(param_);
+    if (restore_ret != 0) return restore_ret;
     std::string next_file_path(file_path);
     int ret = Index::open_with_session(file_path, storage_options,
                                        std::move(next_session));
@@ -267,84 +269,69 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
   return ret;
 }
 
-int HNSWIndex::prepare_streamer_open(const StorageOptions &options) {
-  if (options.create_new) {
-    return 0;
-  }
+int HNSWIndex::open_streamer(const StorageOptions &options) {
+  auto open_configured = [&] {
+    if (turbo_quantizer_) {
+      const int ret = turbo_quantizer_->set_budget_memory(
+          options.type == StorageOptions::StorageType::kBufferPool);
+      if (ret != 0) return ret;
+    }
+    return Index::open_streamer(options);
+  };
+  if (options.create_new) return open_configured();
+
   core::IndexMeta persisted_meta;
   if (core::IndexHelper::DeserializeFromStorage(storage_.get(),
                                                 &persisted_meta) != 0) {
-    return pending_quantizer_training_ ? core::IndexError_InvalidFormat : 0;
+    return pending_quantizer_training_ ? core::IndexError_InvalidFormat
+                                        : Index::open_streamer(options);
   }
   if (persisted_meta.quantizer_name().empty()) {
     if (pending_quantizer_training_) return core::IndexError_InvalidFormat;
-    if (!turbo_quantizer_) {
-      return 0;
+    if (turbo_quantizer_) {
+      // Reuse normal initialization for old indexes without selecting Turbo.
+      use_legacy_pipeline_ = true;
+      const int ret = reset_build_pipeline(param_);
+      if (ret != 0) return ret;
     }
-    // Reuse normal initialization for old indexes, without selecting Turbo
-    // again.
-    turbo_quantizer_.reset();
-    streamer_.reset();
-    converter_.reset();
-    reformer_.reset();
-    metric_.reset();
-    proxima_index_meta_.clear();
-    use_legacy_pipeline_ = true;
-    return Index::init(param_);
+    return Index::open_streamer(options);
   }
-  // The persisted descriptor decides the search pipeline, including when a
-  // caller reopens an index with a different quantizer configuration: a
-  // trained quantizer (e.g. PQ) is restored from its serialized state, and
-  // the streamer is re-initialized on the persisted code layout.
-  bool matches_config = false;
-  if (turbo_quantizer_) {
-    const core::IndexMeta &config_meta = turbo_quantizer_->meta();
-    matches_config =
-        !turbo_quantizer_->require_train() &&
-        proxima_index_meta_.quantizer_name() ==
+  if (turbo_quantizer_ && !turbo_quantizer_->require_train()) {
+    const auto &config = turbo_quantizer_->meta();
+    if (proxima_index_meta_.quantizer_name() ==
             persisted_meta.quantizer_name() &&
-        config_meta.data_type() == persisted_meta.data_type() &&
-        config_meta.dimension() == persisted_meta.dimension() &&
-        config_meta.element_size() == persisted_meta.element_size();
-  }
-  if (matches_config) {
-    return 0;
-  }
-
-  std::shared_ptr<zvec::turbo::Quantizer> restored;
-  int ret =
-      core::HnswStreamer::RestoreQuantizer(storage_, persisted_meta, &restored);
-  if (ret != 0) {
-    LOG_ERROR("Failed to restore turbo quantizer %s, ret=%d",
-              persisted_meta.quantizer_name().c_str(), ret);
-    return ret;
-  }
-  if (!restored) {
-    LOG_ERROR("Restored turbo quantizer %s is null",
-              persisted_meta.quantizer_name().c_str());
-    return core::IndexError_Runtime;
+        config.data_type() == persisted_meta.data_type() &&
+        config.dimension() == persisted_meta.dimension() &&
+        config.element_size() == persisted_meta.element_size()) {
+      return open_configured();
+    }
   }
 
+  // Open a fresh streamer on the persisted layout. It restores and validates
+  // the codebook once, then shares that same model with the interface.
+  turbo_quantizer_.reset();
+  proxima_index_meta_ = persisted_meta;
+  int ret = create_and_init_streamer(param_);
+  if (ret != 0) return ret;
+  auto *hnsw = dynamic_cast<core::HnswStreamer *>(streamer_.get());
+  if (!hnsw) return core::IndexError_Unsupported;
+  ret = streamer_->open(storage_, options.read_only);
+  if (ret != 0) return ret;
+  if (!hnsw->quantizer()) {
+    streamer_->close();
+    return core::IndexError_InvalidFormat;
+  }
+
+  turbo_quantizer_ = hnsw->quantizer();
   pending_quantizer_training_ = false;
-  turbo_quantizer_ = restored;
   converter_.reset();
   reformer_.reset();
   metric_.reset();
-  proxima_index_meta_ = persisted_meta;
   streamer_vector_meta_.set_meta(
       persisted_meta.data_type(), persisted_meta.dimension(),
       static_cast<uint32_t>(turbo_quantizer_->type()),
       persisted_meta.extra_meta_size());
   streamer_vector_meta_.set_meta_type(persisted_meta.meta_type());
-  LOG_INFO("Restored turbo quantizer %s from the persisted index meta",
-           persisted_meta.quantizer_name().c_str());
-  ret = streamer_->init(proxima_index_meta_, proxima_index_params_,
-                        turbo_quantizer_);
-  if (ret != 0) {
-    LOG_ERROR("Failed to re-init streamer with restored turbo quantizer %s",
-              persisted_meta.quantizer_name().c_str());
-    return ret;
-  }
   return 0;
 }
 
@@ -424,33 +411,66 @@ std::string HNSWIndex::storage_mode() const {
 int HNSWIndex::add_with_source(const VectorData &vector_data,
                                const uint32_t doc_id,
                                const core::VectorSource &src) {
-  auto &context = acquire_context();
-  if (!context) {
-    LOG_ERROR("Failed to acquire context for AddWithSource");
+  if (pending_quantizer_training_) return core::IndexError_NoReady;
+  if (!is_open_) {
+    LOG_ERROR("Index is not open");
     return core::IndexError_Runtime;
   }
-  if (auto *ctx = dynamic_cast<core::HnswContext *>(context.get())) {
+  if (is_read_only_) {
+    LOG_ERROR("Cannot add to read-only index");
+    return core::IndexError_Runtime;
+  }
+  QueryContext acquired(*this);
+  auto &context = acquired.get();
+  if (acquired.status() != 0 || !context) {
+    LOG_ERROR("Failed to acquire context for AddWithSource");
+    return acquired.status();
+  }
+  auto *ctx = dynamic_cast<core::HnswContext *>(context.get());
+  if (ctx) {
     ctx->set_vector_source(&src);
     if (std::holds_alternative<DenseVector>(vector_data.vector)) {
       ctx->set_external_build_query(
           std::get<DenseVector>(vector_data.vector).data);
     }
   }
-  return Index::add(vector_data, doc_id);
+  AILEGO_DEFER([&]() {
+    if (ctx) {
+      ctx->set_vector_source(nullptr);
+      ctx->set_external_build_query(nullptr);
+    }
+  });
+  const int ret = add_with_context(vector_data, doc_id, context);
+  acquired.keep_on_success(ret);
+  return ret;
 }
 
 int HNSWIndex::search_with_source(
     const VectorData &query, const BaseIndexQueryParam::Pointer &search_param,
     const core::VectorSource &src, SearchResult *result) {
-  auto &context = acquire_context();
-  if (!context) {
-    LOG_ERROR("Failed to acquire context for SearchWithSource");
+  if (!is_open_) {
+    LOG_ERROR("Index is not open");
     return core::IndexError_Runtime;
   }
-  if (auto *ctx = dynamic_cast<core::HnswContext *>(context.get())) {
+  if (const int ret = prepare_search_preconditions(search_param); ret != 0) {
+    return ret;
+  }
+  QueryContext acquired(*this);
+  auto &context = acquired.get();
+  if (acquired.status() != 0 || !context) {
+    LOG_ERROR("Failed to acquire context for SearchWithSource");
+    return acquired.status();
+  }
+  auto *ctx = dynamic_cast<core::HnswContext *>(context.get());
+  if (ctx) {
     ctx->set_vector_source(&src);
   }
-  return Index::search(query, search_param, result);
+  AILEGO_DEFER([&]() {
+    if (ctx) {
+      ctx->set_vector_source(nullptr);
+    }
+  });
+  return search_with_context(query, search_param, result, acquired);
 }
 
 int HNSWIndex::create_and_init_streamer(const BaseIndexParam &param) {

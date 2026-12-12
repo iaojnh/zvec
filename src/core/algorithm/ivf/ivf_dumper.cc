@@ -243,6 +243,28 @@ int IVFDumper::dump_turbo_quantizer(
   if (!quantizer) {
     return IndexError_InvalidArgument;
   }
+  const size_t size = quantizer->serialized_size();
+  if (size != 0) {
+    size_t written = 0;
+    uint32_t crc = 0;
+    int ret =
+        quantizer->serialize_to([&](const void *data, size_t bytes) -> int {
+          if (bytes > size - written) return IndexError_InvalidLength;
+          if (dumper_->write(data, bytes) != bytes) return IndexError_WriteData;
+          crc = ailego::Crc32c::Hash(data, bytes, crc);
+          written += bytes;
+          return 0;
+        });
+    if (ret != 0) return ret;
+    if (written != size) return IndexError_InvalidLength;
+    size_t padding = 0;
+    ret = dump_padding(size, &padding);
+    if (ret != 0) return ret;
+    ret = dumper_->append(IVF_TURBO_QUANTIZER_SEG_ID, size, padding, crc);
+    if (ret == 0) dumped_size_ += size + padding;
+    return ret;
+  }
+
   std::string state;
   int ret = quantizer->serialize(&state);
   ivf_check_with_msg(ret, "Failed to serialize Turbo IVF quantizer");

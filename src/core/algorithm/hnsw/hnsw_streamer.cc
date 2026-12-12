@@ -48,23 +48,54 @@ void BindTurboDistances(TurboQuantizer::Pointer quantizer,
 
 const std::string HNSW_TURBO_QUANTIZER_SEG_ID = "hnsw.turbo_quantizer";
 
-int DumpTurboQuantizerSegment(const IndexStorage::Pointer &storage,
-                              const zvec::turbo::Quantizer &quantizer) {
-  if (!quantizer.require_train()) return 0;
-  std::string state;
-  int ret = quantizer.serialize(&state);
+// Both HNSW writers checksum only the persisted model, excluding alignment
+// padding. Consume each chunk while the quantizer still owns its bytes.
+template <typename Write>
+int WriteQuantizerState(const TurboQuantizer &quantizer, size_t size,
+                         const Write &write, uint32_t *crc) try {
+  size_t offset = 0;
+  *crc = 0;
+  const int ret =
+      quantizer.serialize_to([&](const void *data, size_t bytes) -> int {
+        if (bytes > size - offset) return IndexError_InvalidLength;
+        const int status = write(offset, data, bytes);
+        if (status != 0) return status;
+        *crc = ailego::Crc32c::Hash(data, bytes, *crc);
+        offset += bytes;
+        return 0;
+      });
   if (ret != 0) return ret;
-  if (state.empty()) return IndexError_InvalidFormat;
-  ret = storage->append(HNSW_TURBO_QUANTIZER_SEG_ID,
-                        (state.size() + 31u) & ~size_t(31u));
+  return offset == size ? 0 : IndexError_InvalidLength;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+int DumpTurboQuantizerSegment(const IndexStorage::Pointer &storage,
+                              const TurboQuantizer &quantizer) {
+  if (!quantizer.require_train()) return 0;
+  const size_t size = quantizer.serialized_size();
+  if (!size) return IndexError_InvalidFormat;
+  if (size > SIZE_MAX - 31u) return IndexError_Overflow;
+  int ret = storage->append(HNSW_TURBO_QUANTIZER_SEG_ID,
+                            (size + 31u) & ~size_t(31u));
   if (ret != 0) return ret;
   auto segment = storage->get(HNSW_TURBO_QUANTIZER_SEG_ID);
-  if (!segment ||
-      segment->write(0, state.data(), state.size()) != state.size() ||
-      segment->resize(state.size()) != state.size()) {
-    return IndexError_WriteData;
+  if (!segment) return IndexError_WriteData;
+  uint32_t crc = 0;
+  ret = WriteQuantizerState(
+      quantizer, size,
+      [&](size_t offset, const void *data, size_t bytes) {
+        return segment->write(offset, data, bytes) == bytes
+                   ? 0
+                   : segment->write_error();
+      },
+      &crc);
+  if (ret != 0 || segment->resize(size) != size) {
+    // A partial payload must never be mistaken for a trained codebook.
+    segment->resize(0);
+    return ret != 0 ? ret : IndexError_WriteData;
   }
-  segment->update_data_crc(ailego::Crc32c::Hash(state.data(), state.size(), 0));
+  segment->update_data_crc(crc);
   return 0;
 }
 
@@ -104,7 +135,13 @@ int HnswStreamer::RestoreQuantizer(
                     static_cast<uint32_t>(input_dim));
   raw_meta.set_metric(quantized_meta.metric_name(), 0,
                       quantized_meta.metric_params());
-  int ret = quantizer->init(raw_meta, params);
+  int ret = quantizer->set_budget_memory(storage->vec_buffer_pool() != nullptr);
+  if (ret != 0) {
+    LOG_ERROR("Failed to configure turbo quantizer %s budget, ret=%d",
+              quantized_meta.quantizer_name().c_str(), ret);
+    return ret;
+  }
+  ret = quantizer->init(raw_meta, params);
   if (ret != 0) {
     LOG_ERROR("Failed to init turbo quantizer %s, ret=%d",
               quantized_meta.quantizer_name().c_str(), ret);
@@ -120,7 +157,7 @@ int HnswStreamer::RestoreQuantizer(
     IndexStorage::MemoryBlock block;
     const size_t size = segment->data_size();
     if (segment->read(0, block, size) != size) {
-      return IndexError_ReadData;
+      return segment->read_error();
     }
     if (segment->data_crc() &&
         ailego::Crc32c::Hash(block.data(), size, 0) != segment->data_crc()) {
@@ -864,39 +901,58 @@ int HnswStreamer::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
   if (quantizer_ && quantizer_->require_train()) {
-    std::string state;
-    ret = quantizer_->serialize(&state);
+    const size_t size = quantizer_->serialized_size();
+    if (!size) return IndexError_InvalidFormat;
+    uint32_t crc = 0;
+    ret = WriteQuantizerState(
+        *quantizer_, size,
+        [&](size_t, const void *data, size_t bytes) {
+          return dumper->write(data, bytes) == bytes ? 0 : IndexError_WriteData;
+        },
+        &crc);
     if (ret != 0) return ret;
-    if (state.empty()) return IndexError_InvalidFormat;
-    const size_t size = state.size();
-    const uint32_t crc = ailego::Crc32c::Hash(state.data(), size, 0);
-    state.resize((size + 31u) & ~size_t(31u));
-    if (dumper->write(state.data(), state.size()) != state.size()) {
+    constexpr char zeros[32]{};
+    const size_t padding = (32 - size % 32) % 32;
+    if (padding && dumper->write(zeros, padding) != padding) {
       return IndexError_WriteData;
     }
-    ret = dumper->append(HNSW_TURBO_QUANTIZER_SEG_ID, size, state.size() - size,
-                         crc);
+    ret = dumper->append(HNSW_TURBO_QUANTIZER_SEG_ID, size, padding, crc);
     if (ret != 0) return ret;
   }
   return entity_->dump(dumper);
 }
 
 IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
+  Context::Pointer context;
+  create_context_with_status(context);
+  return context;
+}
+
+int HnswStreamer::create_context_with_status(Context::Pointer &context) const
+    try {
+  auto idle = std::move(context);
   if (ailego_unlikely(state_ != STATE_OPENED)) {
     LOG_ERROR("Create context failed, open storage first!");
-    return Context::Pointer();
+    return IndexError_NoReady;
   }
 
+  const auto mode =
+      bf_enabled_ ? VisitFilter::BloomFilter : VisitFilter::ByteMap;
+  auto *ctx = dynamic_cast<HnswContext *>(idle.get());
+  const bool reuse = ctx && ctx->reset_for_reuse(mode, bf_negative_prob_);
+  if (!reuse) idle.reset();
   HnswEntity::Pointer entity = entity_->clone();
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("CreateContext clone init failed");
-    return Context::Pointer();
+    return IndexError_NoMemory;
   }
-  std::unique_ptr<HnswContext> ctx(
-      new (std::nothrow) HnswContext(meta_.dimension(), metric_, entity));
-  if (ailego_unlikely(ctx == nullptr)) {
-    LOG_ERROR("Failed to new HnswContext");
-    return Context::Pointer();
+  if (!reuse) {
+    ctx = new (std::nothrow) HnswContext(meta_.dimension(), metric_, entity);
+    if (ailego_unlikely(ctx == nullptr)) {
+      LOG_ERROR("Failed to new HnswContext");
+      return IndexError_NoMemory;
+    }
+    idle.reset(ctx);
   }
   ctx->set_ef(ef_);
   ctx->set_po(po_);
@@ -904,16 +960,19 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
   ctx->set_max_scan_limit(max_scan_limit_);
   ctx->set_min_scan_limit(min_scan_limit_);
   ctx->set_max_scan_ratio(max_scan_ratio_);
-  ctx->set_filter_mode(bf_enabled_ ? VisitFilter::BloomFilter
-                                   : VisitFilter::ByteMap);
+  ctx->set_filter_mode(mode);
   ctx->set_filter_negative_probability(bf_negative_prob_);
   ctx->set_magic(magic_);
   ctx->set_force_padding_topk(force_padding_topk_enabled_);
   ctx->set_bruteforce_threshold(bruteforce_threshold_);
 
-  if (ailego_unlikely(ctx->init(HnswContext::kStreamerContext)) != 0) {
-    LOG_ERROR("Init HnswContext failed");
-    return Context::Pointer();
+  const int init_ret =
+      reuse ? ctx->update_context(HnswContext::kStreamerContext, meta_, metric_,
+                                  entity, magic_)
+            : ctx->init(HnswContext::kStreamerContext);
+  if (ailego_unlikely(init_ret != 0)) {
+    LOG_ERROR("Init HnswContext failed, ret=%d", init_ret);
+    return init_ret;
   }
   uint32_t estimate_doc_count = 0;
   if (meta_.streamer_params().get(PARAM_HNSW_STREAMER_ESTIMATE_DOC_COUNT,
@@ -925,7 +984,10 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
 
   if (build_vector_source_) ctx->set_vector_source(build_vector_source_);
 
-  return Context::Pointer(std::move(ctx));
+  context = std::move(idle);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 IndexProvider::Pointer HnswStreamer::create_provider() const {

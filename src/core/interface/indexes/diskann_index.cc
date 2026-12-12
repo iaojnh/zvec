@@ -215,6 +215,8 @@ int DiskAnnIndex::open(const std::string &file_path,
   }
 
   std::shared_ptr<BufferedInput> input;
+  const bool target_uses_buffer_pool =
+      storage_options.type == StorageOptions::StorageType::kBufferPool;
   bool budget_doc_cache = false;
   if (!storage_options.create_new) {
     int ret = storage->open(next_path, false);
@@ -229,7 +231,7 @@ int DiskAnnIndex::open(const std::string &file_path,
       LOG_ERROR("Failed to open streamer, path: %s", next_path.c_str());
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
-  } else if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
+  } else if (target_uses_buffer_pool &&
              ailego::MemoryLimitPool::get_instance().capacity() != 0) {
     if (!TargetPathExistsForOverwrite(next_path)) {
       input = std::make_shared<BufferedInput>(input_vector_meta_,
@@ -245,6 +247,7 @@ int DiskAnnIndex::open(const std::string &file_path,
   build_stage_ = BuildStage::kCollecting;
   holder_.reset();
   buffered_input_ = std::move(input);
+  target_uses_buffer_pool_ = target_uses_buffer_pool;
   release_build_input();
   doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
   commit_open_session(std::move(next_session));
@@ -342,8 +345,13 @@ int DiskAnnIndex::train() try {
 int DiskAnnIndex::reset_builder() {
   auto next = core::IndexFactory::CreateBuilder("DiskAnnBuilder");
   if (!next) return core::IndexError_NoExist;
-  int ret = next->init(converter_ ? converter_->meta() : proxima_index_meta_,
-                       proxima_index_params_);
+  ailego::Params params = proxima_index_params_;
+  params.set(core::PARAM_DISKANN_BUDGET_WORKSPACE, target_uses_buffer_pool_);
+  if (buffered_input_)
+    params.set(core::PARAM_DISKANN_PQ_TRAINING_STORAGE_PATH,
+               file_path_ + ".pq-train");
+  int ret =
+      next->init(converter_ ? converter_->meta() : proxima_index_meta_, params);
   if (ret != 0) return ret;
   builder_ = std::move(next);
   return 0;

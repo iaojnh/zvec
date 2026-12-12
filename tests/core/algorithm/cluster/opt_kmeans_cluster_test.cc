@@ -15,12 +15,15 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <random>
 #include <string>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/algorithm/kmeans.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/params.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/holder_cluster.h"
@@ -34,11 +37,14 @@ using namespace zvec::ailego;
 
 namespace {
 
-TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
+void CheckRotatedIntegerCentroid(IndexMeta::DataType type, bool buffered) {
   constexpr size_t dim = 64;
   constexpr size_t count = 32;
-  constexpr size_t record_size = dim + 4 * sizeof(float) + sizeof(int32_t);
-  IndexMeta meta(IndexMeta::DT_INT8, record_size);
+  const auto units = type == IndexMeta::DT_INT8
+                         ? dim + 4 * sizeof(float) + sizeof(int32_t)
+                         : dim + 8 * sizeof(float);
+  IndexMeta meta(type, units);
+  const auto record_size = meta.element_size();
   Params metric_params;
   metric_params.set(QUANTIZED_INTEGER_METRIC_ORIGIN_METRIC_NAME,
                     "SquaredEuclidean");
@@ -51,7 +57,7 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
     // A fixed quarter-turn keeps the original input reproducible.
     std::swap(row[0], row[32]);
     row[0] = -row[0];
-    std::array<int8_t, record_size> record;
+    std::vector<int8_t> record(record_size);
     RecordQuantizer::quantize_record(row.data(), dim, meta.data_type(), true,
                                      record.data());
     features->emplace(record.data());
@@ -62,7 +68,10 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
 
   auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
   ASSERT_NE(nullptr, cluster);
-  ASSERT_EQ(0, cluster->init(meta, {}));
+  Params params;
+  if (buffered)
+    params.set(CLUSTER_TRAINING_STORAGE_PATH, "./rotated-integer-training");
+  ASSERT_EQ(0, cluster->init(meta, params));
   ASSERT_EQ(0, cluster->mount(features));
   cluster->suggest(1);
   IndexCluster::CentroidList centroids;
@@ -76,7 +85,7 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
   ASSERT_EQ(0, metric->init(meta, metric_params));
   std::array<float, dim> mean;
   for (size_t j = 0; j < dim; ++j) mean[j] = sum[j] / count;
-  std::array<int8_t, record_size> expected;
+  std::vector<int8_t> expected(record_size);
   RecordQuantizer::quantize_record(mean.data(), dim, meta.data_type(), true,
                                    expected.data());
   float expected_score, score;
@@ -86,6 +95,20 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
   distance(centroids.front().feature(), features->element(0), meta.dimension(),
            &score);
   EXPECT_NEAR(expected_score, score, 1e-2f);
+}
+
+TEST(OptKmeansCluster, RotatedIntegerCentroidsUseDecodedCoordinates) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  for (const bool buffered : {false, true}) {
+    ASSERT_EQ(0, pool.init(buffered ? (64U << 20) : 0));
+    for (const auto type : {IndexMeta::DT_INT8, IndexMeta::DT_INT4}) {
+      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(buffered);
+      CheckRotatedIntegerCentroid(type, buffered);
+    }
+  }
 }
 
 // Generate vectors on demand in one reused, deliberately unaligned buffer.
@@ -148,6 +171,7 @@ class StreamingTestHolder : public IndexHolder {
   }
   IndexHolder::Iterator::Pointer create_iterator() override {
     ++iterations;
+    if (on_iteration) on_iteration();
     if (fail_iterator) return nullptr;
     return IndexHolder::Iterator::Pointer(new Iterator(this));
   }
@@ -208,6 +232,7 @@ class StreamingTestHolder : public IndexHolder {
   size_t reads{0};
   size_t live_iterators{0};
   size_t null_at{std::numeric_limits<size_t>::max()};
+  std::function<void()> on_iteration;
   bool fail_iterator{false};
   float offset{0};
 };
@@ -258,6 +283,44 @@ class HolderTrainingTest : public ::testing::TestWithParam<HolderTrainingCase> {
 };
 
 }  // namespace
+
+TEST(OptKmeansCluster, ExternalMatrixBudgetFailureCanRetry) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  constexpr size_t batch =
+      zvec::turbo::NumericalKmeansContext<float>::BatchCount;
+  constexpr size_t dim = 1024;
+  auto holder = std::make_shared<StreamingTestHolder>(dim, batch + 1);
+  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  Params params;
+  params.set(CLUSTER_TRAINING_STORAGE_PATH, "./lloyd-matrix-training");
+  ASSERT_EQ(0, cluster->init(holder->meta_, params));
+  cluster->suggest(1);
+  auto fast = dynamic_cast<HolderCluster *>(cluster.get());
+  ASSERT_NE(nullptr, fast);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  IndexCluster::CentroidList result;
+  {
+    // After storage opens, leave room for one aligned row but not a batch.
+    MemoryReservation filler;
+    holder->on_iteration = [&] {
+      constexpr size_t remaining = batch * dim * sizeof(float) / 2;
+      ASSERT_GT(pool.available(), remaining);
+      filler.add(pool.available() - remaining);
+    };
+    EXPECT_EQ(IndexError_NoMemory,
+              fast->cluster_holder(threads, holder, result));
+    holder->on_iteration = nullptr;
+    EXPECT_EQ(batch, holder->reads);
+    EXPECT_TRUE(result.empty());
+  }
+  ASSERT_EQ(0, fast->cluster_holder(threads, holder, result));
+  ASSERT_EQ(1u, result.size());
+  EXPECT_EQ(holder->count(), result.front().follows());
+}
 
 TEST_P(HolderTrainingTest, MatchesMountedFeatures) {
   const auto &param = GetParam();

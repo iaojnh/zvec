@@ -14,16 +14,24 @@
 #include "ivf_builder.h"
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <turbo/quantizer/pq_int4_quantizer/pq_int4_quantizer.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "algorithm/cluster/cluster_params.h"
+#include "algorithm/cluster/stratified_cluster_trainer.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -1178,6 +1186,197 @@ TEST_F(IVFBuilderTest, TestTrainWithTrainer1Level) {
 
   auto centroid_index = builder.centroid_index();
   EXPECT_EQ(centroid_index->centroids_count(), 4);
+}
+
+TEST_F(IVFBuilderTest, ConsumesTrainerCentroidsWithoutBundleRoundTrip) {
+  struct Trainer : StratifiedClusterTrainer {
+    int init(const IndexMeta &meta, const Params &params) override {
+      return StratifiedClusterTrainer::init(meta, params);
+    }
+    const IndexCluster::CentroidList &centroids() const override {
+      return rows;
+    }
+    IndexBundle::Pointer indexes() const override {
+      ADD_FAILURE() << "IVF should read trainer centroids directly";
+      return nullptr;
+    }
+    IndexCluster::CentroidList rows;
+  };
+  auto trainer = std::make_shared<Trainer>();
+  Params params;
+  params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "4");
+  ASSERT_EQ(0, trainer->init(index_meta_, params));
+  std::vector<float> row(dimension_);
+  for (size_t i = 0; i < 4; ++i) {
+    std::fill(row.begin(), row.end(), static_cast<float>(i));
+    trainer->rows.emplace_back(row.data(), index_meta_.element_size());
+  }
+
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(trainer));
+  EXPECT_EQ(4u, builder.centroid_index()->centroids_count());
+  trainer.reset();
+
+  prepare_index_holder(0, 16);
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+}
+
+TEST_F(IVFBuilderTest, TrainingScratchIsExplicitWithAnActivePool) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64U << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  auto root =
+      std::filesystem::absolute(IVFUtility::GenerateRandomPath("ivf-training"));
+  ASSERT_TRUE(std::filesystem::create_directories(root));
+  auto remove_root = ScopeGuard::Make([&] {
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+  });
+  params_.set(PARAM_IVF_BUILDER_TRAIN_SAMPLE_COUNT, 32U);
+  for (const auto *centers : {"4", "4*2"}) {
+    params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, centers);
+    for (bool buffered : {false, true}) {
+      SCOPED_TRACE(centers);
+      SCOPED_TRACE(buffered);
+      if (buffered)
+        params_.set(CLUSTER_TRAINING_STORAGE_PATH,
+                    FileHelper::PathToUtf8(root / "workspace"));
+      IVFBuilder builder;
+      ASSERT_EQ(0, builder.init(index_meta_, params_));
+      prepare_index_holder(0, 64);
+      ASSERT_EQ(0, builder.train(threads_, holder_));
+      ASSERT_EQ(0, builder.build(threads_, holder_));
+      EXPECT_EQ(std::filesystem::directory_iterator(root),
+                std::filesystem::directory_iterator());
+    }
+    params_.erase(CLUSTER_TRAINING_STORAGE_PATH);
+  }
+}
+
+TEST_F(IVFBuilderTest, RelativeWorkspaceTrainsWideVectorsBesideTheIndex) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64U << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  dimension_ = 1024;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  prepare_index_holder(0, 32);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "20");
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "OptKmeansCluster");
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH,
+              IVFUtility::GenerateRandomPath("ivf-relative-workspace"));
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  ASSERT_EQ(0, builder.train(threads, holder_));
+  EXPECT_EQ(20u, builder.centroid_index()->centroids_count());
+}
+
+TEST_F(IVFBuilderTest, Pq4DefersCentroidPairTableUntilGraphBuild) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64U << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr uint32_t kChunks = 4;
+  constexpr size_t kTableBytes = kChunks * 16 * 16 * sizeof(float);
+  Params params;
+  params.set("num_chunk", kChunks);
+  params.set("thread_count", 1U);
+  index_meta_.set_quantizer("PqInt4Quantizer", 0, params);
+  auto pq = std::make_shared<zvec::turbo::PqInt4Quantizer>();
+  ASSERT_EQ(0, pq->init(index_meta_, params));
+  prepare_index_holder(0, 64);
+  params_.set(CLUSTER_BUDGET_WORKSPACE, true);
+  for (bool buffered : {false, true}) {
+    SCOPED_TRACE(buffered);
+    if (buffered)
+      params_.set(CLUSTER_TRAINING_STORAGE_PATH,
+                  IVFUtility::GenerateRandomPath("ivf-pq4-training"));
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_, pq));
+    ASSERT_EQ(0, builder.train(threads_, holder_));
+    ASSERT_EQ(0, builder.build(threads_, holder_));
+
+    // Only graph construction should allocate the SDC table, even when
+    // retraining a quantizer that already held one for an older codebook.
+    const auto before = pool.external_used();
+    ASSERT_EQ(0, pq->prepare_build());
+    EXPECT_GE(pool.external_used(), before + kTableBytes);
+  }
+}
+
+TEST_F(IVFBuilderTest, FailedPostingPqWorkspaceCanBeRetried) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64U << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  prepare_index_holder(0, 64);
+  auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+  Params trainer_params;
+  trainer_params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "4");
+  ASSERT_EQ(0, trainer->init(index_meta_, trainer_params));
+  ASSERT_EQ(0, trainer->train(threads_, holder_));
+
+  const auto root = IVFUtility::GenerateRandomPath("ivf-pq-workspace");
+  auto remove_root = ScopeGuard::Make([&] {
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+  });
+  ASSERT_TRUE(std::ofstream(root).good());
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, root + "/pq");
+  Params quantizer_params;
+  quantizer_params.set("num_chunk", 2U);
+  quantizer_params.set("precompute_sdc", false);
+  index_meta_.set_quantizer("PqInt8Quantizer", 0, quantizer_params);
+  class FailingEncoder : public zvec::turbo::PqInt8Quantizer {
+   public:
+    bool fail_read{false};
+
+    bool uses_paged_training() const {
+      return buffered_training_;
+    }
+
+    int quantize_data(const void *input, void *output,
+                      QuantizeWorkspace &workspace) const override {
+      if (fail_read) return IndexError_ReadData;
+      return PqInt8Quantizer::quantize_data(input, output, workspace);
+    }
+  };
+  auto pq = std::make_shared<FailingEncoder>();
+  ASSERT_EQ(0, pq->init(index_meta_, quantizer_params));
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_, pq));
+  ASSERT_EQ(0, builder.train(trainer));
+  EXPECT_EQ(IndexError_OpenFile, builder.build(threads_, holder_));
+  ASSERT_TRUE(std::filesystem::remove(root));
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  EXPECT_TRUE(pq->uses_paged_training());
+
+  pq->fail_read = true;
+  auto failed_dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, failed_dumper->create(root + "/failed"));
+  EXPECT_EQ(IndexError_ReadData, builder.dump(failed_dumper));
+  ASSERT_EQ(0, failed_dumper->close());
+
+  pq->fail_read = false;
+  auto retry_dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, retry_dumper->create(root + "/retry"));
+  EXPECT_EQ(0, builder.dump(retry_dumper));
+  EXPECT_EQ(0, retry_dumper->close());
+
+  params_.erase(CLUSTER_TRAINING_STORAGE_PATH);
+  IVFBuilder mmap_builder;
+  ASSERT_EQ(0, mmap_builder.init(index_meta_, params_, pq));
+  ASSERT_EQ(0, mmap_builder.train(trainer));
+  ASSERT_EQ(0, mmap_builder.build(threads_, holder_));
+  EXPECT_FALSE(pq->uses_paged_training());
 }
 
 TEST_F(IVFBuilderTest, TestBuildWith2Level) {

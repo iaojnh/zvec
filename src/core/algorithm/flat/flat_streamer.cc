@@ -275,12 +275,23 @@ int FlatStreamer<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) {
 template <size_t BATCH_SIZE>
 IndexStreamer::Context::UPointer FlatStreamer<BATCH_SIZE>::create_context()
     const {
+  Context::Pointer context;
+  create_context_with_status(context);
+  return context;
+}
+
+template <size_t BATCH_SIZE>
+int FlatStreamer<BATCH_SIZE>::create_context_with_status(
+    IndexStreamer::Context::Pointer &context) const try {
+  context.reset();
   if (state_ != STATE_OPENED) {
     LOG_ERROR("Failed to create Context, open storage first!");
-    return Context::UPointer();
+    return IndexError_NoReady;
   }
-  return IndexStreamer::Context::Pointer(
-      new FlatStreamerContext<BATCH_SIZE>(this));
+  context.reset(new FlatStreamerContext<BATCH_SIZE>(this));
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
