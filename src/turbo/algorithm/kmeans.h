@@ -439,6 +439,21 @@ class Kmc2CentroidsGenerator {
   bool assumption_free_{false};
 };
 
+// Release the previous round's sums before charging for the next round.
+template <typename Cluster>
+void ResetKmeansClusters(ailego::ConditionalBudgetedVector<Cluster> &clusters,
+                         size_t k_value, size_t dim, bool budgeted) {
+  clusters.clear();
+  if (clusters.get_allocator().enabled() != budgeted) {
+    clusters = ailego::ConditionalBudgetedVector<Cluster>(
+        ailego::ConditionalBudgetedAllocator<Cluster>(budgeted));
+  }
+  clusters.reserve(k_value);
+  for (size_t i = 0; i < k_value; ++i) {
+    clusters.emplace_back(dim, budgeted);
+  }
+}
+
 /*! Numerical K-Means Context
  */
 template <typename T, size_t BATCH_COUNT = 32u>
@@ -563,13 +578,7 @@ class NumericalKmeansContext {
 
   //! Reset the context
   void reset(size_t k_value, size_t dim, bool budgeted = false) {
-    ailego::ConditionalBudgetedVector<Cluster> next{
-        ailego::ConditionalBudgetedAllocator<Cluster>(budgeted)};
-    next.reserve(k_value);
-    for (size_t i = 0; i < k_value; ++i) {
-      next.emplace_back(dim, budgeted);
-    }
-    clusters_.swap(next);
+    ResetKmeansClusters(clusters_, k_value, dim, budgeted);
   }
 
   //! Retrieve context of clusters
@@ -758,13 +767,7 @@ class NibbleKmeansContext {
 
   //! Reset the context
   void reset(size_t k_value, size_t dim, bool budgeted = false) {
-    ailego::ConditionalBudgetedVector<Cluster> next{
-        ailego::ConditionalBudgetedAllocator<Cluster>(budgeted)};
-    next.reserve(k_value);
-    for (size_t i = 0; i < k_value; ++i) {
-      next.emplace_back(dim, budgeted);
-    }
-    clusters_.swap(next);
+    ResetKmeansClusters(clusters_, k_value, dim, budgeted);
   }
 
   //! Retrieve context of clusters
@@ -938,13 +941,7 @@ class NumericalInnerProductKmeansContext {
 
   //! Reset the context
   void reset(size_t k_value, size_t dim, bool budgeted = false) {
-    ailego::ConditionalBudgetedVector<Cluster> next{
-        ailego::ConditionalBudgetedAllocator<Cluster>(budgeted)};
-    next.reserve(k_value);
-    for (size_t i = 0; i < k_value; ++i) {
-      next.emplace_back(dim, budgeted);
-    }
-    clusters_.swap(next);
+    ResetKmeansClusters(clusters_, k_value, dim, budgeted);
   }
 
   //! Retrieve context of clusters
@@ -1152,13 +1149,7 @@ class NibbleInnerProductKmeansContext {
 
   //! Reset the context
   void reset(size_t k_value, size_t dim, bool budgeted = false) {
-    ailego::ConditionalBudgetedVector<Cluster> next{
-        ailego::ConditionalBudgetedAllocator<Cluster>(budgeted)};
-    next.reserve(k_value);
-    for (size_t i = 0; i < k_value; ++i) {
-      next.emplace_back(dim, budgeted);
-    }
-    clusters_.swap(next);
+    ResetKmeansClusters(clusters_, k_value, dim, budgeted);
   }
 
   //! Retrieve context of clusters

@@ -68,6 +68,12 @@ TEST_P(QueryContextOomTest, HnswOpenContextOomPreservesNoMemoryAndLiveReader) {
     refuse_size(sizeof(core::HnswContext), [&] {
       return fresh->open(path, {storage_type, false, true});
     });
+    ASSERT_EQ(0, fresh->open(path, {storage_type, false, true}));
+    ci::VectorDataBuffer fetched;
+    ASSERT_EQ(0, fresh->fetch(5, &fetched));
+    const auto &row = std::get<ci::DenseVectorBuffer>(fetched.vector_buffer);
+    EXPECT_EQ(kDim * sizeof(float), row.data.size());
+    ASSERT_EQ(0, fresh->close());
   }
 
   // 2) Live reader: verify entity_->clone() OOM (HnswStreamerEntity or

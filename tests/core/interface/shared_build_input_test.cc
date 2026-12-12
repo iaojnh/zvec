@@ -35,6 +35,7 @@
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "ailego/pattern/defer.h"
+#include "algorithm/ivf/ivf_streamer.h"
 #include "interface/indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "turbo/quantizer/quantizer.h"
@@ -218,6 +219,236 @@ TEST_F(SharedBuildInputTest, BufferedInputOrdersSparseKeysAndKeepsLatestValue) {
   input->clear();
   EXPECT_EQ(0u, input->count());
   EXPECT_TRUE(fs::is_empty(directory_));
+}
+
+TEST_F(SharedBuildInputTest, FailedReplacementKeepsPendingIvfOpqModel) {
+  using namespace core_interface;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t kDim = 512;
+  constexpr uint32_t kCount = 32;
+  auto original = build_flat_source(directory_ / "original.flat", kDim, kCount,
+                                    1.0F, mmap);
+  auto replacement = build_flat_source(directory_ / "replacement.flat", kDim,
+                                       kCount, 100.0F, mmap);
+  PqQuantizerParam pq(32, 4, /*rotate=*/true);
+  pq.opq_iter = 1;
+  pq.opq_pq_iter = 1;
+  auto param = IVFIndexParamBuilder()
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_dimension(kDim)
+                   .with_n_list(2)
+                   .with_n_iters(1)
+                   .with_quantizer_param(pq)
+                   .build();
+  const auto path = directory_ / "pending.ivf";
+  ASSERT_TRUE(fs::create_directory(path));
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(path), {bp, true}));
+  ASSERT_EQ(core::IndexError_CreateFile, target->merge({original}, {}));
+  {
+    // Allow the replacement to start training but deny its 8 MiB OPQ solver.
+    ailego::MemoryReservation filler;
+    reserve_native_headroom(&filler, 6UL << 20);
+    ASSERT_EQ(core::IndexError_NoMemory, target->merge({replacement}, {}));
+  }
+  ASSERT_TRUE(fs::remove(path));
+  ASSERT_EQ(0, target->train());
+  ASSERT_EQ(kCount, target->get_doc_count());
+  for (uint32_t id : {0u, kCount / 2, kCount - 1}) {
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(id, &fetched));
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    const auto expected = make_row(kDim, id, 1.0F);
+    ASSERT_EQ(kDim * sizeof(float), bytes.size());
+    double squared_error = 0;
+    for (size_t d = 0; d < kDim; ++d) {
+      float value;
+      std::memcpy(&value, bytes.data() + d * sizeof(float), sizeof(float));
+      const double delta = value - expected[d];
+      squared_error += delta * delta;
+    }
+    EXPECT_LT(squared_error / kDim, 4.0) << "id=" << id;
+  }
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, replacement->close());
+  ASSERT_EQ(0, original->close());
+}
+
+TEST_F(SharedBuildInputTest, OpqDecodePreservesNoMemoryAndCanRetry) {
+  using namespace core_interface;
+  struct TestHnsw : HNSWIndex {
+    using Index::init;
+    using Index::turbo_quantizer_;
+  };
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  // IVF releases the 4 x 16 float query table before result collection.
+  // Even after that release, 128 bytes plus the table cannot hold one row.
+  constexpr uint32_t kDim = 128;
+  auto source =
+      build_flat_source(directory_ / "opq.flat", kDim, 32, 1.0F, mmap);
+  PqQuantizerParam pq(4, 4, /*rotate=*/true);
+  pq.opq_iter = 1;
+  pq.opq_pq_iter = 1;
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDim)
+                       .with_n_list(2)
+                       .with_quantizer_param(pq)
+                       .build();
+  auto hnsw_param = HNSWIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDim)
+                        .with_m(8)
+                        .with_ef_construction(16)
+                        .with_quantizer_param(pq)
+                        .build();
+  auto ivf = IndexFactory::CreateAndInitIndex(*ivf_param);
+  auto hnsw = std::make_shared<TestHnsw>();
+  ASSERT_EQ(0, hnsw->init(*hnsw_param));
+  auto check = [&](Index &index, const BaseIndexQueryParam::Pointer &query) {
+    SCOPED_TRACE(&index == ivf.get() ? "IVF" : "HNSW");
+    // Keep storage on MMAP so only inverse rotation competes for the budget.
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, index.fetch(0, &fetched));
+    const auto original =
+        std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    {
+      ailego::MemoryReservation filler;
+      reserve_native_headroom(&filler, 128);
+      EXPECT_EQ(core::IndexError_NoMemory, index.fetch(0, &fetched));
+      if (&index == ivf.get()) {
+        EXPECT_EQ(core::IndexError_NoExist, index.fetch(99, &fetched));
+        auto provider = index.create_index_provider();
+        ASSERT_NE(nullptr, provider);
+        core::IndexStorage::MemoryBlock block;
+        EXPECT_EQ(core::IndexError_NoMemory, provider->get_vector(0, block));
+        auto iter = provider->create_iterator();
+        ASSERT_NE(nullptr, iter);
+        ASSERT_TRUE(iter->is_valid());
+        EXPECT_EQ(nullptr, iter->data());
+        EXPECT_EQ(core::IndexError_NoMemory, iter->status());
+        EXPECT_FALSE(iter->is_valid());
+      }
+    }
+    ASSERT_EQ(0, index.fetch(0, &fetched));
+    EXPECT_EQ(original,
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+
+    // Deny scratch only after query encoding, while collecting fetched rows.
+    query->topk = 1;
+    query->fetch_vector = true;
+    const auto row = make_row(kDim, 0, 1.0F);
+    VectorData input{DenseVector{row.data()}};
+    SearchResult result;
+    ASSERT_EQ(0, index.search(input, query, &result));
+    ASSERT_EQ(1u, result.reverted_vector_list_.size());
+    const auto expected = result.reverted_vector_list_;
+    {
+      ailego::MemoryReservation filler;
+      query->filter = std::make_shared<IndexFilter>();
+      query->filter->set([&](uint64_t) {
+        if (!filler.bytes()) reserve_all_except(&filler, 128);
+        return false;
+      });
+      EXPECT_EQ(core::IndexError_NoMemory, index.search(input, query, &result));
+      EXPECT_GT(filler.bytes(), 0u);
+      query->filter.reset();
+    }
+    ASSERT_EQ(0, index.search(input, query, &result));
+    EXPECT_EQ(expected, result.reverted_vector_list_);
+    ASSERT_EQ(0, index.close());
+  };
+  ASSERT_EQ(0, ivf->open((directory_ / "opq.ivf").string(), {mmap, true}));
+  ASSERT_EQ(0, ivf->merge({source}, {}));
+  auto streamer =
+      std::static_pointer_cast<core::IVFStreamer>(ivf->index_searcher());
+  ASSERT_EQ(0, streamer->quantizer()->set_budget_memory(true));
+  check(*ivf, std::make_shared<IVFQueryParam>());
+  ASSERT_EQ(0, hnsw->open((directory_ / "opq.hnsw").string(), {mmap, true}));
+  ASSERT_EQ(0, hnsw->merge({source}, {}));
+  ASSERT_EQ(0, hnsw->turbo_quantizer_->set_budget_memory(true));
+  check(*hnsw, std::make_shared<HNSWQueryParam>());
+  ASSERT_EQ(0, source->close());
+}
+
+TEST_F(SharedBuildInputTest, BufferPoolWorkersKeepOnlyLastIdleContext) {
+  using namespace core_interface;
+  struct Probe : IVFIndex {
+    using Index::QueryContext;
+  };
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t kDim = 16;
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDim)
+                       .with_n_list(2)
+                       .build();
+  auto hnsw_param = HNSWIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDim)
+                        .with_m(8)
+                        .with_ef_construction(16)
+                        .build();
+  auto ivf = IndexFactory::CreateAndInitIndex(*ivf_param);
+  auto hnsw = IndexFactory::CreateAndInitIndex(*hnsw_param);
+  for (auto &index : {ivf, hnsw}) {
+    const auto path =
+        directory_ / (index == ivf ? "reader.ivf" : "reader.hnsw");
+    ASSERT_EQ(0, index->open(ailego::FileHelper::PathToUtf8(path), {bp, true}));
+    for (uint32_t id = 0; id < 16; ++id) {
+      const auto row = make_row(kDim, id);
+      ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, index->train());
+  }
+  auto acquire = [](Index &index) {
+    Probe::QueryContext ctx(index);
+    EXPECT_EQ(0, ctx.status());
+    // The filter holds the sole strong reference after this call returns.
+    auto token = std::make_shared<bool>(false);
+    if (ctx.get()) ctx.get()->set_filter([token](uint64_t) { return *token; });
+    ctx.keep_on_success(ctx.status());
+    return std::weak_ptr<bool>(token);
+  };
+  std::array<std::weak_ptr<bool>, 2> last;
+  auto run = [&](size_t i) {
+    auto first = acquire(*ivf);
+    EXPECT_FALSE(first.expired());
+    {
+      Probe::QueryContext reused(*ivf);
+      ASSERT_NE(nullptr, reused.get());
+      EXPECT_TRUE(reused.get()->filter().is_valid());
+      reused.keep_on_success(0);
+    }
+    auto second = acquire(*hnsw);
+    EXPECT_TRUE(first.expired());
+    EXPECT_FALSE(second.expired());
+    // An outer call still owns its active context during a nested query,
+    // but must not cache it again after the nested query changes readers.
+    {
+      Probe::QueryContext outer(*hnsw);
+      ASSERT_NE(nullptr, outer.get());
+      EXPECT_TRUE(outer.get()->filter().is_valid());
+      last[i] = acquire(*ivf);
+      EXPECT_FALSE(second.expired());
+      outer.keep_on_success(0);
+    }
+    EXPECT_TRUE(second.expired());
+    EXPECT_FALSE(last[i].expired());
+  };
+  std::thread first(run, 0);
+  std::thread second(run, 1);
+  first.join();
+  second.join();
+  for (const auto &ctx : last) EXPECT_TRUE(ctx.expired());
+  ASSERT_EQ(0, hnsw->close());
+  ASSERT_EQ(0, ivf->close());
 }
 
 TEST_F(SharedBuildInputTest, FailedMergePreservesDirectInputAndRetriesCleanly) {

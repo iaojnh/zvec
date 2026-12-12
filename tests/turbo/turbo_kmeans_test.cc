@@ -16,8 +16,10 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 
@@ -35,6 +37,47 @@ using SmallInnerProductKmeans =
                          ailego::NumericalVectorArray<float>>;
 using SmallInnerProductKmc2Generator =
     turbo::Kmc2CentroidsGenerator<SmallInnerProductKmeans, ailego::ThreadPool>;
+
+TEST(KmeansContext, ResetsWithinSingleRoundBudget) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+  ailego::MemoryReservation filler;
+  ASSERT_GT(pool.available(), 192UL << 10);
+  filler.add(pool.available() - (192UL << 10));
+  const size_t baseline = pool.external_used();
+
+  auto check = [&](auto context) {
+    // One set of double accumulators needs 128 KiB. Two cannot coexist.
+    constexpr size_t kDim = 2048;
+    constexpr size_t kClusters = 8;
+    using Store = typename decltype(context)::StoreType;
+    std::array<Store, kDim> row{};
+    row.fill(1);
+    ASSERT_NO_THROW(context.reset(kClusters, kDim, true));
+    const size_t used = pool.external_used();
+    ASSERT_GE(used - baseline, kClusters * kDim * sizeof(double));
+    for (size_t round = 0; round < 3; ++round) {
+      context[0].append(row.data(), kDim, 3.0f);
+      ASSERT_NO_THROW(context.reset(kClusters, kDim, true));
+      EXPECT_EQ(used, pool.external_used());
+      EXPECT_EQ(0u, context[0].count());
+      EXPECT_DOUBLE_EQ(0.0, context[0].cost());
+      std::array<Store, kDim> zero{};
+      context[0].append(zero.data(), kDim, 0.0f);
+      context[0].centroid(zero.data(), kDim);
+      EXPECT_EQ(Store{}, zero[0]);
+    }
+    context.reset(kClusters, kDim, false);
+    EXPECT_EQ(baseline, pool.external_used());
+  };
+  check(turbo::NumericalKmeansContext<float>{});
+  check(turbo::NumericalInnerProductKmeansContext<float>{});
+  check(turbo::NibbleKmeansContext<int32_t>{});
+  check(turbo::NibbleInnerProductKmeansContext<int32_t>{});
+}
 
 TEST(NumericalKmeans, MatrixAssignmentsMatchScalarWithNanAndTies) {
   using Context = turbo::NumericalKmeansContext<float, 4>;

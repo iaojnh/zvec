@@ -2114,6 +2114,7 @@ TEST(IndexInterface, IvfRetriesOpeningWithoutRebuildingOrRedumping) {
   EXPECT_TRUE(inspected->build_state().expired());
   EXPECT_EQ(1u, target->get_doc_count());
   EXPECT_EQ(nullptr, target->create_index_provider());
+  EXPECT_EQ(zvec::core::IndexError_NoReady, target->flush());
   VectorDataBuffer fetched;
   EXPECT_EQ(zvec::core::IndexError_NoReady, target->fetch(0, &fetched));
   EXPECT_EQ(0, target->merge({}, {}));
