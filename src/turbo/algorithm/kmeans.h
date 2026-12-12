@@ -235,13 +235,12 @@ class Kmc2CentroidsGenerator {
                                  size_t last, float *out) try {
     const size_t dimension = owner->feature_cache().dimension();
     const auto *bench = owner->centroids().data();
-    ContainerType rows(dimension);
-    ContainerType scratch(dimension);
+    auto rows = owner->matrix_buffer();
+    auto scratch = owner->matrix_buffer();
     float bench_norm = 0.0f;
 
     if constexpr (NeedsSphericalWeight) {
       if (owner->spherical()) {
-        rows.resize(BatchCount);
         bench_norm = ContextType::Kmc2Norm(bench, dimension);
       }
     }
@@ -253,9 +252,10 @@ class Kmc2CentroidsGenerator {
       ContextType::template BatchDistance<1>(block, bench, dimension, &out[i]);
       if constexpr (NeedsSphericalWeight) {
         if (owner->spherical()) {
-          ContextType::MatrixReverseTranspose(block, dimension, rows.data());
+          owner->reverse_transpose(block, &rows);
           for (size_t j = 0; j < BatchCount; ++j) {
-            float feature_norm = ContextType::Kmc2Norm(rows[j], dimension);
+            float feature_norm =
+                ContextType::Kmc2Norm(owner->matrix_row(rows, j), dimension);
             out[i + j] =
                 ContextType::Kmc2Weight(out[i + j], bench_norm, feature_norm);
           }
@@ -361,13 +361,12 @@ class Kmc2CentroidsGenerator {
   static bool RandomSelectBenches(const OwnerType *owner, size_t k,
                                   ContainerType *benches) {
     const auto &cache = owner->feature_cache();
-    ContainerType rows(cache.dimension());
-    ContainerType scratch(cache.dimension());
+    auto rows = owner->matrix_buffer();
+    auto scratch = owner->matrix_buffer();
     size_t m = owner->feature_matrix_count();
     size_t n = m + cache.count();
     std::mt19937 mt((std::random_device())());
 
-    rows.resize(BatchCount);
     benches->reset(cache.dimension());
     benches->reserve(k);
 
@@ -380,9 +379,9 @@ class Kmc2CentroidsGenerator {
         const auto *block =
             owner->read_feature_matrix(i / BatchCount * BatchCount, &scratch);
         if (!block) return false;
-        ContextType::MatrixReverseTranspose(block, cache.dimension(),
-                                            rows.data());
-        benches->append(rows[i & (BatchCount - 1u)], cache.dimension());
+        owner->reverse_transpose(block, &rows);
+        benches->append(owner->matrix_row(rows, i % BatchCount),
+                        cache.dimension());
       } else {
         benches->append(cache[i - m], cache.dimension());
       }
@@ -407,11 +406,10 @@ class Kmc2CentroidsGenerator {
     }
 
     const auto &cache = owner->feature_cache();
-    ContainerType rows(cache.dimension());
-    ContainerType scratch(cache.dimension());
+    auto rows = owner->matrix_buffer();
+    auto scratch = owner->matrix_buffer();
     size_t matrix_count = owner->feature_matrix_count();
 
-    rows.resize(BatchCount);
     benches->reset(cache.dimension());
     benches->reserve(k);
     bench_probs->clear();
@@ -423,9 +421,9 @@ class Kmc2CentroidsGenerator {
         const auto *block = owner->read_feature_matrix(
             it.first / BatchCount * BatchCount, &scratch);
         if (!block) return false;
-        ContextType::MatrixReverseTranspose(block, cache.dimension(),
-                                            rows.data());
-        benches->append(rows[it.first & (BatchCount - 1u)], cache.dimension());
+        owner->reverse_transpose(block, &rows);
+        benches->append(owner->matrix_row(rows, it.first % BatchCount),
+                        cache.dimension());
       } else {
         benches->append(cache[it.first - matrix_count], cache.dimension());
       }
