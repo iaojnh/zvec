@@ -289,13 +289,15 @@ struct Index::QueryContextRegistry {
 struct Index::ThreadQueryContexts {
   std::weak_ptr<QueryContextRegistry> latest;
 
-  void release(const std::shared_ptr<QueryContextRegistry> &registry) {
+  core::IndexContext::Pointer take(
+      const std::shared_ptr<QueryContextRegistry> &registry) {
     std::lock_guard<std::mutex> lock(registry->mutex);
-    registry->idle.erase(std::this_thread::get_id());
+    auto node = registry->idle.extract(std::this_thread::get_id());
+    return node.empty() ? nullptr : std::move(node.mapped());
   }
 
   ~ThreadQueryContexts() {
-    if (auto owner = latest.lock()) release(owner);
+    if (auto owner = latest.lock()) take(owner);
   }
 };
 
@@ -315,17 +317,23 @@ Index::QueryContext::QueryContext(Index &index) {
   }
   session_ = index.open_session_;
   cache_ = &Index::thread_query_contexts(index.diskann_contexts_ != nullptr);
-  if (auto previous = cache_->latest.lock();
-      previous && previous != registry_) {
-    cache_->release(previous);
-  }
+  auto previous = cache_->latest.lock();
   cache_->latest = registry_;
-  {
+  if (previous && previous != registry_) {
+    // Only an idle context can move. The destination streamer resets and
+    // rebinds compatible scratch before the new query sets its options.
+    owned_ = cache_->take(previous);
+    if (index.diskann_contexts_ || index.is_sparse_) owned_.reset();
+  } else {
     std::lock_guard<std::mutex> lock(registry_->mutex);
     auto slot = registry_->idle.find(std::this_thread::get_id());
     if (slot != registry_->idle.end()) owned_ = std::move(slot->second);
+    if (owned_) {
+      status_ = 0;
+      return;
+    }
   }
-  status_ = owned_ ? 0 : index.streamer_->create_context_with_status(owned_);
+  status_ = index.streamer_->create_context_with_status(owned_);
 }
 
 Index::QueryContext::~QueryContext() {

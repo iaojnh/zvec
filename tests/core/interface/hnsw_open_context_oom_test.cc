@@ -123,6 +123,49 @@ TEST_P(QueryContextOomTest, HnswOpenContextOomPreservesNoMemoryAndLiveReader) {
   ASSERT_EQ(0, live->close());
 }
 
+TEST_P(QueryContextOomTest, HnswReaderSwitchRetainsScratchAndRetriesClone) {
+  const auto type = GetParam() ? ci::StorageOptions::StorageType::kBufferPool
+                               : ci::StorageOptions::StorageType::kMMAP;
+  const auto param = hnsw_parameters(16);
+  const auto path = (directory_ / "switch.idx").string();
+  ASSERT_NO_FATAL_FAILURE(build_hnsw_file(path, *param));
+  auto a = ci::IndexFactory::CreateAndInitIndex(*param);
+  auto b = ci::IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, a->open(path, {type, false, true}));
+  ASSERT_EQ(0, b->open(path, {type, false, true}));
+  auto query = std::make_shared<ci::HNSWQueryParam>();
+  query->topk = 1;
+  query->ef_search = 16;
+  std::vector<float> row(16);
+  for (size_t d = 0; d < row.size(); ++d) row[d] = 3.0f + d * 0.1f;
+  auto search = [&](ci::Index &index, size_t refuse) {
+    ci::SearchResult result;
+    refused_allocation_size = refuse;
+    const auto reset =
+        ailego::ScopeGuard::Make([] { refused_allocation_size = 0; });
+    int ret = index.search(ci::VectorData{ci::DenseVector{row.data()}},
+                           query, &result);
+    refused_allocation_size = 0;
+    if (ret == 0) {
+      EXPECT_EQ(1u, result.doc_list_.size());
+      if (!result.doc_list_.empty()) EXPECT_EQ(5u, result.doc_list_[0].key());
+    }
+    return ret;
+  };
+  ASSERT_EQ(0, search(*a, 0));
+  // Switching readers must not allocate another HnswContext.
+  ASSERT_EQ(0, search(*b, sizeof(core::HnswContext)));
+  ASSERT_EQ(0, search(*a, sizeof(core::HnswContext)));
+  if (GetParam()) {
+    EXPECT_EQ(core::IndexError_NoMemory,
+              search(*b, sizeof(core::HnswBufferPoolStreamerEntity)));
+    ASSERT_EQ(0, search(*b, 0));
+  }
+  ASSERT_EQ(0, a->close());
+  ASSERT_EQ(0, search(*b, 0));
+  ASSERT_EQ(0, b->close());
+}
+
 INSTANTIATE_TEST_SUITE_P(Backends, QueryContextOomTest,
                          ::testing::Values(false, true));
 

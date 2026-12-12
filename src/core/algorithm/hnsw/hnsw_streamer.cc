@@ -895,22 +895,29 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
 
 int HnswStreamer::create_context_with_status(Context::Pointer &context) const
     try {
-  context.reset();
+  auto idle = std::move(context);
   if (ailego_unlikely(state_ != STATE_OPENED)) {
     LOG_ERROR("Create context failed, open storage first!");
     return IndexError_NoReady;
   }
 
+  const auto mode =
+      bf_enabled_ ? VisitFilter::BloomFilter : VisitFilter::ByteMap;
+  auto *ctx = dynamic_cast<HnswContext *>(idle.get());
+  const bool reuse = ctx && ctx->reset_for_reuse(mode, bf_negative_prob_);
+  if (!reuse) idle.reset();
   HnswEntity::Pointer entity = entity_->clone();
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("CreateContext clone init failed");
     return IndexError_NoMemory;
   }
-  std::unique_ptr<HnswContext> ctx(
-      new (std::nothrow) HnswContext(meta_.dimension(), metric_, entity));
-  if (ailego_unlikely(ctx == nullptr)) {
-    LOG_ERROR("Failed to new HnswContext");
-    return IndexError_NoMemory;
+  if (!reuse) {
+    ctx = new (std::nothrow) HnswContext(meta_.dimension(), metric_, entity);
+    if (ailego_unlikely(ctx == nullptr)) {
+      LOG_ERROR("Failed to new HnswContext");
+      return IndexError_NoMemory;
+    }
+    idle.reset(ctx);
   }
   ctx->set_ef(ef_);
   ctx->set_po(po_);
@@ -918,14 +925,16 @@ int HnswStreamer::create_context_with_status(Context::Pointer &context) const
   ctx->set_max_scan_limit(max_scan_limit_);
   ctx->set_min_scan_limit(min_scan_limit_);
   ctx->set_max_scan_ratio(max_scan_ratio_);
-  ctx->set_filter_mode(bf_enabled_ ? VisitFilter::BloomFilter
-                                   : VisitFilter::ByteMap);
+  ctx->set_filter_mode(mode);
   ctx->set_filter_negative_probability(bf_negative_prob_);
   ctx->set_magic(magic_);
   ctx->set_force_padding_topk(force_padding_topk_enabled_);
   ctx->set_bruteforce_threshold(bruteforce_threshold_);
 
-  const int init_ret = ctx->init(HnswContext::kStreamerContext);
+  const int init_ret =
+      reuse ? ctx->update_context(HnswContext::kStreamerContext, meta_, metric_,
+                                  entity, magic_)
+            : ctx->init(HnswContext::kStreamerContext);
   if (ailego_unlikely(init_ret != 0)) {
     LOG_ERROR("Init HnswContext failed, ret=%d", init_ret);
     return init_ret;
@@ -940,7 +949,7 @@ int HnswStreamer::create_context_with_status(Context::Pointer &context) const
 
   if (build_vector_source_) ctx->set_vector_source(build_vector_source_);
 
-  context = Context::Pointer(std::move(ctx));
+  context = std::move(idle);
   return 0;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;

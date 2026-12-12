@@ -4392,6 +4392,19 @@ TEST_F(IVFSearcherTest, PartialQueryUpdatesSurviveContextRebind) {
   ASSERT_EQ(0, context->update(Params()));
   check_rebind(0.25f, 2001U, 1U, 2001U);
 
+  // A completed query must not override the next one on the same reader.
+  // The reader was configured with three probes and threshold 10.
+  const auto heap_capacity = ivf->result_heap()->container().capacity();
+  context->reset();
+  EXPECT_TRUE(context->result().empty());
+  EXPECT_EQ(0u, context->topk());
+  EXPECT_EQ(10U, ivf->bruteforce_threshold());
+  EXPECT_EQ(heap_capacity, ivf->result_heap()->container().capacity());
+  context->set_topk(4000);
+  ASSERT_EQ(0, searcher.search_impl(query.data(), qmeta, context));
+  EXPECT_EQ(3U, ivf->centroid_searcher_ctx()->result().size());
+  EXPECT_EQ(4000U, ivf->max_scan_count());
+
   // Unspecified query fields still follow each index's defaults. An empty
   // update must also keep nprobe reset when the index has a nonzero default.
   auto default_context = searcher.create_context();
