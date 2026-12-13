@@ -22,6 +22,7 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
+#include "utility/chunk_read_storage.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
@@ -207,12 +208,36 @@ int IVFIndex::open(const std::string &file_path,
     case StorageOptions::StorageType::kMMAP:
       name = "MMapFileReadStorage";
       break;
-    case StorageOptions::StorageType::kBufferPool:
-      // Populate the bounded page cache on demand after dump/reopen.
-      name = "BufferReadStorage";
-      storage_params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
-                         core::BUFFER_READ_STORAGE_WARMUP_NONE);
+    case StorageOptions::StorageType::kBufferPool: {
+      if (!ailego::MemoryLimitPool::get_instance().capacity()) {
+        // Without a configured pool keep the existing bypass-only reader.
+        name = "BufferReadStorage";
+        storage_params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
+                           core::BUFFER_READ_STORAGE_WARMUP_NONE);
+        break;
+      }
+      name = "ChunkReadStorage";
+      // Train/dump and reopen share this reader for immutable IVF postings.
+      // Size its cache and execution slots at open against the shared budget.
+      storage_params.set(core::CHUNK_READ_STORAGE_ADAPTIVE, true);
+      storage_params.set(core::CHUNK_READ_STORAGE_MAX_READ_BYTES,
+                         size_t{1UL << 20});
+      storage_params.set(core::CHUNK_READ_STORAGE_WORKSPACE_COUNT, size_t{64});
+      const size_t shared_budget =
+          ailego::MemoryLimitPool::get_instance().capacity();
+      size_t prefetch_depth = 12;
+      size_t prefetch_bytes =
+          std::min<size_t>(768UL << 20, shared_budget / 4 * 3);
+      proxima_index_params_.get(core::CHUNK_READ_STORAGE_PREFETCH_DEPTH,
+                                &prefetch_depth);
+      proxima_index_params_.get(core::CHUNK_READ_STORAGE_PREFETCH_BYTES,
+                                &prefetch_bytes);
+      storage_params.set(core::CHUNK_READ_STORAGE_PREFETCH_DEPTH,
+                         prefetch_depth);
+      storage_params.set(core::CHUNK_READ_STORAGE_PREFETCH_BYTES,
+                         prefetch_bytes);
       break;
+    }
     default:
       return core::IndexError_Unsupported;
   }

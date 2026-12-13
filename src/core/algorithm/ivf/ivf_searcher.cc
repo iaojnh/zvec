@@ -167,7 +167,7 @@ int IVFSearcher::search_bf_by_p_keys_impl(
 int IVFSearcher::search_bf(
     const void *query, const IndexQueryMeta &qmeta, uint32_t count,
     Context::Pointer &context,
-    const std::vector<std::vector<uint64_t>> *p_keys) const {
+    const std::vector<std::vector<uint64_t>> *p_keys) const try {
   if (searcher_state_ != STATE_LOADED) {
     return IndexError_Runtime;
   }
@@ -189,6 +189,10 @@ int IVFSearcher::search_bf(
   }
 
   ctx->reset_results(count);
+  bool completed = false;
+  AILEGO_DEFER([&]() {
+    if (!completed) ctx->clear_results();
+  });
   auto &entity = ctx->entity();
   auto &filter = ctx->filter();
 
@@ -200,7 +204,10 @@ int IVFSearcher::search_bf(
   if (count > 1 && !p_keys && !filter.is_valid()) {
     bool handled = false;
     ret = search_many(query, iv_qmeta, count, ctx, true, &handled);
-    if (ret != 0 || handled) return ret;
+    if (ret != 0 || handled) {
+      completed = ret == 0;
+      return ret;
+    }
   }
 
   AILEGO_DEFER([&]() { entity->unbind_query(); });
@@ -232,7 +239,10 @@ int IVFSearcher::search_bf(
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
+  completed = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
@@ -241,7 +251,8 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
 }
 
 int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
-                             uint32_t count, Context::Pointer &context) const {
+                             uint32_t count, Context::Pointer &context) const
+    try {
   if (searcher_state_ != STATE_LOADED) {
     return IndexError_Runtime;
   }
@@ -267,6 +278,10 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
   }
 
   ctx->reset_results(count);
+  bool completed = false;
+  AILEGO_DEFER([&]() {
+    if (!completed) ctx->clear_results();
+  });
   auto &entity = ctx->entity();
   auto &filter = ctx->filter();
 
@@ -282,7 +297,10 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
   if (count > 1 && !filter.is_valid()) {
     bool handled = false;
     ret = search_many(query, iv_qmeta, count, ctx, false, &handled);
-    if (ret != 0 || handled) return ret;
+    if (ret != 0 || handled) {
+      completed = ret == 0;
+      return ret;
+    }
   }
 
   AILEGO_DEFER([&]() { entity->unbind_query(); });
@@ -293,22 +311,9 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
     auto &context_stats = ctx->mutable_stats(q);
     auto &heap = ctx->mutable_result_heap();
     heap.clear();
-    size_t total_scan_count = 0;
-    for (size_t i = 0;
-         i < centroids.size() && total_scan_count < ctx->max_scan_count();
-         ++i) {
-      auto cid = centroids[i].key();
-      uint32_t scan_count = 0;
-      if (!filter.is_valid()) {
-        ret = entity->search(cid, query, &scan_count, &heap, &context_stats);
-      } else {
-        ret = entity->search(cid, query, filter, &scan_count, &heap,
-                             &context_stats);
-      }
-      ivf_check_with_msg(ret, "Failed to search in entity for %s",
-                         IndexError::What(ret));
-      total_scan_count += scan_count;
-    }
+    ret = entity->search_lists(centroids, ctx->max_scan_count(), query, filter,
+                               &heap, &context_stats);
+    ivf_check_error_code(ret);
     heap.sort();  // sort the results
     if (!filter.is_valid()) {
       // mapping the local id to key if query without filter
@@ -321,7 +326,10 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
+  completed = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,

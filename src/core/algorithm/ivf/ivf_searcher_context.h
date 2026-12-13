@@ -13,6 +13,8 @@
 // limitations under the License.
 #pragma once
 
+#include <cstring>
+#include <limits>
 #include <optional>
 #include <zvec/ailego/container/heap.h>
 #include "ivf_entity.h"
@@ -235,37 +237,50 @@ class IVFSearcherContext : public IndexSearcher::Context {
   }
 
   int topk_to_result(uint32_t idx, IndexDocumentHeap &heap) {
-    if (ailego_unlikely(heap.size() == 0)) {
-      return 0;
-    }
-
     ailego_assert_with(idx < results_.size(), "invalid idx");
-    int size = std::min(topk_, static_cast<uint32_t>(heap.size()));
-    heap.sort();
-    results_[idx].clear();
-    for (int i = 0; i < size; ++i) {
-      auto score = heap[i].score();
-      if (score > this->threshold()) {
-        break;
-      }
+    auto &docs = results_[idx];
+    docs.clear();
+    if (ailego_unlikely(heap.size() == 0)) return 0;
 
-      key_t key = heap[i].key();
-      if (fetch_vector_) {
-        IndexStorage::MemoryBlock block;
-        const int ret = entity_->get_vector_by_key(key, block);
-        if (ret != 0) {
-          clear_results();
-          return ret;
-        }
-        results_[idx].emplace_back(key, score, key, block);
-      } else {
-        results_[idx].emplace_back(key, score);
+    heap.sort();
+    size_t size = std::min<size_t>(topk_, heap.size());
+    while (size && heap[size - 1].score() > threshold()) --size;
+    if (!size) return 0;
+
+    // A result may outlive this query. Keep its bytes independently so a
+    // large top-k never holds one reader workspace or cache pin per hit.
+    using Block = IndexStorage::MemoryBlock;
+    std::shared_ptr<ailego::BudgetedAlignedBuffer> payload;
+    size_t bytes = 0;
+    if (fetch_vector_ && entity_->uses_buffer_pool()) {
+      bytes = entity_->result_row_size();
+      if (!bytes || size > std::numeric_limits<size_t>::max() / bytes) {
+        return IndexError_InvalidFormat;
       }
+      payload =
+          std::make_shared<ailego::BudgetedAlignedBuffer>(size * bytes, 64);
+    }
+    docs.reserve(size);
+    for (size_t i = 0; i < size; ++i) {
+      const auto key = heap[i].key();
+      const auto score = heap[i].score();
+      if (!fetch_vector_) {
+        docs.emplace_back(key, score);
+        continue;
+      }
+      Block block;
+      const int ret = entity_->get_vector_by_key(key, block);
+      if (ret != 0) return ret;
+      if (payload) {
+        auto *row = static_cast<uint8_t *>(payload->data()) + i * bytes;
+        std::memcpy(row, block.data(), bytes);
+        block = Block::MakeSharedView(row, payload);
+      }
+      docs.emplace_back(key, score, key, std::move(block));
     }
     return 0;
   }
 
- private:
   void clear_results() {
     for (auto &docs : results_) docs.clear();
     for (auto &stats : stats_vec_) stats.clear();
@@ -273,6 +288,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
     result_heap_.set_threshold(threshold());
   }
 
+ private:
   //! Constants
   static constexpr float kDefaultScanRatio = 0.1f;
   static constexpr uint32_t kDefaultBfThreshold = 1000u;
