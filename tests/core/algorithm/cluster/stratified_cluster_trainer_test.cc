@@ -470,137 +470,45 @@ TEST(StratifiedTrainerBudgetRestore,
   IndexMeta meta(IndexMeta::DT_FP32, kDim);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params());
 
-  class PolicyTestHolder : public IndexHolder, public BudgetedInputPolicy {
-   public:
-    PolicyTestHolder(const IndexMeta &m, size_t n, bool budgeted)
-        : meta_(m), rows_(n, std::vector<float>(m.dimension())), budgeted_(budgeted) {
-      for (size_t i = 0; i < n; ++i) {
-        for (size_t d = 0; d < m.dimension(); ++d) {
-          rows_[i][d] = static_cast<float>(i + 1) * 0.5f +
-                        static_cast<float>(d) * 0.0625f;
-        }
-      }
-    }
-
+  struct PolicyTestHolder : MultiPassIndexHolder<IndexMeta::DT_FP32>,
+                            BudgetedInputPolicy {
+    explicit PolicyTestHolder(size_t dim) : MultiPassIndexHolder(dim) {}
     bool budget_workspace() const override {
-      return budgeted_;
+      return budgeted;
     }
-    size_t count() const override {
-      return rows_.size();
-    }
-    size_t dimension() const override {
-      return meta_.dimension();
-    }
-    IndexMeta::DataType data_type() const override {
-      return meta_.data_type();
-    }
-    size_t element_size() const override {
-      return meta_.element_size();
-    }
-    bool multipass() const override {
-      return true;
-    }
-
-    class Iter : public IndexHolder::Iterator {
-     public:
-      explicit Iter(const std::vector<std::vector<float>> &rows)
-          : rows_(rows) {}
-      const void *data() const override {
-        return rows_[idx_].data();
-      }
-      bool is_valid() const override {
-        return idx_ < rows_.size();
-      }
-      uint64_t key() const override {
-        return idx_;
-      }
-      void next() override {
-        ++idx_;
-      }
-
-     private:
-      const std::vector<std::vector<float>> &rows_;
-      size_t idx_{0};
-    };
-
-    Iterator::Pointer create_iterator() override {
-      return std::make_unique<Iter>(rows_);
-    }
-
-   private:
-    IndexMeta meta_;
-    std::vector<std::vector<float>> rows_;
-    bool budgeted_{false};
+    bool budgeted = false;
   };
-
-  auto reserve_headroom = [&](ailego::MemoryReservation *filler,
-                              size_t remaining) {
-    const size_t avail = pool.available();
-    ASSERT_GT(avail, remaining);
-    ASSERT_NO_THROW(filler->add(avail - remaining));
-  };
-
-  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
-  auto budgeted_holder =
-      std::make_shared<PolicyTestHolder>(meta, kRows, /*budgeted=*/true);
-  auto heap_holder =
-      std::make_shared<PolicyTestHolder>(meta, kRows, /*budgeted=*/false);
-
-  // 1) OptKmeansCluster sampling fallback (sample_count < kRows, no
-  //    training_storage_path) toggles budget_workspace false -> true, fails
-  //    during clustering under tight headroom, and restores false so a
-  //    subsequent unbudgeted train succeeds under 4 KiB headroom.
-  {
-    ailego::Params params;
-    params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "8");
-    params.set(STRATIFIED_TRAINER_CLASS_NAME, "OptKmeansCluster");
-    params.set(STRATIFIED_TRAINER_SAMPLE_COUNT, 32u);
-    params.set(CLUSTER_BUDGET_WORKSPACE, false);
-    auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
-    ASSERT_NE(nullptr, trainer);
-    ASSERT_EQ(0, trainer->init(meta, params));
-
-    // Materialized 32 * 1 KiB = 32 KiB fits in 48 KiB, while budgeted
-    // OptKmeansCluster feature matrix + accumulators exceed 48 KiB.
-    {
-      ailego::MemoryReservation filler;
-      reserve_headroom(&filler, 48UL << 10);
-      EXPECT_EQ(IndexError_NoMemory, trainer->train(threads, budgeted_holder));
-    }
-    // Policy must be restored to false: unbudgeted fallback succeeds with
-    // only 4 KiB shared-pool headroom.
-    {
-      ailego::MemoryReservation filler;
-      reserve_headroom(&filler, 4UL << 10);
-      EXPECT_EQ(0, trainer->train(threads, heap_holder));
-    }
+  auto input = std::make_shared<PolicyTestHolder>(kDim);
+  for (size_t i = 0; i < kRows; ++i) {
+    ailego::NumericalVector<float> row(kDim);
+    for (size_t d = 0; d < kDim; ++d)
+      row[d] = static_cast<float>(i + 1) * 0.5f + static_cast<float>(d) / 16;
+    input->emplace(i, std::move(row));
   }
 
-  // 2) Two-level StratifiedCluster fallback toggles StratifiedCluster's
-  //    budget_workspace false -> true (propagating to sub-clusters), fails
-  //    under tight headroom, and restores false so unbudgeted two-level train
-  //    succeeds under 4 KiB headroom.
-  {
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  for (bool two_levels : {false, true}) {
+    SCOPED_TRACE(two_levels);
     ailego::Params params;
-    params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "2*4");
+    params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, two_levels ? "2*4" : "8");
     params.set(STRATIFIED_TRAINER_CLASS_NAME, "OptKmeansCluster");
+    if (!two_levels) params.set(STRATIFIED_TRAINER_SAMPLE_COUNT, 32u);
     params.set(CLUSTER_BUDGET_WORKSPACE, false);
     auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
     ASSERT_NE(nullptr, trainer);
     ASSERT_EQ(0, trainer->init(meta, params));
 
-    // Materialized 64 * 1 KiB = 64 KiB fits in 80 KiB, while budgeted
-    // two-level OptKmeans sub-cluster exceeds 80 KiB.
-    {
+    // Leave room for the samples and only 16 KiB of clustering workspace.
+    auto train = [&](bool budgeted, size_t bytes, int expected) {
+      input->budgeted = budgeted;
       ailego::MemoryReservation filler;
-      reserve_headroom(&filler, 80UL << 10);
-      EXPECT_EQ(IndexError_NoMemory, trainer->train(threads, budgeted_holder));
-    }
-    {
-      ailego::MemoryReservation filler;
-      reserve_headroom(&filler, 4UL << 10);
-      EXPECT_EQ(0, trainer->train(threads, heap_holder));
-    }
+      ASSERT_GT(pool.available(), bytes);
+      filler.add(pool.available() - bytes);
+      EXPECT_EQ(expected, trainer->train(threads, input));
+    };
+    train(true, (two_levels ? 80UL : 48UL) << 10, IndexError_NoMemory);
+    // Retry with the original heap policy, including sub-clusters.
+    train(false, 4UL << 10, 0);
   }
 }
 

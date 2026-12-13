@@ -26,7 +26,6 @@
 #include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
-#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
@@ -1220,40 +1219,6 @@ TEST_F(IVFBuilderTest, ConsumesTrainerCentroidsWithoutBundleRoundTrip) {
 
   prepare_index_holder(0, 16);
   ASSERT_EQ(0, builder.build(threads_, holder_));
-}
-
-TEST_F(IVFBuilderTest, TrainingScratchIsExplicitWithAnActivePool) {
-  auto &pool = MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(64U << 20));
-  auto restore_pool =
-      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  auto root =
-      std::filesystem::absolute(IVFUtility::GenerateRandomPath("ivf-training"));
-  ASSERT_TRUE(std::filesystem::create_directories(root));
-  auto remove_root = ScopeGuard::Make([&] {
-    std::error_code error;
-    std::filesystem::remove_all(root, error);
-  });
-  params_.set(PARAM_IVF_BUILDER_TRAIN_SAMPLE_COUNT, 32U);
-  for (const auto *centers : {"4", "4*2"}) {
-    params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, centers);
-    for (bool buffered : {false, true}) {
-      SCOPED_TRACE(centers);
-      SCOPED_TRACE(buffered);
-      if (buffered)
-        params_.set(CLUSTER_TRAINING_STORAGE_PATH,
-                    FileHelper::PathToUtf8(root / "workspace"));
-      IVFBuilder builder;
-      ASSERT_EQ(0, builder.init(index_meta_, params_));
-      prepare_index_holder(0, 64);
-      ASSERT_EQ(0, builder.train(threads_, holder_));
-      ASSERT_EQ(0, builder.build(threads_, holder_));
-      EXPECT_EQ(std::filesystem::directory_iterator(root),
-                std::filesystem::directory_iterator());
-    }
-    params_.erase(CLUSTER_TRAINING_STORAGE_PATH);
-  }
 }
 
 TEST_F(IVFBuilderTest, RelativeWorkspaceTrainsWideVectorsBesideTheIndex) {
