@@ -348,6 +348,10 @@ class DiskAnnUtil {
     }
     ailego::Params params;
     params.set("num_chunk", chunk_num);
+    // The immutable read model uses the process RSS budget independently of
+    // the page cache. Searches use ADC and do not need the SDC table.
+    params.set("process_rss_workspace", true);
+    params.set("precompute_sdc", false);
     ret = quantizer->init(init_meta, params);
     if (ret != 0) {
       LOG_ERROR("Quantizer %s init failed", name);

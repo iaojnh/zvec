@@ -1288,6 +1288,20 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
 #endif
 }
 
+bool VecBufferPool::refresh_initial_file_size() {
+  if (initialized_) return false;
+#if defined(_MSC_VER)
+  struct _stat64 st;
+  if (_fstat64(fd_, &st) < 0) return false;
+#else
+  struct stat st;
+  if (fstat(fd_, &st) < 0) return false;
+#endif
+  initial_file_size_.store(st.st_size, std::memory_order_relaxed);
+  file_size_.store(st.st_size, std::memory_order_release);
+  return true;
+}
+
 size_t VecBufferPool::metadata_bytes_for_page_count(size_t page_count,
                                                     bool writable) {
   const size_t page_table_bytes = VectorPageTable::metadata_bytes_for_entries(

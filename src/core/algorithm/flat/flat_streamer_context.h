@@ -127,7 +127,7 @@ class FlatStreamerContext : public FlatQueryContext {
       key_t key = result_heap_[i].key();
       if (fetch_vector_ && !owner_->use_external_vector()) {
         IndexStorage::MemoryBlock block;
-        int ret = owner_->get_vector_by_key(key, block);
+        int ret = owner_->entity().copy_result_vector(key, block);
         if (ret != 0) throw FlatStreamerEntity::ReadError{ret};
         results_[idx].emplace_back(key, score, key, std::move(block));
       } else {
@@ -137,7 +137,7 @@ class FlatStreamerContext : public FlatQueryContext {
   }
 
   // Candidate searches consume compact scratch once. Only the final records
-  // become documents; vector requests also pin their storage blocks.
+  // become documents with their own vector payloads.
   void take_topk_result(uint32_t idx) {
     if (fetch_vector_) {
       topk_to_result(idx);
@@ -189,7 +189,7 @@ class FlatStreamerContext : public FlatQueryContext {
         const auto index = static_cast<node_id_t>(key);
         if (fetch_vector_) {
           IndexStorage::MemoryBlock block;
-          int ret = owner_->get_vector_by_key(key, block);
+          int ret = owner_->entity().copy_result_vector(key, block);
           if (ret != 0) throw FlatStreamerEntity::ReadError{ret};
           result[i].mutable_docs()->emplace_back(key, score, index,
                                                  std::move(block));

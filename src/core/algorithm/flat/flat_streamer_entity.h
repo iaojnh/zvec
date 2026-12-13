@@ -188,12 +188,20 @@ class FlatStreamerEntity {
   virtual int get_vector_by_key(const uint64_t key,
                                 IndexStorage::MemoryBlock &block) const;
 
+  // Returned search documents may outlive the storage or a subsequent write.
+  int copy_result_vector(uint64_t key, IndexStorage::MemoryBlock &block) const {
+    return read_vector_by_key(key, block, true);
+  }
+
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
                          std::vector<IndexStorage::MemoryBlock> &blocks) const;
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
                          IndexProvider::VectorBlocks &blocks) const;
 
  private:
+  int read_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block,
+                         bool copy) const;
+
   template <typename Blocks>
   int get_directory_vectors_impl(const uint64_t *keys, uint32_t count,
                                  Blocks &blocks,

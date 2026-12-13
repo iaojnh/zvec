@@ -1516,7 +1516,13 @@ const void *FlatStreamerEntity::get_vector_by_key(uint64_t key) const {
 }
 
 int FlatStreamerEntity::get_vector_by_key(
-    const uint64_t key, IndexStorage::MemoryBlock &block) const try {
+    const uint64_t key, IndexStorage::MemoryBlock &block) const {
+  return read_vector_by_key(key, block, false);
+}
+
+int FlatStreamerEntity::read_vector_by_key(uint64_t key,
+                                           IndexStorage::MemoryBlock &block,
+                                           bool copy) const try {
   block.reset();
   if (use_external_vector_) return IndexError_Unsupported;
   const auto overwrite = lock_overwrite_reads();
@@ -1529,7 +1535,7 @@ int FlatStreamerEntity::get_vector_by_key(
   auto segment = get_segment(loc.segment_id);
   if (!segment) return IndexError_ReadData;
   return ReadFlatVector(*segment, loc.offset, index_meta_.element_size(),
-                        copy_alias, block);
+                        copy || copy_alias, block);
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
 }

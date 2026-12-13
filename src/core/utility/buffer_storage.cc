@@ -1778,41 +1778,31 @@ class BufferStorage : public IndexStorage, public FileBackedStorage {
     }
 
     const auto &io_path = staged_file_ ? staged_file_->path() : path;
-    ailego::File locked_file;
-    bool locked_open = false;
-    if (writable) {
-#if !defined(_WIN32)
-      locked_open = temporary_parent_fd_ >= 0
-                        ? locked_file.open_at(temporary_parent_fd_,
-                                              io_path.c_str(), false, false)
-                        : locked_file.open(io_path.c_str(), false, false);
-#else
-      locked_open = locked_file.open(io_path.c_str(), false, false);
-#endif
-      if (!locked_open) {
-        return IndexError_OpenFile;
-      }
-    }
-    IndexFileWriteLock file_lock(locked_file.native_handle());
-    if (writable) {
-      const int status = file_lock.try_lock();
-      if (status != 0) return status;
-    }
+    // Keep the pool alive through unlock even if parsing closes the index.
+    // Opening a writable index needs just the data and metadata descriptors.
+    ailego::VecBufferPool::Pointer candidate_pool;
+    std::optional<IndexFileWriteLock> file_lock;
     try {
-      auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
+      candidate_pool = std::make_shared<ailego::VecBufferPool>(
           io_path, writable, staged_file_ != nullptr, temporary_parent_fd_);
       if (temporary_) candidate_pool->discard_on_close();
-      const auto identity = FileIdentity(candidate_pool->file_descriptor());
-      if ((created_file->valid && !(identity == *created_file)) ||
-          (writable && !(identity == locked_file.identity()))) {
+      if (created_file->valid &&
+          !(FileIdentity(candidate_pool->file_descriptor()) == *created_file)) {
         LOG_ERROR("Index file was replaced during open %s", path.c_str());
         return IndexError_OpenFile;
+      }
+      if (writable) {
+        file_lock.emplace(BackingFileHandle(candidate_pool->file_descriptor()));
+        const int status = file_lock->try_lock();
+        if (status != 0) return status;
+        // A writer may have grown or trimmed the file before try_lock.
+        if (!candidate_pool->refresh_initial_file_size()) return IndexError_IO;
       }
       auto candidate_handle =
           std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
       auto generation = std::allocate_shared<DirectoryGeneration>(
           ailego::BudgetedAllocator<DirectoryGeneration>{});
-      buffer_pool_ = std::move(candidate_pool);
+      buffer_pool_ = candidate_pool;
       buffer_pool_handle_ = std::move(candidate_handle);
       directory_generation_ = std::move(generation);
     } catch (const std::bad_alloc &) {

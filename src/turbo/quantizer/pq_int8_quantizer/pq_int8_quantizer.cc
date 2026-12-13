@@ -117,6 +117,7 @@ int PqInt8Quantizer::init(const IndexMeta &meta,
     ModelVector<ModelVector<const void *>>().swap(centroid_ptrs_cache_);
     ModelVector<uint8_t>().swap(centroids_);
     ModelVector<float>().swap(centroid_);
+    ModelVector<float>().swap(sub_centroid_norms_);
     decltype(chunk_offsets_)().swap(chunk_offsets_);
     std::vector<float>().swap(dist_table_);
     paged_dist_table_.reset();
@@ -166,6 +167,7 @@ int PqInt8Quantizer::init(const IndexMeta &meta,
       ailego::WorkspaceAllocator<uint8_t>(process_rss_workspace_));
   centroid_ = ModelVector<float>(
       ailego::WorkspaceAllocator<float>(process_rss_workspace_));
+  sub_centroid_norms_ = ModelVector<float>(centroid_.get_allocator());
   centroid_ptrs_cache_ = ModelVector<ModelVector<const void *>>(
       ailego::WorkspaceAllocator<ModelVector<const void *>>(
           process_rss_workspace_));
@@ -583,7 +585,8 @@ void PqInt8Quantizer::compute_sub_centroid_norms(float *norms) const {
 
   // ||c_m[j]||^2 = dist(zero, c_m[j]): reuse the L2 batch kernel with a
   // zero query vector instead of hand-rolling a norm loop.
-  ModelVector<uint8_t> zero(chunk_dim(0) * element_size(), 0);
+  ModelVector<uint8_t> zero(chunk_dim(0) * element_size(), 0,
+                            centroids_.get_allocator());
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const auto &centroid_ptrs = centroid_ptrs_cache_[m];
     // const_cast: see compute_dist_table for rationale.

@@ -879,6 +879,10 @@ class ZVEC_AILEGO_API VecBufferPool {
     return file_size_.load(std::memory_order_acquire);
   }
 
+  //! Capture the extent under the backing-file write lock before loading
+  //! the directory. Only valid before pool initialization or any I/O.
+  bool refresh_initial_file_size();
+
   //! End of readable data, excluding removable host-page padding.
   size_t readable_file_end() const;
 
