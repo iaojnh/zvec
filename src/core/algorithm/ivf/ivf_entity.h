@@ -25,6 +25,8 @@
 namespace zvec {
 namespace core {
 
+class ChunkReadSegment;
+
 /*! IVF Entity
  */
 class IVFEntity {
@@ -80,6 +82,11 @@ class IVFEntity {
   const turbo::Quantizer::Pointer &quantizer() const {
     return quantizer_;
   }
+
+  //! Search selected lists in centroid order with bounded read-ahead.
+  int search_lists(const IndexDocumentList &centroids, size_t max_scan_count,
+                   const void *query, const IndexFilter &filter,
+                   IndexDocumentHeap *heap, IndexContext::Stats *stats) const;
 
   //! search in inverted list with filter
   int search(size_t inverted_list_id, const void *query,
@@ -154,7 +161,7 @@ class IVFEntity {
 
   //! True when the backing storage uses the shared BufferPool.
   bool uses_buffer_pool() const noexcept {
-    return container_ && container_->vec_buffer_pool() != nullptr;
+    return chunk_reader_ || (container_ && container_->vec_buffer_pool());
   }
 
   //! Retrieve a block of vectors
@@ -234,6 +241,12 @@ class IVFEntity {
     const size_t bytes = count * sizeof(uint32_t);
     return mapping_->fetch(rank * sizeof(uint32_t), out, bytes) /
            sizeof(uint32_t);
+  }
+
+  // Packed postings can have a separate, full-precision feature segment.
+  size_t result_row_size() const {
+    return features_ && vector_count() ? features_->data_size() / vector_count()
+                                       : meta_.element_size();
   }
 
   //! Retrieve vector by local id
@@ -390,6 +403,13 @@ class IVFEntity {
 
   int load_quantizer(const IndexStorage::Pointer &container);
 
+  void init_read_buffers();
+  int configure_posting_reads();
+  int read_list(const InvertedListMeta &list,
+                IndexStorage::MemoryBlock &data) const;
+  int read_batch(const InvertedListMeta &list, size_t block, size_t bytes,
+                 const IndexStorage::MemoryBlock &whole,
+                 IndexStorage::Segment::ScatterBlock &batch) const;
   size_t posting_read_size(size_t offset, size_t blocks, size_t items) const;
 
   //! Unlike fetch, distance evaluation must not read retained original vectors.
@@ -442,16 +462,18 @@ class IVFEntity {
   std::string_view packed_query_{};
   IndexStorage::Pointer container_{};
   IndexStorage::Segment::Pointer inverted_{};
+  std::shared_ptr<ChunkReadSegment> chunk_reader_;
   IndexStorage::Segment::Pointer inverted_meta_{};
   IndexStorage::Segment::Pointer keys_{};
   IndexStorage::Segment::Pointer offsets_{};
   IndexStorage::Segment::Pointer mapping_{};
   IndexStorage::Segment::Pointer features_{};
   IndexStorage::Segment::Pointer integer_quantizer_params_{};
-  mutable std::string vector_{};  // temporary buffer for colomn major order
+  mutable ailego::ConditionalBudgetedString
+      vector_{};  // Gathered column-major row
   //! Temporary buffer for one row-major vector split across storage pages.
-  mutable std::vector<uint8_t> scatter_vector_{};
-  mutable std::vector<float> scatter_distances_{};
+  mutable ailego::ConditionalBudgetedVector<uint8_t> scatter_vector_{};
+  mutable ailego::ConditionalBudgetedVector<float> scatter_distances_{};
   float norm_value_{0.0f};  // normalize the inverted vector to orignal score
   bool norm_value_sqrt_{false};  // does the norm value need to sqrt
   InvertedIndexHeader header_;

@@ -1994,7 +1994,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
 
   const auto is_buffer_pool = [](const core::IndexStorage::Pointer &storage) {
     return storage && (storage->name() == "BufferStorage" ||
-                       storage->name() == "BufferReadStorage");
+                       storage->name() == "BufferReadStorage" ||
+                       storage->name() == "ChunkReadStorage");
   };
   const bool allow_deferred_dump = allow_deferred_dump_reads();
   const bool is_buffer_pool_storage = is_buffer_pool(storage_);
