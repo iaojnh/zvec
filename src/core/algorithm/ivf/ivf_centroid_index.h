@@ -13,8 +13,12 @@
 // limitations under the License.
 #pragma once
 
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
+#include <zvec/ailego/io/file.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/budgeted_input_policy.h"
 #include "ivf_params.h"
 #include "ivf_utility.h"
 
@@ -32,6 +36,7 @@ class IVFCentroidIndex {
 
   //! Destructor
   ~IVFCentroidIndex() {
+    if (dump_path_ || path_.empty()) return;
     IndexMemory *instance = IndexMemory::Instance();
     if (instance) {
       if (instance->has(path_)) {
@@ -70,7 +75,9 @@ class IVFCentroidIndex {
              IndexSearcher::Context::Pointer &ctx);
 
   //! Search the nearest point, must be called in local thread pool
-  uint32_t search_nearest_centroid(const void *query, size_t len);
+  int search_nearest_centroid(const void *query, size_t len,
+                              IndexSearcher::Context::Pointer &context,
+                              uint32_t *centroid);
 
   //! Transform Data and Search the nearest point, called while adding record
   uint32_t transform_and_search_nearest_centroid(
@@ -78,7 +85,11 @@ class IVFCentroidIndex {
       IndexSearcher::Context::Pointer &ctx) const;
 
   //! Build Centroid Index From Centroid List
-  int build(const IndexCluster::CentroidList &centroid_list);
+  int build(const IndexCluster::CentroidList &centroid_list,
+            bool budget = false, const std::string &prefix = {});
+
+  // The private package stays available until the last dump retry.
+  int read_dump(size_t offset, void *out, size_t bytes);
 
   //! Load Centroid Index From container
   int load(const IndexStorage::Pointer &container, const ailego::Params params);
@@ -103,7 +114,9 @@ class IVFCentroidIndex {
  private:
   /*! Centroids IndexHolder
    */
-  class CentroidsIndexHolder : public IndexHolder {
+  class CentroidsIndexHolder : public IndexHolder, public BudgetedInputPolicy {
+    using Features = ailego::ConditionalBudgetedVector<const void *>;
+
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -111,7 +124,7 @@ class IVFCentroidIndex {
       typedef std::unique_ptr<Iterator> Pointer;
 
       //! Constructor
-      Iterator(std::vector<const void *> *features) : features_(features) {}
+      Iterator(Features *features) : features_(features) {}
 
       //! Destructor
       ~Iterator() override = default;
@@ -138,14 +151,16 @@ class IVFCentroidIndex {
 
      private:
       //! Members
-      std::vector<const void *> *features_{nullptr};
+      Features *features_{nullptr};
       uint32_t id_{0};
     };
 
     //! Constructor
     CentroidsIndexHolder(const IndexMeta &meta,
-                         const IndexCluster::CentroidList &centroid_list)
-        : dimension_(meta.dimension()),
+                         const IndexCluster::CentroidList &centroid_list,
+                         bool budget)
+        : features_(ailego::ConditionalBudgetedAllocator<const void *>(budget)),
+          dimension_(meta.dimension()),
           element_size_(meta.element_size()),
           data_type_(meta.data_type()) {
       using CentroidList = IndexCluster::CentroidList;
@@ -165,6 +180,10 @@ class IVFCentroidIndex {
           };
 
       get_leaf_features(centroid_list);
+    }
+
+    bool budget_workspace() const override {
+      return features_.get_allocator().enabled();
     }
 
     //! Retrieve count of elements in holder (-1 indicates unknown)
@@ -200,13 +219,13 @@ class IVFCentroidIndex {
 
    private:
     //! Members
-    std::vector<const void *> features_{};
+    Features features_;
     size_t dimension_{0};
     size_t element_size_{0};
     IndexMeta::DataType data_type_{IndexMeta::DataType::DT_UNDEFINED};
   };
 
-  int build_index(const IndexCluster::CentroidList &centroid_list,
+  int build_index(IndexHolder::Pointer holder,
                   const IndexDumper::Pointer &dumper);
 
   //! Prepare trainer for clustering index
@@ -225,6 +244,10 @@ class IVFCentroidIndex {
   //! Members
   IndexMeta meta_{};
 
+  // Destroy readers before cleaning up the private file on Windows.
+  ailego::MemoryReservation dump_memory_;
+  std::unique_ptr<ailego::StagedPath> dump_path_;
+  ailego::File dump_file_;
   IndexSearcher::Pointer searcher_{};
   IndexReformer::Pointer reformer_{};
   std::string builder_class_{kDefaultBuilder};
