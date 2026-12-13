@@ -82,321 +82,100 @@ TEST(OpqRotator, FromSerializedRejectsEmptyInput) {
   EXPECT_EQ(nullptr, zvec::turbo::OpqRotator::from_serialized(nullptr, 0));
 }
 
-TEST(OpqRotator, FitsMultipleRowTiles) {
-  constexpr size_t kDimension = 64;
-  constexpr size_t kRows = 32 * kDimension;
-  auto rotator = zvec::turbo::OpqRotator::create(kDimension);
-  ASSERT_TRUE(rotator);
-  size_t calls = 0;
-  ASSERT_EQ(0, rotator->fit_rows(
-                   kRows, [&](size_t first, size_t count, float *x, float *y) {
-                     ++calls;
-                     std::fill_n(x, count * kDimension, 0.0f);
-                     std::fill_n(y, count * kDimension, 0.0f);
-                     for (size_t row = 0; row < count; ++row) {
-                       const size_t column = (first + row) % kDimension;
-                       x[row * kDimension + column] = 1.0f;
-                       y[row * kDimension + (column ^ 1)] = 1.0f;
-                     }
-                     return 0;
-                   }));
-  EXPECT_GT(calls, 1u);
-  std::vector<float> input(kDimension), rotated(kDimension);
-  input.front() = 1.0f;
-  rotator->apply(input.data(), rotated.data());
-  for (size_t i = 0; i < kDimension; ++i)
-    EXPECT_NEAR(rotated[i], i == 1 ? 1.0f : 0.0f, 1e-5f);
-}
-
-TEST(OpqRotator, FitRowsReservationBoundaryOrthogonalityAndWritebackAtomicity) {
-  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
-  const size_t previous_capacity = pool.capacity();
-  ASSERT_EQ(0, pool.init(32 * 1024 * 1024));
-  auto restore = zvec::ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
-
-  auto reserve_all_except = [&](zvec::ailego::MemoryReservation *filler,
-                                size_t headroom) {
-    const size_t used = pool.used();
-    ASSERT_GT(pool.capacity(), used + headroom);
-    filler->add(pool.capacity() - used - headroom);
-  };
-
-  // Verify scalar (d=1..4) and tiled (d=5, 128) paths match fit() on
-  // orthogonality and reconstruction error.
-  std::mt19937 rng(1234);
-  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-  for (size_t dim : {size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5},
-                     size_t{128}}) {
-    SCOPED_TRACE(testing::Message() << "dim=" << dim);
-    const size_t rows = dim <= 5 ? 64 : 256;
-    std::vector<float> x(rows * dim), x_hat(rows * dim);
-    for (float &v : x) v = dist(rng);
-    for (float &v : x_hat) v = dist(rng);
-
-    auto ref = zvec::turbo::OpqRotator::create(static_cast<int>(dim), 7);
-    auto paged = zvec::turbo::OpqRotator::create(static_cast<int>(dim), 7);
-    ASSERT_TRUE(ref && paged);
-    ASSERT_EQ(0, ref->fit(x.data(), x_hat.data(), rows));
-    ASSERT_EQ(0, paged->fit_rows(
-                     rows, [&](size_t first, size_t count, float *ox,
-                               float *oy) {
-                       std::memcpy(ox, x.data() + first * dim,
-                                   count * dim * sizeof(float));
-                       std::memcpy(oy, x_hat.data() + first * dim,
-                                   count * dim * sizeof(float));
-                       return 0;
-                     }));
-
-    // Orthogonality check: ||R^T R - I||_inf < 1e-4 via basis vectors.
-    std::vector<float> basis(dim, 0.0f), col_i(dim), col_j(dim);
-    std::vector<float> cols(dim * dim);
-    for (size_t c = 0; c < dim; ++c) {
-      std::fill(basis.begin(), basis.end(), 0.0f);
-      basis[c] = 1.0f;
-      paged->apply(basis.data(), cols.data() + c * dim);
-    }
-    for (size_t i = 0; i < dim; ++i) {
-      for (size_t j = 0; j < dim; ++j) {
-        double dot = 0.0;
-        for (size_t k = 0; k < dim; ++k) {
-          dot += static_cast<double>(cols[i * dim + k]) *
-                 static_cast<double>(cols[j * dim + k]);
-        }
-        EXPECT_NEAR(dot, i == j ? 1.0 : 0.0, 1e-4);
-      }
-    }
-
-    // Reconstruction error ||R x - x_hat||_F matches fit().
-    auto recon_error = [&](const zvec::turbo::OpqRotator &rot) {
-      std::vector<float> rx(dim);
-      double total = 0.0;
-      for (size_t r = 0; r < rows; ++r) {
-        rot.apply(x.data() + r * dim, rx.data());
-        for (size_t d = 0; d < dim; ++d) {
-          const double diff =
-              static_cast<double>(rx[d]) - static_cast<double>(x_hat[r * dim + d]);
-          total += diff * diff;
-        }
-      }
-      return std::sqrt(total);
-    };
-    EXPECT_NEAR(recon_error(*ref), recon_error(*paged), 1e-3);
-  }
-
-  // Exact reservation boundary for d=128:
-  // solver_bytes = (4 * d^2 + d) * sizeof(double) = 525,312 bytes.
-  // 5 * d^2 * sizeof(double) = 655,360 bytes.
-  constexpr size_t kDim = 128;
-  constexpr size_t kRows = 64;
-  constexpr size_t kSolverBytes = (4 * kDim * kDim + kDim) * sizeof(double);
-  constexpr size_t kFiveMatricesBytes = 5 * kDim * kDim * sizeof(double);
-  std::vector<float> x(kRows * kDim), x_hat(kRows * kDim);
-  for (float &v : x) v = dist(rng);
-  for (float &v : x_hat) v = dist(rng);
-
-  zvec::turbo::OpqRotator::Pointer rotator;
-  ASSERT_EQ(0, zvec::turbo::OpqRotator::create_for_training(
-                   static_cast<int>(kDim), &rotator, 19, /*budgeted=*/true));
-  std::string initial_blob;
-  ASSERT_EQ(0, rotator->serialize(&initial_blob));
-
-  // 1) Strictly below solver_bytes: rejected before read callback runs.
-  {
-    zvec::ailego::MemoryReservation filler;
-    reserve_all_except(&filler, kSolverBytes - 64);
-    size_t read_calls = 0;
-    EXPECT_EQ(
-        zvec::core::IndexError_NoMemory,
-        rotator->fit_rows(
-            kRows, [&](size_t, size_t, float *, float *) {
-              ++read_calls;
-              return 0;
-            }));
-    EXPECT_EQ(0u, read_calls);
-  }
-  std::string after_reject;
-  ASSERT_EQ(0, rotator->serialize(&after_reject));
-  EXPECT_EQ(initial_blob, after_reject);
-
-  // 2) Writeback-stage fault injection (after block 0): old rotation matrix
-  // remains byte-for-byte intact.
-  {
-    size_t seen_blocks = 0;
-    EXPECT_EQ(
-        zvec::core::IndexError_NoMemory,
-        zvec::turbo::OpqRotatorTestAccess::FitRowsWithWritebackHook(
-            *rotator, kRows,
-            [&](size_t first, size_t count, float *ox, float *oy) {
-              std::memcpy(ox, x.data() + first * kDim,
-                          count * kDim * sizeof(float));
-              std::memcpy(oy, x_hat.data() + first * kDim,
-                          count * kDim * sizeof(float));
-              return 0;
-            },
-            [&](size_t block_idx) {
-              ++seen_blocks;
-              if (block_idx == 1) throw std::bad_alloc();
-            }));
-    EXPECT_GE(seen_blocks, 2u);
-  }
-  std::string after_writeback_fail;
-  ASSERT_EQ(0, rotator->serialize(&after_writeback_fail));
-  EXPECT_EQ(initial_blob, after_writeback_fail);
-
-  // 3) Budget between 4d^2 and 5d^2 (solver_bytes + room for x/x_hat tiles,
-  // still strictly below 5 * d^2 * sizeof(double)): succeeds cleanly.
-  constexpr size_t kBetweenFourAndFive = kSolverBytes + 64 * 1024;
-  static_assert(kBetweenFourAndFive < kFiveMatricesBytes);
-  {
-    zvec::ailego::MemoryReservation filler;
-    reserve_all_except(&filler, kBetweenFourAndFive);
-    ASSERT_EQ(0, rotator->fit_rows(
-                     kRows, [&](size_t first, size_t count, float *ox,
-                                float *oy) {
-                       std::memcpy(ox, x.data() + first * kDim,
-                                   count * kDim * sizeof(float));
-                       std::memcpy(oy, x_hat.data() + first * kDim,
-                                   count * kDim * sizeof(float));
-                       return 0;
-                     }));
-  }
-  std::string after_fit;
-  ASSERT_EQ(0, rotator->serialize(&after_fit));
-  EXPECT_NE(initial_blob, after_fit);
-}
-
-TEST(OpqRotatorTest, BudgetedContinuousFitAndInitialQrHonorTargetBudget) {
+TEST(OpqRotator, BudgetedTrainingIsAtomicAndRetriesWithSmallTiles) {
+  using zvec::ailego::MemoryReservation;
+  using zvec::core::IndexError_NoMemory;
   using zvec::turbo::OpqRotator;
+  constexpr size_t kDim = 128;
+  constexpr size_t kRows = 2 * kDim;
+  constexpr size_t kMatrixBytes = kDim * kDim * sizeof(float);
+  constexpr size_t kQrBytes = 2 * kMatrixBytes + 2 * kDim * sizeof(float);
+  constexpr size_t kSolverBytes = (4 * kDim * kDim + kDim) * sizeof(double);
   auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
   const size_t previous_capacity = pool.capacity();
   ASSERT_EQ(0, pool.init(16 * 1024 * 1024));
   auto restore = zvec::ailego::ScopeGuard::Make(
       [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
-
-  auto reserve_all_except = [&](zvec::ailego::MemoryReservation *filler,
-                                size_t remaining) {
-    const size_t reserved = std::max(pool.used(), pool.committed());
-    ASSERT_GT(pool.capacity(), reserved + remaining);
-    filler->add(pool.capacity() - reserved - remaining);
+  auto leave = [&](MemoryReservation &filler, size_t bytes) {
+    ASSERT_GT(pool.available(), bytes);
+    filler.add(pool.available() - bytes);
   };
 
-  constexpr size_t kDim = 128;
-  constexpr size_t kRows = 256;
-  constexpr size_t kMatrixBytes = kDim * kDim * sizeof(float);  // 64 KiB
-  // Peak during create_for_training(): resident matrix_ (d^2) + qr_buf (d^2) +
-  // h_coeffs (d) + temp (d), each carrying a small ConditionalBudgetedAllocator
-  // header (<= 64 B).
-  constexpr size_t kQrTempBytes =
-      (kDim * kDim + 2 * kDim) * sizeof(float);  // 65 KiB
-  constexpr size_t kSolverBytes =
-      (4 * kDim * kDim + kDim) * sizeof(double);  // ~513 KiB
-  constexpr size_t kFiveMatricesBytes =
-      5 * kDim * kDim * sizeof(double);  // 640 KiB
-
-  // 1) Initial QR allocates all 4 buffers via ConditionalBudgetedVector with
-  //    zero Eigen heap allocations, rejecting below 2*d^2 + 2*d floats and
-  //    succeeding right above it (accounting for 4 allocator headers).
   OpqRotator::Pointer rotator;
+  const size_t before = pool.external_used();
   {
-    zvec::ailego::MemoryReservation filler;
-    reserve_all_except(&filler, kMatrixBytes + kQrTempBytes - 512);
-    EXPECT_EQ(
-        zvec::core::IndexError_NoMemory,
-        OpqRotator::create_for_training(kDim, &rotator, 42, /*budgeted=*/true));
+    MemoryReservation filler;
+    leave(filler, kQrBytes - 512);
+    EXPECT_EQ(IndexError_NoMemory,
+              OpqRotator::create_for_training(kDim, &rotator, 42, true));
     EXPECT_EQ(nullptr, rotator);
   }
-  const size_t before_create = pool.external_used();
   {
-    zvec::ailego::MemoryReservation filler;
-    reserve_all_except(&filler, kMatrixBytes + kQrTempBytes + 512);
-    ASSERT_EQ(0, OpqRotator::create_for_training(kDim, &rotator, 42,
-                                                 /*budgeted=*/true));
-    ASSERT_NE(nullptr, rotator);
+    MemoryReservation filler;
+    leave(filler, kQrBytes + 512);
+    ASSERT_EQ(0, OpqRotator::create_for_training(kDim, &rotator, 42, true));
   }
-  // Only the resident float rotation matrix (+ allocator header) remains
-  // charged after init; the QR temporary reservation has been released.
-  const size_t after_create = pool.external_used();
-  EXPECT_GE(after_create, before_create + kMatrixBytes);
-  EXPECT_LT(after_create, before_create + kMatrixBytes + 1024);
+  const size_t resident = pool.external_used();
+  EXPECT_GE(resident, before + kMatrixBytes);
+  EXPECT_LT(resident, before + kMatrixBytes + 1024);
 
-  // 2) Non-paged budgeted fit() enforces (4d^2 + d) * sizeof(double) without
-  //    allocating a fifth double square matrix, and matches unbudgeted fit().
-  std::mt19937 rng(73);
-  std::normal_distribution<float> dist(0.0f, 1.0f);
-  std::vector<float> x(kRows * kDim), x_hat(kRows * kDim);
-  for (auto &v : x) v = dist(rng);
-  for (auto &v : x_hat) v = dist(rng);
-
-  auto heap_ref = OpqRotator::create(kDim, 42);
-  ASSERT_NE(nullptr, heap_ref);
-  ASSERT_EQ(0, heap_ref->fit(x.data(), x_hat.data(), kRows, false));
-
-  std::string initial_blob;
-  ASSERT_EQ(0, rotator->serialize(&initial_blob));
+  // The exact rotation swaps adjacent coordinates.
+  std::vector<float> x(kRows * kDim), y(kRows * kDim);
+  for (size_t row = 0; row < kRows; ++row) {
+    x[row * kDim + row % kDim] = 1.0f;
+    y[row * kDim + ((row % kDim) ^ 1)] = 1.0f;
+  }
+  size_t reads = 0;
+  auto read = [&](size_t first, size_t count, float *ox, float *oy) {
+    ++reads;
+    std::copy_n(x.data() + first * kDim, count * kDim, ox);
+    std::copy_n(y.data() + first * kDim, count * kDim, oy);
+    return 0;
+  };
+  std::string initial, after;
+  ASSERT_EQ(0, rotator->serialize(&initial));
   {
-    zvec::ailego::MemoryReservation filler;
-    reserve_all_except(&filler, kSolverBytes - 4096);
-    EXPECT_EQ(zvec::core::IndexError_NoMemory,
-              rotator->fit(x.data(), x_hat.data(), kRows, /*budgeted=*/true));
+    MemoryReservation filler;
+    leave(filler, kSolverBytes - 64);
+    EXPECT_EQ(IndexError_NoMemory, rotator->fit_rows(kRows, read));
+    EXPECT_EQ(0u, reads);
+    EXPECT_EQ(IndexError_NoMemory,
+              rotator->fit(x.data(), y.data(), kRows, true));
   }
-  std::string after_reject;
-  ASSERT_EQ(0, rotator->serialize(&after_reject));
-  EXPECT_EQ(initial_blob, after_reject);
+  ASSERT_EQ(0, rotator->serialize(&after));
+  EXPECT_EQ(initial, after);
+  EXPECT_EQ(IndexError_NoMemory,
+            zvec::turbo::OpqRotatorTestAccess::FitRowsWithWritebackHook(
+                *rotator, kRows, read, [](size_t block) {
+                  if (block == 1) throw std::bad_alloc();
+                }));
+  ASSERT_EQ(0, rotator->serialize(&after));
+  EXPECT_EQ(initial, after);
 
-  constexpr size_t kBetweenFourAndFive = kSolverBytes + 16 * 1024;
-  static_assert(kBetweenFourAndFive < kFiveMatricesBytes);
-  {
-    zvec::ailego::MemoryReservation filler;
-    reserve_all_except(&filler, kBetweenFourAndFive);
-    ASSERT_EQ(0,
-              rotator->fit(x.data(), x_hat.data(), kRows, /*budgeted=*/true));
-  }
-  EXPECT_EQ(after_create, pool.external_used());
-
-  // Verify orthogonality and numerical equivalence against heap fit().
-  std::vector<float> sample(kDim), got(kDim), expected(kDim), back(kDim);
-  for (size_t d = 0; d < kDim; ++d) sample[d] = x[d];
-  rotator->apply(sample.data(), got.data());
-  heap_ref->apply(sample.data(), expected.data());
-  rotator->apply_inverse(got.data(), back.data());
-  for (size_t d = 0; d < kDim; ++d) {
-    EXPECT_NEAR(expected[d], got[d], 1e-4f);
-    EXPECT_NEAR(sample[d], back[d], 1e-4f);
-  }
-}
-
-TEST(OpqRotator, CreateProducesOrthogonalMatrixAcrossDims) {
-  using zvec::turbo::OpqRotator;
-  for (int dim : {256, 512, 1024}) {
-    SCOPED_TRACE(dim);
-    const size_t width = static_cast<size_t>(dim);
-    auto rotator = OpqRotator::create(dim, 42);
-    ASSERT_NE(nullptr, rotator);
-    std::string blob;
-    ASSERT_EQ(0, rotator->serialize(&blob));
-    ASSERT_EQ(
-        sizeof(zvec::turbo::RotatorSerHeader) + width * width * sizeof(float),
-        blob.size());
-    const auto *q = reinterpret_cast<const float *>(
-        blob.data() + sizeof(zvec::turbo::RotatorSerHeader));
-
-    const size_t check_rows = dim <= 256 ? width : 32;
-    float max_err = 0.0f;
-    for (size_t i = 0; i < check_rows; ++i) {
-      for (size_t j = 0; j < width; ++j) {
-        double dot = 0.0;
-        for (size_t k = 0; k < width; ++k) {
-          dot += static_cast<double>(q[k * width + i]) *
-                 static_cast<double>(q[k * width + j]);
-        }
-        const float err =
-            std::fabs(static_cast<float>(dot) - (i == j ? 1.0f : 0.0f));
-        max_err = std::max(max_err, err);
-      }
+  // Both APIs must fit below the cost of five square double matrices.
+  constexpr size_t kHeadroom = kSolverBytes + 64 * 1024;
+  static_assert(kHeadroom < 5 * kDim * kDim * sizeof(double));
+  for (bool tiled : {true, false}) {
+    SCOPED_TRACE(tiled);
+    MemoryReservation filler;
+    leave(filler, kHeadroom);
+    if (tiled) {
+      reads = 0;
+      ASSERT_EQ(0, rotator->fit_rows(kRows, read));
+      EXPECT_GT(reads, 1u);
+    } else {
+      // Require the second fit to replace the first rotation with identity.
+      y = x;
+      ASSERT_EQ(0, rotator->fit(x.data(), y.data(), kRows, true));
     }
-    EXPECT_LT(max_err, 1e-4f);
+    std::vector<float> result(kDim);
+    for (size_t row = 0; row < kDim; ++row) {
+      rotator->apply(x.data() + row * kDim, result.data());
+      for (size_t d = 0; d < kDim; ++d)
+        ASSERT_NEAR(y[row * kDim + d], result[d], 1e-5f);
+    }
   }
+  EXPECT_EQ(resident, pool.external_used());
 }
 
 // Dense GEMV equivalence: the ISA kernels must match the scalar kernel

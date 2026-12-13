@@ -4813,7 +4813,10 @@ TEST_P(IVFTurboTest, BatchedQueriesMatchIndependentQueries) {
   }
 }
 
-TEST_P(IVFTurboTest, QueryPreservesSegmentReadErrors) {
+// Exercise segment errors once per posting layout, independent of metric.
+class IVFReadErrorTest : public IVFTurboTest {};
+
+TEST_P(IVFReadErrorTest, QueryPreservesSegmentReadErrors) {
   // Fail one segment after loading a real index. The search context clones
   // the segment, so keep the fault switch shared for the retry.
   class QuerySegment : public IndexSegmentStorage::Segment {
@@ -4891,6 +4894,11 @@ TEST_P(IVFTurboTest, QueryPreservesSegmentReadErrors) {
     EXPECT_FALSE(ctx->result().empty());
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    PostingLayouts, IVFReadErrorTest,
+    testing::Values(TurboCase{"Fp32Quantizer", "SquaredEuclidean"},
+                    TurboCase{"PqInt4Quantizer", "SquaredEuclidean"}));
 
 TEST_P(IVFTurboTest, ManyDistanceAcrossStoragePages) {
   const auto type = quantizer_->type();

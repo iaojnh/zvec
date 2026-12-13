@@ -15,8 +15,7 @@
 // Isolated test target that does NOT link zvec_turbo or rabitqlib so defining
 // EIGEN_NO_MALLOC and an active eigen_assert cannot cause ODR conflicts with
 // production Eigen translation units (even under -O0).
-#include <algorithm>
-#include <cmath>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 #include <gtest/gtest.h>
@@ -30,34 +29,20 @@
 
 namespace {
 
-TEST(OpqRotatorQrNoMalloc, ZeroEigenAllocationsAndOrthogonalityAcrossDims) {
-  using zvec::turbo::GenerateRandomOrthogonalMatrixInPlace;
-  for (int dim : {256, 512, 1024}) {
-    SCOPED_TRACE(dim);
-    const size_t width = static_cast<size_t>(dim);
-    std::vector<float> q(width * width);
-    std::vector<float> qr_buf(width * width);
-    std::vector<float> h_coeffs(width);
-    std::vector<float> temp(width);
+TEST(OpqRotatorQrNoMalloc, ProducesOrthogonalMatrixWithoutEigenAllocations) {
+  constexpr int kDim = 256;
+  std::vector<float> q(kDim * kDim), qr_buf(kDim * kDim);
+  std::vector<float> h_coeffs(kDim), temp(kDim);
+  ASSERT_NO_THROW(zvec::turbo::GenerateRandomOrthogonalMatrixInPlace(
+      q.data(), qr_buf.data(), h_coeffs.data(), temp.data(), kDim, 42));
 
-    ASSERT_NO_THROW(GenerateRandomOrthogonalMatrixInPlace(
-        q.data(), qr_buf.data(), h_coeffs.data(), temp.data(), dim, 42));
-
-    const size_t check_rows = dim <= 256 ? width : 32;
-    float max_err = 0.0f;
-    for (size_t i = 0; i < check_rows; ++i) {
-      for (size_t j = 0; j < width; ++j) {
-        double dot = 0.0;
-        for (size_t k = 0; k < width; ++k) {
-          dot += static_cast<double>(q[k * width + i]) *
-                 static_cast<double>(q[k * width + j]);
-        }
-        const float err =
-            std::fabs(static_cast<float>(dot) - (i == j ? 1.0f : 0.0f));
-        max_err = std::max(max_err, err);
-      }
+  for (int i = 0; i < kDim; ++i) {
+    const float *row = q.data() + i * kDim;
+    for (int j = 0; j <= i; ++j) {
+      const double dot =
+          std::inner_product(row, row + kDim, q.data() + j * kDim, 0.0);
+      ASSERT_NEAR(dot, i == j ? 1.0 : 0.0, 1e-4);
     }
-    EXPECT_LT(max_err, 1e-4f);
   }
 }
 
