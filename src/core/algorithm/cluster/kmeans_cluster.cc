@@ -11,14 +11,25 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
 #include <ailego/container/reservoir.h>
+#include <ailego/pattern/defer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/budgeted_input_policy.h"
+#include "budgeted_cluster_workspace.h"
 #include "cluster_params.h"
+#include "holder_cluster.h"
 #include "linear_seeker.h"
+#include "paged_kmeans_workspace.h"
 #include "vector_mean.h"
 
 namespace zvec {
@@ -26,7 +37,9 @@ namespace core {
 
 /*! Kmeans Cluster
  */
-class KmeansCluster : public IndexCluster {
+class KmeansCluster : public IndexCluster,
+                      public HolderCluster,
+                      public BudgetedClusterWorkspace {
  public:
   //! Constructor
   KmeansCluster() = default;
@@ -63,6 +76,17 @@ class KmeansCluster : public IndexCluster {
   int cluster(IndexThreads::Pointer threads,
               IndexCluster::CentroidList &cents) override;
 
+  int cluster_holder(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
+                     CentroidList &cents) override;
+
+  void set_budget_workspace(bool enabled) noexcept override {
+    budget_workspace_ = enabled;
+  }
+
+  bool budget_workspace() const noexcept override {
+    return budget_workspace_;
+  }
+
   //! Classify
   int classify(IndexThreads::Pointer threads,
                IndexCluster::CentroidList &cents) override;
@@ -75,6 +99,29 @@ class KmeansCluster : public IndexCluster {
  protected:
   //! Test if it is valid
   bool is_valid() const;
+
+  void record_error(int error) {
+    int expected = 0;
+    workspace_error_.compare_exchange_strong(expected, error,
+                                             std::memory_order_relaxed);
+  }
+
+  bool use_pages() const {
+    return pages_.feature_count() || budget_workspace_ ||
+           !training_path_.empty();
+  }
+
+  size_t feature_count() const {
+    if (pages_.feature_count()) return pages_.feature_count();
+    return features_ ? features_->count() : 0;
+  }
+
+  int read_feature(size_t i, ailego::BudgetedAlignedBuffer *scratch,
+                   const void **row) const;
+  int validate_dimension(size_t dimension) const;
+  int cluster_impl(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
+                   CentroidList &cents);
+  int train(IndexThreads::Pointer threads, CentroidList &cents);
 
   //! Cluster once
   int clustering(IndexThreads *threads, IndexCluster::CentroidList &cents,
@@ -93,7 +140,7 @@ class KmeansCluster : public IndexCluster {
   bool check_centroids(const IndexCluster::CentroidList &cents);
 
   //! Initialize Centroids
-  void init_centroids(size_t count, IndexCluster::CentroidList *out);
+  int init_centroids(size_t count, IndexCluster::CentroidList *out);
 
   //! Initialize Shard Containers
   void init_containers(size_t shard_count);
@@ -102,8 +149,8 @@ class KmeansCluster : public IndexCluster {
   void init_features_containers(size_t shard_count);
 
   //! Split Clusters
-  void split_clusters(IndexThreads *threads,
-                      const IndexCluster::CentroidList &cents);
+  int split_clusters(IndexThreads *threads,
+                     const IndexCluster::CentroidList &cents);
 
   //! Update Centroids
   void update_centroids(IndexThreads *threads,
@@ -143,6 +190,11 @@ class KmeansCluster : public IndexCluster {
   IndexMeta meta_{};
   IndexFeatures::Pointer features_{};
   LinearSeeker::Pointer seeker_{};
+  bool budget_workspace_{false};
+  std::string training_path_;
+  PagedKmeansWorkspace pages_;
+  std::atomic<int> workspace_error_{0};
+  size_t cosine_dimensions_{0};
   std::vector<double> shard_cluster_scores_{};
   std::vector<std::vector<const void *>> shard_cluster_features_{};
   std::shared_ptr<VectorMeanArray> shard_cluster_means_{};
@@ -382,32 +434,58 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
   }
 }
 
+// Cosine scores only the normalized coordinates. The trailing float carries
+// the original norm and must never participate in the dot product or norm.
+template <typename T>
+static bool NormalizeCosineCentroid(void *data, size_t dimensions) {
+  T *values = static_cast<T *>(data);
+  double sum = 0.0;
+  for (size_t i = 0; i < dimensions; ++i) {
+    const double x = static_cast<float>(values[i]);
+    sum += x * x;
+  }
+  const float norm = static_cast<float>(std::sqrt(sum));
+  if (!(norm > 0) || !std::isfinite(norm)) return false;
+  const float scale = 1.0f / norm;
+  for (size_t i = 0; i < dimensions; ++i) {
+    values[i] = static_cast<float>(values[i]) * scale;
+  }
+  constexpr float unit = 1.0f;
+  std::memcpy(values + dimensions, &unit, sizeof(unit));
+  return true;
+}
+
 int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
+  cosine_dimensions_ = 0;
+  if (meta.metric_name() == "Cosine" &&
+      (meta.data_type() == IndexMeta::DT_FP32 ||
+       meta.data_type() == IndexMeta::DT_FP16)) {
+    const size_t extra =
+        sizeof(float) / IndexMeta::UnitSizeof(meta.data_type());
+    if (meta.extra_meta_size() != 0 || meta.dimension() <= extra)
+      return IndexError_InvalidArgument;
+    cosine_dimensions_ = meta.dimension() - extra;
+  }
   meta_ = meta;
+  budget_workspace_ = params.get_as_bool(CLUSTER_BUDGET_WORKSPACE);
+  training_path_ = params.get_as_string(CLUSTER_TRAINING_STORAGE_PATH);
   this->update_params(params);
 
   return this->init_seeker();
 }
 
 int KmeansCluster::cleanup() {
-  features_.reset();
-  shard_cluster_scores_.clear();
-  shard_cluster_features_.clear();
-  shard_cluster_means_.reset();
-  batch_means_.reset();
-  batch_scores_.clear();
-  seeker_->cleanup();
-  return 0;
+  training_path_.clear();
+  budget_workspace_ = false;
+  return reset();
 }
 
 int KmeansCluster::reset() {
   features_.reset();
-  shard_cluster_scores_.clear();
   shard_cluster_features_.clear();
-  shard_cluster_means_->clear();
-  batch_means_->clear();
-  batch_scores_.clear();
-  seeker_->reset();
+  shard_cluster_means_.reset();
+  batch_means_.reset();
+  if (seeker_) seeker_->reset();
   return 0;
 }
 
@@ -428,33 +506,40 @@ int KmeansCluster::mount(IndexFeatures::Pointer feats) {
     return IndexError_Mismatch;
   }
 
+  int ret = validate_dimension(feats->dimension());
+  if (ret != 0) return ret;
+  features_ = std::move(feats);
+  return 0;
+}
+
+int KmeansCluster::validate_dimension(size_t dimension) const {
   // Check dimension
   auto data_type = meta_.data_type();
   switch (data_type) {
     case IndexMeta::DataType::DT_INT4:
-      if (feats->dimension() % 2 != 0) {
+      if (dimension % 2 != 0) {
         LOG_ERROR(
             "Unsupported feature dimension %zu (dimension of int4 "
             "must be an integer multiple of 2).",
-            feats->dimension());
+            dimension);
         return IndexError_Mismatch;
       }
       break;
     case IndexMeta::DataType::DT_BINARY32:
-      if (feats->dimension() % 32 != 0) {
+      if (dimension % 32 != 0) {
         LOG_ERROR(
             "Unsupported feature dimension %zu (dimension of binary32 "
             "must be an integer multiple of 32).",
-            feats->dimension());
+            dimension);
         return IndexError_Mismatch;
       }
       break;
     case IndexMeta::DataType::DT_BINARY64:
-      if (feats->dimension() % 64 != 0) {
+      if (dimension % 64 != 0) {
         LOG_ERROR(
             "Unsupported feature dimension %zu (dimension of binary64 "
             "must be an integer multiple of 64).",
-            feats->dimension());
+            dimension);
         return IndexError_Mismatch;
       }
       break;
@@ -462,44 +547,119 @@ int KmeansCluster::mount(IndexFeatures::Pointer feats) {
       break;
   }
 
-  features_ = std::move(feats);
   return 0;
 }
 
-int KmeansCluster::cluster(IndexThreads::Pointer threads,
-                           IndexCluster::CentroidList &cents) {
-  ailego::ElapsedTime stamp;
+int KmeansCluster::cluster_holder(IndexThreads::Pointer threads,
+                                  IndexHolder::Pointer holder,
+                                  CentroidList &cents) {
+  if (!holder || !holder->count() || !meta_.element_size())
+    return IndexError_InvalidArgument;
+  const size_t count = holder->count();
+  if (count == SIZE_MAX ||
+      (!use_pages() && !ShouldBudgetWorkspace(holder.get())))
+    return IndexError_NotImplemented;
+  if (!holder->is_matched(meta_)) return IndexError_Mismatch;
+  int ret = validate_dimension(meta_.dimension());
+  if (ret != 0) return ret;
+  return cluster_impl(std::move(threads), std::move(holder), cents);
+}
 
+int KmeansCluster::read_feature(size_t i,
+                                ailego::BudgetedAlignedBuffer *scratch,
+                                const void **row) const {
+  if (pages_.feature_count()) return pages_.read_feature(i, scratch, row);
+  *row = features_->element(i);
+  return *row ? 0 : IndexError_ReadData;
+}
+
+int KmeansCluster::cluster(IndexThreads::Pointer threads, CentroidList &cents) {
+  return cluster_impl(std::move(threads), nullptr, cents);
+}
+
+int KmeansCluster::cluster_impl(IndexThreads::Pointer threads,
+                                IndexHolder::Pointer holder,
+                                CentroidList &cents) try {
+  if (!check_centroids(cents)) return IndexError_InvalidArgument;
+  const size_t count = holder ? holder->count() : feature_count();
+  if (!seeker_ || !count || (cents.empty() && !cluster_count_))
+    return IndexError_NoReady;
   if (!threads) {
     threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
-    if (!threads) {
-      return IndexError_NoMemory;
-    }
   }
-  if (!this->check_centroids(cents)) {
-    LOG_ERROR("The input centroid's list includes some invalid centroids.");
-    return IndexError_InvalidArgument;
-  }
+  const size_t k =
+      cents.empty() ? std::min<size_t>(cluster_count_, count) : cents.size();
+  const size_t workers = threads->count();
+  if (!workers) return IndexError_InvalidArgument;
+  if (k > SIZE_MAX / workers) return IndexError_Overflow;
+  if (!holder && !use_pages()) return train(std::move(threads), cents);
 
-  if (!this->is_valid()) {
-    LOG_ERROR("The cluster is not ready.");
-    return IndexError_NoReady;
-  }
+  // Reserve the non-pageable parts before staging the input. Only publish
+  // the candidate when all workers have finished successfully.
+  const bool binary = meta_.data_type() == IndexMeta::DT_BINARY32 ||
+                      meta_.data_type() == IndexMeta::DT_BINARY64;
+  const size_t unit = binary ? sizeof(size_t) : sizeof(double);
+  if (meta_.dimension() > SIZE_MAX / unit) return IndexError_Overflow;
+  const size_t accumulator_bytes = meta_.dimension() * unit;
+  ailego::MemoryReservation workspace;
+  workspace.add_array(k, sizeof(Centroid));
+  workspace.add_array(k, meta_.element_size());
+  workspace.add_array(workers * k, sizeof(double));
+  if (batch_) workspace.add_array(k, sizeof(double));
+  // Reduction uses a running sum and one worker row per thread.
+  if (accumulator_bytes > SIZE_MAX / 2) return IndexError_Overflow;
+  workspace.add_array(workers, 2 * accumulator_bytes);
+  if (cosine_dimensions_) workspace.add_array(workers, meta_.element_size());
+  if (batch_) workspace.add(meta_.element_size());
 
+  AILEGO_DEFER([&] { pages_ = {}; });
+  int ret =
+      pages_.init(training_path_, holder ? count : 0, meta_.element_size(),
+                  batch_ ? k : 0, workers * k, accumulator_bytes);
+  if (ret != 0) return ret;
+  if (holder) {
+    ret = pages_.stage(holder.get());
+    if (ret != 0) return ret;
+    holder.reset();
+  }
+  CentroidList candidate = cents;
+  ret = train(std::move(threads), candidate);
+  if (ret == 0) cents.swap(candidate);
+  return ret;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::exception &) {
+  return IndexError_Runtime;
+}
+
+int KmeansCluster::train(IndexThreads::Pointer threads, CentroidList &cents) {
+  ailego::ElapsedTime stamp;
   if (cents.empty()) {
-    if (cluster_count_ == 0) {
-      LOG_ERROR("The count of cluster is unknown.");
-      return IndexError_NoReady;
-    }
-    this->init_centroids(cluster_count_, &cents);
+    int ret = init_centroids(cluster_count_, &cents);
+    if (ret != 0) return ret;
   }
-
+  workspace_error_.store(0);
+  AILEGO_DEFER([&] {
+    seeker_->reset();
+    shard_cluster_means_.reset();
+    batch_means_.reset();
+    decltype(shard_cluster_scores_)().swap(shard_cluster_scores_);
+    decltype(batch_scores_)().swap(batch_scores_);
+  });
   if (batch_) {
-    batch_means_ = NewVectorMeanArray(meta_, cents);
-    batch_scores_.clear();
-    for (const auto &it : cents) {
-      batch_scores_.push_back(it.score());
+    if (use_pages()) {
+      PagedKmeansWorkspace::Scratch scratch;
+      for (size_t i = 0; i < cents.size(); ++i) {
+        // Preserve the existing rounding and follow count for each seed.
+        auto row = NewVectorMeanArray(meta_, CentroidList{cents[i]});
+        int ret = pages_.write(i, row->at(0), scratch);
+        if (ret != 0) return ret;
+      }
+    } else {
+      batch_means_ = NewVectorMeanArray(meta_, cents);
     }
+    batch_scores_.reserve(cents.size());
+    for (const auto &it : cents) batch_scores_.push_back(it.score());
   }
 
   double cost = 0.0;
@@ -518,8 +678,8 @@ int KmeansCluster::cluster(IndexThreads::Pointer threads,
 
     new_epsilon = new_cost - cost;
     LOG_DEBUG("(%u) Updated %zu Clusters, %zu Features: %zu ms, %f -> %f = %f",
-              i, cents.size(), features_->count(),
-              (size_t)stamp.milli_seconds(), cost, new_cost, new_epsilon);
+              i, cents.size(), feature_count(), (size_t)stamp.milli_seconds(),
+              cost, new_cost, new_epsilon);
     stamp.reset();
 
     new_epsilon = std::abs(new_epsilon);
@@ -603,10 +763,7 @@ int KmeansCluster::label(IndexThreads::Pointer threads,
 }
 
 bool KmeansCluster::is_valid() const {
-  if (!seeker_ || !features_ || !features_->count()) {
-    return false;
-  }
-  return true;
+  return seeker_ && feature_count() != 0;
 }
 
 int KmeansCluster::clustering(IndexThreads *threads,
@@ -617,8 +774,12 @@ int KmeansCluster::clustering(IndexThreads *threads,
     return result;
   }
 
-  this->split_clusters(threads, cents);
+  result = split_clusters(threads, cents);
+  if (result != 0) return result;
+  if (int error = workspace_error_.load()) return error;
   this->update_centroids(threads, cents);
+  result = workspace_error_.load();
+  if (result != 0) return result;
   *cost = CalculateSSE(cents);
   return 0;
 }
@@ -670,12 +831,14 @@ bool KmeansCluster::check_centroids(const IndexCluster::CentroidList &cents) {
   return true;
 }
 
-void KmeansCluster::init_centroids(size_t count,
-                                   IndexCluster::CentroidList *out) {
-  size_t feature_size = features_->element_size();
-  size_t features_count = features_->count();
+int KmeansCluster::init_centroids(size_t count,
+                                  IndexCluster::CentroidList *out) {
+  size_t feature_size = meta_.element_size();
+  size_t features_count = feature_count();
   size_t sample_count = std::min<size_t>(count, features_count);
 
+  ailego::MemoryReservation seed_memory;
+  if (use_pages()) seed_memory.add_array(sample_count, sizeof(size_t));
   ailego::Reservoir<size_t> sampler(sample_count);
   for (size_t i = 0; i < features_count; ++i) {
     sampler.fill(i);
@@ -683,19 +846,24 @@ void KmeansCluster::init_centroids(size_t count,
 
   // Save centroids
   out->reserve(sampler.pool().size());
+  ailego::BudgetedAlignedBuffer scratch;
   for (auto i : sampler.pool()) {
-    out->emplace_back(features_->element(i), feature_size);
+    const void *row = nullptr;
+    int ret = read_feature(i, &scratch, &row);
+    if (ret != 0) return ret;
+    out->emplace_back(row, feature_size);
   }
+  return 0;
 }
 
 void KmeansCluster::init_containers(size_t shard_count) {
+  shard_cluster_scores_.assign(shard_count, 0);
+  if (use_pages()) return;
   if (!shard_cluster_means_) {
     shard_cluster_means_ = NewVectorMeanArray(meta_);
   }
   shard_cluster_means_->clear();
   shard_cluster_means_->resize(shard_count);
-  shard_cluster_scores_.clear();
-  shard_cluster_scores_.resize(shard_count);
 }
 
 void KmeansCluster::init_features_containers(size_t shard_count) {
@@ -705,14 +873,17 @@ void KmeansCluster::init_features_containers(size_t shard_count) {
   }
 }
 
-void KmeansCluster::split_clusters(IndexThreads *threads,
-                                   const IndexCluster::CentroidList &cents) {
-  // Initilize containers
-  this->init_containers(threads->count() * cents.size());
+int KmeansCluster::split_clusters(IndexThreads *threads,
+                                  const IndexCluster::CentroidList &cents) {
+  const size_t count = threads->count() * cents.size();
+  init_containers(count);
+  if (use_pages()) {
+    int ret = pages_.clear_shards();
+    if (ret != 0) return ret;
+  }
   auto task_group = threads->make_group();
-
-  // Initilize base information
-  size_t features_count = features_->count();
+  AILEGO_DEFER([&] { task_group->wait_finish(); });
+  const size_t features_count = feature_count();
   size_t shard_count = std::max<size_t>(
       static_cast<size_t>(std::ceil(threads->count() * shard_factor_)), 1u);
   size_t fregment_count = (features_count + shard_count - 1) / shard_count;
@@ -732,17 +903,17 @@ void KmeansCluster::split_clusters(IndexThreads *threads,
     // Next index
     index = next_index;
   }
-  task_group->wait_finish();
+  return 0;
 }
 
 void KmeansCluster::update_centroids(IndexThreads *threads,
                                      IndexCluster::CentroidList &cents) {
   auto task_group = threads->make_group();
+  AILEGO_DEFER([&] { task_group->wait_finish(); });
   for (size_t i = 0; i < cents.size(); ++i) {
     task_group->submit(ailego::Closure::New(
         this, &KmeansCluster::update_centroid_thread, i, &cents));
   }
-  task_group->wait_finish();
 }
 
 void KmeansCluster::update_clusters(IndexThreads *threads,
@@ -813,47 +984,130 @@ void KmeansCluster::update_labels(IndexThreads *threads,
 }
 
 void KmeansCluster::split_clusters_thread(size_t index_begin, size_t index_end,
-                                          const IndexThreads *threads) {
-  size_t feature_size = features_->element_size();
+                                          const IndexThreads *threads) try {
+  size_t feature_size = meta_.element_size();
+  ailego::BudgetedAlignedBuffer feature_scratch;
   size_t thread_offset = threads->indexof_this() * seeker_->original()->count();
+  auto mean = use_pages() ? NewVectorMean(meta_) : nullptr;
+  PagedKmeansWorkspace::Scratch scratch;
+  size_t current = std::numeric_limits<size_t>::max();
+  auto flush = [&]() {
+    if (!mean || current == std::numeric_limits<size_t>::max()) return 0;
+    return pages_.write(pages_.shard(current), *mean, scratch);
+  };
 
   for (size_t i = index_begin; i != index_end; ++i) {
-    const void *feat = features_->element(i);
+    if (workspace_error_.load(std::memory_order_relaxed) != 0) return;
+    const void *feat = nullptr;
+    const int read_status = read_feature(i, &feature_scratch, &feat);
+    if (read_status != 0) {
+      record_error(read_status);
+      return;
+    }
     LinearSeeker::Document result(0, std::numeric_limits<float>::max());
 
-    // ignore error
-    seeker_->seek(feat, meta_.element_size(), &result);
+    const int seek_status = seeker_->seek(feat, feature_size, &result);
+    if (seek_status != 0) {
+      record_error(seek_status);
+      return;
+    }
 
     size_t sel_column = thread_offset + result.index;
     shard_cluster_scores_[sel_column] += result.score;
-    shard_cluster_means_->at(sel_column).plus(feat, feature_size);
+    if (mean) {
+      if (current != sel_column) {
+        int ret = flush();
+        if (ret == 0)
+          ret = pages_.read(pages_.shard(sel_column), *mean, scratch);
+        if (ret != 0) {
+          record_error(ret);
+          return;
+        }
+        current = sel_column;
+      }
+      if (!mean->plus(feat, feature_size)) {
+        record_error(IndexError_Mismatch);
+        return;
+      }
+    } else {
+      shard_cluster_means_->at(sel_column).plus(feat, feature_size);
+    }
   }
+  const int ret = flush();
+  if (ret != 0) record_error(ret);
+} catch (const std::bad_alloc &) {
+  record_error(IndexError_NoMemory);
+} catch (const std::exception &) {
+  record_error(IndexError_Runtime);
 }
 
-void KmeansCluster::update_centroid_thread(size_t column,
-                                           IndexCluster::CentroidList *out) {
-  size_t cluster_count = out->size();
+void KmeansCluster::update_centroid_thread(
+    size_t column, IndexCluster::CentroidList *out) try {
+  if (workspace_error_.load(std::memory_order_relaxed) != 0) return;
+  const size_t cluster_count = out->size();
   double cluster_score = 0.0;
 
   // Create Accumulator
   std::shared_ptr<VectorMean> accum = NewVectorMean(meta_);
+  auto row = use_pages() ? NewVectorMean(meta_) : nullptr;
+  PagedKmeansWorkspace::Scratch scratch;
   if (batch_) {
     cluster_score += batch_scores_[column];
-    accum->merge(batch_means_->at(column));
+    if (row) {
+      int ret = pages_.read(column, *row, scratch);
+      if (ret != 0) {
+        record_error(ret);
+        return;
+      }
+      accum->merge(*row);
+    } else {
+      accum->merge(batch_means_->at(column));
+    }
   }
 
   // Compute the score of centroid
   for (size_t i = column; i < shard_cluster_scores_.size();
        i += cluster_count) {
     cluster_score += shard_cluster_scores_[i];
-    accum->merge(shard_cluster_means_->at(i));
+    if (row) {
+      int ret = pages_.read(pages_.shard(i), *row, scratch);
+      if (ret != 0) {
+        record_error(ret);
+        return;
+      }
+      accum->merge(*row);
+    } else {
+      accum->merge(shard_cluster_means_->at(i));
+    }
   }
 
   // Update centroid
   IndexCluster::Centroid *centroid = &(out->at(column));
   centroid->set_score(cluster_score);
   centroid->set_follows(accum->count());
-  accum->mean(centroid->mutable_buffer());
+
+  if (!cosine_dimensions_) {
+    accum->mean(centroid->mutable_buffer());
+    return;
+  }
+
+  // Preserve the previous direction for empty and zero-sum clusters.
+  if (!accum->count()) return;
+  std::string updated(centroid->size(), '\0');
+  if (!accum->mean(updated.data(), updated.size())) {
+    record_error(IndexError_Mismatch);
+    return;
+  }
+  const bool valid =
+      meta_.data_type() == IndexMeta::DT_FP32
+          ? NormalizeCosineCentroid<float>(updated.data(), cosine_dimensions_)
+          : NormalizeCosineCentroid<ailego::Float16>(updated.data(),
+                                                     cosine_dimensions_);
+  if (valid) centroid->mutable_buffer()->swap(updated);
+} catch (const std::bad_alloc &) {
+  record_error(IndexError_NoMemory);
+} catch (const std::exception &) {
+  record_error(IndexError_Runtime);
 }
 
 void KmeansCluster::update_cluster_thread(size_t index_begin, size_t index_end,

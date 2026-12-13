@@ -386,6 +386,47 @@ TEST_F(StratifiedTrainerInputTest, OptKmeansHolderClusterPropagatesReadErrors) {
   }
 }
 
+TEST_F(StratifiedTrainerInputTest, KmeansFailuresLeaveSeedsRetryable) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  auto cluster = IndexFactory::CreateCluster("KmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  auto *stream = dynamic_cast<HolderCluster *>(cluster.get());
+  ASSERT_NE(nullptr, stream);
+  Params params;
+  params.set(CLUSTER_BUDGET_WORKSPACE, true);
+  ASSERT_EQ(0, cluster->init(meta, params));
+  auto input = std::make_shared<TrainerTestHolder>();
+  const float seed = 1;
+  IndexCluster::CentroidList centers;
+  centers.emplace_back(&seed, sizeof(seed));
+  ASSERT_EQ(0, pool.init(32u << 20));
+  {
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.available() - 1);
+    EXPECT_EQ(IndexError_NoMemory,
+              stream->cluster_holder(threads, input, centers));
+    EXPECT_FLOAT_EQ(seed, centers.front().vector<float>()[0]);
+  }
+  for (size_t row : {0u, 15u, 16u}) {
+    input->failed_row = row;
+    const size_t before = input->iterator_calls;
+    EXPECT_EQ(IndexError_ReadData,
+              stream->cluster_holder(threads, input, centers));
+    EXPECT_EQ(before + 1, input->iterator_calls);
+    EXPECT_FLOAT_EQ(seed, centers.front().vector<float>()[0]);
+    EXPECT_EQ(0u, centers.front().follows());
+  }
+  input->failed_row = std::numeric_limits<size_t>::max();
+  ASSERT_EQ(0, stream->cluster_holder(threads, input, centers));
+  EXPECT_FLOAT_EQ(7.5f, centers.front().vector<float>()[0]);
+  EXPECT_EQ(16u, centers.front().follows());
+}
+
 TEST(StratifiedTrainerLoad, OwnsCentroidsWithoutTemporaryStorage) {
   const std::filesystem::path root = "stratified-readonly-load";
   std::filesystem::create_directories(root);
