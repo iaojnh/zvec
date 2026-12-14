@@ -162,7 +162,6 @@ class KmeansCluster : public IndexCluster, public HolderCluster {
  protected:
   //! Members
   IndexMeta meta_{};
-  size_t cosine_dimensions_{0};
   IndexFeatures::Pointer features_{};
   TemporaryBufferStorage::Pointer holder_features_;
   size_t holder_count_{0};
@@ -427,37 +426,14 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
   }
 }
 
-// Cosine scores only the normalized coordinates. The trailing float carries
-// the original norm and must never participate in the dot product or norm.
-template <typename T>
-static bool NormalizeCosineCentroid(void *data, size_t dimensions) {
-  T *values = static_cast<T *>(data);
-  double sum = 0.0;
-  for (size_t i = 0; i < dimensions; ++i) {
-    const double x = static_cast<float>(values[i]);
-    sum += x * x;
-  }
-  const float norm = static_cast<float>(std::sqrt(sum));
-  if (!(norm > 0) || !std::isfinite(norm)) return false;
-  const float scale = 1.0f / norm;
-  for (size_t i = 0; i < dimensions; ++i) {
-    values[i] = static_cast<float>(values[i]) * scale;
-  }
-  constexpr float unit = 1.0f;
-  std::memcpy(values + dimensions, &unit, sizeof(unit));
-  return true;
-}
-
 int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
-  cosine_dimensions_ = 0;
   if (meta.metric_name() == "Cosine" &&
       (meta.data_type() == IndexMeta::DT_FP32 ||
-       meta.data_type() == IndexMeta::DT_FP16)) {
-    const size_t extra =
-        sizeof(float) / IndexMeta::UnitSizeof(meta.data_type());
-    if (meta.extra_meta_size() != 0 || meta.dimension() <= extra)
-      return IndexError_InvalidArgument;
-    cosine_dimensions_ = meta.dimension() - extra;
+       meta.data_type() == IndexMeta::DT_FP16) &&
+      (meta.extra_meta_size() != 0 ||
+       meta.dimension() <=
+           sizeof(float) / IndexMeta::UnitSizeof(meta.data_type()))) {
+    return IndexError_InvalidArgument;
   }
   meta_ = meta;
   this->update_params(params);
@@ -675,9 +651,6 @@ int KmeansCluster::cluster(IndexThreads::Pointer threads,
   if (workspace_dimension > (std::numeric_limits<size_t>::max() - 256) / 40)
     return IndexError_Overflow;
   worker_memory.add_array(threads->count(), workspace_dimension * 40 + 256);
-  if (cosine_dimensions_) {
-    worker_memory.add_array(threads->count(), meta_.element_size());
-  }
   worker_memory.add(64 * 1024);
   paged_means_ = ailego::MemoryLimitPool::get_instance().capacity() != 0;
   auto release_workspaces = ailego::ScopeGuard::Make([&]() {
@@ -1180,24 +1153,7 @@ void KmeansCluster::update_centroid_thread(
   centroid->set_score(cluster_score);
   centroid->set_follows(accum->count());
 
-  if (!cosine_dimensions_) {
-    accum->mean(centroid->mutable_buffer());
-    return;
-  }
-
-  // Preserve the previous direction for empty and zero-sum clusters.
-  if (!accum->count()) return;
-  std::string updated(centroid->size(), '\0');
-  if (!accum->mean(updated.data(), updated.size())) {
-    workspace_error_.store(IndexError_Mismatch, std::memory_order_relaxed);
-    return;
-  }
-  const bool valid =
-      meta_.data_type() == IndexMeta::DT_FP32
-          ? NormalizeCosineCentroid<float>(updated.data(), cosine_dimensions_)
-          : NormalizeCosineCentroid<ailego::Float16>(updated.data(),
-                                                     cosine_dimensions_);
-  if (valid) centroid->mutable_buffer()->swap(updated);
+  accum->mean(centroid->mutable_buffer());
 } catch (const std::bad_alloc &) {
   workspace_error_.store(IndexError_NoMemory, std::memory_order_relaxed);
 } catch (const std::exception &) {
