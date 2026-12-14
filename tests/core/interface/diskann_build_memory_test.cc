@@ -7,6 +7,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_framework.h>
@@ -144,6 +145,75 @@ TEST(DiskAnnBuildMemory, ReleaseStateAndReopenDirectAndMerged) {
     }
   }
 }
+TEST(DiskAnnBuildMemory, ReopenedDiskAnnAndFlatUseMappedGraphScratch) {
+  using Storage = StorageOptions::StorageType;
+  const std::string root = "diskann_rebuild_scratch";
+  const auto base_path = root + "/base";
+  const auto delta_path = root + "/delta";
+  const auto parent = root + "/output";
+  const auto output = parent + "/index";
+  test_util::RemoveTestPath(root);
+  auto param = parameter(false, MetricType::kInnerProduct);
+  auto base = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, base->open(base_path, {Storage::kMMAP, true}));
+  for (uint32_t id = 0; id < 64; ++id) {
+    auto row = values(id);
+    ASSERT_EQ(0, base->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, base->train());
+  ASSERT_EQ(0, base->close());
+  base = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, base->open(base_path, {Storage::kMMAP, false, true}));
+  auto flat = FlatIndexParamBuilder()
+                  .with_dimension(16)
+                  .with_metric_type(MetricType::kInnerProduct)
+                  .with_data_type(DataType::DT_FP32)
+                  .build();
+  auto delta = IndexFactory::CreateAndInitIndex(*flat);
+  ASSERT_EQ(0, delta->open(delta_path, {Storage::kMMAP, true}));
+  for (uint32_t id = 0; id < 8; ++id) {
+    auto row = values(id + 64);
+    ASSERT_EQ(0, delta->add(VectorData{DenseVector{row.data()}}, id));
+  }
+
+  auto inspected = std::make_shared<InspectableDiskAnn>();
+  ASSERT_EQ(0, inspected->initialize(*param));
+  Index::Pointer target = inspected;
+  ASSERT_EQ(0, target->open(output, {Storage::kMMAP, true}));
+  IndexFilter filter;
+  filter.set([](uint64_t id) { return id == 7 || id == 65; });
+  // A blocked scratch directory must fail before the new builder commits.
+  // Heap fallback would instead build the entire graph and fail at dump.
+  ASSERT_TRUE(std::ofstream(parent).good());
+  auto previous = inspected->builder().lock();
+  ASSERT_NE(nullptr, previous);
+  EXPECT_EQ(core::IndexError_CreateFile, target->merge({base, delta}, filter));
+  EXPECT_EQ(previous, inspected->builder().lock());
+  test_util::RemoveTestFiles(parent);
+  ASSERT_EQ(0, target->merge({base, delta}, filter));
+  ASSERT_EQ(70U, target->get_doc_count());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, base->close());
+  ASSERT_EQ(0, delta->close());
+  for (const auto &item : std::filesystem::directory_iterator(parent)) {
+    EXPECT_EQ("index", item.path().filename().string());
+  }
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(output, {Storage::kMMAP, false, true}));
+  uint32_t ordinal = 0;
+  for (uint32_t id = 0; id < 72; ++id) {
+    if (id == 7 || id == 65) continue;
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(ordinal++, &fetched));
+    auto expected = values(id);
+    EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                          expected.size() * sizeof(float)),
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  }
+  ASSERT_EQ(0, target->close());
+  test_util::RemoveTestPath(root);
+}
+
 TEST(DiskAnnBuildMemory, FailedDumpRetainsInputAndRetries) {
   for (bool fp16 : {false, true}) {
     const std::string parent = "diskann_memory_blocker";

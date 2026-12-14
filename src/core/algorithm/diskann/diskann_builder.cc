@@ -33,6 +33,7 @@
 #include "utility/prefix_index_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "diskann_context.h"
+#include "diskann_mapped_graph_holder.h"
 #include "diskann_params.h"
 #include "diskann_util.h"
 
@@ -150,6 +151,7 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params,
 }
 
 int DiskAnnBuilder::cleanup() {
+  graph_scratch_target_.clear();
   holder_.reset();
   algo_.reset();
   quantizer_.reset();
@@ -750,6 +752,8 @@ int DiskAnnBuilder::do_norm(const void *data_ptr, std::string *norm_data) {
 
 int DiskAnnBuilder::build(IndexThreads::Pointer threads,
                           IndexHolder::Pointer holder) {
+  std::string scratch_target;
+  scratch_target.swap(graph_scratch_target_);
   if (state_ != BUILD_STATE_TRAINED) {
     LOG_ERROR("Train the builder before DiskAnnBuilder::build");
     return IndexError_NoReady;
@@ -786,6 +790,7 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   // Keep holder_ as the original source for PQ encoding and deferred dump
   // reads.
   IndexHolder::Pointer graph_holder = holder;
+  std::shared_ptr<DiskAnnMappedGraphHolder::Mapping> mapping;
   std::shared_ptr<const void> lifetime;
   auto *stable = dynamic_cast<StableVectorHolder *>(holder.get());
   int ret = stable ? stable->retain_stable_data(&lifetime)
@@ -795,6 +800,13 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     LOG_INFO(
         "Using stable source vectors for graph: count=%zu, saved_bytes=%zu",
         holder->count(), holder->count() * raw_meta_.element_size());
+  } else if (ret == IndexError_NotImplemented && !scratch_target.empty()) {
+    ret = DiskAnnMappedGraphHolder::CopyFrom(holder, scratch_target,
+                                             &graph_holder, &mapping);
+    if (ret != 0) return ret;
+    lifetime = mapping;
+    LOG_INFO("Mapped DiskANN graph vectors: count=%zu, stride=%zu, bytes=%zu",
+             holder->count(), holder->element_size(), mapping->size());
   } else if (ret == IndexError_NotImplemented) {
     OwnedVectorHolder::Pointer owned;
     ret = OwnedVectorHolder::CopyFrom(holder, &owned);
@@ -814,6 +826,11 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     LOG_ERROR("Create iterator for holder failed, ret=%d", iter_ret);
     return iter_ret;
   }
+  // build_internal and prune_internal join workers even on failure. Drop
+  // partially registered pointers before unwinding the scratch file.
+  AILEGO_DEFER([&] {
+    if (mapping) entity_.release_vectors();
+  });
   ret = entity_.reserve_space(holder->count(), std::move(lifetime));
   if (ret != 0) return ret;
   error_ = false;
@@ -860,6 +877,13 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   // All graph workers have joined. Subsequent stages consume holder_, so
   // release the vector copy or borrowed view before allocating PQ buffers.
   entity_.release_vectors();
+  if (mapping) {
+    ret = DiskAnnMappedGraphHolder::Mapping::Release(&mapping);
+    if (ret != 0) {
+      LOG_ERROR("Failed to release DiskANN graph scratch: %d", ret);
+      return ret;
+    }
+  }
   LOG_INFO("Start to generate quantized data");
   ret = generate_quantized_data(threads);
   if (ailego_unlikely(ret != 0)) {

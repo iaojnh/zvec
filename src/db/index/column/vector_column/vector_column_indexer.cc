@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "vector_column_indexer.h"
 #include <zvec/ailego/pattern/expected.hpp>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/db/status.h>
 #include "engine_helper.hpp"
@@ -125,10 +126,12 @@ Status VectorColumnIndexer::merge(
   if (engine_filter == nullptr) {
     return Status::InvalidArgument("Failed to convert filter");
   }
-  if (0 !=
+  const int ret =
       index->merge(engine_indexers, *engine_filter,
-                   {merge_options.write_concurrency, merge_options.pool})) {
-    return Status::InternalError("Failed to merge index");
+                   {merge_options.write_concurrency, merge_options.pool});
+  if (ret != 0) {
+    return Status::InternalError("Failed to merge index: %s (%d)",
+                                 core::IndexError::What(ret), ret);
   }
   return Status::OK();
 }

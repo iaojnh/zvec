@@ -485,7 +485,7 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
   int ret = reset_builder();
   if (ret != 0) return ret;
   build_stage_ = BuildStage::kCollecting;
-  ret = Index::merge(indexes, filter, options);
+  ret = merge_impl(indexes, filter, options, file_path_);
   if (ret != 0) return ret;
   committed = true;
   previous_builder.reset();

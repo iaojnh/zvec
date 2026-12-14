@@ -17,16 +17,21 @@
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/graph_scratch_target.h"
 #include "diskann_algorithm.h"
 #include "diskann_builder_entity.h"
 
 namespace zvec {
 namespace core {
 
-class DiskAnnBuilder : public IndexBuilder {
+class DiskAnnBuilder : public IndexBuilder, public GraphScratchTarget {
  public:
   //! Constructor
   DiskAnnBuilder() = default;
+
+  void set_graph_scratch_target(const std::string &target) override {
+    graph_scratch_target_ = target;
+  }
 
   //! Initialize the builder
   int init(const IndexMeta &meta, const ailego::Params &params) override;
@@ -101,6 +106,7 @@ class DiskAnnBuilder : public IndexBuilder {
   constexpr static double kDefaultTrainSampleRatio = 1.0;
 
   std::string data_file_;
+  std::string graph_scratch_target_;
 
   uint32_t max_degree_{kDefaultMaxDegree};
   uint32_t list_size_{kDefaultListSize};

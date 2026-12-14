@@ -347,6 +347,10 @@ class ZVEC_CORE_API Index {
     return true;
   }
 
+  int merge_impl(const std::vector<Index::Pointer> &indexes,
+                 const IndexFilter &filter, const MergeOptions &options,
+                 const std::string &graph_scratch_target);
+
   bool is_provider_ready() const noexcept {
     if (!is_open_ || !streamer_ || pending_quantizer_training_) {
       return false;

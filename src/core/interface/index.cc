@@ -22,12 +22,14 @@
 #include <ailego/pattern/defer.h>
 #include <magic_enum/magic_enum.hpp>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/graph_scratch_target.h"
 #include "utility/utility_params.h"
 
 namespace zvec::core_interface {
@@ -1756,7 +1758,13 @@ int Index::_sparse_search(const VectorData &vector_data,
 
 
 int Index::merge(const std::vector<Index::Pointer> &indexes,
-                 const IndexFilter &filter, const MergeOptions &options) try {
+                 const IndexFilter &filter, const MergeOptions &options) {
+  return merge_impl(indexes, filter, options, {});
+}
+
+int Index::merge_impl(const std::vector<Index::Pointer> &indexes,
+                      const IndexFilter &filter, const MergeOptions &options,
+                      const std::string &graph_scratch_target) try {
   if (!is_open_ || is_read_only_) {
     LOG_ERROR("Cannot merge into an index that is closed or read-only");
     return core::IndexError_Runtime;
@@ -1806,6 +1814,33 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   }
 
   const bool allow_deferred_dump = allow_deferred_dump_reads();
+  // A compaction can open an mmap target even when its sources use the
+  // buffer pool. Only opt in for a new DiskANN file and known mmap sources.
+  const auto can_map_graph = [&] {
+    if (graph_scratch_target.empty() || !allow_deferred_dump || !storage_ ||
+        param_.index_type != IndexType::kDiskAnn ||
+        storage_->name() != "FileReadStorage" ||
+        !ailego::StagedPath::supported()) {
+      return false;
+    }
+    bool has_diskann = false;
+    for (const auto &index : indexes) {
+      if (!index->storage_) return false;
+      const auto &name = index->storage_->name();
+      if (index->param_.index_type == IndexType::kDiskAnn &&
+          name == "FileReadStorage") {
+        has_diskann = true;
+      } else if (index->param_.index_type != IndexType::kFlat ||
+                 (name != "MMapFileReadStorage" && name != "MMapFileStorage")) {
+        return false;
+      }
+    }
+    return has_diskann;
+  };
+  if (can_map_graph()) {
+    auto *target = dynamic_cast<core::GraphScratchTarget *>(builder_.get());
+    if (target) target->set_graph_scratch_target(graph_scratch_target);
+  }
   const bool is_buffer_pool_storage =
       storage_ && (storage_->name() == "BufferStorage" ||
                    storage_->name() == "BufferReadStorage");

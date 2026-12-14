@@ -14,12 +14,15 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <future>
 #include <limits>
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_framework.h>
 #include "algorithm/diskann/diskann_builder_entity.h"
+#include "algorithm/diskann/diskann_mapped_graph_holder.h"
 #include "interface/indexes/holder_builder.h"
+#include "tests/test_util.h"
 #include "utility/owned_vector_holder.h"
 
 #if DISKANN_SUPPORTED
@@ -204,11 +207,80 @@ class ScratchVectorHolder : public core::IndexHolder {
     return true;
   }
   core::IndexHolder::Iterator::Pointer create_iterator() override {
-    return std::make_unique<Iterator>(3, fault);
+    return std::make_unique<Iterator>(actual_count, fault);
   }
   size_t declared_count{3};
+  size_t actual_count{3};
   Fault fault{Fault::kNone};
 };
+
+TEST(DiskAnnOwnedHolder, MappedGraphPinsRowsAcrossWriteBatches) {
+  const std::string parent = "diskann_mapped_graph_rows";
+  test_util::RemoveTestPath(parent);
+  auto source = std::make_shared<ScratchVectorHolder>();
+  // One 4 MiB write and a partial final batch.
+  constexpr size_t kRows = 65539;
+  source->declared_count = source->actual_count = kRows;
+  core::IndexHolder::Pointer snapshot;
+  using Holder = core::DiskAnnMappedGraphHolder;
+  std::shared_ptr<Holder::Mapping> mapping;
+  ASSERT_EQ(0,
+            Holder::CopyFrom(source, parent + "/index", &snapshot, &mapping));
+  source.reset();
+  ASSERT_EQ(kRows * 16 * sizeof(float), mapping->size());
+  auto *stable = dynamic_cast<core::StableVectorHolder *>(snapshot.get());
+  ASSERT_NE(nullptr, stable);
+  std::shared_ptr<const void> lifetime;
+  ASSERT_EQ(0, stable->retain_stable_data(&lifetime));
+  auto iter = snapshot->create_iterator();
+  snapshot.reset();
+  EXPECT_EQ(core::IndexError_Runtime, Holder::Mapping::Release(&mapping));
+  mapping.reset();
+  const auto *first = static_cast<const float *>(iter->data());
+  for (size_t i = 0; i < kRows; ++i, iter->next()) {
+    ASSERT_TRUE(iter->is_valid());
+    ASSERT_EQ(i * 7 + 3, iter->key());
+    ASSERT_EQ(first + i * 16, iter->data());
+  }
+  EXPECT_FALSE(iter->is_valid());
+  iter.reset();
+  for (size_t i = 0; i < kRows; ++i) {
+    ASSERT_EQ(float(i + 1), first[i * 16 + 15]);
+  }
+  lifetime.reset();
+  EXPECT_TRUE(std::filesystem::is_empty(parent));
+  test_util::RemoveTestPath(parent);
+}
+
+TEST(DiskAnnOwnedHolder, MappedGraphDiscardsIncompleteSnapshots) {
+  const std::string parent = "diskann_mapped_graph_error";
+  test_util::RemoveTestPath(parent);
+  auto source = std::make_shared<ScratchVectorHolder>();
+  core::IndexHolder::Pointer snapshot = source;
+  using Holder = core::DiskAnnMappedGraphHolder;
+  std::shared_ptr<Holder::Mapping> mapping;
+  auto check = [&](int expected) {
+    EXPECT_EQ(expected,
+              Holder::CopyFrom(source, parent + "/index", &snapshot, &mapping));
+    EXPECT_EQ(source, snapshot);
+    EXPECT_EQ(nullptr, mapping);
+    EXPECT_TRUE(std::filesystem::is_empty(parent));
+  };
+  for (auto fault :
+       {ScratchVectorHolder::Fault::kKey, ScratchVectorHolder::Fault::kData,
+        ScratchVectorHolder::Fault::kNext}) {
+    source->fault = fault;
+    check(core::IndexError_ReadData);
+  }
+  source->fault = ScratchVectorHolder::Fault::kNone;
+  for (size_t count : {2U, 4U}) {
+    source->declared_count = count;
+    check(core::IndexError_Mismatch);
+  }
+  source->declared_count = (std::numeric_limits<size_t>::max)();
+  check(core::IndexError_Overflow);
+  test_util::RemoveTestPath(parent);
+}
 
 TEST(DiskAnnOwnedHolder, FallbackCopiesScratchAndPinsContiguousStorage) {
   auto source = std::make_shared<ScratchVectorHolder>();
