@@ -348,6 +348,15 @@ int DiskAnnBuilder::build_internal(IndexThreads::Pointer threads) {
   }
 
   std::atomic<uint64_t> finished{0};
+  // Closure allocation or submission can throw after some workers start.
+  // Stop and join them while finished and the graph vectors are still alive.
+  bool joined = false;
+  AILEGO_DEFER([&] {
+    if (!joined) {
+      error_.store(true, std::memory_order_release);
+      task_group->wait_finish();
+    }
+  });
   for (size_t i = 0; i < threads->count(); ++i) {
     task_group->submit(ailego::Closure ::New(this, &DiskAnnBuilder::do_build, i,
                                              threads->count(), &finished));
@@ -371,6 +380,7 @@ int DiskAnnBuilder::build_internal(IndexThreads::Pointer threads) {
   // A failed row allocation must not leave workers accessing the entity
   // after build returns. Joining also publishes the winning worker's error.
   task_group->wait_finish();
+  joined = true;
   if (error_.load(std::memory_order_acquire)) {
     LOG_ERROR("Failed to build index while waiting finish");
     return errcode_;
@@ -386,6 +396,13 @@ int DiskAnnBuilder::prune_internal(IndexThreads::Pointer threads) {
   }
 
   std::atomic<uint64_t> finished{0};
+  bool joined = false;
+  AILEGO_DEFER([&] {
+    if (!joined) {
+      error_.store(true, std::memory_order_release);
+      task_group->wait_finish();
+    }
+  });
   for (size_t i = 0; i < threads->count(); ++i) {
     task_group->submit(ailego::Closure ::New(this, &DiskAnnBuilder::do_prune, i,
                                              threads->count(), &finished));
@@ -407,6 +424,7 @@ int DiskAnnBuilder::prune_internal(IndexThreads::Pointer threads) {
   }
 
   task_group->wait_finish();
+  joined = true;
   if (error_.load(std::memory_order_acquire)) {
     LOG_ERROR("Failed to prune index while waiting finish");
     return errcode_;
@@ -521,6 +539,8 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
         LOG_ERROR("Failed to create task group");
         return IndexError_Runtime;
       }
+      // Each task borrows block until it finishes, even on partial submission.
+      AILEGO_DEFER([&] { task_group->wait_finish(); });
       size_t stripe = DiskAnnUtil::div_round_up(cur, thread_count);
       for (size_t t = 0; t < thread_count; ++t) {
         uint64_t begin = t * stripe;
@@ -533,7 +553,6 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
                                  static_cast<const uint8_t *>(block.data()),
                                  static_cast<uint64_t>(id), begin, end));
       }
-      task_group->wait_finish();
     } else {
       encode_pq_batch(block.data(), id, 0, cur);
     }

@@ -130,8 +130,8 @@ Status VectorColumnIndexer::merge(
       index->merge(engine_indexers, *engine_filter,
                    {merge_options.write_concurrency, merge_options.pool});
   if (ret != 0) {
-    return Status::InternalError("Failed to merge index: %s (%d)",
-                                 core::IndexError::What(ret), ret);
+    return Status::InternalError("Failed to merge index: ",
+                                 core::IndexError::What(ret), " (", ret, ")");
   }
   return Status::OK();
 }

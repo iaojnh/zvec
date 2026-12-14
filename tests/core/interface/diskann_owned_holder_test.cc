@@ -17,12 +17,14 @@
 #include <filesystem>
 #include <future>
 #include <limits>
+#include <new>
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_framework.h>
 #include "algorithm/diskann/diskann_builder_entity.h"
 #include "algorithm/diskann/diskann_mapped_graph_holder.h"
 #include "interface/indexes/holder_builder.h"
 #include "tests/test_util.h"
+#include "utility/graph_scratch_target.h"
 #include "utility/owned_vector_holder.h"
 
 #if DISKANN_SUPPORTED
@@ -213,6 +215,79 @@ class ScratchVectorHolder : public core::IndexHolder {
   size_t actual_count{3};
   Fault fault{Fault::kNone};
 };
+
+// Keep the first task pending until the builder joins it. Never run a task
+// after the builder has unwound, even if the regression is present.
+class FailSecondSubmitGroup final : public core::IndexThreads::TaskGroup {
+ public:
+  void submit(ailego::ClosureHandler &&task) override {
+    if (++submissions == 2) throw std::bad_alloc();
+    pending_ = std::move(task);
+  }
+  bool is_finished() const override {
+    return !pending_;
+  }
+  void wait_finish() override {
+    ++waits;
+    if (pending_) {
+      pending_->run();
+      pending_.reset();
+    }
+  }
+
+  int submissions{0};
+  int waits{0};
+
+ private:
+  ailego::ClosureHandler pending_;
+};
+
+class FailSubmitThreads final : public core::SingleQueueIndexThreads {
+ public:
+  explicit FailSubmitThreads(int fail_group)
+      : SingleQueueIndexThreads(2, false), fail_group_(fail_group) {}
+  size_t count() const override {
+    return 2;
+  }
+  TaskGroup::Pointer make_group() override {
+    if (++groups_ == fail_group_) return failing;
+    return SingleQueueIndexThreads::make_group();
+  }
+
+  std::shared_ptr<FailSecondSubmitGroup> failing =
+      std::make_shared<FailSecondSubmitGroup>();
+
+ private:
+  const int fail_group_;
+  int groups_{0};
+};
+
+TEST(DiskAnnOwnedHolder, JoinsPartialSubmissionsBeforeReleasingScratch) {
+  const std::string parent = "diskann_partial_submit";
+  test_util::RemoveTestPath(parent);
+  auto source = std::make_shared<ScratchVectorHolder>();
+  source->declared_count = source->actual_count = 64;
+  core::IndexMeta meta(core::IndexMeta::DataType::DT_FP32, 16);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  // build() creates groups for graph construction, pruning and PQ in order.
+  for (int phase : {1, 2, 3}) {
+    SCOPED_TRACE(phase);
+    auto builder = core::IndexFactory::CreateBuilder("DiskAnnBuilder");
+    ASSERT_NE(nullptr, builder);
+    ASSERT_EQ(0, builder->init(meta, ailego::Params()));
+    ASSERT_EQ(0, builder->train(source));
+    auto *target = dynamic_cast<core::GraphScratchTarget *>(builder.get());
+    ASSERT_NE(nullptr, target);
+    target->set_graph_scratch_target(parent + "/index");
+    auto threads = std::make_shared<FailSubmitThreads>(phase);
+    EXPECT_THROW(builder->build(threads, source), std::bad_alloc);
+    EXPECT_EQ(2, threads->failing->submissions);
+    EXPECT_EQ(1, threads->failing->waits);
+    EXPECT_TRUE(threads->failing->is_finished());
+    EXPECT_TRUE(std::filesystem::is_empty(parent));
+  }
+  test_util::RemoveTestPath(parent);
+}
 
 TEST(DiskAnnOwnedHolder, MappedGraphPinsRowsAcrossWriteBatches) {
   const std::string parent = "diskann_mapped_graph_rows";

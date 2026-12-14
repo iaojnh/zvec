@@ -816,6 +816,23 @@ TEST(VectorColumnIndexerTest, SparseDataTypeFP16) {
   func(std::make_shared<HnswIndexParams>(MetricType::IP, 10, 100));
 }
 
+TEST(VectorColumnIndexerTest, MergeReportsCoreError) {
+  FieldSchema field("test", DataType::VECTOR_FP32, 16, false,
+                    std::make_shared<FlatIndexParams>(MetricType::IP));
+  auto source = std::make_shared<VectorColumnIndexer>("merge_error_src", field);
+  auto target = std::make_shared<VectorColumnIndexer>("merge_error_dst", field);
+  test_util::RemoveTestFiles(source->index_file_path());
+  test_util::RemoveTestFiles(target->index_file_path());
+  ASSERT_TRUE(source->open({true, true}).ok());
+  ASSERT_TRUE(target->open({true, true}).ok());
+  // Zero write concurrency is rejected by the core merge implementation.
+  const auto status = target->merge({source}, nullptr, {0});
+  EXPECT_EQ(StatusCode::INTERNAL_ERROR, status.code());
+  EXPECT_EQ("Failed to merge index: Invalid argument (-31)", status.message());
+  EXPECT_TRUE(target->destroy().ok());
+  EXPECT_TRUE(source->destroy().ok());
+}
+
 TEST(VectorColumnIndexerTest, Merge) {
   constexpr uint32_t kDimension = 64;
   const std::string index_name{"test_indexer.index"};
