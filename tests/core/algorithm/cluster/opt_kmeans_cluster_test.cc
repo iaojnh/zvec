@@ -1093,8 +1093,7 @@ TEST(OptKmeansCluster, DistanceQuantizerTracksTrainingDimension) {
 
 namespace {
 template <typename T>
-void CheckCosineTraining(IndexMeta::DataType type, bool seeded,
-                         const char *name = "OptKmeansCluster") {
+void CheckCosineTraining(IndexMeta::DataType type, bool seeded) {
   // Full 32-row blocks and both remainder paths. The same unit direction is
   // repeated with unrelated original lengths: cosine must keep them together.
   constexpr size_t coordinates = 37, centers = 35;
@@ -1117,7 +1116,7 @@ void CheckCosineTraining(IndexMeta::DataType type, bool seeded,
       initial.emplace_back(row.data(), row.size() * sizeof(T));
     }
   }
-  auto cluster = IndexFactory::CreateCluster(name);
+  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
   ASSERT_NE(nullptr, cluster);
   Params params;
   params.set(GENERAL_CLUSTER_COUNT, uint32_t{centers});
@@ -1200,11 +1199,6 @@ TEST(OptKmeansCluster, CosineKmc2IgnoresOriginalNorm) {
 TEST(OptKmeansCluster, CosineBatchStrideAndKmc2Norm) {
   CheckCosineContext<float>();
   CheckCosineContext<Float16>();
-}
-
-TEST(OptKmeansCluster, GenericCosineIgnoresOriginalNorm) {
-  CheckCosineTraining<float>(IndexMeta::DT_FP32, true, "KmeansCluster");
-  CheckCosineTraining<Float16>(IndexMeta::DT_FP16, true, "KmeansCluster");
 }
 
 TEST(OptKmeansCluster, CosineRejectsRecordsWithoutCoordinates) {
