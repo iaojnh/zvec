@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "hnsw_algorithm.h"
+#include "utility/resident_read_scope.h"
 
 namespace zvec {
 namespace core {
 
 template <typename EntityType>
 int HnswAlgorithm<EntityType>::add_node(node_id_t id, level_t level,
-                                        HnswContext *ctx) {
+                                        HnswContext *ctx) try {
   spin_lock_.lock();
 
   auto cur_max_level = entity_.cur_max_level();
@@ -30,9 +31,7 @@ int HnswAlgorithm<EntityType>::add_node(node_id_t id, level_t level,
   }
   spin_lock_.unlock();
 
-  // Search and pruning may allocate while a new top level is being built.
-  // Release the promotion lock on exceptions as well as on normal returns.
-  std::unique_lock<std::mutex> level_lock(mutex_, std::defer_lock);
+  std::unique_lock<decltype(mutex_)> level_lock(mutex_, std::defer_lock);
   if (ailego_unlikely(level > cur_max_level)) {
     level_lock.lock();
     // re-check max level
@@ -87,10 +86,23 @@ int HnswAlgorithm<EntityType>::add_node(node_id_t id, level_t level,
     return 0;
   }
   return ret;
+} catch (const GraphStorageError &error) {
+  ctx->release_build_workspace();
+  return error.code;
+} catch (const std::bad_alloc &) {
+  ctx->release_build_workspace();
+  return IndexError_NoMemory;
 }
 
 template <typename EntityType>
-int HnswAlgorithm<EntityType>::search(HnswContext *ctx) const {
+int HnswAlgorithm<EntityType>::search(HnswContext *ctx) const try {
+  bool complete = false;
+  AILEGO_DEFER([&] {
+    if (!complete) {
+      ctx->search_heap().clear();
+      ctx->group_topk_heaps().clear();
+    }
+  });
   spin_lock_.lock();
   auto max_level = entity_.cur_max_level();
   auto entry_point = entity_.entry_point();
@@ -122,7 +134,13 @@ int HnswAlgorithm<EntityType>::search(HnswContext *ctx) const {
     expand_neighbors_by_group(ctx);
   }
 
-  return ctx->error() ? IndexError_Runtime : 0;
+  if (ailego_unlikely(ctx->error())) return IndexError_Runtime;
+  complete = true;
+  return 0;
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 template <typename EntityType>
@@ -156,8 +174,8 @@ void HnswAlgorithm<EntityType>::select_entry_point(level_t level,
       break;
     }
 
-    std::vector<MemBlockType> neighbor_vec_blocks;
-    std::vector<IndexStorage::MemoryBlock> provider_vec_blocks;
+    ailego::BudgetedVector<MemBlockType> neighbor_vec_blocks;
+    ailego::BudgetedVector<IndexStorage::MemoryBlock> provider_vec_blocks;
     int ret;
     if (ailego_unlikely(use_provider)) {
       ret = dc.get_vector(neighbor_ids.data(), size, provider_vec_blocks);
@@ -168,16 +186,14 @@ void HnswAlgorithm<EntityType>::select_entry_point(level_t level,
     if (ailego_unlikely(ctx->debugging())) {
       (*ctx->mutable_stats_get_vector())++;
     }
-    if (ailego_unlikely(ret != 0)) {
-      break;
-    }
+    CheckGraphStorage(ret);
 
     bool find_closer = false;
 
-    std::vector<float> dists(size);
-    std::vector<const void *> neighbor_vecs(size);
-    std::vector<const void *> neighbor_extra_values(has_extra_values ? size
-                                                                     : 0);
+    ailego::BudgetedVector<float> dists(size);
+    ailego::BudgetedVector<const void *> neighbor_vecs(size);
+    ailego::BudgetedVector<const void *> neighbor_extra_values(
+        has_extra_values ? size : 0);
     if (ailego_unlikely(use_provider)) {
       for (uint32_t i = 0; i < size; ++i) {
         neighbor_vecs[i] = provider_vec_blocks[i].data();
@@ -292,11 +308,11 @@ void fast_search_neighbors(const EntityType &entity, HeapType &pool,
   pool.push_block(&entry_dist, &entry_point, 1);
 
   uint32_t buf_capacity = max_deg;
-  std::vector<node_id_t> neighbor_ids(buf_capacity);
-  std::vector<float> dists(buf_capacity);
-  std::vector<const void *> neighbor_vecs(buf_capacity);
+  ailego::BudgetedVector<node_id_t> neighbor_ids(buf_capacity);
+  ailego::BudgetedVector<float> dists(buf_capacity);
+  ailego::BudgetedVector<const void *> neighbor_vecs(buf_capacity);
   const bool has_extra_values = ctx->has_extra_values();
-  std::vector<const void *> neighbor_extra_values(
+  ailego::BudgetedVector<const void *> neighbor_extra_values(
       has_extra_values ? buf_capacity : 0);
 
   while (pool.has_next()) {
@@ -389,19 +405,24 @@ void fast_search_neighbors_buffer(const EntityType &entity, HeapType &pool,
                                   dist_t entry_dist, uint32_t prefetch_lines,
                                   uint32_t prefetch_offset) {
   using MemBlockType = typename EntityType::MemoryBlock;
+  auto &resident_batch = entity.resident_vector_batch();
+  auto release_resident =
+      ailego::ScopeGuard::Make([&] { resident_batch.release(); });
+  // Partial caches must not pay for an unsuccessful probe at every node.
+  size_t resident_probe_skip = 0;
 
   const uint32_t max_deg = entity.max_degree(0);
   visit.set_visited(entry_point);
   pool.push_block(&entry_dist, &entry_point, 1);
 
   uint32_t buf_capacity = max_deg;
-  std::vector<node_id_t> neighbor_ids(buf_capacity);
-  std::vector<float> dists(buf_capacity);
-  std::vector<const void *> neighbor_vecs(buf_capacity);
-  std::vector<MemBlockType> neighbor_vec_blocks;
+  ailego::BudgetedVector<node_id_t> neighbor_ids(buf_capacity);
+  ailego::BudgetedVector<float> dists(buf_capacity);
+  ailego::BudgetedVector<const void *> neighbor_vecs(buf_capacity);
+  ailego::BudgetedVector<MemBlockType> neighbor_vec_blocks;
   neighbor_vec_blocks.reserve(buf_capacity);
   const bool has_extra_values = ctx->has_extra_values();
-  std::vector<const void *> neighbor_extra_values(
+  ailego::BudgetedVector<const void *> neighbor_extra_values(
       has_extra_values ? buf_capacity : 0);
 
   while (pool.has_next()) {
@@ -430,16 +451,24 @@ void fast_search_neighbors_buffer(const EntityType &entity, HeapType &pool,
     if (unvisited_count == 0) continue;
 
     neighbor_vec_blocks.clear();
-    if (ailego_unlikely(entity.get_vector_typed(neighbor_ids.data(),
-                                                unvisited_count,
-                                                neighbor_vec_blocks) != 0)) {
-      break;
+    neighbor_vecs.resize(unvisited_count);
+    bool resident = false;
+    if (resident_probe_skip != 0) {
+      --resident_probe_skip;
+    } else {
+      resident = entity.try_get_resident_vectors(
+          neighbor_ids.data(), unvisited_count, neighbor_vecs);
+      if (!resident) resident_probe_skip = 15;
     }
-    for (uint32_t i = 0; i < unvisited_count; ++i) {
-      neighbor_vecs[i] = neighbor_vec_blocks[i].data();
-      if (has_extra_values) {
+    if (!resident) {
+      CheckGraphStorage(entity.get_vector_typed(
+          neighbor_ids.data(), unvisited_count, neighbor_vec_blocks));
+      for (uint32_t i = 0; i < unvisited_count; ++i)
+        neighbor_vecs[i] = neighbor_vec_blocks[i].data();
+    }
+    if (has_extra_values) {
+      for (uint32_t i = 0; i < unvisited_count; ++i)
         neighbor_extra_values[i] = ctx->get_extra_values(neighbor_vecs[i]);
-      }
     }
     const uint32_t po = std::min(prefetch_offset, unvisited_count);
     for (uint32_t i = 0; i < po; ++i) {
@@ -451,6 +480,8 @@ void fast_search_neighbors_buffer(const EntityType &entity, HeapType &pool,
     dc.batch_dist(neighbor_vecs.data(), unvisited_count, dists.data(),
                   has_extra_values ? neighbor_extra_values.data() : nullptr);
     if (ailego_unlikely(dc.error())) return;
+    // The queue can allocate; no resident pin may survive distance scoring.
+    resident_batch.release();
     pool.push_block(dists.data(), neighbor_ids.data(),
                     static_cast<int32_t>(unvisited_count));
   }
@@ -475,14 +506,14 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
       ctx->pl() > 0 ? std::min<size_t>(ctx->pl(), vector_lines) : vector_lines;
 
   uint32_t buf_capacity = entity.max_degree(level);
-  std::vector<node_id_t> neighbor_ids(buf_capacity);
-  std::vector<MemBlockType> neighbor_vec_blocks;
+  ailego::BudgetedVector<node_id_t> neighbor_ids(buf_capacity);
+  ailego::BudgetedVector<MemBlockType> neighbor_vec_blocks;
   neighbor_vec_blocks.reserve(buf_capacity);
-  std::vector<IndexStorage::MemoryBlock> provider_vec_blocks;
-  std::vector<float> dists(buf_capacity);
-  std::vector<const void *> neighbor_vecs(buf_capacity);
+  ailego::BudgetedVector<IndexStorage::MemoryBlock> provider_vec_blocks;
+  ailego::BudgetedVector<float> dists(buf_capacity);
+  ailego::BudgetedVector<const void *> neighbor_vecs(buf_capacity);
   const bool has_extra_values = ctx->has_extra_values();
-  std::vector<const void *> neighbor_extra_values(
+  ailego::BudgetedVector<const void *> neighbor_extra_values(
       has_extra_values ? buf_capacity : 0);
 
   const bool use_provider = dc.has_provider();
@@ -501,7 +532,11 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
   }
 
   candidates.emplace(*entry_point, *dist);
+  ResidentReadScope read_scope;
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
+    read_scope.reset();
+    neighbor_vec_blocks.clear();
+    provider_vec_blocks.clear();
     auto top = candidates.begin();
     node_id_t main_node = top->first;
     dist_t main_dist = top->second;
@@ -547,10 +582,21 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
       continue;
     }
 
-    neighbor_vec_blocks.clear();
-    provider_vec_blocks.clear();
-    int ret;
-    if (ailego_unlikely(use_provider)) {
+    bool scoped = false;
+    if constexpr (std::is_same_v<EntityType, HnswBufferPoolStreamerEntity>) {
+      if (!use_provider) {
+        scoped =
+            entity.try_get_vector_views(neighbor_ids.data(), size, read_scope);
+      }
+    }
+    int ret = 0;
+    if (scoped) {
+      for (uint32_t i = 0; i < size; ++i) {
+        neighbor_vecs[i] = read_scope.data(i);
+        if (has_extra_values)
+          neighbor_extra_values[i] = ctx->get_extra_values(neighbor_vecs[i]);
+      }
+    } else if (ailego_unlikely(use_provider)) {
       ret = dc.get_vector(neighbor_ids.data(), size, provider_vec_blocks);
     } else {
       ret = entity.get_vector_typed(neighbor_ids.data(), size,
@@ -559,9 +605,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
     if (ailego_unlikely(ctx->debugging())) {
       (*ctx->mutable_stats_get_vector())++;
     }
-    if (ailego_unlikely(ret != 0)) {
-      break;
-    }
+    CheckGraphStorage(ret);
 
     if (ailego_unlikely(use_provider)) {
       for (uint32_t i = 0; i < size; ++i) {
@@ -570,7 +614,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
           neighbor_extra_values[i] = ctx->get_extra_values(neighbor_vecs[i]);
         }
       }
-    } else {
+    } else if (!scoped) {
       for (uint32_t i = 0; i < size; ++i) {
         neighbor_vecs[i] = neighbor_vec_blocks[i].data();
         if (has_extra_values) {
@@ -638,8 +682,10 @@ void HnswAlgorithm<EntityType>::search_neighbors(level_t level,
 }
 
 template <typename EntityType>
-int HnswAlgorithm<EntityType>::dispatch_search_neighbors(
-    node_id_t entry_point, dist_t entry_dist, HnswContext *ctx) const {
+int HnswAlgorithm<EntityType>::dispatch_search_neighbors(node_id_t entry_point,
+                                                         dist_t entry_dist,
+                                                         HnswContext *ctx) const
+    try {
   const auto &entity = static_cast<const EntityType &>(ctx->get_entity());
   const size_t vector_lines = ailego_cache_line_count(entity.vector_size());
   const uint32_t prefetch_lines =
@@ -669,6 +715,10 @@ int HnswAlgorithm<EntityType>::dispatch_search_neighbors(
     return IndexError_Runtime;
   }
   return 0;
+} catch (const GraphStorageError &error) {
+  return error.code;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 template <typename EntityType>
@@ -684,7 +734,7 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
   };
 
   // devide into groups
-  std::map<std::string, TopkHeap> &group_topk_heaps = ctx->group_topk_heaps();
+  auto &group_topk_heaps = ctx->group_topk_heaps();
   ctx->search_heap().for_each([&](node_id_t id, dist_t score) {
     std::string group_id = group_by(id);
 
@@ -718,7 +768,7 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
       return true;
     });
 
-    std::vector<node_id_t> neighbor_ids;
+    ailego::BudgetedVector<node_id_t> neighbor_ids;
     // do expand
     while (!candidates.empty() && !ctx->reach_scan_limit()) {
       auto top = candidates.begin();
@@ -754,21 +804,19 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
         continue;
       }
 
-      std::vector<MemBlockType> neighbor_vec_blocks;
+      ailego::BudgetedVector<MemBlockType> neighbor_vec_blocks;
       int ret = entity.get_vector_typed(neighbor_ids.data(), size,
                                         neighbor_vec_blocks);
       if (ailego_unlikely(ctx->debugging())) {
         (*ctx->mutable_stats_get_vector())++;
       }
-      if (ailego_unlikely(ret != 0)) {
-        break;
-      }
+      CheckGraphStorage(ret);
 
-      std::vector<float> dists(size);
-      std::vector<const void *> neighbor_vecs(size);
+      ailego::BudgetedVector<float> dists(size);
+      ailego::BudgetedVector<const void *> neighbor_vecs(size);
       const bool has_extra_values = ctx->has_extra_values();
-      std::vector<const void *> neighbor_extra_values(has_extra_values ? size
-                                                                       : 0);
+      ailego::BudgetedVector<const void *> neighbor_extra_values(
+          has_extra_values ? size : 0);
       for (uint32_t i = 0; i < size; ++i) {
         neighbor_vecs[i] = neighbor_vec_blocks[i].data();
         if (has_extra_values) {
@@ -921,6 +969,7 @@ int HnswAlgorithm<EntityType>::update_neighbors(HnswDistCalculator &dc,
         static_cast<const EntityType &>(ctx->get_entity());
     auto &prune_ids = ctx->prune_ids();
     auto &prune_blocks = ctx->prune_blocks();
+    AILEGO_DEFER([&] { prune_blocks.clear(); });
 
     prune_ids.clear();
     prune_ids.reserve(topk_heap.size());
@@ -930,8 +979,13 @@ int HnswAlgorithm<EntityType>::update_neighbors(HnswDistCalculator &dc,
     prune_blocks.clear();
     // The active build metric may describe the provider's original vectors,
     // not the representation stored in the BufferPool entity.
+    ResidentReadScope read_scope;
+    const bool scoped = !dc.has_provider() &&
+                        read_entity.try_get_vector_views(
+                            prune_ids.data(), prune_ids.size(), read_scope);
     const int ret =
-        dc.has_provider()
+        scoped ? 0
+        : dc.has_provider()
             ? dc.get_vector(prune_ids.data(), prune_ids.size(), prune_blocks)
             : read_entity.get_vector_for_prune(prune_ids.data(),
                                                prune_ids.size(), prune_blocks);
@@ -944,8 +998,9 @@ int HnswAlgorithm<EntityType>::update_neighbors(HnswDistCalculator &dc,
       dist_t cur_node_dist = topk_heap[i].second;
       bool good = true;
       for (const size_t selected : selected_indices) {
-        const dist_t pair_distance =
-            dc.dist(prune_blocks[i].data(), prune_blocks[selected].data());
+        const dist_t pair_distance = dc.dist(
+            scoped ? read_scope.data(i) : prune_blocks[i].data(),
+            scoped ? read_scope.data(selected) : prune_blocks[selected].data());
         if (pair_distance <= cur_node_dist) {
           good = false;
           break;
@@ -1074,6 +1129,7 @@ int HnswAlgorithm<EntityType>::reverse_update_neighbors(
     // order exactly.
     auto &candidate_ids = ctx->prune_ids();
     auto &candidate_blocks = ctx->prune_blocks();
+    AILEGO_DEFER([&] { candidate_blocks.clear(); });
 
     candidate_ids.clear();
     candidate_ids.reserve(size + 2);
@@ -1084,8 +1140,14 @@ int HnswAlgorithm<EntityType>::reverse_update_neighbors(
     }
 
     candidate_blocks.clear();
+    ResidentReadScope read_scope;
+    const bool scoped =
+        !dc.has_provider() &&
+        read_entity.try_get_vector_views(candidate_ids.data(),
+                                         candidate_ids.size(), read_scope);
     const int ret =
-        dc.has_provider()
+        scoped ? 0
+        : dc.has_provider()
             ? dc.get_vector(candidate_ids.data(), candidate_ids.size(),
                             candidate_blocks)
             : read_entity.get_vector_for_prune(
@@ -1095,14 +1157,17 @@ int HnswAlgorithm<EntityType>::reverse_update_neighbors(
       return IndexError_Runtime;
     }
 
+    const auto vector_at = [&](size_t index) {
+      return scoped ? read_scope.data(index) : candidate_blocks[index].data();
+    };
+
     update_heap.clear();
     // Use block indices until pruning is complete.  This keeps sorted heap
     // entries directly associated with their pinned vectors without a hash
     // map.
     update_heap.emplace(1, dist);
     for (size_t i = 0; i < size; ++i) {
-      const dist_t candidate_distance =
-          dc.dist(candidate_blocks[0].data(), candidate_blocks[i + 2].data());
+      const dist_t candidate_distance = dc.dist(vector_at(0), vector_at(i + 2));
       update_heap.emplace(static_cast<node_id_t>(i + 2), candidate_distance);
     }
     update_heap.sort();
@@ -1114,9 +1179,8 @@ int HnswAlgorithm<EntityType>::reverse_update_neighbors(
       bool good = true;
       if (selected_count != 0) {
         for (size_t j = 0; j < selected_count; ++j) {
-          const dist_t pair_distance =
-              dc.dist(candidate_blocks[candidate_block_index].data(),
-                      candidate_blocks[update_heap[j].first].data());
+          const dist_t pair_distance = dc.dist(vector_at(candidate_block_index),
+                                               vector_at(update_heap[j].first));
           if (pair_distance <= candidate_distance) {
             good = false;
             break;
@@ -1138,7 +1202,9 @@ int HnswAlgorithm<EntityType>::reverse_update_neighbors(
     for (auto &selected : update_heap.mutable_container()) {
       selected.first = candidate_ids[selected.first];
     }
-    // Release the pruning pins so the adjacency write can recycle pages.
+    // Distances are complete. Release every payload pin before the graph
+    // write can need budget or evict pages, including cross-page view pins.
+    read_scope.reset();
     candidate_blocks.clear();
   } else {
     update_heap.emplace(link_id, dist);

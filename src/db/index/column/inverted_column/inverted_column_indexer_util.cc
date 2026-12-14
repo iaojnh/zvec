@@ -73,7 +73,7 @@ Status InvertedColumnIndexer::open() {
     }
   } else if (s.code() != rocksdb::Status::kNotFound) {
     LOG_ERROR("Failed to retrieve max id from %s", id().c_str());
-    return Status::InternalError();
+    return ReadFailure(s);
   }
 
   // Get null bitmap if exists
@@ -85,7 +85,7 @@ Status InvertedColumnIndexer::open() {
     }
   } else if (s.code() != rocksdb::Status::kNotFound) {
     LOG_ERROR("Failed to retrieve null bitmap from %s", id().c_str());
-    return Status::InternalError();
+    return ReadFailure(s);
   }
 
   // Get indexer state
@@ -93,7 +93,7 @@ Status InvertedColumnIndexer::open() {
   const bool has_seal_marker = s.ok();
   if (!has_seal_marker && !s.IsNotFound()) {
     LOG_ERROR("Failed to retrieve indexer state from %s", id().c_str());
-    return Status::InternalError();
+    return ReadFailure(s);
   }
 
   if (enable_range_optimization_) {
@@ -116,7 +116,7 @@ Status InvertedColumnIndexer::open() {
       }
     } else if (!s.IsNotFound()) {
       LOG_ERROR("Failed to retrieve cdf from %s", id().c_str());
-      return Status::InternalError();
+      return ReadFailure(s);
     }
     if (has_seal_marker) {
       auto status =
@@ -142,11 +142,13 @@ Status InvertedColumnIndexer::open() {
 
 InvertedColumnIndexer::Ptr InvertedColumnIndexer::CreateAndOpen(
     const std::string &collection_name, const FieldSchema &field,
-    RocksdbContext &context, bool read_only) {
+    RocksdbContext &context, bool read_only, Status *open_status) {
   auto ptr =
       new InvertedColumnIndexer(collection_name, field, context, read_only);
   auto indexer = std::shared_ptr<InvertedColumnIndexer>(ptr);
-  if (indexer->open().ok()) {
+  const auto status = indexer->open();
+  if (open_status) *open_status = status;
+  if (status.ok()) {
     return indexer;
   } else {
     return nullptr;
@@ -155,6 +157,10 @@ InvertedColumnIndexer::Ptr InvertedColumnIndexer::CreateAndOpen(
 
 
 Status InvertedColumnIndexer::drop_storage() {
+  // Retiring a field removes a fixed set of keys. Complete it even when
+  // another database is holding shared write-buffer pressure.
+  RocksdbContext::WriteAdmission metadata(
+      RocksdbContext::WriteAdmission::Purpose::kFlushMetadata);
   Status s = Status::OK();
   AILEGO_DEFER([&]() {
     if (s.ok()) {

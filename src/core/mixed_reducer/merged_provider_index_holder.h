@@ -42,7 +42,10 @@ namespace core {
  */
 class MergedProviderIndexHolder final : public IndexHolder,
                                         public OrdinalAccessHolder,
+                                        public SequentialIteratorHolder,
                                         public StableVectorHolder {
+  class SnapshotRows;
+
  public:
   typedef std::shared_ptr<MergedProviderIndexHolder> Pointer;
 
@@ -51,6 +54,14 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // Providers are created lazily so the holder does not retain one provider
     // (and its source-specific buffers) for every source at the same time.
     IndexStreamer::Pointer owner{};
+    IndexProvider::Pointer version{};
+    bool snapshot_required{false};
+    std::shared_ptr<const SnapshotRows> snapshot_rows;
+    bool native_ordinals{false};
+    bool native_batches{false};
+    OrdinalAccessHolder::ReaderState::Pointer ordinal_state;
+    bool positioned{false};
+    uint64_t first_position{0};
     IndexReformer::Pointer reformer{};
     std::shared_ptr<turbo::Quantizer> quantizer{};
     // Optional open-session token from the owning Index. Becomes false when
@@ -222,6 +233,9 @@ class MergedProviderIndexHolder final : public IndexHolder,
  private:
   class Iterator;
   class OrdinalReader;
+  class OrdinalIterator;
+  IndexHolder::Iterator::Pointer create_native_iterator(size_t begin,
+                                                        size_t end);
   struct OrdinalMap;
 
   int acquire_ordinal_map(std::shared_ptr<const OrdinalMap> *out);
@@ -245,6 +259,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   bool has_filter_{false};
   bool initialized_{false};
   bool prefer_ordinal_reads_{false};
+  bool native_batches_{false};
   bool budget_memory_{true};
   std::mutex ordinal_mutex_;
   // Weak reference lets concurrent live readers share one OrdinalMap while

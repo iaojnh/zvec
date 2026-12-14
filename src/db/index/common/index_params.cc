@@ -224,6 +224,8 @@ static fts::FtsIndexParams to_internal(const FtsIndexParams &params) {
 Status FtsIndexParams::validate() const {
   auto pipeline = fts::TokenizerFactory::prepare(to_internal(*this));
   if (!pipeline.has_value()) {
+    if (pipeline.error().code() == StatusCode::RESOURCE_EXHAUSTED)
+      return pipeline.error();
     return Status::InvalidArgument("invalid FTS index params: ",
                                    pipeline.error().message());
   }
@@ -236,8 +238,10 @@ Status FtsIndexParams::validate() const {
 
 namespace detail {
 struct FtsState {
-  std::once_flag once;
-  Result<fts::PreparedTokenizerPipeline> pipeline;
+  std::mutex mutex;
+  fts::PreparedTokenizerPipeline pipeline;
+  fts::FtsIndexParams params;
+  bool created{false};
 };
 
 struct FtsPipelineHelper {
@@ -268,9 +272,9 @@ FtsIndexParams::FtsIndexParams(FtsIndexParams &&other) noexcept
       state_(std::move(other.state_)) {}
 
 FtsIndexParams::~FtsIndexParams() {
-  if (state_ && state_->pipeline && state_->pipeline->valid()) {
-    auto internal = to_internal(*this);
-    fts::TokenizerPipelineManager::Instance().release(internal);
+  if (state_ && state_->created) {
+    // Setters may have changed the public configuration since acquisition.
+    fts::TokenizerPipelineManager::Instance().release(state_->params);
   }
 }
 
@@ -279,6 +283,10 @@ FtsIndexParams::~FtsIndexParams() {
 // ============================================================
 
 namespace detail {
+
+Status ValidateFtsConfiguration(const FtsIndexParams &params) {
+  return fts::TokenizerFactory::validate(to_internal(params));
+}
 
 Result<fts::PreparedTokenizerPipeline> PrepareFtsPipeline(
     FtsIndexParams &params) {
@@ -290,10 +298,24 @@ Result<fts::PreparedTokenizerPipeline> PrepareFtsPipeline(
     state_uptr = std::make_unique<FtsState>();
   }
   auto &st = *state_uptr;
-  std::call_once(st.once, [&]() {
-    auto internal = to_internal(params);
-    st.pipeline = fts::TokenizerPipelineManager::Instance().prepare(internal);
-  });
+  // Cache successful initialization only. A transient budget rejection must
+  // be retryable with the same params after other consumers release memory.
+  std::lock_guard<std::mutex> lock(st.mutex);
+  auto internal = to_internal(params);
+  if (st.created && (st.params.tokenizer_name != internal.tokenizer_name ||
+                     st.params.filters != internal.filters ||
+                     st.params.extra_params != internal.extra_params)) {
+    fts::TokenizerPipelineManager::Instance().release(st.params);
+    st.pipeline = {};
+    st.created = false;
+  }
+  if (!st.pipeline.valid()) {
+    auto prepared = fts::TokenizerPipelineManager::Instance().prepare(internal);
+    if (!prepared) return tl::make_unexpected(prepared.error());
+    st.pipeline = std::move(*prepared);
+    st.params = std::move(internal);
+    st.created = true;
+  }
   return st.pipeline;
 }
 

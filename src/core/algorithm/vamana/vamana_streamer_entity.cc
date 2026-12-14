@@ -12,10 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "vamana_streamer_entity.h"
+#include <array>
+#include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
+#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_stats.h>
+#include "algorithm/hnsw/chunk_merge_snapshot.h"
 #include "utility/legacy_read_buffer.h"
+#include "utility/resident_read_scope.h"
 
 namespace zvec {
 namespace core {
@@ -30,17 +35,42 @@ VamanaStreamerEntity::VamanaStreamerEntity(IndexStreamer::Stats &stats)
 
 VamanaStreamerEntity::~VamanaStreamerEntity() = default;
 
-int VamanaStreamerEntity::cleanup() {
-  node_chunks_.clear();
-  if (keys_map_) {
-    keys_map_->clear();
+int VamanaStreamerEntity::create_merge_source_snapshot(
+    const IndexMeta &meta, IndexProvider::Pointer *provider) const try {
+  if (!provider) return IndexError_InvalidArgument;
+  std::lock_guard<std::mutex> lock(mutation_mutex());
+  if (failed_build()) return IndexError_NoReady;
+  if (!merge_file_state_ || vector_size() == 0 ||
+      vector_size() != meta.element_size()) {
+    return IndexError_NotImplemented;
   }
+  std::lock_guard<std::mutex> chunks_lock(node_chunks_mutex_);
+  return ChunkMergeSnapshot::Create(
+      meta, broker_->storage(), node_chunks_,
+      {doc_cnt(), node_size(), node_cnt_per_chunk_}, use_key_info_map_,
+      merge_file_state_, provider);
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+int VamanaStreamerEntity::cleanup() {
+  failed_build_.store(false);
+  decltype(node_chunks_)().swap(node_chunks_);
+  merge_file_state_.reset();
+  if (keys_map_) {
+    keys_map_.reset();
+  }
+  decltype(dist_chunks_)().swap(dist_chunks_);
   header_.clear();
   extra_values_size_ = 0;
   return 0;
 }
 
 int VamanaStreamerEntity::init(size_t /*max_doc_cnt*/) {
+  if (!keys_map_) {
+    keys_map_ = std::make_shared<HashMap<key_t, node_id_t>>();
+    keys_map_->set_empty_key(kInvalidKey);
+  }
   // node_size = vector_size + key_size + neighbors_size
   set_node_size(vector_size() + sizeof(key_t) + neighbors_size());
   neighbor_size_ = neighbors_size();
@@ -84,7 +114,7 @@ int VamanaStreamerEntity::get_vector(const node_id_t id,
   size_t ret = node_chunks_[loc.first]->read(loc.second, block, vector_size());
   if (ailego_unlikely(ret != vector_size())) {
     LOG_ERROR("Read vector failed, ret=%zu", ret);
-    return IndexError_ReadData;
+    return node_chunks_[loc.first]->read_error();
   }
   return 0;
 }
@@ -105,6 +135,27 @@ int VamanaStreamerEntity::get_vector(const node_id_t *ids, uint32_t count,
   return 0;
 }
 
+bool VamanaStreamerEntity::try_read_resident_vectors(
+    const node_id_t *ids, uint32_t count, ResidentReadScope &scope) const {
+  scope.reset();
+  if (!ids || !count || count > ResidentReadScope::kMaxReads ||
+      !vector_size() || vector_size() > ailego::kVectorPageSize)
+    return false;
+  std::array<IndexStorage::Segment::BorrowedRead, ResidentReadScope::kMaxReads>
+      reads;
+  IndexStorage::Segment::Pointer first;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto loc = get_vector_chunk_loc(ids[i]);
+    if (loc.first >= node_chunks_.size()) return false;
+    const auto &segment = node_chunks_[loc.first];
+    if (!segment) return false;
+    if (i == 0) first = segment;
+    reads[i] = {segment.get(), loc.second, vector_size(), nullptr};
+  }
+  const auto *reader = scope.resident_reader(first);
+  return reader && reader->try_read_resident_views(reads.data(), count, scope);
+}
+
 int VamanaStreamerEntity::get_vector(
     const node_id_t *ids, uint32_t count,
     std::vector<IndexStorage::MemoryBlock> &vec_blocks) const {
@@ -122,185 +173,172 @@ const Neighbors VamanaStreamerEntity::get_neighbors(node_id_t id) const {
   size_t ret = loc.first->read(loc.second, mem_block, neighbor_size_);
   if (ailego_unlikely(ret != neighbor_size_)) {
     LOG_ERROR("Read neighbor header failed, ret=%zu", ret);
-    return Neighbors();
+    throw GraphStorageError{loc.first->read_error()};
   }
   return Neighbors(mem_block);
 }
 
 int VamanaStreamerEntity::add_vector(key_t key, const void *vec,
                                      node_id_t *id) {
+  return append_vector(key, vec, id, {});
+}
+
+int VamanaStreamerEntity::append_vector(key_t key, const void *vec,
+                                        node_id_t *id,
+                                        const StagedGraphWrites::Build &build,
+                                        node_id_t requested) {
   Chunk::Pointer node_chunk;
   size_t chunk_offset = static_cast<size_t>(-1);
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
 
-  node_id_t local_id = static_cast<node_id_t>(doc_cnt());
-  uint32_t chunk_index = node_chunks_.size() - 1U;
-  if (chunk_index == static_cast<uint32_t>(-1) ||
-      (node_chunks_[chunk_index]->data_size() >=
-       node_cnt_per_chunk_ * node_size())) {
-    if (ailego_unlikely(node_chunks_.capacity() == node_chunks_.size())) {
-      LOG_ERROR("add vector failed for no memory quota");
-      return IndexError_IndexFull;
-    }
-    chunk_index++;
-    if (auto dret = ensure_dist_chunk_for(chunk_index); dret != 0) {
-      return dret;
-    }
-    auto p = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NODE, chunk_index,
-                                  chunk_size_);
-    if (ailego_unlikely(p.first != 0)) {
-      LOG_ERROR("Alloc data chunk failed");
-      return p.first;
-    }
-    node_chunk = p.second;
-    chunk_offset = 0UL;
-    {
+  const node_id_t old_count = doc_cnt();
+  const node_id_t local_id =
+      requested == kInvalidNodeId ? old_count : requested;
+  if (merge_file_state_) {
+    const int ret = merge_file_state_->preserve(local_id);
+    if (ret != 0) return ret;
+  }
+  auto locate = [&](node_id_t node) -> int {
+    const uint32_t index = node >> node_index_mask_bits_;
+    if (index == node_chunks_.size()) {
+      if (node_chunks_.capacity() == index) return IndexError_IndexFull;
+      const int ret = ensure_dist_chunk_for(index);
+      if (ret != 0) return ret;
+      auto [status, chunk] = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NODE,
+                                                  index, chunk_size_);
+      if (status != 0) return status;
       std::lock_guard<std::mutex> chunks_lock(node_chunks_mutex_);
-      node_chunks_.emplace_back(node_chunk);
+      node_chunks_.emplace_back(std::move(chunk));
     }
-  } else {
-    node_chunk = node_chunks_[chunk_index];
-    chunk_offset = node_chunk->data_size();
+    node_chunk = node_chunks_[index];
+    chunk_offset = (node & node_index_mask_) * node_size();
+    return 0;
+  };
+
+  StagedGraphWrites restore;
+  bool accepted = false;
+  AILEGO_DEFER([&] {
+    if (accepted) return;
+    restore.commit();
+    const uint32_t first = old_count >> node_index_mask_bits_;
+    for (size_t i = first; i < node_chunks_.size(); ++i) {
+      node_chunks_[i]->resize(
+          i == first ? (old_count & node_index_mask_) * node_size() : 0);
+    }
+  });
+  for (node_id_t gap = old_count; gap < local_id; ++gap) {
+    const int ret = locate(gap);
+    if (ret != 0) return ret;
+    if (node_chunk->write(chunk_offset + vector_size(), &kInvalidKey,
+                          sizeof(kInvalidKey)) != sizeof(kInvalidKey) ||
+        node_chunk->resize(chunk_offset + node_size()) !=
+            chunk_offset + node_size()) {
+      return node_chunk->write_error();
+    }
+  }
+
+  const int status = locate(local_id);
+  if (status != 0) return status;
+  if (build && local_id < old_count) {
+    ailego::BudgetedVector<char> original(vector_size() + sizeof(key_t));
+    if (node_chunk->fetch(chunk_offset, original.data(), original.size()) !=
+        original.size())
+      return node_chunk->read_error();
+    const IndexStorage::SegmentData write{chunk_offset, original.size(),
+                                          original.data()};
+    const int ret = restore.add(*node_chunk, &write, 1);
+    if (ret != 0) return ret;
   }
 
   // Write vector
+  if (use_key_info_map_) {
+    std::lock_guard<ailego::SharedMutex> key_lock(*keys_map_lock_);
+    keys_map_->resize(keys_map_->size() + 1);
+  }
+  bool writing = false;
+  bool complete = false;
+  AILEGO_DEFER([&] {
+    if (!build && writing && !complete) mark_failed_build_unlocked();
+  });
   size_t size = node_chunk->write(chunk_offset, vec, vector_size());
+  writing = writing || size != 0;
   if (ailego_unlikely(size != vector_size())) {
     LOG_ERROR("Chunk write vec failed, ret=%zu", size);
-    return IndexError_WriteData;
+    return node_chunk->write_error();
   }
-  // Write key
-  size = node_chunk->write(chunk_offset + vector_size(), &key, sizeof(key_t));
-  if (ailego_unlikely(size != sizeof(key_t))) {
-    LOG_ERROR("Chunk write key failed, ret=%zu", size);
-    return IndexError_WriteData;
-  }
-  // Neighbors are initialized to zero by default (chunk is zero-filled)
-
-  chunk_offset += node_size();
-  if (ailego_unlikely(node_chunk->resize(chunk_offset) != chunk_offset)) {
-    LOG_ERROR("Chunk resize to %zu failed", chunk_offset);
-    return IndexError_Runtime;
+  StagedGraphWrites staged;
+  const auto key_offset = chunk_offset + vector_size();
+  if (build) {
+    const IndexStorage::SegmentData write{key_offset, sizeof(key), &key};
+    const int ret = staged.add(*node_chunk, &write, 1);
+    if (ret != 0) return ret;
+  } else {
+    size = node_chunk->write(key_offset, &key, sizeof(key));
+    writing = writing || size != 0;
+    if (size != sizeof(key)) return node_chunk->write_error();
   }
 
+  if (local_id >= old_count) {
+    chunk_offset += node_size();
+    if (node_chunk->resize(chunk_offset) != chunk_offset)
+      return IndexError_Runtime;
+  }
+
+  if (build) {
+    const int ret = build(local_id, staged);
+    if (ret != 0) return ret;
+  }
+
+  std::unique_lock<ailego::SharedMutex> key_lock(*keys_map_lock_,
+                                                 std::defer_lock);
   if (use_key_info_map_) {
-    keys_map_lock_->lock();
+    key_lock.lock();
     (*keys_map_)[key] = local_id;
-    keys_map_lock_->unlock();
   }
 
-  *mutable_doc_cnt() += 1;
+  staged.commit();
+  *mutable_doc_cnt() = std::max(old_count, local_id + 1);
+  staged.publish_entry();
   broker_->mark_dirty();
+  accepted = true;
   *id = local_id;
 
+  complete = true;
   return 0;
 }
 
 int VamanaStreamerEntity::add_vector_with_id(node_id_t id, const void *vec) {
-  Chunk::Pointer node_chunk;
-  size_t chunk_offset = static_cast<size_t>(-1);
-  key_t key = id;
-
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  auto func_get_node_chunk_and_offset = [&](node_id_t node_id) -> int {
-    uint32_t chunk_idx = node_id >> node_index_mask_bits_;
-    ailego_assert_with(chunk_idx <= node_chunks_.size(), "invalid chunk idx");
-    if (chunk_idx == node_chunks_.size()) {
-      if (ailego_unlikely(node_chunks_.capacity() == node_chunks_.size())) {
-        LOG_ERROR("add vector failed for no memory quota");
-        return IndexError_IndexFull;
-      }
-      if (auto dret = ensure_dist_chunk_for(chunk_idx); dret != 0) {
-        return dret;
-      }
-      auto p = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx,
-                                    chunk_size_);
-      if (ailego_unlikely(p.first != 0)) {
-        LOG_ERROR("Alloc data chunk failed");
-        return p.first;
-      }
-      node_chunk = p.second;
-      {
-        std::lock_guard<std::mutex> chunks_lock(node_chunks_mutex_);
-        node_chunks_.emplace_back(node_chunk);
-      }
-    }
-    node_chunk = node_chunks_[chunk_idx];
-    chunk_offset = (node_id & node_index_mask_) * node_size();
-    return 0;
-  };
-
-  // Fill gaps with invalid keys
-  for (size_t start_id = doc_cnt(); start_id < id; ++start_id) {
-    if (auto ret = func_get_node_chunk_and_offset(start_id); ret != 0) {
-      return ret;
-    }
-    size_t size = node_chunk->write(chunk_offset + vector_size(), &kInvalidKey,
-                                    sizeof(key_t));
-    if (ailego_unlikely(size != sizeof(key_t))) {
-      LOG_ERROR("Chunk write key failed, ret=%zu", size);
-      return IndexError_WriteData;
-    }
-    chunk_offset += node_size();
-    if (ailego_unlikely(node_chunk->resize(chunk_offset) != chunk_offset)) {
-      LOG_ERROR("Chunk resize to %zu failed", chunk_offset);
-      return IndexError_Runtime;
-    }
-  }
-
-  if (auto ret = func_get_node_chunk_and_offset(id); ret != 0) {
-    return ret;
-  }
-
-  // Write vector
-  size_t size = node_chunk->write(chunk_offset, vec, vector_size());
-  if (ailego_unlikely(size != vector_size())) {
-    LOG_ERROR("Chunk write vec failed, ret=%zu", size);
-    return IndexError_WriteData;
-  }
-  // Write key
-  size = node_chunk->write(chunk_offset + vector_size(), &key, sizeof(key_t));
-  if (ailego_unlikely(size != sizeof(key_t))) {
-    LOG_ERROR("Chunk write key failed, ret=%zu", size);
-    return IndexError_WriteData;
-  }
-
-  if (*mutable_doc_cnt() <= id) {
-    *mutable_doc_cnt() = id + 1;
-    chunk_offset += node_size();
-    if (ailego_unlikely(node_chunk->resize(chunk_offset) != chunk_offset)) {
-      LOG_ERROR("Chunk resize to %zu failed", chunk_offset);
-      return IndexError_Runtime;
-    }
-  }
-
-  if (use_key_info_map_) {
-    keys_map_lock_->lock();
-    (*keys_map_)[key] = id;
-    keys_map_lock_->unlock();
-  }
-
-  broker_->mark_dirty();
-  return 0;
+  if (id == kInvalidNodeId) return IndexError_InvalidArgument;
+  node_id_t stored_id;
+  return append_vector(id, vec, &stored_id, {}, id);
 }
 
 int VamanaStreamerEntity::update_neighbors(
     node_id_t id, const std::vector<std::pair<node_id_t, dist_t>> &neighbors) {
+  return stage_neighbors(id, neighbors, nullptr);
+}
+
+int VamanaStreamerEntity::stage_neighbors(
+    node_id_t id, const std::vector<std::pair<node_id_t, dist_t>> &neighbors,
+    StagedGraphWrites *staged) {
   auto loc = get_neighbor_chunk_loc(id);
   uint32_t count = std::min(static_cast<uint32_t>(neighbors.size()),
                             static_cast<uint32_t>(max_degree()));
 
   // Build neighbor data in a local buffer
   size_t nbr_size = neighbors_size();
-  std::vector<uint8_t> buffer(nbr_size, 0);
+  ailego::BudgetedVector<uint8_t> buffer(nbr_size, 0);
   auto *hd = reinterpret_cast<NeighborsHeader *>(buffer.data());
   hd->neighbor_cnt = count;
   for (uint32_t i = 0; i < count; ++i) {
     hd->neighbors[i] = neighbors[i].first;
   }
 
+  if (staged) {
+    const IndexStorage::SegmentData write{loc.second, nbr_size, buffer.data()};
+    return staged->add(*loc.first, &write, 1);
+  }
   size_t ret = loc.first->write(loc.second, buffer.data(), nbr_size);
   if (ailego_unlikely(ret != nbr_size)) {
     LOG_ERROR("Write neighbors failed, ret=%zu", ret);
@@ -309,30 +347,35 @@ int VamanaStreamerEntity::update_neighbors(
   return 0;
 }
 
-void VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
-                                        node_id_t neighbor_id) {
+int VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
+                                       node_id_t neighbor_id) {
+  return stage_neighbor(id, size, neighbor_id, nullptr);
+}
+
+int VamanaStreamerEntity::stage_neighbor(node_id_t id, uint32_t size,
+                                         node_id_t neighbor_id,
+                                         StagedGraphWrites *staged) {
   auto loc = get_neighbor_chunk_loc(id);
-  if (size >= max_degree()) return;
+  if (size >= max_degree()) return IndexError_InvalidArgument;
 
-  // Read current neighbors
-  IndexStorage::MemoryBlock mem_block;
-  size_t ret = loc.first->read(loc.second, mem_block, neighbor_size_);
-  if (ailego_unlikely(ret != neighbor_size_)) {
-    LOG_ERROR("Read neighbor header failed, ret=%zu", ret);
-    return;
+  // The caller serializes updates to this node. Preserve the other entries
+  // and publish the count only after the new edge is written.
+  const uint32_t count = size + 1;
+  const IndexStorage::SegmentData writes[] = {
+      {loc.second + sizeof(NeighborsHeader) + size * sizeof(node_id_t),
+       sizeof(neighbor_id), &neighbor_id},
+      {loc.second, sizeof(count), &count}};
+  if (staged) return staged->add(*loc.first, writes, 2);
+  if (ailego_likely(loc.first->write_batch(writes, 2))) return 0;
+
+  // A cross-page append may only have memory to pin one page at a time.
+  // The caller holds the node lock. Publish the count after the edge.
+  if (loc.first->write(writes[0].offset, &neighbor_id, sizeof(neighbor_id)) !=
+      sizeof(neighbor_id)) {
+    return loc.first->write_error();
   }
-
-  // Copy to mutable buffer, update, and write back
-  std::vector<uint8_t> buffer(neighbor_size_);
-  memcpy(buffer.data(), mem_block.data(), neighbor_size_);
-  auto *hd = reinterpret_cast<NeighborsHeader *>(buffer.data());
-  hd->neighbors[size] = neighbor_id;
-  hd->neighbor_cnt = size + 1;
-
-  ret = loc.first->write(loc.second, buffer.data(), neighbor_size_);
-  if (ailego_unlikely(ret != neighbor_size_)) {
-    LOG_ERROR("Write neighbor failed, ret=%zu", ret);
-  }
+  // Keep the count write intact even if the field itself straddles a page.
+  return loc.first->write_batch(writes + 1, 1) ? 0 : loc.first->write_error();
 }
 
 void VamanaStreamerEntity::update_entry_point(node_id_t ep) {
@@ -341,8 +384,14 @@ void VamanaStreamerEntity::update_entry_point(node_id_t ep) {
 }
 
 int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
-                               uint64_t max_index_size, bool check_crc) {
-  std::lock_guard<std::mutex> lock(mutex_);
+                               uint64_t max_index_size, bool check_crc) try {
+  merge_file_state_ = MergeFileState::Acquire(*stg);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
+  failed_build_.store(false);
+  if (!keys_map_) {
+    keys_map_ = std::make_shared<HashMap<key_t, node_id_t>>();
+    keys_map_->set_empty_key(kInvalidKey);
+  }
 
   int ret = broker_->open(std::move(stg), chunk_size_, check_crc);
   if (ailego_unlikely(ret != 0)) {
@@ -413,6 +462,8 @@ int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
 
   stats_.set_loaded_count(doc_cnt());
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
@@ -424,6 +475,7 @@ int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
     return IndexError_ReadData;
   }
   auto *hd = reinterpret_cast<const VamanaHeader *>(hd_ptr.data());
+  if (hd->graph.options & kGraphBuildFailed) return IndexError_InvalidFormat;
 
   // Validate
   if (vector_size() != hd->vector_size()) {
@@ -454,17 +506,17 @@ int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
 
 int VamanaStreamerEntity::close() {
   LOG_DEBUG("close Vamana index");
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   const int header_status = flush_header();
   if (header_status != 0) return header_status;
   // Keep storage alive until every chunk handle has been released.
   const auto storage = broker_->storage();
-  const int ret = broker_->close();
-  if (ret != 0) return ret;
+  const int close_status = broker_->close();
+  if (close_status != 0) return close_status;
   mutable_header()->reset();
-  keys_map_->clear();
+  keys_map_.reset();
   header_.clear();
-  node_chunks_.clear();
+  decltype(node_chunks_)().swap(node_chunks_);
   dist_chunks_.clear();
   dist_loaded_ = false;
   return 0;
@@ -472,17 +524,15 @@ int VamanaStreamerEntity::close() {
 
 int VamanaStreamerEntity::flush(uint64_t checkpoint) {
   LOG_INFO("Flush Vamana index, curDocs=%u", doc_cnt());
-  std::lock_guard<std::mutex> lock(mutex_);
-  const int header_status = flush_header();
-  if (header_status != 0) return header_status;
-  return broker_->flush(checkpoint);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
+  const int ret = flush_header();
+  return ret != 0 ? ret : broker_->flush(checkpoint);
 }
 
 int VamanaStreamerEntity::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("Dump Vamana index, curDocs=%u", doc_cnt());
 
-  std::vector<key_t> keys(doc_cnt());
-  auto ret = dump_segments(dumper, keys.data());
+  auto ret = dump_segments(dumper);
   if (ailego_unlikely(ret < 0)) {
     return static_cast<int>(ret);
   }
@@ -491,7 +541,7 @@ int VamanaStreamerEntity::dump(const IndexDumper::Pointer &dumper) {
 }
 
 const VamanaEntity::Pointer VamanaStreamerEntity::clone() const {
-  std::vector<Chunk::Pointer> cloned_chunks;
+  ailego::BudgetedVector<Chunk::Pointer> cloned_chunks;
   cloned_chunks.reserve(node_chunks_.size());
   for (size_t i = 0; i < node_chunks_.size(); ++i) {
     cloned_chunks.emplace_back(node_chunks_[i]->clone());
@@ -514,7 +564,7 @@ const VamanaEntity::Pointer VamanaStreamerEntity::clone() const {
 }
 
 const VamanaEntity::Pointer VamanaMmapStreamerEntity::clone() const {
-  std::vector<Chunk::Pointer> cloned_chunks;
+  ailego::BudgetedVector<Chunk::Pointer> cloned_chunks;
   cloned_chunks.reserve(node_chunks_.size());
   for (size_t i = 0; i < node_chunks_.size(); ++i) {
     cloned_chunks.emplace_back(node_chunks_[i]->clone());
@@ -537,7 +587,7 @@ const VamanaEntity::Pointer VamanaMmapStreamerEntity::clone() const {
 }
 
 const VamanaEntity::Pointer VamanaContiguousStreamerEntity::clone() const {
-  std::vector<Chunk::Pointer> cloned_chunks;
+  ailego::BudgetedVector<Chunk::Pointer> cloned_chunks;
   cloned_chunks.reserve(node_chunks_.size());
   for (size_t i = 0; i < node_chunks_.size(); ++i) {
     cloned_chunks.emplace_back(node_chunks_[i]->clone());
@@ -576,17 +626,20 @@ const VamanaEntity::Pointer VamanaContiguousStreamerEntity::clone() const {
 // VamanaContiguousStreamerEntity implementation
 // ============================================================================
 
-char *VamanaContiguousStreamerEntity::allocate_contiguous(size_t size) {
-  if (size == 0) return nullptr;
-  void *ptr = ailego::MemoryHelper::AllocateHugePage(size);
-  if (!ptr) {
-    LOG_ERROR("AllocateHugePage failed for contiguous memory, size=%zu", size);
-    return nullptr;
-  }
-  return static_cast<char *>(ptr);
+std::shared_ptr<char>
+VamanaContiguousStreamerEntity::allocate_budgeted_contiguous(size_t size) {
+  using Buffer = ailego::BudgetedMappedBuffer;
+  auto buffer =
+      std::allocate_shared<Buffer>(ailego::BudgetedAllocator<Buffer>{}, size);
+  buffer->advise_huge_pages();
+  return std::shared_ptr<char>(buffer, buffer->data());
 }
 
 int VamanaContiguousStreamerEntity::build_contiguous_memory() {
+  bool built = false;
+  AILEGO_DEFER([&] {
+    if (!built) degrade_to_mmap();
+  });
   vector_memory_.reset();
   vector_base_ = nullptr;
   vector_stride_ = 0;
@@ -599,7 +652,10 @@ int VamanaContiguousStreamerEntity::build_contiguous_memory() {
   extra_values_stride_ = 0;
 
   const uint32_t total_docs = doc_cnt();
-  if (total_docs == 0) return 0;
+  if (total_docs == 0) {
+    built = true;
+    return 0;
+  }
 
   const size_t per_node = node_size();
   const size_t vec_size = vector_size();
@@ -617,9 +673,10 @@ int VamanaContiguousStreamerEntity::build_contiguous_memory() {
   const size_t total_vec_data =
       static_cast<size_t>(total_docs) * vector_stride_;
   size_t vector_memory_size = AlignHugePageSize(total_vec_data);
-  char *raw_vec = allocate_contiguous(vector_memory_size);
+  auto raw_vec_owner = allocate_budgeted_contiguous(vector_memory_size);
+  char *raw_vec = raw_vec_owner.get();
   if (!raw_vec) return IndexError_Runtime;
-  vector_memory_.reset(raw_vec, ContiguousDeleter{vector_memory_size});
+  vector_memory_ = std::move(raw_vec_owner);
   vector_base_ = raw_vec;
 
   size_t extra_values_memory_size = 0;
@@ -627,7 +684,9 @@ int VamanaContiguousStreamerEntity::build_contiguous_memory() {
     extra_values_stride_ = extra_size;
     extra_values_memory_size = AlignHugePageSize(
         static_cast<size_t>(total_docs) * extra_values_stride_);
-    char *raw_extra_values = allocate_contiguous(extra_values_memory_size);
+    auto raw_extra_values_owner =
+        allocate_budgeted_contiguous(extra_values_memory_size);
+    char *raw_extra_values = raw_extra_values_owner.get();
     if (!raw_extra_values) {
       vector_memory_.reset();
       vector_base_ = nullptr;
@@ -635,8 +694,7 @@ int VamanaContiguousStreamerEntity::build_contiguous_memory() {
       extra_values_stride_ = 0;
       return IndexError_Runtime;
     }
-    extra_values_memory_.reset(raw_extra_values,
-                               ContiguousDeleter{extra_values_memory_size});
+    extra_values_memory_ = std::move(raw_extra_values_owner);
     extra_values_base_ = raw_extra_values;
   }
 
@@ -644,7 +702,8 @@ int VamanaContiguousStreamerEntity::build_contiguous_memory() {
   const size_t total_graph_data =
       static_cast<size_t>(total_docs) * graph_stride_;
   size_t graph_memory_size = AlignHugePageSize(total_graph_data);
-  char *raw_graph = allocate_contiguous(graph_memory_size);
+  auto raw_graph_owner = allocate_budgeted_contiguous(graph_memory_size);
+  char *raw_graph = raw_graph_owner.get();
   if (!raw_graph) {
     vector_memory_.reset();
     vector_base_ = nullptr;
@@ -654,7 +713,7 @@ int VamanaContiguousStreamerEntity::build_contiguous_memory() {
     extra_values_stride_ = 0;
     return IndexError_Runtime;
   }
-  graph_memory_.reset(raw_graph, ContiguousDeleter{graph_memory_size});
+  graph_memory_ = std::move(raw_graph_owner);
   graph_base_ = raw_graph;
   graph_capacity_ = total_docs;
 
@@ -710,6 +769,7 @@ int VamanaContiguousStreamerEntity::build_contiguous_memory() {
       total_docs, chunks.size(), vec_size, vector_body_size, vector_stride_,
       extra_size, extra_values_stride_, graph_stride_, kVectorAlignment);
 
+  built = true;
   return 0;
 }
 
@@ -731,9 +791,10 @@ int VamanaContiguousStreamerEntity::update_neighbors(
   return 0;
 }
 
-void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
-                                                  node_id_t neighbor_id) {
-  VamanaMmapStreamerEntity::add_neighbor(id, size, neighbor_id);
+int VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
+                                                 node_id_t neighbor_id) {
+  const int ret = VamanaMmapStreamerEntity::add_neighbor(id, size, neighbor_id);
+  if (ret != 0) return ret;
   if (ailego_likely(graph_base_ != nullptr && id < graph_capacity_) &&
       size < max_degree()) {
     ailego_assert_with(*packed_degree(id) == size,
@@ -741,6 +802,7 @@ void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
     mutable_packed_adjacency(id)[size] = neighbor_id;
     *mutable_packed_degree(id) = size + 1;
   }
+  return 0;
 }
 
 // ============================================================================
@@ -750,7 +812,7 @@ void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
 int VamanaStreamerEntity::ensure_dist_storage() {
   if (dist_loaded_) return 0;
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(mutation_mutex());
   if (dist_loaded_) return 0;  // double-check after lock
 
   dist_entry_size_ = static_cast<uint32_t>(max_degree() * sizeof(dist_t));
@@ -767,25 +829,13 @@ int VamanaStreamerEntity::ensure_dist_storage() {
     return 0;
   }
 
-  // Check if dist chunks already exist in storage (reopened index)
-  size_t existing_dist_chunks =
-      broker_->get_chunk_cnt(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST);
-  if (existing_dist_chunks > 0) {
-    // Load existing dist chunks
-    for (size_t i = 0; i < existing_dist_chunks; ++i) {
-      auto chunk = broker_->get_chunk(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST, i);
-      if (ailego_unlikely(!chunk)) {
-        LOG_ERROR("Failed to load dist chunk %zu", i);
-        return IndexError_ReadData;
-      }
-      dist_chunks_.emplace_back(std::move(chunk));
-    }
-    LOG_INFO("Loaded %zu existing dist chunks", existing_dist_chunks);
-  } else {
-    // Allocate new dist chunks for all existing nodes
-    int ret = alloc_dist_chunks_for_existing_nodes();
-    if (ret != 0) return ret;
-  }
+  bool loaded = false;
+  AILEGO_DEFER([&] {
+    if (!loaded) dist_chunks_.clear();
+  });
+  int ret = alloc_dist_chunks_for_existing_nodes();
+  if (ret != 0) return ret;
+  loaded = true;
 
   dist_loaded_ = true;
   return 0;
@@ -804,13 +854,19 @@ int VamanaStreamerEntity::ensure_dist_chunk_for(uint32_t chunk_index) {
 
   uint32_t dist_chunk_data_size = node_cnt_per_chunk_ * dist_entry_size_;
   uint32_t dist_chunk_size = AlignPageSize(dist_chunk_data_size);
-  auto dp = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST,
-                                 chunk_index, dist_chunk_size);
-  if (ailego_unlikely(dp.first != 0)) {
-    LOG_ERROR("Alloc dist chunk %u failed", chunk_index);
-    return dp.first;
+  auto dist_chunk =
+      broker_->get_chunk(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST, chunk_index);
+  if (!dist_chunk) {
+    auto dp = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST,
+                                   chunk_index, dist_chunk_size);
+    if (ailego_unlikely(dp.first != 0)) {
+      LOG_ERROR("Alloc dist chunk %u failed", chunk_index);
+      return dp.first;
+    }
+    dist_chunk = std::move(dp.second);
   }
-  dp.second->resize(dist_chunk_data_size);
+  if (dist_chunk->resize(dist_chunk_data_size) != dist_chunk_data_size)
+    return IndexError_WriteData;
   {
     // Protect dist_chunks_ modification against concurrent readers in
     // get_neighbor_dists/update_neighbor_dists (called from add_node without
@@ -820,7 +876,7 @@ int VamanaStreamerEntity::ensure_dist_chunk_for(uint32_t chunk_index) {
     while (dist_chunks_.size() <= chunk_index) {
       dist_chunks_.emplace_back(nullptr);
     }
-    dist_chunks_[chunk_index] = std::move(dp.second);
+    dist_chunks_[chunk_index] = std::move(dist_chunk);
   }
   return 0;
 }
@@ -837,18 +893,23 @@ int VamanaStreamerEntity::alloc_dist_chunks_for_existing_nodes() {
       (total_docs + node_cnt_per_chunk_ - 1) >> node_index_mask_bits_;
 
   for (uint32_t i = 0; i < num_chunks_needed; ++i) {
-    auto p = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST, i,
-                                  dist_chunk_size);
-    if (ailego_unlikely(p.first != 0)) {
-      LOG_ERROR("Alloc dist chunk %u failed", i);
-      return p.first;
+    auto chunk = broker_->get_chunk(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST, i);
+    if (!chunk) {
+      auto p = broker_->alloc_chunk(ChunkBroker::CHUNK_TYPE_NEIGHBOR_DIST, i,
+                                    dist_chunk_size);
+      if (ailego_unlikely(p.first != 0)) {
+        LOG_ERROR("Alloc dist chunk %u failed", i);
+        return p.first;
+      }
+      chunk = std::move(p.second);
     }
     // Resize to cover all nodes in this chunk
     uint32_t nodes_in_chunk =
         std::min(node_cnt_per_chunk_, total_docs - i * node_cnt_per_chunk_);
     size_t data_size = static_cast<size_t>(nodes_in_chunk) * dist_entry_size_;
-    p.second->resize(data_size);
-    dist_chunks_.emplace_back(std::move(p.second));
+    if (chunk->data_size() < data_size && chunk->resize(data_size) != data_size)
+      return IndexError_WriteData;
+    dist_chunks_.emplace_back(std::move(chunk));
   }
   broker_->mark_dirty();
   LOG_INFO("Allocated %u dist chunks for %u existing nodes", num_chunks_needed,
@@ -875,7 +936,13 @@ const dist_t *VamanaStreamerEntity::get_neighbor_dists(node_id_t id) const {
 
 void VamanaStreamerEntity::update_neighbor_dists(
     node_id_t id, const std::vector<std::pair<node_id_t, dist_t>> &neighbors) {
-  if (!dist_loaded_) return;
+  CheckGraphStorage(stage_neighbor_dists(id, neighbors, nullptr));
+}
+
+int VamanaStreamerEntity::stage_neighbor_dists(
+    node_id_t id, const std::vector<std::pair<node_id_t, dist_t>> &neighbors,
+    StagedGraphWrites *staged) {
+  if (!dist_loaded_) return 0;
 
   auto loc = get_dist_chunk_loc(id);
   // Dist chunk must have been pre-allocated by add_vector or
@@ -883,27 +950,51 @@ void VamanaStreamerEntity::update_neighbor_dists(
   if (ailego_unlikely(loc.first >= dist_chunks_.size() ||
                       dist_chunks_[loc.first] == nullptr)) {
     LOG_ERROR("Dist chunk %u not allocated for node %u", loc.first, id);
-    return;
+    return IndexError_WriteData;
   }
 
   // Write distances: fill max_degree slots, zero-pad unused slots
   uint32_t max_deg = static_cast<uint32_t>(max_degree());
-  std::vector<dist_t> dists(max_deg, 0.0f);
+  ailego::BudgetedVector<dist_t> dists(max_deg, 0.0f);
   for (size_t i = 0; i < neighbors.size() && i < max_deg; ++i) {
     dists[i] = neighbors[i].second;
   }
-  dist_chunks_[loc.first]->write(loc.second, dists.data(), dist_entry_size_);
+  auto &chunk = *dist_chunks_[loc.first];
+  if (staged) {
+    const IndexStorage::SegmentData write{loc.second, dist_entry_size_,
+                                          dists.data()};
+    return staged->add(chunk, &write, 1);
+  }
+  return chunk.write(loc.second, dists.data(), dist_entry_size_) ==
+                 dist_entry_size_
+             ? 0
+             : chunk.write_error();
 }
 
-void VamanaStreamerEntity::set_neighbor_dist(node_id_t id, uint32_t idx,
-                                             dist_t dist) {
-  if (!dist_loaded_) return;
+int VamanaStreamerEntity::set_neighbor_dist(node_id_t id, uint32_t idx,
+                                            dist_t dist) {
+  return stage_neighbor_dist(id, idx, dist, nullptr);
+}
+
+int VamanaStreamerEntity::stage_neighbor_dist(node_id_t id, uint32_t idx,
+                                              dist_t dist,
+                                              StagedGraphWrites *staged) {
+  if (!dist_loaded_) return 0;
 
   auto loc = get_dist_chunk_loc(id);
-  if (ailego_unlikely(loc.first >= dist_chunks_.size())) return;
+  if (ailego_unlikely(loc.first >= dist_chunks_.size() ||
+                      !dist_chunks_[loc.first]))
+    return IndexError_WriteData;
 
-  uint32_t offset = loc.second + idx * sizeof(dist_t);
-  dist_chunks_[loc.first]->write(offset, &dist, sizeof(dist_t));
+  const uint32_t offset = loc.second + idx * sizeof(dist_t);
+  auto &chunk = dist_chunks_[loc.first];
+  if (staged) {
+    const IndexStorage::SegmentData write{offset, sizeof(dist), &dist};
+    return staged->add(*chunk, &write, 1);
+  }
+  if (chunk->write(offset, &dist, sizeof(dist_t)) != sizeof(dist_t))
+    return chunk->write_error();
+  return 0;
 }
 
 // calculate_medoid: Compute the medoid (entry point) following DiskANN's
@@ -942,13 +1033,15 @@ node_id_t VamanaStreamerEntity::calculate_medoid(uint32_t dimension,
   }
 
   // Step 1: Compute centroid (mean) of all vectors in float space.
-  std::vector<float> centroid(dimension, 0.0f);
+  ailego::BudgetedVector<float> centroid(dimension, 0.0f);
   uint32_t valid_count = 0;
 
   for (node_id_t i = 0; i < n; ++i) {
     if (get_key(i) == kInvalidKey) continue;
-    const void *vec = get_vector(i);
-    if (vec == nullptr) continue;
+    IndexStorage::MemoryBlock vector_block;
+    CheckGraphStorage(get_vector(i, vector_block));
+    const void *vec = vector_block.data();
+    if (vec == nullptr) throw GraphStorageError{IndexError_ReadData};
 
     switch (data_type) {
       case DT_FP32: {
@@ -999,8 +1092,10 @@ node_id_t VamanaStreamerEntity::calculate_medoid(uint32_t dimension,
 
   for (node_id_t i = 0; i < n; ++i) {
     if (get_key(i) == kInvalidKey) continue;
-    const void *vec = get_vector(i);
-    if (vec == nullptr) continue;
+    IndexStorage::MemoryBlock vector_block;
+    CheckGraphStorage(get_vector(i, vector_block));
+    const void *vec = vector_block.data();
+    if (vec == nullptr) throw GraphStorageError{IndexError_ReadData};
 
     float dist = 0.0f;
     switch (data_type) {

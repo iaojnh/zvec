@@ -144,18 +144,19 @@ void DiskAnnContext::emplace_vector_candidate(diskann_id_t id, float score,
 void DiskAnnContext::topk_to_result(uint32_t idx) {
   using Builder = TopkResultBuilder<DiskAnnContext, TopkHeap>;
   if (!use_vector_candidates()) {
-    Builder::topk_to_result(idx);
+    if (group_by_search()) {
+      Builder::topk_to_group_result(idx);
+    } else {
+      Builder::topk_to_single_result(idx);
+    }
     return;
   }
   auto release = ailego::ScopeGuard::Make([&] { release_candidates(); });
   candidate_vectors_.resize(candidate_slots_used_);
   Builder::topk_to_single_result(
-      idx, [&](IndexDocumentList &docs, TopkHeap &heap, uint32_t size) {
-        uint32_t accepted = 0;
-        while (accepted < size && !(heap[accepted].second.dist_ > threshold()))
-          ++accepted;
+      idx, [&](IndexDocumentList &docs, TopkHeap &heap, uint32_t accepted) {
         DiskAnnResultPayloads batch(accepted);
-        IndexDocumentList result;
+        IndexDocumentList result(docs.get_allocator());
         result.reserve(accepted);
         for (uint32_t i = 0; i < accepted; ++i) {
           const auto &entry = heap[i];
@@ -263,7 +264,8 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
   int ret;
   switch (type) {
     case kBuilderContext:
-      ret = visit_filter_.init(VisitFilter::ByteMap, entity_->doc_cnt(),
+      best_list_nodes_.admit_build_workspace();
+      ret = visit_filter_.init(VisitFilter::EpochBitMap, entity_->doc_cnt(),
                                entity_->doc_cnt(), negative_probility_);
       if (ret != 0) {
         LOG_ERROR("Create build visit filter failed");

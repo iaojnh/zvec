@@ -141,6 +141,8 @@ class FtsColumnIndexer {
    *  \param text        UTF-8 encoded text content
    *  \return Result<void> on success, or Status on failure
    */
+  // Segment writes supply admission acquired before WAL/ID-map mutation.
+  // Standalone/DDL calls acquire their own allowance before tokenization.
   Result<void> insert(uint64_t seg_doc_id, const std::string &text);
 
   /*! Flush in-memory statistics to RocksDB (called before segment dump)
@@ -200,8 +202,6 @@ class FtsColumnIndexer {
   Result<DocIteratorPtr> create_term_iterator_from_raw(
       const std::string &term, rocksdb::PinnableSlice raw_data,
       float boost = 1.0f) const;
-  std::vector<rocksdb::PinnableSlice> batch_get_postings(
-      const std::vector<rocksdb::Slice> &terms) const;
 
   // --- Write helpers ---
   static void encode_varint(uint32_t value, std::string *output);

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #pragma once
-
 #include <atomic>
 #include <cstdint>
 #include <limits>
@@ -21,10 +20,11 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <variant>
 #include <vector>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
-#include <zvec/ailego/io/file.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_converter.h>
 #include <zvec/core/framework/index_factory.h>
@@ -45,9 +45,14 @@ namespace zvec::turbo {
 class Quantizer;
 }  // namespace zvec::turbo
 
+namespace zvec::core {
+class PendingFileOutput;
+}  // namespace zvec::core
+
 namespace zvec::core_interface {
 
 class BufferedInput;
+struct IndexContextRegistry;
 
 class ZVEC_CORE_API IndexFactory;
 
@@ -82,12 +87,34 @@ struct VectorData {
 };
 
 // Used to pass mutable vectors
-struct DenseVectorBuffer {
-  std::string data;  // use string to manage memory
-};
+using DenseVectorBuffer = ailego::BudgetedStringBuffer;
 
 struct SparseVectorBuffer {
-  uint32_t count;
+ private:
+  // Keep capacity charged until both strings are destroyed, including copies.
+  ailego::MemoryReservation memory_;
+
+ public:
+  SparseVectorBuffer() = default;
+  SparseVectorBuffer(uint32_t sparse_count, std::string sparse_indices = {},
+                     std::string sparse_values = {})
+      : count(sparse_count),
+        indices(std::move(sparse_indices)),
+        values(std::move(sparse_values)) {}
+  explicit SparseVectorBuffer(core::IndexSparseDocument &&document) {
+    document.swap_buffers(count, indices, values, memory_);
+  }
+  SparseVectorBuffer(const SparseVectorBuffer &) = default;
+  SparseVectorBuffer(SparseVectorBuffer &&) noexcept = default;
+  SparseVectorBuffer &operator=(SparseVectorBuffer other) noexcept {
+    memory_.swap(other.memory_);
+    std::swap(count, other.count);
+    indices.swap(other.indices);
+    values.swap(other.values);
+    return *this;
+  }
+
+  uint32_t count{0};
   std::string indices;
   std::string values;
 
@@ -107,6 +134,48 @@ struct VectorDataBuffer {
 
 
 struct SearchResult {
+ private:
+  // Copies charge before copying buffers; moves transfer their reservation.
+  ailego::MemoryReservation reverted_memory_;
+
+ public:
+  SearchResult() = default;
+  SearchResult(const SearchResult &) = default;
+  SearchResult(SearchResult &&) noexcept = default;
+  SearchResult &operator=(SearchResult rhs) {
+    swap(rhs);
+    return *this;
+  }
+  void swap(SearchResult &rhs) noexcept {
+    reverted_memory_.swap(rhs.reverted_memory_);
+    doc_list_.swap(rhs.doc_list_);
+    group_doc_list_.swap(rhs.group_doc_list_);
+    reverted_vector_list_.swap(rhs.reverted_vector_list_);
+    reverted_sparse_values_list_.swap(rhs.reverted_sparse_values_list_);
+    group_reverted_vector_list_.swap(rhs.group_reverted_vector_list_);
+    group_reverted_sparse_values_list_.swap(
+        rhs.group_reverted_sparse_values_list_);
+  }
+  void clear() {
+    SearchResult empty;
+    swap(empty);
+  }
+  void reserve_reverted_array(size_t count, size_t element_size) {
+    reverted_memory_.add_array(count, element_size);
+  }
+  void reserve_reverted_vector(size_t bytes) {
+    // Include terminator, allocator rounding and string growth before decoding.
+    if (bytes > (std::numeric_limits<size_t>::max() - 32) / 2)
+      throw std::bad_alloc();
+    reverted_memory_.add(bytes * 2 + 32);
+  }
+  ailego::MemoryReservation take_reverted_memory() {
+    return std::move(reverted_memory_);
+  }
+  size_t reverted_memory_bytes() const {
+    return reverted_memory_.bytes();
+  }
+
   core::IndexDocumentList doc_list_;
   core::IndexGroupDocumentList group_doc_list_;
   // use string to manage memory
@@ -117,16 +186,30 @@ struct SearchResult {
   std::vector<std::vector<std::string>> group_reverted_sparse_values_list_{};
 };
 
+class BufferedInput;
+
 class ZVEC_CORE_API Index {
  public:
   typedef std::shared_ptr<Index> Pointer;
   virtual ~Index();
 
-  // Open an index file. On index types that support reopening an active
-  // instance (FlatIndex, HNSWIndex), the live reader and its open session stay
-  // intact until the replacement opens cleanly, which requires descriptor
-  // headroom for the candidate handle; callers at a hard FD limit can call
-  // close() before open().
+  class DocumentBufferReturn {
+   public:
+    explicit operator bool() const {
+      return serial_ != 0;
+    }
+    void recycle(core::IndexDocumentList &documents) const;
+
+   private:
+    friend class Index;
+    std::weak_ptr<IndexContextRegistry> registry_;
+    std::thread::id thread_;
+    uint64_t serial_{0};
+  };
+  DocumentBufferReturn document_buffer_return(
+      const core::IndexDocumentList &documents) const;
+
+  // static Index::Pointer Create(const BaseIndexParam &param); // IndexFactory
   virtual int open(const std::string &file_path,
                    StorageOptions storage_options);
   int close();
@@ -138,22 +221,18 @@ class ZVEC_CORE_API Index {
   // virtual int build() = 0;
   virtual int train();
 
-  // Merge source indexes into this index.
-  // Source borrowing contract for deferred-dump indexes (IVF, DiskANN): every
-  // source must stay unmodified in the same open session from merge() until
-  // publication completes (including across train() retries after a failed
-  // dump) or the target is closed. Explicitly closing a source or successfully
-  // reopening it invalidates its session and rejects deferred reads; count or
-  // layout changes fail with IndexError_Mismatch. A failed open() preserves
-  // the existing readable session, and dropping the caller's Index::Pointer
-  // without closing leaves the borrowed streamer resources alive until the
-  // pending merge finishes or is abandoned.
+  // virtual int dump(const std::string &file_path) = 0;
   virtual int merge(const std::vector<Index::Pointer> &indexes,
                     const IndexFilter &filter,
                     const MergeOptions &options = {});
   // TODO: static reduce
 
   virtual int add(const VectorData &vector, uint32_t doc_id);
+
+  // Prepare a row without publishing its key. The prepared operation owns
+  // the encoded payload and any write pins until commit or destruction.
+  int prepare_add(const VectorData &vector, uint32_t doc_id,
+                  std::unique_ptr<core::IndexStreamer::PreparedAdd> *prepared);
 
   virtual int fetch(const uint32_t doc_id,
                     VectorDataBuffer *vector_data_buffer);
@@ -202,10 +281,14 @@ class ZVEC_CORE_API Index {
   virtual int _dense_fetch(const uint32_t doc_id,
                            VectorDataBuffer *vector_data_buffer);
 
-  int _sparse_add(const VectorData &vector, const uint32_t doc_id,
-                  core::IndexContext::Pointer &context);
-  int _dense_add(const VectorData &vector, const uint32_t doc_id,
-                 core::IndexContext::Pointer &context);
+  int add_impl(const VectorData &vector, uint32_t doc_id,
+               std::unique_ptr<core::IndexStreamer::PreparedAdd> *prepared);
+  int _sparse_add(const VectorData &vector, uint32_t doc_id,
+                  core::IndexContext::Pointer &context,
+                  std::unique_ptr<core::IndexStreamer::PreparedAdd> *prepared);
+  int _dense_add(const VectorData &vector, uint32_t doc_id,
+                 core::IndexContext::Pointer &context,
+                 std::unique_ptr<core::IndexStreamer::PreparedAdd> *prepared);
   int _sparse_search(const VectorData &query,
                      const BaseIndexQueryParam::Pointer &search_param,
                      SearchResult *result,
@@ -214,7 +297,8 @@ class ZVEC_CORE_API Index {
                             const BaseIndexQueryParam::Pointer &search_param,
                             SearchResult *result,
                             core::IndexContext::Pointer &context);
-  int _prepare_dense_query(const VectorData &query, std::string *query_storage,
+  int _prepare_dense_query(const VectorData &query,
+                           ailego::BudgetedStringWorkspace *query_storage,
                            const void **prepared_query,
                            core::IndexQueryMeta *prepared_meta);
   int _execute_dense_search(const void *query,
@@ -251,7 +335,7 @@ class ZVEC_CORE_API Index {
 
  protected:
   friend class IndexFactory;
-  Index() = default;
+  Index();
   int init(const BaseIndexParam &param);
 
 
@@ -266,6 +350,7 @@ class ZVEC_CORE_API Index {
   int init_converter_reformer(const std::string &converter_name,
                               const ailego::Params &converter_params = {});
   virtual int create_and_init_streamer(const BaseIndexParam &param) = 0;
+  virtual int reinitialize_streamer() = 0;
 
   //! Adjust the pipeline after storage opens, before the streamer reads it.
   virtual int prepare_streamer_open(const StorageOptions & /*options*/) {
@@ -274,7 +359,12 @@ class ZVEC_CORE_API Index {
 
  protected:
   bool init_context();
-  core::IndexContext::Pointer &acquire_context();
+  core::IndexContext::Pointer &acquire_context(bool active = false);
+  void release_context();
+  int reset_build_pipeline(const BaseIndexParam &param);
+  int open_trained_storage(const std::string &path);
+  virtual int load_streamer();
+  virtual void release_build_input() {}
 
   class QueryContext {
    public:
@@ -302,49 +392,28 @@ class ZVEC_CORE_API Index {
   };
 
  private:
-  bool restore_before_open_{false};
-
+  core::IndexStreamer::Pointer borrow_merge_source();
+  bool needs_source_restore() const;
+  int initialize_merge_source(const BaseIndexParam &param);
   struct DiskAnnContextRegistry;
   struct ThreadDiskAnnContexts;
   static ThreadDiskAnnContexts &thread_diskann_contexts();
   std::shared_ptr<DiskAnnContextRegistry> diskann_contexts_;
 
  protected:
-  int reset_build_pipeline(const BaseIndexParam &param);
-  virtual void release_build_input() {}
-  int open_with_session(const std::string &file_path,
-                        StorageOptions storage_options,
-                        std::shared_ptr<std::atomic<bool>> next_session);
-  int flush_if_reopening_same_file(const std::string &file_path);
-  static int allocate_open_session(
-      std::shared_ptr<std::atomic<bool>> *out) noexcept;
-  void commit_open_session(
-      std::shared_ptr<std::atomic<bool>> next_session) noexcept;
-  void end_open_session() noexcept;
-
-  // Reinitialize after abandoning a build or cleaning up the
-  // dedicated IVF RaBitQ streamer.
+  // A borrowed source keeps the previous session alive across close().
+  // Reopen with a separate pipeline before loading persisted metadata.
   template <typename Param>
-  int restore_build_pipeline(const Param &param, bool *restored = nullptr) {
-    if (restored) *restored = false;
-    if (!restore_before_open_) return 0;
-    const Param config(param);
-    const int ret = reset_build_pipeline(config);
-    if (ret == 0) {
-      restore_before_open_ = false;
-      if (restored) *restored = true;
-    }
-    return ret;
+  int restore_merge_source(const Param &param) {
+    if (!needs_source_restore()) return 0;
+    const Param configured(param);
+    return initialize_merge_source(configured);
   }
 
   bool requires_trained_reader() const noexcept {
     return param_.index_type == IndexType::kIVF ||
            param_.index_type == IndexType::kDiskAnn ||
            param_.index_type == IndexType::kIVFRabitq;
-  }
-
-  virtual bool allow_deferred_dump_reads() const {
-    return true;
   }
 
   bool is_provider_ready() const noexcept {
@@ -358,20 +427,11 @@ class ZVEC_CORE_API Index {
     return true;
   }
 
+  std::optional<uint32_t> dumped_doc_count_;
+  std::atomic<uint32_t> doc_cache_count_{0};
   bool is_trained_{false};
   // Trained streaming quantizers open their empty target after merge training.
   bool pending_quantizer_training_{false};
-  // Unique documents accepted into the in-memory IVF or DiskANN build input.
-  std::atomic<uint32_t> doc_cache_count_{0};
-  // Published doc count retained across kDumped while the output reader is
-  // still pending reopen after build inputs have been released.
-  std::optional<uint32_t> dumped_doc_count_{};
-
-  using DocCacheEntry =
-      std::pair<uint64_t,
-                std::basic_string<char, std::char_traits<char>,
-                                  ailego::ConditionalBudgetedAllocator<char>>>;
-  using DocCache = ailego::ConditionalBudgetedVector<DocCacheEntry>;
 
   BaseIndexParam param_;
   ailego::Params proxima_index_params_{};
@@ -388,19 +448,17 @@ class ZVEC_CORE_API Index {
   // kernels. When set, converter_/reformer_/metric_ stay null.
   std::shared_ptr<turbo::Quantizer> turbo_quantizer_{};
 
-  size_t context_index_{std::numeric_limits<size_t>::max()};
+  // IVF contexts own storage readers. The index owns their lifetime; thread
+  // caches only borrow them, so closing on another thread releases readers.
+  std::shared_ptr<IndexContextRegistry> contexts_;
   core::IndexStorage::Pointer storage_{};
-  // Active for the lifetime of one open() session; invalidated on explicit
-  // close() or a successful open() switch so deferred merge dumps reject stale
-  // or closed sources without breaking failed reopen attempts or caller handle
-  // release.
-  std::shared_ptr<std::atomic<bool>> open_session_{};
-  ailego::File::Identity open_file_identity_{};
-  // Direct add() inputs are owned by the target pending a successful build.
+  // Direct builder input only; Collection merge borrows its providers.
   std::shared_ptr<BufferedInput> buffered_input_{};
-  core::IndexHolder::Pointer holder_{};
+  // Completed IVF output waiting for the requested path to become available.
+  std::shared_ptr<core::PendingFileOutput> pending_merge_output_;
 
   bool is_open_{false};
+  bool streamer_needs_init_{false};
   bool is_sparse_{false};
   bool is_huge_page_{false};
   bool is_read_only_{false};
@@ -410,6 +468,7 @@ class ZVEC_CORE_API Index {
 class ZVEC_CORE_API FlatIndex : public Index {
  public:
   FlatIndex() = default;
+  BaseIndexParam::Pointer get_param() const override;
 
   // External Flat supports raw row-major FP32 L2/IP. Register IDs after
   // writing the source; vector bytes and subsequent updates stay in the source.
@@ -442,6 +501,9 @@ class ZVEC_CORE_API FlatIndex : public Index {
 
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;
+  int reinitialize_streamer() override {
+    return create_and_init_streamer(param_);
+  }
 
   int create_and_init_converter_reformer(
       const QuantizerParam &param, const BaseIndexParam &index_param) override;
@@ -472,20 +534,22 @@ class ZVEC_CORE_API FlatIndex : public Index {
 };
 
 class ZVEC_CORE_API IVFIndex : public Index {
+  friend class Index;
+
  public:
   IVFIndex() = default;
 
  protected:
   void release_build_input() override {
-    DocCache(doc_cache_.get_allocator()).swap(doc_cache_);
-    doc_cache_count_.store(0, std::memory_order_release);
+    holder_.reset();
+    doc_cache_.reset();
   }
-
-  bool allow_deferred_dump_reads() const override;
-
   int create_and_init_converter_reformer(
       const QuantizerParam &param, const BaseIndexParam &index_param) override;
   int create_and_init_streamer(const BaseIndexParam &param) override;
+  int reinitialize_streamer() override {
+    return create_and_init_streamer(param_);
+  }
 
   int _collect_dense_result(const VectorData &query,
                             const core::IndexQueryMeta &query_meta,
@@ -511,26 +575,33 @@ class ZVEC_CORE_API IVFIndex : public Index {
   int generate_holder();
 
  private:
-  int load_streamer(const core::IndexStorage::Pointer &storage);
+  int load_streamer() override;
+  int restore_legacy_pipeline();
 
   std::shared_ptr<zvec::turbo::Quantizer> ivf_quantizer_{};
 
-  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
+  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped, kMergeFailed };
 
   int reset_builder();
-  int dump_and_open();
+  int dump_and_open(bool from_merge = false);
 
   BuildStage build_stage_{BuildStage::kCollecting};
   IVFIndexParam param_{};
   std::mutex mutex_{};
-  DocCache doc_cache_{DocCache::allocator_type{false}};
+  using DocCache =
+      ailego::BudgetedVector<std::pair<uint64_t, ailego::BudgetedString>>;
+  std::shared_ptr<DocCache> doc_cache_{};
+  core::IndexHolder::Pointer holder_{};
   std::string file_path_;
+  // Pin the original referent until the completed merge opens successfully.
+  std::string merge_dump_path_;
 };
 
 
 class ZVEC_CORE_API HNSWIndex : public Index {
  public:
   HNSWIndex() = default;
+  BaseIndexParam::Pointer get_param() const override;
 
   int open(const std::string &file_path,
            StorageOptions storage_options) override;
@@ -554,6 +625,9 @@ class ZVEC_CORE_API HNSWIndex : public Index {
 
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;
+  int reinitialize_streamer() override {
+    return create_and_init_streamer(param_);
+  }
 
   int create_and_init_converter_reformer(
       const QuantizerParam &param, const BaseIndexParam &index_param) override;
@@ -576,6 +650,7 @@ class ZVEC_CORE_API HNSWIndex : public Index {
 class ZVEC_CORE_API VamanaIndex : public Index {
  public:
   VamanaIndex() = default;
+  BaseIndexParam::Pointer get_param() const override;
 
   int merge(const std::vector<Index::Pointer> &indexes,
             const IndexFilter &filter,
@@ -583,6 +658,9 @@ class ZVEC_CORE_API VamanaIndex : public Index {
 
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;
+  int reinitialize_streamer() override {
+    return create_and_init_streamer(param_);
+  }
 
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
@@ -597,9 +675,13 @@ class ZVEC_CORE_API VamanaIndex : public Index {
 class ZVEC_CORE_API HNSWRabitqIndex : public Index {
  public:
   HNSWRabitqIndex() = default;
+  BaseIndexParam::Pointer get_param() const override;
 
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;
+  int reinitialize_streamer() override {
+    return create_and_init_streamer(param_);
+  }
 
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
@@ -617,10 +699,14 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
 
  protected:
   void release_build_input() override {
-    decltype(doc_cache_)().swap(doc_cache_);
+    holder_.reset();
+    doc_cache_.reset();
   }
 
   int create_and_init_streamer(const BaseIndexParam &param) override;
+  int reinitialize_streamer() override {
+    return create_and_init_streamer(param_);
+  }
 
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
@@ -638,11 +724,13 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
 
  private:
   enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
-  int reset_builder();
   [[maybe_unused]] BuildStage build_stage_{BuildStage::kCollecting};
   IVFRabitqIndexParam param_{};
   std::mutex mutex_{};
-  std::vector<std::pair<uint64_t, std::string>> doc_cache_;
+  using DocCache =
+      ailego::BudgetedVector<std::pair<uint64_t, ailego::BudgetedString>>;
+  std::shared_ptr<DocCache> doc_cache_{std::make_shared<DocCache>()};
+  core::IndexHolder::Pointer holder_{};
   std::string file_path_;
 };
 
@@ -652,13 +740,13 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
 
  protected:
   void release_build_input() override {
-    DocCache(doc_cache_.get_allocator()).swap(doc_cache_);
-    doc_cache_count_.store(0, std::memory_order_release);
+    holder_.reset();
+    decltype(doc_cache_)().swap(doc_cache_);
   }
-
-  bool allow_deferred_dump_reads() const override;
-
   int create_and_init_streamer(const BaseIndexParam &param) override;
+  int reinitialize_streamer() override {
+    return create_and_init_streamer(param_);
+  }
 
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
@@ -684,7 +772,8 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   BuildStage build_stage_{BuildStage::kCollecting};
   DiskAnnIndexParam param_{};
   std::mutex mutex_{};
-  DocCache doc_cache_{DocCache::allocator_type{false}};
+  std::vector<std::pair<uint64_t, std::string>> doc_cache_;
+  core::IndexHolder::Pointer holder_{};
   std::string file_path_;
 };
 

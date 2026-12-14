@@ -110,19 +110,7 @@ int BufferedInput::add(uint32_t key, const void *data) {
   std::lock_guard<std::mutex> lock(s.mutex);
   try {
     if (!s.file) {
-      bool directory_unwritable = false;
-      int ret = core::TemporaryBufferStorage::CreateEmpty(
-          s.prefix, &s.file, &directory_unwritable);
-      if (ret == core::IndexError_OpenFile && directory_unwritable) {
-        // An existing output file may be writable in a read-only directory.
-        std::error_code error;
-        const auto directory = std::filesystem::temp_directory_path(error);
-        if (!error) {
-          ret = core::TemporaryBufferStorage::CreateEmpty(
-              ailego::FileHelper::PathToUtf8(directory / "zvec-build-input"),
-              &s.file);
-        }
-      }
+      int ret = core::TemporaryBufferStorage::CreateEmpty(s.prefix, &s.file);
       if (ret != 0) return ret;
     }
     const size_t slot = s.spare != std::numeric_limits<size_t>::max()
@@ -132,7 +120,19 @@ int BufferedInput::add(uint32_t key, const void *data) {
     if (segment == s.segments.size()) {
       // Reserve the segment handle before growing the file. If append/get
       // fails, a retry reuses the same segment name rather than losing rows.
-      s.segments.reserve(segment + 1);
+      if (segment == s.segments.capacity()) {
+        const size_t limit = s.segments.max_size();
+        if (segment == limit) return core::IndexError_NoMemory;
+        const size_t growth =
+            std::min(std::max<size_t>(segment, 1), limit - segment);
+        try {
+          s.segments.reserve(segment + growth);
+        } catch (const std::bad_alloc &) {
+          if (growth == 1) throw;
+          // Spare capacity may exceed the budget even when one handle fits.
+          s.segments.reserve(segment + 1);
+        }
+      }
       const auto name = "input_" + std::to_string(segment);
       auto next = s.file->storage()->get(name);
       if (!next) {

@@ -198,7 +198,7 @@ class DiskAnnContext : public IndexContext,
     memcpy(query_, query, element_size_);
     memcpy(query_rotated_, query, element_size_);
 
-    dc_.reset_query(query);
+    dc_.reset_query(query_);
   }
 
   inline TopkHeap &topk_heap() {
@@ -237,9 +237,12 @@ class DiskAnnContext : public IndexContext,
 
   inline void resize_results(size_t size) {
     if (group_by_search()) {
-      mutable_group_results().resize(size);
+      mutable_group_results().resize(
+          size,
+          IndexGroupDocumentList(IndexGroupDocumentList::allocator_type(true)));
     } else {
-      mutable_results().resize(size);
+      mutable_results().resize(
+          size, IndexDocumentList(IndexDocumentList::allocator_type(true)));
     }
   }
 
@@ -290,11 +293,11 @@ class DiskAnnContext : public IndexContext,
     return best_list_nodes_;
   }
 
-  std::vector<Neighbor> &expanded_nodes() {
+  PruneCandidates &expanded_nodes() {
     return expanded_nodes_;
   }
 
-  std::vector<float> &occlude_factor() {
+  ailego::BudgetedVector<float> &occlude_factor() {
     return occlude_factor_;
   }
 
@@ -450,8 +453,8 @@ class DiskAnnContext : public IndexContext,
   int error_code_{0};
 
   NeighborPriorityQueue best_list_nodes_;
-  std::vector<Neighbor> expanded_nodes_;
-  std::vector<float> occlude_factor_;
+  PruneCandidates expanded_nodes_;
+  ailego::BudgetedVector<float> occlude_factor_;
 
   VisitFilter visit_filter_{};
   DiskAnnSearchVisitFilter search_visit_filter_;

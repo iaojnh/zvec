@@ -92,6 +92,7 @@ class HnswRabitqQueryAlgorithm {
   //! Given a node id and level, search the nearest neighbors in graph
   //! Note: the nearest neighbors result keeps in topk, and entry_point and
   //! dist will be updated to current level nearest node id and distance
+  template <bool UseViews>
   void search_neighbors(level_t level, node_id_t *entry_point,
                         EstimateRecord *dist, TopkHeap &topk,
                         HnswRabitqContext *ctx,

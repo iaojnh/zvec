@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "flat_searcher.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <zvec/core/framework/index_helper.h>
+#include <zvec/core/framework/index_scan_windows.h>
 #include <zvec/core/framework/index_searcher.h>
 #include "flat_distance_matrix.h"
 #include "flat_searcher_context.h"
@@ -24,50 +28,63 @@ namespace core {
 
 template <size_t BATCH_SIZE>
 IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider() const {
-  std::lock_guard<std::mutex> lock(mapping_mutex_);
+  int status = 0;
+  return create_provider(status);
+}
 
-  if (mapping_.empty()) {
-    auto mapping_segment = container_->get(FLAT_SEGMENT_MAPPING_SEG_ID);
-    if (!mapping_segment) {
-      LOG_ERROR("Failed to fetch segment %s",
-                FLAT_SEGMENT_MAPPING_SEG_ID.c_str());
-      return nullptr;
-    }
+template <size_t BATCH_SIZE>
+IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider(
+    int &status) const {
+  return create_flat_provider(status);
+}
 
-    if (mapping_segment->data_size() % sizeof(uint32_t) != 0) {
-      LOG_ERROR("Invalid data size %zu of mapping segment",
-                mapping_segment->data_size());
-      return nullptr;
-    }
-
-    size_t mapping_count = mapping_segment->data_size() / sizeof(uint32_t);
-    if (mapping_count * meta_.element_size() !=
-        features_segment_->data_size()) {
-      LOG_ERROR("Invalid data size %zd of mapping segment",
-                features_segment_->data_size());
-      return nullptr;
-    }
-
-    mapping_.resize(mapping_count);
-    if (mapping_segment->fetch(0, mapping_.data(),
-                               mapping_segment->data_size()) !=
-        mapping_segment->data_size()) {
-      LOG_ERROR("Failed to read data (%zu bytes) from mapping segment",
-                mapping_segment->data_size());
-      mapping_.clear();
-      return nullptr;
-    }
+template <size_t BATCH_SIZE>
+std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>
+FlatSearcher<BATCH_SIZE>::create_flat_provider(int &status) const try {
+  status = 0;
+  if (!container_) {
+    status = IndexError_NoReady;
+    return nullptr;
   }
-  return IndexProvider::Pointer(new (std::nothrow)
-                                    FlatSearcherProvider<BATCH_SIZE>(this));
+  const auto mapping_segment = container_->get(FLAT_SEGMENT_MAPPING_SEG_ID);
+  if (!mapping_segment) {
+    LOG_ERROR("Failed to fetch segment %s",
+              FLAT_SEGMENT_MAPPING_SEG_ID.c_str());
+    status = IndexError_NoExist;
+    return nullptr;
+  }
+  const size_t mapping_bytes = mapping_segment->data_size();
+  if (mapping_bytes % sizeof(uint32_t) != 0) {
+    LOG_ERROR("Invalid data size %zu of mapping segment", mapping_bytes);
+    status = IndexError_InvalidLength;
+    return nullptr;
+  }
+  if (mapping_bytes / sizeof(uint32_t) != keys_.size() / sizeof(key_t)) {
+    LOG_ERROR("Invalid data size %zu of mapping segment", mapping_bytes);
+    status = IndexError_Mismatch;
+    return nullptr;
+  }
+  return std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>(
+      new FlatSearcherProvider<BATCH_SIZE>(this));
+} catch (const std::bad_alloc &) {
+  status = IndexError_NoMemory;
+  return nullptr;
 }
 
 template <size_t BATCH_SIZE>
 int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
-                                   IndexMetric::Pointer measure) {
+                                   IndexMetric::Pointer measure) try {
   ailego::ElapsedTime stamp;
   if (!cntr) {
     return IndexError_InvalidArgument;
+  }
+  {
+    std::lock_guard<std::mutex> lock(vector_provider_mutex_);
+    legacy_readers_.reset();
+    container_.reset();
+    features_segment_.reset();
+    keys_ = {};
+    key_id_mapping_.reset();
   }
 
   int error_code = IndexHelper::DeserializeFromStorage(cntr.get(), &meta_);
@@ -166,9 +183,10 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     LOG_ERROR("Failed to fetch segment %s", FLAT_SEGMENT_KEYS_SEG_ID.c_str());
     return IndexError_NoExist;
   }
-  features_segment_ = cntr->get(FLAT_SEGMENT_FEATURES_SEG_ID);
-  if (!features_segment_) {
-    LOG_ERROR("Failed to fetch segment %s", FLAT_SEGMENT_KEYS_SEG_ID.c_str());
+  auto features_segment = cntr->get(FLAT_SEGMENT_FEATURES_SEG_ID);
+  if (!features_segment) {
+    LOG_ERROR("Failed to fetch segment %s",
+              FLAT_SEGMENT_FEATURES_SEG_ID.c_str());
     return IndexError_NoExist;
   }
 
@@ -178,31 +196,77 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     return IndexError_InvalidLength;
   }
 
-  size_t keys_count = keys_segment->data_size() / sizeof(uint64_t);
-  if (keys_count * meta_.element_size() != features_segment_->data_size()) {
+  const size_t keys_count = keys_segment->data_size() / sizeof(key_t);
+  if (keys_count > kInvalidNodeId) return IndexError_InvalidFormat;
+  if (keys_count * meta_.element_size() != features_segment->data_size()) {
     LOG_ERROR("Invalid data size %zd of features segment",
-              features_segment_->data_size());
+              features_segment->data_size());
     return IndexError_Mismatch;
   }
 
-  keys_block_.reset();
-  if (keys_segment->read(0, keys_block_, keys_segment->data_size()) !=
-      keys_segment->data_size()) {
+  const uint32_t window = scan_window_size();
+  if (!window) return IndexError_InvalidArgument;
+  if (!column_major_order_) {
+    if (auto *reader = dynamic_cast<IndexScanWindows *>(features_segment.get()))
+      reader->hint_scan_windows(0, features_segment->data_size(), window);
+  }
+
+  ImmutableSegmentView keys;
+  const int keys_status =
+      keys.load(cntr, FLAT_SEGMENT_KEYS_SEG_ID, 0, keys_segment->data_size());
+  if (keys_status != 0) {
     LOG_ERROR("Failed to read data (%zu bytes) from keys segment",
               keys_segment->data_size());
-    return IndexError_ReadData;
+    return keys_status;
   }
-  keys_ = static_cast<const uint64_t *>(keys_block_.data());
-
-  for (size_t i = 0; i < keys_count; i++) {
-    key_id_mapping_[keys_[i]] = i;
+  if (cntr->memory_block_type() == IndexStorage::MemoryBlock::MBT_BUFFERPOOL) {
+    const auto segment = cntr->get(FLAT_SEGMENT_MAPPING_SEG_ID);
+    if (!segment || segment->data_size() / sizeof(uint32_t) != keys_count ||
+        segment->data_size() % sizeof(uint32_t) != 0)
+      return IndexError_InvalidFormat;
   }
 
-  container_ = cntr;
+  std::shared_ptr<KeyIdMap> key_id_mapping;
+  if (keys_count) {
+    key_id_mapping =
+        std::allocate_shared<KeyIdMap>(ailego::BudgetedAllocator<KeyIdMap>{});
+    key_id_mapping->reserve(keys_count);
+  }
+  // Copy paged keys a chunk at a time into caller-owned storage, so hash
+  // allocations can reclaim pages and no second full key array is needed.
+  std::array<key_t, 512> key_chunk;
+  const auto *mapped_keys = static_cast<const char *>(keys.data());
+  for (size_t first = 0; first < keys_count;) {
+    const size_t count = std::min(keys_count - first, key_chunk.size());
+    const size_t offset = first * sizeof(key_t);
+    const char *chunk;
+    if (mapped_keys) {
+      chunk = mapped_keys + offset;
+    } else {
+      const size_t bytes = count * sizeof(key_t);
+      if (keys_segment->fetch(offset, key_chunk.data(), bytes) != bytes) {
+        return keys_segment->read_error();
+      }
+      chunk = reinterpret_cast<const char *>(key_chunk.data());
+    }
+    for (size_t i = 0; i < count; ++i) {
+      key_t key;
+      std::memcpy(&key, chunk + i * sizeof(key), sizeof(key));
+      key_id_mapping->insert_or_assign(key, static_cast<node_id_t>(first + i));
+    }
+    first += count;
+  }
+
+  features_segment_ = std::move(features_segment);
+  keys_ = std::move(keys);
+  key_id_mapping_ = std::move(key_id_mapping);
+  container_ = std::move(cntr);
   magic_ = IndexContext::GenerateMagic();
   stats_.set_loaded_count(keys_count);
   stats_.set_loaded_costtime(stamp.milli_seconds());
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
@@ -239,7 +303,7 @@ int FlatSearcher<BATCH_SIZE>::check_query_meta(
 template <size_t BATCH_SIZE>
 int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
                                           const IndexQueryMeta &qmeta,
-                                          Context::Pointer &context) const {
+                                          Context::Pointer &context) const try {
   if (!container_) return IndexError_NoReady;
   ailego_assert(query && !!context);
   int error_code = this->check_query_meta(qmeta);
@@ -258,19 +322,24 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
     bf_context->reset(this);
   }
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
-  if (bf_context->group_by_search()) {
-    return bf_context->group_by_search_impl(query, qmeta, 1);
-  } else {
-    return (column_major_order_ ? bf_context->search_column(query, qmeta)
-                                : bf_context->search_row(query, qmeta));
-  }
+  const bool grouped = bf_context->group_by_search();
+  return bf_context->run_search(grouped, [&] {
+    if (grouped) return bf_context->group_by_search_impl(query, qmeta, 1);
+    return column_major_order_ ? bf_context->search_column(query, qmeta)
+                               : bf_context->search_row(query, qmeta);
+  });
+} catch (const MetadataReadError &error) {
+  return error.status;
+} catch (const std::bad_alloc &) {
+  if (context) context->reset();
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
 int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
                                           const IndexQueryMeta &qmeta,
                                           uint32_t count,
-                                          Context::Pointer &context) const {
+                                          Context::Pointer &context) const try {
   if (!container_) return IndexError_NoReady;
   ailego_assert(query && count && !!context);
   int error_code = this->check_query_meta(qmeta);
@@ -291,12 +360,17 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
 
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
 
-  if (bf_context->group_by_search()) {
-    return bf_context->group_by_search_impl(query, qmeta, count);
-  } else {
-    return (column_major_order_ ? bf_context->search_column(query, qmeta, count)
-                                : bf_context->search_row(query, qmeta, count));
-  }
+  const bool grouped = bf_context->group_by_search();
+  return bf_context->run_search(grouped, [&] {
+    if (grouped) return bf_context->group_by_search_impl(query, qmeta, count);
+    return column_major_order_ ? bf_context->search_column(query, qmeta, count)
+                               : bf_context->search_row(query, qmeta, count);
+  });
+} catch (const MetadataReadError &error) {
+  return error.status;
+} catch (const std::bad_alloc &) {
+  if (context) context->reset();
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
@@ -305,16 +379,22 @@ int FlatSearcher<BATCH_SIZE>::search_bf_by_p_keys_impl(
     const IndexQueryMeta &qmeta, uint32_t count,
     Context::Pointer &context) const {
   if (!container_) return IndexError_NoReady;
-  ailego_assert(query && count && !!context);
-  int error_code = this->check_query_meta(qmeta);
-  if (error_code != 0) {
-    return error_code;
-  }
-
-  if (ailego_unlikely(p_keys.size() != count)) {
+  if (ailego_unlikely(count == 0 || p_keys.size() != count)) {
     LOG_ERROR("The size of p_keys is not equal to count");
     return IndexError_InvalidArgument;
   }
+  return search_bf_by_key_rows(query, p_keys.data(), qmeta, count, context);
+}
+
+template <size_t BATCH_SIZE>
+int FlatSearcher<BATCH_SIZE>::search_bf_by_key_rows(
+    const void *query, const std::vector<uint64_t> *p_keys,
+    const IndexQueryMeta &qmeta, uint32_t count,
+    Context::Pointer &context) const try {
+  if (!container_) return IndexError_NoReady;
+  ailego_assert(query && count && !!context);
+  int error_code = this->check_query_meta(qmeta);
+  if (error_code != 0) return error_code;
 
   FlatSearcherContext<BATCH_SIZE> *bf_context =
       dynamic_cast<FlatSearcherContext<BATCH_SIZE> *>(context.get());
@@ -329,7 +409,14 @@ int FlatSearcher<BATCH_SIZE>::search_bf_by_p_keys_impl(
 
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
 
-  return bf_context->search_bf_by_p_keys_impl(query, p_keys, qmeta, count);
+  return bf_context->run_search(bf_context->group_by_search(), [&] {
+    return bf_context->search_bf_by_key_rows(query, p_keys, qmeta, count);
+  });
+} catch (const MetadataReadError &error) {
+  return error.status;
+} catch (const std::bad_alloc &) {
+  if (context) context->reset();
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>

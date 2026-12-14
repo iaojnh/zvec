@@ -334,7 +334,7 @@ TEST_F(SharedBuildInputTest,
 }
 #endif
 
-TEST_F(SharedBuildInputTest, DeferredMergeDumpRejectsClosedAndMutatedSource) {
+TEST_F(SharedBuildInputTest, PendingMergeOutputSurvivesClosedAndMutatedSource) {
   using namespace core_interface;
   static constexpr uint32_t kDim = 16;
   static constexpr uint32_t kCount = 48;
@@ -364,26 +364,30 @@ TEST_F(SharedBuildInputTest, DeferredMergeDumpRejectsClosedAndMutatedSource) {
 
     if (!mutate_count) {
       ASSERT_EQ(0, source->close());
-      EXPECT_EQ(core::IndexError_NoReady, target->train());
     } else {
       const auto extra = make_row(kDim, kCount, 1.0F);
       ASSERT_EQ(0, source->add(VectorData{DenseVector{extra.data()}}, kCount));
       ASSERT_EQ(0, source->flush());
-      EXPECT_EQ(core::IndexError_Mismatch, target->train());
-      ASSERT_EQ(0, source->close());
     }
-    EXPECT_FALSE(target->is_trained());
+    // Retrying publication uses the completed file, without rereading the
+    // source or including rows appended after the original merge.
+    ASSERT_EQ(0, target->train());
+    EXPECT_TRUE(target->is_trained());
+    EXPECT_EQ(kCount, target->get_doc_count());
+    if (mutate_count) ASSERT_EQ(0, source->close());
     ASSERT_EQ(0, target->close());
+    verify_reopened(*ivf_param, dst_path, bp, kDim, kCount, 1.0F);
   }
 }
 
 TEST_F(SharedBuildInputTest,
-       IvfMmapBuildAndNonConsecutiveMergeSucceedUnderLowPoolBudget) {
+       IvfMmapBuildAndNonConsecutiveMergeRetryAfterBudgetExhaustion) {
   using namespace core_interface;
   static constexpr auto mmap = StorageOptions::StorageType::kMMAP;
   static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
   static constexpr uint32_t kDim = 8;
   static constexpr size_t kLowPoolRemaining = 6UL << 10;
+  static constexpr size_t kRetryBudget = 1UL << 20;
   static constexpr uint32_t kDirectCount = 512;
   static constexpr uint32_t kMergeCount = 4096;
 
@@ -402,7 +406,8 @@ TEST_F(SharedBuildInputTest,
                           .with_n_iters(2)
                           .build();
 
-  // 1. Plain MMAP IVF direct build (512 vectors) succeeds with 6 KiB pool left.
+  // The direct-add cache is charged even when the final file uses MMAP.
+  // A rejected add must leave the accepted prefix available for retry.
   const fs::path direct_dst = directory_ / "low_pool_mmap_direct.ivf";
   {
     ailego::MemoryReservation filler;
@@ -410,7 +415,19 @@ TEST_F(SharedBuildInputTest,
     auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
     ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(direct_dst),
                               {mmap, true}));
-    for (uint32_t id = 0; id < kDirectCount; ++id) {
+    uint32_t id = 0;
+    for (; id < kDirectCount; ++id) {
+      const auto row = make_row(kDim, id, 10.0F);
+      const int ret = target->add(VectorData{DenseVector{row.data()}}, id);
+      if (ret == core::IndexError_NoMemory) break;
+      ASSERT_EQ(0, ret);
+    }
+    ASSERT_GT(id, 0u);
+    ASSERT_LT(id, kDirectCount);
+    ASSERT_EQ(id, target->get_doc_count());
+    filler.retain_at_most(0);
+    reserve_all_except(&filler, kRetryBudget);
+    for (; id < kDirectCount; ++id) {
       const auto row = make_row(kDim, id, 10.0F);
       ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, id));
     }
@@ -419,7 +436,8 @@ TEST_F(SharedBuildInputTest,
   }
   verify_reopened(*ivf_param, direct_dst, mmap, kDim, kDirectCount, 10.0F);
 
-  // 2. Plain MMAP IVF merge (4096 non-consecutive keys) succeeds with 6 KiB.
+  // Retrying a non-consecutive merge after releasing budget must not use
+  // partially built state from the failed attempt.
   auto source = build_flat_source(directory_ / "low_pool_nonconsec.flat", kDim,
                                   kMergeCount, 200.0F, mmap,
                                   /*sparse_keys=*/true);
@@ -430,12 +448,16 @@ TEST_F(SharedBuildInputTest,
     auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
     ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(merge_dst),
                               {mmap, true}));
+    ASSERT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
+    EXPECT_FALSE(fs::exists(merge_dst));
+    filler.retain_at_most(0);
+    reserve_all_except(&filler, kRetryBudget);
     ASSERT_EQ(0, target->merge({source}, {}));
     ASSERT_EQ(0, target->close());
   }
   verify_reopened(*ivf_param, merge_dst, mmap, kDim, kMergeCount, 200.0F);
 
-  // 3. Contrast: BufferPool IVF merge still rejects over-budget ordinal key
+  // BufferPool IVF merge also rejects over-budget ordinal key
   //    table (16 KiB > 6 KiB) and borrowed pointer/key tables (64 KiB > 6 KiB).
   {
     ailego::MemoryReservation filler;

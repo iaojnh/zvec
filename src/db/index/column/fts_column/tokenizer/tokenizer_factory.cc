@@ -25,17 +25,9 @@
 
 namespace zvec::fts {
 
-Result<TokenizerPipelinePtr> TokenizerFactory::create(
-    const FtsIndexParams &params) {
-  auto prepared = prepare(params);
-  if (!prepared) {
-    return tl::make_unexpected(prepared.error());
-  }
-  return prepared->get();
-}
+namespace {
 
-Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
-    const FtsIndexParams &params) {
+Result<ailego::JsonObject> ParseTokenizerExtras(const FtsIndexParams &params) {
   // Parse extra_params JSON string into a JsonObject.
   // Empty string is treated as an empty object; malformed JSON fails.
   ailego::JsonObject extra_json;
@@ -53,21 +45,74 @@ Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
     }
     extra_json = parsed.as_object();
   }
+  return extra_json;
+}
 
+}  // namespace
+
+Status TokenizerFactory::validate(const FtsIndexParams &params) {
+  auto extras = ParseTokenizerExtras(params);
+  if (!extras) return extras.error();
+  auto filters = create_filters(params, *extras);
+  if (!filters) return filters.error();
+  if (params.tokenizer_name == "jieba")
+    return JiebaTokenizer::validate_config(*extras);
+  TokenizerPtr tokenizer;
+  return create_tokenizer(params.tokenizer_name, *extras, &tokenizer);
+}
+
+Result<TokenizerPipelinePtr> PreparedTokenizerPipeline::get() const {
+  if (!valid()) {
+    return tl::make_unexpected(Status::InternalError("Missing FTS pipeline"));
+  }
+  if (!ready()) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->ready.load(std::memory_order_relaxed)) {
+      auto status = state_->initialize();
+      if (!status.ok()) return tl::make_unexpected(std::move(status));
+      state_->initialize = {};
+      state_->ready.store(true, std::memory_order_release);
+    }
+  }
+  return state_->pipeline;
+}
+
+Result<TokenizerPipelinePtr> TokenizerFactory::create(
+    const FtsIndexParams &params) {
+  auto prepared = prepare(params);
+  if (!prepared) return tl::make_unexpected(prepared.error());
+  return prepared->get();
+}
+
+Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
+    const FtsIndexParams &params) {
+  auto extras = ParseTokenizerExtras(params);
+  if (!extras) return tl::make_unexpected(extras.error());
+  auto filters = create_filters(params, *extras);
+  if (!filters) return tl::make_unexpected(filters.error());
   TokenizerPtr tokenizer;
   std::shared_ptr<JiebaTokenizer> jieba;
   Status status;
   if (params.tokenizer_name == "jieba") {
     jieba = std::make_shared<JiebaTokenizer>();
-    status = jieba->configure(extra_json);
+    status = jieba->configure(*extras);
     tokenizer = jieba;
   } else {
-    status = create_tokenizer(params.tokenizer_name, extra_json, &tokenizer);
+    status = create_tokenizer(params.tokenizer_name, *extras, &tokenizer);
   }
-  if (!status.ok()) {
-    return tl::make_unexpected(std::move(status));
+  if (!status.ok()) return tl::make_unexpected(std::move(status));
+  auto pipeline = std::make_shared<TokenizerPipeline>(std::move(tokenizer),
+                                                      std::move(*filters));
+  if (jieba && !jieba->is_valid()) {
+    return PreparedTokenizerPipeline(std::move(pipeline), [jieba] {
+      return jieba->load_resources(JiebaTokenizer::Config{});
+    });
   }
+  return PreparedTokenizerPipeline(std::move(pipeline));
+}
 
+Result<std::vector<TokenFilterPtr>> TokenizerFactory::create_filters(
+    const FtsIndexParams &params, const ailego::JsonObject &extra_json) {
   std::vector<TokenFilterPtr> filters;
   for (const auto &filter_name : params.filters) {
     TokenFilterPtr filter = create_filter(filter_name);
@@ -81,23 +126,7 @@ Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
     }
     filters.push_back(std::move(filter));
   }
-
-  auto pipeline = std::make_shared<TokenizerPipeline>(std::move(tokenizer),
-                                                      std::move(filters));
-  if (jieba && !jieba->is_valid()) {
-    return std::async(std::launch::deferred,
-                      [jieba, pipeline]() -> Result<TokenizerPipelinePtr> {
-                        auto load_status = jieba->load_resources({}, {});
-                        if (!load_status.ok()) {
-                          return tl::make_unexpected(std::move(load_status));
-                        }
-                        return pipeline;
-                      })
-        .share();
-  }
-  std::promise<Result<TokenizerPipelinePtr>> ready;
-  ready.set_value(std::move(pipeline));
-  return ready.get_future().share();
+  return filters;
 }
 
 std::vector<Token> TokenizerPipeline::process(const std::string &text) const {
@@ -115,6 +144,8 @@ Status TokenizerFactory::create_tokenizer(const std::string &tokenizer_name,
     *tokenizer = std::make_shared<StandardTokenizer>();
   } else if (tokenizer_name == "ngram") {
     *tokenizer = std::make_shared<NGramTokenizer>();
+  } else if (tokenizer_name == "jieba") {
+    *tokenizer = std::make_shared<JiebaTokenizer>();
   } else if (tokenizer_name == "whitespace") {
     *tokenizer = std::make_shared<WhitespaceTokenizer>();
   } else {

@@ -31,6 +31,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <arrow/acero/api.h>
+#include <arrow/compute/initialize.h>
 #include "../ailego/buffer/pool_payload_budget.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -44,15 +46,18 @@
 #include <gtest/gtest.h>
 #include <magic_enum/magic_enum.hpp>
 #include <rocksdb/db.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
+#include "db/collection_fetch_internal.h"
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/index/common/id_map.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
+#include "db/sqlengine/planner/plan_info.h"
 #include "index/utils/utils.h"
 #include "zvec/ailego/utility/float_helper.h"
 #include "zvec/db/doc.h"
@@ -73,8 +78,8 @@ std::string col_path = "test_collection";
 class CollectionTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    ::zvec::ailego::PoolPayloadBudget::get_instance().init(2 * 1024ll * 1024ll *
-                                                           1024ll);
+    zvec::ailego::PoolPayloadBudget::get_instance().init(2 * 1024ll * 1024ll *
+                                                         1024ll);
     FileHelper::RemoveDirectory(col_path);
   }
 
@@ -3663,6 +3668,96 @@ TEST_F(CollectionTest, Feature_Fetch_PropagatesIDMapReadError) {
   EXPECT_NE(recovered->at("unreadable"), nullptr);
 }
 
+namespace {
+struct FetchLookupStub {
+  bool batch_error = false;
+  mutable int batch_calls = 0;
+  mutable std::vector<std::string> point_keys;
+
+  Status multi_get(const std::vector<std::string> &,
+                   std::vector<uint64_t> *ids) const {
+    ++batch_calls;
+    if (batch_error) {
+      *ids = {777};  // A failed MultiGet need not have finished every output.
+      return Status::InternalError("injected batch failure");
+    }
+    *ids = {17, INVALID_DOC_ID, 29};
+    return Status::OK();
+  }
+
+  bool has(const std::string &key, uint64_t *id) const {
+    point_keys.push_back(key);
+    if (key == "live") {
+      *id = 17;
+      return true;
+    }
+    if (key == "live2") {
+      *id = 29;
+      return true;
+    }
+    if (key == "error") *id = 999;
+    return false;
+  }
+
+  Result<bool> lookup(const std::string &key, uint64_t *id) const {
+    if (key == "error") {
+      point_keys.push_back(key);
+      return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                        "injected lookup budget failure"));
+    }
+    return has(key, id);
+  }
+};
+}  // namespace
+
+TEST(CollectionFetchLookupTest, BatchErrorPreservesPointReadSemantics) {
+  FetchLookupStub lookup;
+  lookup.batch_error = true;
+  const std::vector<std::string> keys{"live", "missing", "error", "live2"};
+  auto ids = detail::FetchPrimaryKeyIds(lookup, keys);
+  EXPECT_EQ(ids,
+            (std::vector<uint64_t>{17, INVALID_DOC_ID, INVALID_DOC_ID, 29}));
+  EXPECT_EQ(lookup.batch_calls, 1);
+  EXPECT_EQ(lookup.point_keys, keys);
+}
+
+TEST(CollectionFetchLookupTest, SuccessfulBatchAndTrivialInputs) {
+  FetchLookupStub lookup;
+  EXPECT_TRUE(detail::FetchPrimaryKeyIds(lookup, {}).empty());
+  EXPECT_EQ(lookup.batch_calls, 0);
+  EXPECT_TRUE(lookup.point_keys.empty());
+  EXPECT_EQ(detail::FetchPrimaryKeyIds(lookup, {"live"}),
+            (std::vector<uint64_t>{17}));
+  EXPECT_EQ(detail::FetchPrimaryKeyIds(lookup, {"error"}),
+            (std::vector<uint64_t>{INVALID_DOC_ID}));
+  EXPECT_EQ(lookup.batch_calls, 0);
+  lookup.point_keys.clear();
+  EXPECT_EQ(detail::FetchPrimaryKeyIds(lookup, {"live", "missing", "live2"}),
+            (std::vector<uint64_t>{17, INVALID_DOC_ID, 29}));
+  EXPECT_EQ(lookup.batch_calls, 1);
+  EXPECT_TRUE(lookup.point_keys.empty());
+}
+
+TEST(CollectionFetchLookupTest, CheckedBatchFailureRetriesMissingKeys) {
+  FetchLookupStub lookup;
+  lookup.batch_error = true;
+  const std::vector<std::string> keys{"live", "missing", "live2"};
+  auto ids = detail::FetchPrimaryKeyIdsChecked(lookup, keys);
+  ASSERT_TRUE(ids.has_value());
+  EXPECT_EQ(*ids, (std::vector<uint64_t>{17, INVALID_DOC_ID, 29}));
+  EXPECT_EQ(lookup.point_keys, keys);
+}
+
+TEST(CollectionFetchLookupTest, CheckedReadFailureIsNotMissingDocument) {
+  FetchLookupStub lookup;
+  lookup.batch_error = true;
+  auto ids =
+      detail::FetchPrimaryKeyIdsChecked(lookup, {"live", "error", "live2"});
+  ASSERT_FALSE(ids.has_value());
+  EXPECT_EQ(ids.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(lookup.point_keys, (std::vector<std::string>{"live", "error"}));
+}
+
 TEST_F(CollectionTest, Feature_Optimize_Superseded_Index_File_Removed) {
   namespace fs = std::filesystem;
   int doc_count = 1000;
@@ -5889,6 +5984,87 @@ TEST_F(CollectionTest, Feature_MultiQuery_WithOutputFields) {
   ASSERT_TRUE(result.has_value()) << result.error().message();
   EXPECT_GT(result.value().size(), 0u);
   EXPECT_LE(result.value().size(), 5u);
+  for (const auto &doc : *result) {
+    EXPECT_TRUE(doc->has("int32"));
+    EXPECT_TRUE(doc->has("string"));
+    EXPECT_FALSE(doc->has("int64"));
+  }
+
+  mvq.output_fields = {{"*"}};
+  result = collection->query(mvq);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_FALSE(result->empty());
+  for (const auto &doc : *result) {
+    EXPECT_TRUE(doc->has("int32"));
+    EXPECT_TRUE(doc->has("string"));
+    EXPECT_TRUE(doc->has("int64"));
+  }
+
+  mvq.output_fields = {{"int32", "missing_field"}};
+  result = collection->query(mvq);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT, result.error().code());
+}
+
+TEST_F(CollectionTest, MultiQueryOmitsEmptySparseVector) {
+  using SparseVector = std::pair<std::vector<uint32_t>, std::vector<float>>;
+  auto schema = make_schema();
+  ASSERT_TRUE(schema.add_field(std::make_shared<FieldSchema>(
+      "dense", DataType::VECTOR_FP32, 2, false,
+      std::make_shared<FlatIndexParams>(MetricType::L2))).ok());
+  ASSERT_TRUE(schema.add_field(std::make_shared<FieldSchema>(
+      "sparse", DataType::SPARSE_VECTOR_FP32, 0, true,
+      std::make_shared<FlatIndexParams>(MetricType::IP))).ok());
+  const std::vector<float> vector{1.0f, 2.0f};
+  const SparseVector sparse{{3}, {4.0f}};
+  SearchQuery single;
+  single.target_.field_name_ = "dense";
+  single.target_.set_vector(std::string(
+      reinterpret_cast<const char *>(vector.data()), sizeof(float) * 2));
+  single.topk_ = 2;
+  single.include_vector_ = true;
+  MultiQuery hybrid;
+  hybrid.topk = 2;
+  hybrid.include_vector = true;
+  hybrid.rerank = reranker::RrfParams{60};
+  hybrid.queries = {{single.target_, 2}, {single.target_, 2}};
+
+  for (bool mmap : {true, false}) {
+    SCOPED_TRACE(mmap);
+    options_.enable_mmap_ = mmap;
+    ASSERT_NO_FATAL_FAILURE(create(schema));
+    std::vector<Doc> docs{make_doc("empty", 0), make_doc("present", 1)};
+    for (auto &doc : docs) doc.set("dense", vector);
+    docs[0].set("sparse", SparseVector{});
+    docs[1].set("sparse", sparse);
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 2));
+
+    for (bool persisted : {false, true}) {
+      SCOPED_TRACE(persisted);
+      if (persisted) ASSERT_TRUE(collection_->flush().ok());
+      auto control = collection_->query(single);
+      ASSERT_TRUE(control.has_value()) << control.error().message();
+      auto result = collection_->query(hybrid);
+      ASSERT_TRUE(result.has_value()) << result.error().message();
+      ASSERT_EQ(result->size(), docs.size());
+      ASSERT_EQ(control->size(), docs.size());
+      for (const auto &doc : *result) {
+        EXPECT_TRUE(doc->has("dense"));
+        EXPECT_TRUE(doc->has("value"));
+        const bool has_sparse = doc->pk() == "present";
+        const auto same_row = std::find_if(
+            control->begin(), control->end(),
+            [&](const Doc::Ptr &row) { return row->pk() == doc->pk(); });
+        ASSERT_NE(same_row, control->end());
+        EXPECT_EQ((*same_row)->has("sparse"), doc->has("sparse"));
+        EXPECT_EQ(has_sparse, doc->has("sparse"));
+        if (has_sparse) EXPECT_EQ(sparse, doc->get_ref<SparseVector>("sparse"));
+      }
+    }
+
+    ASSERT_TRUE(collection_->destroy().ok());
+    collection_.reset();
+  }
 }
 
 TEST_F(CollectionTest, Feature_MultiQuery_CallbackReranker) {
@@ -5973,6 +6149,7 @@ TEST_F(CollectionTest, Feature_MultiQuery_CallbackReranker) {
     EXPECT_GE(result.value()[i - 1]->score(), result.value()[i]->score());
   }
 }
+
 
 TEST_F(CollectionTest, Feature_GroupByQuery) {}
 
@@ -7957,6 +8134,142 @@ TEST_F(CollectionTest, Feature_FtsOptimizeAcceptsGlobalDocIdGaps) {
   ASSERT_EQ(result.value().size(), 10u);
 
   ASSERT_TRUE(col->destroy().ok());
+}
+
+TEST(ArrowExecutionLifetimeTest, ConcurrentCompletionCancellationAndError) {
+  ASSERT_TRUE(arrow::compute::Initialize().ok());
+  arrow::Int64Builder values;
+  ASSERT_TRUE(values.Append(42).ok());
+  auto array = values.Finish().ValueOrDie();
+  auto schema = arrow::schema({arrow::field("key", arrow::int64())});
+  auto table = arrow::Table::Make(schema, {array});
+  std::atomic<bool> correct{true};
+  std::vector<std::thread> workers;
+  for (int worker = 0; worker < 4; ++worker)
+    workers.emplace_back([&] {
+      for (int iteration = 0; iteration < 192; ++iteration) {
+        const bool error = iteration % 3 == 2;
+        arrow::acero::Declaration node{
+            "table_source", arrow::acero::TableSourceNodeOptions{table}};
+        if (error) {
+          node = arrow::acero::Declaration{
+              "source", arrow::acero::SourceNodeOptions{
+                            schema, [] {
+                              return arrow::Future<
+                                  std::optional<arrow::compute::ExecBatch>>::
+                                  MakeFinished(arrow::Status::Invalid(
+                                      "expected source error"));
+                            }}};
+        }
+        zvec::sqlengine::PlanInfo plan(std::move(node), schema);
+        auto result = plan.execute_to_reader();
+        if (!result.has_value()) {
+          correct = false;
+          continue;
+        }
+        auto reader = std::move(result.value());
+        std::shared_ptr<arrow::RecordBatch> batch;
+        auto status = reader->ReadNext(&batch);
+        if (error) {
+          if (status.ok() || status.ToString().find("expected source error") ==
+                                 std::string::npos)
+            correct = false;
+        } else if (!status.ok() || !batch || batch->num_rows() != 1) {
+          correct = false;
+        } else if (iteration % 3 == 0) {
+          if (!reader->ReadNext(&batch).ok() || batch) correct = false;
+        }
+        // Other iterations abandon the reader after its first batch or error.
+      }
+    });
+  for (auto &worker : workers) worker.join();
+  EXPECT_TRUE(correct.load());
+}
+
+TEST_F(CollectionTest, FtsFilterKeepsMergeSchemaAcrossSegmentOptimizations) {
+  for (bool mmap : {false, true}) {
+    auto schema = std::make_shared<CollectionSchema>("fts_filter_merge_schema");
+    schema->set_max_doc_count_per_segment(1000);
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "key", DataType::INT64, false,
+                        std::make_shared<InvertIndexParams>()))
+                    .ok());
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "content", DataType::STRING, false,
+                        std::make_shared<FtsIndexParams>()))
+                    .ok());
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "vec", DataType::VECTOR_FP32, uint32_t{2}, false,
+                        std::make_shared<FlatIndexParams>(
+                            MetricType::IP, QuantizeType::UNDEFINED)))
+                    .ok());
+    auto created = Collection::CreateAndOpen(col_path, *schema,
+                                             CollectionOptions{false, mmap});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = std::move(created.value());
+    for (int batch = 0; batch < 3; ++batch) {
+      std::vector<Doc> docs;
+      for (int i = 0; i < 1000; ++i) {
+        int64_t key = batch * 1000 + i;
+        Doc doc;
+        doc.set_pk(std::to_string(key));
+        doc.set<int64_t>("key", key);
+        doc.set<std::string>("content", "needle shared");
+        doc.set<std::vector<float>>(
+            "vec", {static_cast<float>(key), static_cast<float>(key) + 0.5f});
+        docs.push_back(std::move(doc));
+      }
+      ASSERT_TRUE(col->insert(docs).has_value());
+      ASSERT_TRUE(col->flush().ok());
+    }
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+    auto opened = Collection::Open(col_path, CollectionOptions{true, mmap});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    col = std::move(opened.value());
+    for (const std::string filter : {"key >= 500", "key < 1500"}) {
+      SearchQuery query;
+      query.target_.field_name_ = "content";
+      FtsClause fts;
+      fts.query_string_ = "needle";
+      query.target_.clause_ = fts;
+      query.filter_ = filter;
+      query.output_fields_ = std::vector<std::string>{"content"};
+      query.include_vector_ = false;
+      query.topk_ = 4096;
+      auto result = col->query(query);
+      ASSERT_TRUE(result.has_value()) << result.error().message();
+      ASSERT_EQ(result->size(), filter == "key >= 500" ? 2500u : 1500u);
+      for (const auto &doc : *result) {
+        const int key = std::stoi(doc->pk());
+        EXPECT_TRUE(filter == "key >= 500" ? key >= 500 : key < 1500);
+        EXPECT_TRUE(doc->has("content"));
+        EXPECT_FALSE(doc->has("key"));
+        EXPECT_GT(doc->score(), 0);
+      }
+    }
+    SearchQuery scalar;
+    scalar.filter_ = "key >= 500";
+    scalar.topk_ = 8;
+    scalar.include_vector_ = true;
+    scalar.output_fields_ = std::vector<std::string>{"vec"};
+    auto result = col->query(scalar);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(result->size(), 8u);
+    for (const auto &doc : *result) {
+      const auto key = static_cast<float>(std::stoi(doc->pk()));
+      auto vector = doc->get<std::vector<float>>("vec");
+      ASSERT_TRUE(vector.has_value());
+      EXPECT_EQ(*vector, (std::vector<float>{key, key + 0.5f}));
+      EXPECT_FALSE(doc->has("key"));
+    }
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+    FileHelper::RemoveDirectory(col_path);
+  }
 }
 
 TEST_F(CollectionTest, Feature_NoVectorCollection_FtsReopenWithoutOptimize) {

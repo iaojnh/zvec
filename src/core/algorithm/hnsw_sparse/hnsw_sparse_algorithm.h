@@ -22,6 +22,8 @@
 namespace zvec {
 namespace core {
 
+class StagedGraphWrites;
+
 //! hnsw graph algorithm implement
 class HnswSparseAlgorithm {
  public:
@@ -38,7 +40,8 @@ class HnswSparseAlgorithm {
   //! @id:     the node unique id
   //! @level:  a node will be add to graph in each level [0, level]
   //! return 0 on success, or errCode in failure
-  int add_node(node_id_t id, level_t level, HnswSparseContext *ctx);
+  int add_node(node_id_t id, level_t level, HnswSparseContext *ctx,
+               StagedGraphWrites *staged = nullptr);
 
   //! do knn search in graph
   //! return 0 on success, or errCode in failure. results saved in ctx
@@ -82,8 +85,8 @@ class HnswSparseAlgorithm {
                           HnswSparseContext *ctx) const;
 
   //! update node id neighbors from topkHeap, and reverse link is also updated
-  void add_neighbors(node_id_t id, level_t level, TopkHeap &topk_heap,
-                     HnswSparseContext *ctx);
+  int add_neighbors(node_id_t id, level_t level, TopkHeap &topk_heap,
+                    HnswSparseContext *ctx, StagedGraphWrites *staged);
 
   //! Given a node id and level, search the nearest neighbors in graph
   //! Note: the nearest neighbors result keeps in topk, and entry_point and
@@ -92,15 +95,19 @@ class HnswSparseAlgorithm {
                         TopkHeap &topk, HnswSparseContext *ctx) const;
 
   //! Update the node's neighbors
-  void update_neighbors(HnswSparseDistCalculator &dc, node_id_t id,
-                        level_t level, TopkHeap &topk_heap);
+  int update_neighbors(HnswSparseDistCalculator &dc, node_id_t id,
+                       level_t level, TopkHeap &topk_heap,
+                       StagedGraphWrites *staged);
+  int write_neighbors(level_t level, node_id_t id, const TopkHeap &heap,
+                      StagedGraphWrites *staged);
 
   //! Checking linkId could be id's new neighbor, and add as neighbor if true
   //! @dc         distance calculator
   //! @updateHeap temporary heap in updating neighbors
-  void reverse_update_neighbors(HnswSparseDistCalculator &dc, node_id_t id,
-                                level_t level, node_id_t link_id, dist_t dist,
-                                TopkHeap &update_heap);
+  int reverse_update_neighbors(HnswSparseDistCalculator &dc, node_id_t id,
+                               level_t level, node_id_t link_id, dist_t dist,
+                               TopkHeap &update_heap,
+                               StagedGraphWrites *staged);
 
   //! expand neighbors until group nums are reached
   void expand_neighbors_by_group(TopkHeap &topk, HnswSparseContext *ctx) const;

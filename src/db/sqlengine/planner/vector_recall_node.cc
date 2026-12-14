@@ -13,11 +13,13 @@
 // limitations under the License.
 
 #include "db/sqlengine/planner/vector_recall_node.h"
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <arrow/array/builder_binary.h>
 #include <arrow/result.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/core/framework/index_meta.h>
@@ -25,7 +27,9 @@
 #include <zvec/db/index_params.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/type.h>
+#include "db/common/parquet_read_status.h"
 #include "db/index/column/vector_column/vector_column_params.h"
+#include "db/index/segment/segment_fetch_internal.h"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
 
@@ -34,17 +38,25 @@ namespace zvec::sqlengine {
 VectorRecallNode::VectorRecallNode(Segment::Ptr segment,
                                    QueryInfo::Ptr query_info,
                                    DocFilter::Ptr doc_filter, int batch_size,
-                                   bool single_stage_search)
+                                   bool single_stage_search, bool rank_only)
     : segment_(std::move(segment)),
       query_info_(std::move(query_info)),
       doc_filter_(doc_filter),
       batch_size_(batch_size),
+      rank_only_(rank_only),
       // need fetch filter fields if single stage search, otherwise only fetch
       // selectd scalar fields, as forward filter is already performed and order
       // by only support vector score
       fetched_columns_(single_stage_search
                            ? query_info_->get_all_fetched_scalar_field_names()
                            : query_info_->get_selected_scalar_field_names()) {
+  if (rank_only_) {
+    schema_ = arrow::schema({arrow::field(LOCAL_ROW_ID, arrow::int32()),
+                             arrow::field(FIELD_SCORE, arrow::float32())});
+    if (query_info_->group_by())
+      schema_ = Util::append_field(*schema_, FIELD_GROUP_ID, arrow::utf8());
+    return;
+  }
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
   schema_ = table->schema();
   schema_ = Util::append_field(*schema_, FIELD_SCORE, arrow::float32());
@@ -73,11 +85,12 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
       auto vector_ret = state.self_->prepare();
       if (!vector_ret) {
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("prepare vector failed:",
-                                          vector_ret.error().c_str()));
+            detail::ArrowReadStatus(vector_ret.error(),
+                                    "prepare vector failed:"));
       }
       state.vector_result_ = vector_ret.value();
       state.iter_ = state.vector_result_->create_iterator();
+      state.rows_remaining_ = state.vector_result_->count();
     }
 
     // check if there is any data
@@ -90,8 +103,7 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
     auto record_batch = state.collect_batch();
     if (!record_batch.ok()) {
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::ExecutionError("collect batch failed:",
-                                        record_batch.status().ToString()));
+          record_batch.status());
     }
     cp::ExecBatch exec_batch(*record_batch.ValueOrDie());
     return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
@@ -160,10 +172,11 @@ Result<IndexResults::Ptr> VectorRecallNode::prepare() {
   query_params.data_type = vector_cond->vector_schema()->data_type();
   query_params.dimension = vector_cond->dimension();
   query_params.query_params = vector_cond->query_params();
+  ailego::MemoryReservation keys_memory;
   auto brute_force_keys = doc_filter_->get_bf_by_keys_and_update(
-      GlobalConfig::Instance().brute_force_by_keys_ratio());
+      GlobalConfig::Instance().brute_force_by_keys_ratio(), keys_memory);
   if (brute_force_keys) {
-    query_params.bf_pks.emplace_back(std::move(brute_force_keys.value()));
+    query_params.bf_pks_view = &brute_force_keys.value();
   }
   // set filter after brute force check
   query_params.filter = doc_filter_->empty() ? nullptr : doc_filter_.get();
@@ -215,38 +228,66 @@ Result<IndexResults::Ptr> VectorRecallNode::prepare() {
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 VectorRecallNode::State::collect_batch() {
-  // collect a batch
+  const size_t capacity = std::min<size_t>(self_->batch_size_, rows_remaining_);
+  if (capacity == 0)
+    return arrow::Status::Invalid(
+        "Vector result count does not match iterator");
+
+  auto *pool = self_->segment_->query_memory_pool();
+  ARROW_ASSIGN_OR_RAISE(auto score_data,
+                        arrow::AllocateBuffer(capacity * sizeof(float), pool));
+  auto *score_values = reinterpret_cast<float *>(score_data->mutable_data());
+  arrow::StringBuilder group_id_builder(pool);
+  arrow::Int32Builder rows(pool);
+  ailego::MemoryReservation indices_memory;
   std::vector<int> indices;
-  indices.reserve(self_->batch_size_);
-  arrow::FloatBuilder builder;
-  arrow::StringBuilder group_id_builder;
-  for (int i = 0; iter_->valid() && i < self_->batch_size_;
-       i++, iter_->next()) {
-    indices.push_back(iter_->doc_id());
-    ARROW_RETURN_NOT_OK(builder.Append(iter_->score()));
+  if (self_->rank_only_) {
+    ARROW_RETURN_NOT_OK(rows.Reserve(capacity));
+  } else {
+    try {
+      ailego::ReserveVectorCapacity(indices, indices_memory, capacity);
+    } catch (const std::bad_alloc &) {
+      return arrow::Status::OutOfMemory(
+          "Vector recall row batch exceeds budget");
+    }
+  }
+
+  size_t count = 0;
+  for (; count < capacity && iter_->valid(); ++count, iter_->next()) {
+    if (self_->rank_only_) {
+      rows.UnsafeAppend(iter_->doc_id());
+    } else {
+      indices.push_back(iter_->doc_id());
+    }
+    score_values[count] = iter_->score();
     if (self_->query_info_->group_by()) {
       ARROW_RETURN_NOT_OK(group_id_builder.Append(iter_->group_id()));
     }
   }
-  auto table = self_->segment_->fetch(self_->fetched_columns_, indices);
-  if (!table) {
-    return arrow::Status::ExecutionError("fetch table failed");
+  rows_remaining_ -= count;
+  auto scores =
+      std::make_shared<arrow::FloatArray>(count, std::move(score_data));
+  if (self_->rank_only_) {
+    ARROW_ASSIGN_OR_RAISE(auto row_array, rows.Finish());
+    std::vector<std::shared_ptr<arrow::Array>> columns{std::move(row_array),
+                                                       std::move(scores)};
+    if (self_->query_info_->group_by()) {
+      ARROW_ASSIGN_OR_RAISE(auto group_ids, group_id_builder.Finish());
+      columns.push_back(std::move(group_ids));
+    }
+    return arrow::RecordBatch::Make(self_->schema_, count, std::move(columns));
   }
-  auto batch = table->CombineChunksToBatch();
+  ARROW_ASSIGN_OR_RAISE(
+      auto table, internal::fetch_table(*self_->segment_,
+                                        self_->fetched_columns_, indices));
+  auto batch = table->CombineChunksToBatch(pool);
   if (!batch.ok()) {
-    return arrow::Status::ExecutionError("combine chunks to batch failed:",
-                                         batch.status().ToString());
-  }
-  auto score_array = builder.Finish();
-  if (!score_array.ok()) {
-    return arrow::Status::ExecutionError("finish builder failed:",
-                                         score_array.status().ToString());
+    return batch.status();
   }
   auto record_batch = std::move(batch.ValueUnsafe());
   ARROW_ASSIGN_OR_RAISE(
-      record_batch,
-      record_batch->AddColumn(record_batch->num_columns(), FIELD_SCORE,
-                              score_array.MoveValueUnsafe()));
+      record_batch, record_batch->AddColumn(record_batch->num_columns(),
+                                            FIELD_SCORE, std::move(scores)));
 
   if (self_->query_info_->is_include_vector()) {
     for (auto &field : self_->query_info_->selected_vector_fields()) {
@@ -259,8 +300,8 @@ VectorRecallNode::State::collect_batch() {
             *self_->segment_, field.field_name, indices);
       }
       if (!array_res) {
-        return arrow::Status::ExecutionError("fetch vector failed:",
-                                             array_res.error().c_str());
+        return detail::ArrowReadStatus(array_res.error(),
+                                       "fetch vector failed:");
       }
       ARROW_ASSIGN_OR_RAISE(
           record_batch,
@@ -272,8 +313,7 @@ VectorRecallNode::State::collect_batch() {
   if (self_->query_info_->group_by()) {
     auto group_id_array = group_id_builder.Finish();
     if (!group_id_array.ok()) {
-      return arrow::Status::ExecutionError("finish group id builder failed:",
-                                           group_id_array.status().ToString());
+      return group_id_array.status();
     }
     ARROW_ASSIGN_OR_RAISE(
         record_batch,

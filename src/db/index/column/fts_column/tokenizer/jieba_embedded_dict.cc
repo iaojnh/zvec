@@ -24,12 +24,21 @@
 #include <streambuf>
 #include <string>
 #include <vector>
+#include <zvec/ailego/buffer/memory_reservation.h>
 
 namespace zvec::fts {
 namespace {
 
 #include "jieba_dict_lz4.inc"
 #include "jieba_hmm_model_lz4.inc"
+
+// The cache outlives tokenizer instances. Destroy the parsed payload before
+// refunding its allowance, including during static teardown and failed loads.
+template <typename T>
+struct CachedResource {
+  ailego::MemoryReservation memory;
+  std::shared_ptr<const T> value;
+};
 
 // Reference the decompressed text without istringstream's C++17 string copy.
 // The caller keeps the text alive until parsing has finished.
@@ -77,6 +86,8 @@ class EmbeddedTrie final : public cppjieba::DictTrie::ReadOnlyTrie {
   Status build() {
     static_assert(kJiebaRootSize <= 0x110000);
     auto next = kJiebaLevelOffsets;
+    memory_.add_array(static_cast<size_t>(next.back()) + 1, sizeof(Node));
+    memory_.add_array(kJiebaRootSize, sizeof(uint32_t));
     nodes_.resize(static_cast<size_t>(next.back()) + 1);
     nodes_.front().first_child = 1;
     nodes_.back().first_child = next.back();
@@ -182,11 +193,16 @@ class EmbeddedTrie final : public cppjieba::DictTrie::ReadOnlyTrie {
 
   // DictTrie owns the dictionary entries and the lookup together.
   const std::vector<cppjieba::DictUnit> &entries_;
+  ailego::MemoryReservation memory_;
   std::vector<Node> nodes_;
   std::vector<uint32_t> roots_;
 };
 
 Result<EmbeddedJiebaDict> load_compiled_dictionary() {
+  auto owner =
+      std::make_shared<CachedResource<std::vector<cppjieba::DictUnit>>>();
+  owner->memory.add_array(embedded_jieba_dict_bytes(),
+                          kEmbeddedJiebaDictionaryMultiplier);
   auto data = decompress(kJiebaDictLz4, kJiebaDictLz4OriginalSize);
   if (!data) {
     return tl::make_unexpected(data.error());
@@ -229,7 +245,8 @@ Result<EmbeddedJiebaDict> load_compiled_dictionary() {
         Status::InternalError("Invalid embedded Jieba dictionary size"));
   }
   auto cache = std::make_shared<cppjieba::DictTrie::DictCacheEntry>();
-  cache->node_infos = std::move(entries);
+  owner->value = std::move(entries);
+  cache->node_infos = decltype(cache->node_infos)(owner, owner->value.get());
   cache->freq_sum = kJiebaFrequencySum;
   cache->min_weight = std::log(kJiebaMinFrequency / kJiebaFrequencySum);
   cache->median_weight = std::log(kJiebaMedianFrequency / kJiebaFrequencySum);
@@ -238,6 +255,14 @@ Result<EmbeddedJiebaDict> load_compiled_dictionary() {
 }
 
 }  // namespace
+
+size_t embedded_jieba_dict_bytes() {
+  return kJiebaDictLz4OriginalSize;
+}
+
+size_t embedded_jieba_hmm_model_bytes() {
+  return kJiebaHmmModelLz4OriginalSize;
+}
 
 Result<EmbeddedJiebaDict> get_embedded_jieba_dict() {
   static const auto dict = load_compiled_dictionary();
@@ -264,13 +289,17 @@ Result<std::shared_ptr<const cppjieba::DictTrie>> get_embedded_jieba_trie() {
 Result<EmbeddedJiebaHmmModel> get_embedded_jieba_hmm_model() {
   static const Result<EmbeddedJiebaHmmModel> model =
       []() -> Result<EmbeddedJiebaHmmModel> {
+    auto owner = std::make_shared<CachedResource<cppjieba::HMMModel>>();
+    owner->memory.add_array(embedded_jieba_hmm_model_bytes(),
+                            kEmbeddedJiebaModelMultiplier);
     auto text = decompress(kJiebaHmmModelLz4, kJiebaHmmModelLz4OriginalSize);
     if (!text) {
       return tl::make_unexpected(text.error());
     }
     MemoryInputBuffer buffer(*text);
     std::istream stream(&buffer);
-    return std::make_shared<const cppjieba::HMMModel>(stream);
+    owner->value = std::make_shared<const cppjieba::HMMModel>(stream);
+    return EmbeddedJiebaHmmModel(owner, owner->value.get());
   }();
   return model;
 }

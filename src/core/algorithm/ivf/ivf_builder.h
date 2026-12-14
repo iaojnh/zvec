@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
-
+#include <limits>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_meta.h>
 #include "utility/ordinal_access_holder.h"
+#include "utility/paged_record_sort.h"
 #include "utility/stable_vector_holder.h"
+#include "utility/temporary_buffer_storage.h"
 #include "ivf_centroid_index.h"
 
 namespace zvec {
@@ -101,17 +103,27 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
       //! Retrieve pointer of data
       const void *data() const override {
-        return holder_->element(id_);
+        const void *data = nullptr;
+        if (status_ == 0) {
+          status_ = holder_->read_element(id_, &buffer_, &data);
+        }
+        return data;
       }
 
       //! Test if the iterator is valid
       bool is_valid() const override {
-        return id_ < holder_->count();
+        return status_ == 0 && id_ < holder_->count();
+      }
+
+      int status() const override {
+        return status_;
       }
 
       //! Retrieve primary key
       uint64_t key() const override {
-        return holder_->key(id_);
+        uint64_t key = std::numeric_limits<uint64_t>::max();
+        if (status_ == 0) status_ = holder_->read_key(id_, &key);
+        return key;
       }
 
       //! Next iterator
@@ -123,6 +135,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
       //! Members
       RandomAccessIndexHolder *holder_{nullptr};
       uint32_t id_{0};
+      mutable ailego::BudgetedString buffer_{};
+      mutable int status_{0};
     };
 
     //! Constructor
@@ -130,15 +144,15 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
                             std::shared_ptr<const void> lifetime = {},
                             bool budget_borrowed = false)
         : features_(std::make_shared<CompactIndexFeatures>(meta)),
-          borrowed_keys_(
-              ailego::ConditionalBudgetedAllocator<uint64_t>(budget_borrowed)),
+          keys_(ailego::ConditionalBudgetedAllocator<uint64_t>(
+              !lifetime || budget_borrowed)),
           vectors_(ailego::ConditionalBudgetedAllocator<const void *>(
               budget_borrowed)),
           lifetime_(std::move(lifetime)) {}
 
     //! Retrieve count of elements in holder (-1 indicates unknown)
     size_t count() const override {
-      return lifetime_ ? borrowed_keys_.size() : keys_.size();
+      return count_;
     }
 
     //! Retrieve dimension
@@ -168,66 +182,108 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
     }
 
     int reserve(size_t elems) {
-      try {
-        if (lifetime_) {
+      if (!storage_) {
+        if (lifetime_)
           vectors_.reserve(elems);
-          borrowed_keys_.reserve(elems);
-        } else {
+        else
           features_->reserve(elems);
-          keys_.reserve(elems);
-        }
-        return 0;
-      } catch (const std::bad_alloc &) {
-        if (lifetime_) {
-          ailego::ConditionalBudgetedVector<const void *>(
-              vectors_.get_allocator())
-              .swap(vectors_);
-          ailego::ConditionalBudgetedVector<uint64_t>(
-              borrowed_keys_.get_allocator())
-              .swap(borrowed_keys_);
-        }
-        return IndexError_NoMemory;
+        keys_.reserve(elems);
       }
+      return 0;
+    }
+
+    int enable_buffered_storage(const std::string &prefix, size_t elems) {
+      if (count_ != 0 || element_size() == 0 ||
+          element_size() >
+              std::numeric_limits<size_t>::max() - sizeof(uint64_t) ||
+          elems > std::numeric_limits<size_t>::max() /
+                      (element_size() + sizeof(uint64_t))) {
+        return IndexError_InvalidArgument;
+      }
+      const int ret = TemporaryBufferStorage::Create(
+          prefix, elems * (element_size() + sizeof(uint64_t)), &storage_);
+      if (ret == 0) {
+        capacity_ = elems;
+        key_offset_ = elems * element_size();
+      }
+      return ret;
     }
 
     //! Append an element into holder
     int emplace(uint64_t pkey, const void *vec) {
-      try {
-        if (lifetime_) {
-          vectors_.emplace_back(vec);
+      if (!vec) return IndexError_InvalidArgument;
+      if (storage_) {
+        if (count_ >= capacity_) return IndexError_OutOfRange;
+        int ret = storage_->write(count_ * element_size(), vec, element_size());
+        if (ret == 0)
+          ret = storage_->write(key_offset_ + count_ * sizeof(pkey), &pkey,
+                                sizeof(pkey));
+        if (ret != 0) return ret;
+      } else {
+        try {
+          keys_.emplace_back(pkey);
           try {
-            borrowed_keys_.emplace_back(pkey);
+            if (lifetime_)
+              vectors_.emplace_back(vec);
+            else
+              features_->emplace(vec);
           } catch (...) {
-            vectors_.pop_back();
+            keys_.pop_back();
             throw;
           }
-        } else {
-          features_->emplace(vec);
-          keys_.emplace_back(pkey);
+        } catch (const std::bad_alloc &) {
+          return IndexError_NoMemory;
         }
-        return 0;
-      } catch (const std::bad_alloc &) {
-        return IndexError_NoMemory;
       }
+      ++count_;
+      return 0;
     }
 
-    //! Retrieve feature via local id
-    const void *element(size_t id) const {
-      if (lifetime_) {
-        ailego_assert_with(id < vectors_.size(), "Index Overflow");
-        return vectors_[id];
+    int read_element(size_t id, ailego::BudgetedString *buffer,
+                     const void **data) const {
+      *data = nullptr;
+      if (id >= count()) return IndexError_OutOfRange;
+      if (storage_) {
+        buffer->resize(element_size());
+        int ret =
+            storage_->read(id * element_size(), buffer->data(), element_size());
+        if (ret != 0) return ret;
+        *data = buffer->data();
+      } else {
+        *data = lifetime_ ? vectors_[id] : features_->element(id);
       }
-      return features_->element(id);
+      return 0;
+    }
+
+    const void *element(size_t id) const {
+      return lifetime_ ? vectors_.at(id) : features_->element(id);
+    }
+    bool borrowed() const {
+      return lifetime_ != nullptr;
+    }
+
+    int flush() {
+      return storage_ ? storage_->flush() : 0;
     }
 
     //! Retrieve key via local id
+    int read_key(size_t id, uint64_t *key) const {
+      if (!key || id >= count_) return IndexError_OutOfRange;
+      if (storage_)
+        return storage_->read(key_offset_ + id * sizeof(*key), key,
+                              sizeof(*key));
+      *key = keys_[id];
+      return 0;
+    }
+
     uint64_t key(size_t id) const {
-      if (lifetime_) {
-        ailego_assert_with(id < borrowed_keys_.size(), "Index Overflow");
-        return borrowed_keys_[id];
-      }
-      ailego_assert_with(id < keys_.size(), "Index Overflow");
-      return keys_[id];
+      uint64_t result = std::numeric_limits<uint64_t>::max();
+      (void)read_key(id, &result);
+      return result;
+    }
+
+    size_t resident_key_capacity() const {
+      return keys_.capacity();
     }
 
    public:
@@ -237,46 +293,14 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
    private:
     //! Members
     CompactIndexFeatures::Pointer features_{};
-    std::vector<uint64_t> keys_{};
-    // Charge borrowed pointer/key tables to MemoryLimitPool only when the input
-    // holder carries a BufferPool budget policy; plain MMAP builds allocate
-    // unbudgeted heap storage matching baseline behavior.
-    ailego::ConditionalBudgetedVector<uint64_t> borrowed_keys_{};
-    ailego::ConditionalBudgetedVector<const void *> vectors_{};
-    // Keep borrowed addresses valid through quantizer training and repeat
-    // dumps.
-    std::shared_ptr<const void> lifetime_{};
+    ailego::ConditionalBudgetedVector<uint64_t> keys_{};
+    std::shared_ptr<TemporaryBufferStorage> storage_{};
+    size_t count_{0}, capacity_{0}, key_offset_{0};
+    ailego::ConditionalBudgetedVector<const void *> vectors_;
+    std::shared_ptr<const void> lifetime_;
   };
 
  private:
-  /*! Wrapper of feature
-   */
-  class Vector {
-   public:
-    typedef std::shared_ptr<Vector> Pointer;
-
-    Vector(const void *vec, size_t len, uint32_t idx)
-        : vec_(reinterpret_cast<const char *>(vec), len), id_{idx} {}
-
-    const void *data() const {
-      return vec_.data();
-    }
-
-    size_t size() const {
-      return vec_.size();
-    }
-
-    uint32_t id() const {
-      return id_;
-    }
-
-   private:
-    std::string vec_{};
-    uint32_t id_{0u};
-  };
-
-  using VectorList = std::vector<Vector>;
-
   //! Check MajorOrder in meta, and update the major order if needed
   int check_and_update_major_order(IndexMeta &meta);
 
@@ -298,6 +322,9 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   //! Read one original vector; the returned data is consumed before next read.
   int read_vector(size_t id, uint64_t *key, const void **data);
   int validate_borrowed_source(bool check_layout = true) const;
+  size_t label_count(size_t centroid) const;
+  int read_label(size_t centroid, size_t index, uint32_t *id) const;
+  IndexHolder::Pointer label_holder(size_t centroid) const;
 
   //! Prepare the quantizer for inverted index
   int prepare_quantizer(IndexThreads *threads);
@@ -323,25 +350,40 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
     return converter;
   }
 
-  //! Select the nearest centroid id for the vector
-  void label(const std::shared_ptr<VectorList> &vecs) {
-    for (size_t i = 0; i < vecs->size(); ++i) {
-      auto &vec = (*vecs)[i];
-
-      uint32_t centroid_idx =
-          centroid_index_->search_nearest_centroid(vec.data(), vec.size());
-      if (centroid_idx == IVFCentroidIndex::kInvalidID) {
+  void record_error(int status) {
+    int expected = 0;
+    err_code_.compare_exchange_strong(expected, status);
+  }
+  void label(const char *vectors, size_t element_size, uint32_t first_id,
+             size_t count) try {
+    IndexSearcher::Context::Pointer context;
+    for (size_t i = 0; i < count; ++i) {
+      if (err_code_.load() != 0) return;
+      const uint32_t id = first_id + static_cast<uint32_t>(i);
+      uint32_t centroid_idx = IVFCentroidIndex::kInvalidID;
+      const int label_ret = centroid_index_->search_nearest_centroid(
+          vectors + i * element_size, element_size, context, &centroid_idx);
+      if (label_ret != 0) {
         LOG_ERROR("Failed to search nearest centroid in CentroidIndex");
-        if (!error_.exchange(true)) {
-          err_code_ = IndexError_Runtime;
-        }
+        record_error(label_ret);
         return;
       }
       ailego_assert_with(centroid_idx < labels_.size(), "Index Overflow");
-      mutex_.lock();
-      labels_[centroid_idx].emplace_back(vec.id());
-      mutex_.unlock();
+      if (paged_labels_) {
+        KeyOrderRecord record{centroid_idx, id, 0};
+        int ret = label_records_.write(size_t{id} * sizeof(record), &record,
+                                       sizeof(record));
+        if (ret != 0) {
+          record_error(ret);
+          return;
+        }
+        continue;
+      }
+      std::lock_guard<std::mutex> lock(mutex_);
+      labels_[centroid_idx].emplace_back(id);
     }
+  } catch (const std::bad_alloc &) {
+    record_error(IndexError_NoMemory);
   }
 
 
@@ -364,7 +406,10 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   std::string converter_class_{};
   std::vector<ailego::Params> cluster_params_{};
 
-  std::vector<std::vector<uint32_t>> labels_{};
+  ailego::BudgetedVector<ailego::BudgetedVector<uint32_t>> labels_{};
+  bool paged_labels_{false};
+  PagedBuildBuffer label_records_;
+  ailego::BudgetedVector<size_t> label_offsets_;
   std::mutex mutex_{};
   IVFCentroidIndex::Pointer centroid_index_{};
   IVFCentroidIndex::Pointer searcher_centroid_index_{};
@@ -376,14 +421,14 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   // before deferred dump reads dereference borrowed pointers.
   IndexHolder::Pointer stable_source_holder_{};
   OrdinalAccessHolder::Reader::Pointer source_reader_{};
+  ailego::BudgetedString read_buffer_{};
   IndexMeta converted_meta_{};
   IndexConverter::Pointer converter_{};
   IndexMeta quantized_meta_{};
-  std::vector<IndexConverter::Pointer> quantizers_{};
+  ailego::BudgetedVector<IndexConverter::Pointer> quantizers_{};
   std::shared_ptr<zvec::turbo::Quantizer> turbo_quantizer_{};
 
-  std::atomic_bool error_{false};
-  int err_code_{0};
+  std::atomic<int> err_code_{0};
 
   uint32_t thread_count_{0};
   uint32_t sample_count_{0};

@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <thread>
 #include <tuple>
+#include <ailego/pattern/scope_guard.h>
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/container/vector.h>
@@ -92,8 +94,226 @@ class FlatMemoryLifetimeTest
 };
 
 TEST_P(FlatMemoryLifetimeTest, LegacyPointerSurvivesTemporaryProvider) {
-  check_vector(searcher_->get_vector(key(3)), 3);
-  check_vector(searcher_->get_vector(key(kCount - 1)), kCount - 1);
+  const void *first = searcher_->get_vector(key(3));
+  check_vector(first, 3);
+  std::thread other([&] {
+    check_vector(searcher_->get_vector(key(kCount - 1)), kCount - 1);
+  });
+  other.join();
+  check_vector(first, 3);
+}
+
+TEST_P(FlatMemoryLifetimeTest, MappedRowNeedsNoScratchOnFirstRead) {
+  if (std::string(std::get<0>(GetParam())) != "MMapFileReadStorage") return;
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t free = pool.capacity() - pool.used();
+  ASSERT_TRUE(pool.try_charge_workspace(free));
+  // The last row is also row-major in the tail of a column-major index.
+  const void *row = searcher_->get_vector(key(kCount - 1));
+  pool.release_external(free);
+  check_vector(row, kCount - 1);
+}
+
+TEST_P(FlatMemoryLifetimeTest, SuccessfulSearchOwnsCompleteBatchResults) {
+  auto context = searcher_->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+  float query[2 * kDimension] = {};
+  for (size_t d = 0; d < kDimension; ++d) {
+    query[d] = value(3, d);
+    query[kDimension + d] = value(4, d);
+  }
+  ASSERT_EQ(0, searcher_->search_impl(
+                   query, IndexQueryMeta(IndexMeta::DT_FP32, kDimension), 2,
+                   context));
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t free = pool.capacity() - pool.used();
+  ASSERT_TRUE(pool.try_charge_workspace(free));
+  EXPECT_NO_THROW({
+    EXPECT_EQ(key(3), context->result(0).at(0).key());
+    EXPECT_EQ(key(4), context->mutable_result(1)->at(0).key());
+  });
+  pool.release_external(free);
+}
+
+TEST_P(FlatMemoryLifetimeTest, ColumnBatchEvaluatesFilterOncePerRow) {
+  if (!std::get<1>(GetParam())) return;
+  ASSERT_EQ(0, searcher_->unload());
+  Params params;
+  params.set("proxima.flat.read_block_size", 128U);
+  ASSERT_EQ(0, searcher_->init(params));
+  ASSERT_EQ(0, searcher_->load(storage_, nullptr));
+  // The batch exceeds a 64 KiB transpose tile, with a single-query tail.
+  constexpr size_t queries = 64 * 1024 / (kDimension * sizeof(float)) + 1;
+  const auto qmeta = IndexQueryMeta(IndexMeta::DT_FP32, kDimension);
+  std::vector<float> data(queries * kDimension);
+  for (size_t row = 0; row < queries; ++row)
+    for (size_t d = 0; d < kDimension; ++d)
+      data[row * kDimension + d] = value(kCount - 1, d);
+  auto context = searcher_->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+
+  // Exercise empty results, an isolated column lane, and the row-major tail.
+  for (size_t kept : {kCount, size_t{1}, kCount - 1}) {
+    const bool has_match = kept < kCount;
+    const float delta = value(kCount - 1, 0) - value(kept, 0);
+    size_t calls = 0;
+    context->set_filter([&](uint64_t id) {
+      ++calls;
+      return !has_match || id != key(kept);
+    });
+    ASSERT_EQ(0, searcher_->search_impl(data.data(), qmeta, queries, context));
+    EXPECT_EQ(kCount, calls);
+    for (size_t q = 0; q < queries; ++q) {
+      const auto &result = context->result(q);
+      ASSERT_EQ(has_match ? 1u : 0u, result.size());
+      if (has_match) {
+        EXPECT_EQ(key(kept), result.front().key());
+        EXPECT_FLOAT_EQ(kDimension * delta * delta, result.front().score());
+      }
+    }
+  }
+}
+
+TEST(FlatBatchSearchTest, SelectiveRowBatchFitsTightBudget) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  const std::string path = "tight-row-batch.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup =
+      ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+  constexpr size_t dimension = 8, count = 8192;
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension);
+  for (size_t row = 0; row < count; ++row) {
+    NumericalVector<float> data(dimension);
+    std::fill(data.begin(), data.end(), row);
+    ASSERT_TRUE(holder->emplace(row, std::move(data)));
+  }
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, Params{});
+  meta.set_major_order(IndexMeta::MO_ROW);
+  auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, builder->init(meta, {}));
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+  ASSERT_EQ(0, dumper->close());
+  builder.reset();
+  holder.reset();
+
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+  ASSERT_EQ(0, searcher->init({}));
+  ASSERT_EQ(0, searcher->load(storage, nullptr));
+  auto ctx = searcher->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ctx->set_topk(1);
+  size_t seen = 0;
+  ctx->set_filter([&](uint64_t key) {
+    ++seen;
+    return key != 125;
+  });
+  const float query[2 * dimension]{};
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
+  MemoryReservation pressure;
+  ASSERT_GT(pool.available(), 32UL << 10);
+  pressure.add(pool.available() - (32UL << 10));
+  ASSERT_EQ(0, searcher->search_impl(query, qmeta, 2, ctx));
+  EXPECT_EQ(count, seen);
+  for (size_t q = 0; q < 2; ++q) {
+    ASSERT_EQ(1u, ctx->result(q).size());
+    EXPECT_EQ(125u, ctx->result(q)[0].key());
+    EXPECT_FLOAT_EQ(dimension * 125 * 125, ctx->result(q)[0].score());
+  }
+}
+
+TEST(FlatBatchSearchTest, CandidateReadFailureDoesNotPublishPartialBatch) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  const std::string path = "candidate-read-failure.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup =
+      ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+  constexpr size_t dimension = 512, count = 33;
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension);
+  for (size_t row = 0; row < count; ++row) {
+    NumericalVector<float> data(dimension);
+    std::fill(data.begin(), data.end(), static_cast<float>(row));
+    ASSERT_TRUE(holder->emplace(row, std::move(data)));
+  }
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  meta.set_major_order(IndexMeta::MO_COLUMN);
+  auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, builder->init(meta, {}));
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+  ASSERT_EQ(0, dumper->close());
+  builder.reset();
+  holder.reset();
+
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+  ASSERT_EQ(0, searcher->init({}));
+  ASSERT_EQ(0, searcher->load(storage, nullptr));
+  ASSERT_NE(nullptr, searcher->create_provider());
+
+  auto context = searcher->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+  float query[2 * dimension]{};
+  std::fill_n(query, dimension, 32);
+  const auto qmeta = IndexQueryMeta(IndexMeta::DT_FP32, dimension);
+  // Row 32 is the mmap row-major tail. Row 0 requires a 2 KiB workspace to
+  // decode one vector from the column-major prefix.
+  const std::vector<std::vector<uint64_t>> keys{{32}, {0}};
+  const auto search = [&] {
+    return searcher->search_bf_by_p_keys_impl(query, keys, qmeta, 2, context);
+  };
+  const auto check_results = [&] {
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const auto &docs = context->result(i);
+      ASSERT_EQ(1u, docs.size());
+      EXPECT_EQ(keys[i][0], docs[0].key());
+      EXPECT_FLOAT_EQ(0, docs[0].score());
+    }
+  };
+  ASSERT_EQ(0, search());
+  ASSERT_NO_FATAL_FAILURE(check_results());
+
+  size_t filtered = 0;
+  context->set_filter([&](uint64_t) {
+    ++filtered;
+    EXPECT_TRUE(context->result(0).empty());
+    EXPECT_TRUE(context->result(1).empty());
+    return false;
+  });
+  {
+    MemoryReservation pressure;
+    ASSERT_GT(pool.available(), 1024u);
+    pressure.add(pool.available() - 1024u);
+    const auto before = pool.external_used();
+    EXPECT_EQ(IndexError_NoMemory, search());
+    EXPECT_EQ(2u, filtered);
+    EXPECT_TRUE(context->result(0).empty());
+    EXPECT_TRUE(context->result(1).empty());
+    EXPECT_LE(pool.external_used(), before);
+  }
+  context->reset_filter();
+  ASSERT_EQ(0, search());
+  ASSERT_NO_FATAL_FAILURE(check_results());
 }
 
 TEST_P(FlatMemoryLifetimeTest, CallerBlocksSurviveProviderAndLaterReads) {
@@ -103,6 +323,12 @@ TEST_P(FlatMemoryLifetimeTest, CallerBlocksSurviveProviderAndLaterReads) {
   ASSERT_EQ(0, provider->get_vector(key(3), first));
   copy = first;
   ASSERT_EQ(0, provider->get_vector(key(kCount - 1), tail));
+  if (storage_->name() == "MMapFileReadStorage") {
+    EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, tail.type_);
+    if (!std::get<1>(GetParam())) {
+      EXPECT_EQ(IndexStorage::MemoryBlock::MBT_MMAP, first.type_);
+    }
+  }
   provider.reset();
   first.reset();
   check_vector(copy.data(), 3);

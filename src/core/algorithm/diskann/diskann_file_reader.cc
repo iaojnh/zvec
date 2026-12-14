@@ -318,6 +318,16 @@ int setup_io_ctx(IOContext &ctx) {
   return setup_io_ctx(ctx, /*report_failure=*/true);
 }
 
+static void set_search_workspace(IOContext ctx, size_t bytes) {
+#if defined(__linux__) && !defined(__ANDROID__)
+  if (bytes && ctx && ctx->type == ailego::IOBackendType::kIoUring)
+    ctx->ring.set_read_workspace_size(bytes);
+#else
+  (void)ctx;
+  (void)bytes;
+#endif
+}
+
 static int prepare_bypass_read_context(IOContext &ctx) {
   if (ctx) return 0;
 #if !defined(_WIN32) && !defined(_WIN64)
@@ -408,9 +418,10 @@ static int execute_one_pread(int fd, const AlignedRead &req,
   return 0;
 }
 
-static int execute_io_pread(int fd, std::vector<AlignedRead> &read_reqs) {
-  for (const auto &req : read_reqs) {
-    int ret = execute_one_pread(fd, req);
+static int execute_io_pread(int fd, const AlignedRead *read_reqs,
+                            size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    int ret = execute_one_pread(fd, read_reqs[i]);
     if (ret != 0) {
       return ret;
     }
@@ -484,12 +495,12 @@ static void prepare_libaio_request(IoBackend &ctx, struct iocb *cb, int fd,
   offset += ailego::BudgetedMappedBuffer::mapping_size(read.len);
 }
 
-int execute_io_libaio(IoBackend &ctx, int fd,
-                      std::vector<AlignedRead> &read_reqs, uint64_t n_retries) {
+int execute_io_libaio(IoBackend &ctx, int fd, const AlignedRead *read_reqs,
+                      size_t count, uint64_t n_retries) {
   if (ctx.aio_active) return IndexError_InvalidArgument;
   if (!ctx.aio_ctx || ctx.aio_quarantined)
-    return execute_io_pread(fd, read_reqs);
-  const size_t batch_size = std::min<size_t>(read_reqs.size(), MAX_EVENTS);
+    return execute_io_pread(fd, read_reqs, count);
+  const size_t batch_size = std::min<size_t>(count, MAX_EVENTS);
   ailego::OptionalBudgetedVector<iocb_t *> cbs;
   ailego::OptionalBudgetedVector<io_event_t> evts;
   ailego::OptionalBudgetedVector<struct iocb> cb;
@@ -506,18 +517,17 @@ int execute_io_libaio(IoBackend &ctx, int fd,
     cb.resize(batch_size);
     seen.resize(batch_size);
   } catch (const std::bad_alloc &) {
-    return execute_io_pread(fd, read_reqs);
+    return execute_io_pread(fd, read_reqs, count);
   }
 
-  const uint64_t iters =
-      DiskAnnUtil::div_round_up(read_reqs.size(), MAX_EVENTS);
+  const uint64_t iters = DiskAnnUtil::div_round_up(count, MAX_EVENTS);
   for (uint64_t iter = 0; iter < iters; iter++) {
     const size_t n_ops =
-        std::min<size_t>(read_reqs.size() - iter * MAX_EVENTS, MAX_EVENTS);
-    const auto *batch = read_reqs.data() + iter * MAX_EVENTS;
+        std::min<size_t>(count - iter * MAX_EVENTS, MAX_EVENTS);
+    const auto *batch = read_reqs + iter * MAX_EVENTS;
     if (!prepare_libaio_staging(ctx, batch, n_ops)) {
       finish_libaio_reads(ctx);
-      return execute_io_pread(fd, read_reqs);
+      return execute_io_pread(fd, read_reqs, count);
     }
     size_t offset = 0;
     for (size_t i = 0; i < n_ops; ++i) {
@@ -582,7 +592,7 @@ int execute_io_libaio(IoBackend &ctx, int fd,
         // The context quarantines the staging buffer until it can be drained.
         return IndexError_Runtime;
       }
-      return execute_io_pread(fd, read_reqs);
+      return execute_io_pread(fd, read_reqs, count);
     }
 
     // Phase 3: verify every harvested event. Completion order is unspecified,
@@ -594,7 +604,7 @@ int execute_io_libaio(IoBackend &ctx, int fd,
       if (cb_it == cbs.begin() + submitted || seen[cb_it - cbs.begin()]) {
         LOG_ERROR("aio completion %zu did not identify a new request", i);
         if (!reset_aio_context(ctx)) return IndexError_Runtime;
-        return execute_io_pread(fd, read_reqs);
+        return execute_io_pread(fd, read_reqs, count);
       }
 
       size_t request_index = static_cast<size_t>(cb_it - cbs.begin());
@@ -615,7 +625,7 @@ int execute_io_libaio(IoBackend &ctx, int fd,
     ctx.aio_active = false;
     if (!submission_ok || !all_ok) {
       finish_libaio_reads(ctx);
-      return execute_io_pread(fd, read_reqs);
+      return execute_io_pread(fd, read_reqs, count);
     }
     for (size_t i = 0; i < n_ops; ++i) {
       std::memcpy(batch[i].buf, cb[i].u.c.buf, batch[i].len);
@@ -624,39 +634,99 @@ int execute_io_libaio(IoBackend &ctx, int fd,
 
   return 0;
 }
+
+int execute_io_libaio(IoBackend &ctx, int fd,
+                      std::vector<AlignedRead> &requests, uint64_t n_retries) {
+  return execute_io_libaio(ctx, fd, requests.data(), requests.size(),
+                           n_retries);
+}
 #endif
 
-int execute_io(IOContext ctx, int fd, std::vector<AlignedRead> &read_reqs,
-               uint64_t n_retries = 0) {
+#if defined(__linux__) && !defined(__ANDROID__)
+bool DiskAnnReadReserve::open() {
+  if (!ring_.setup(1)) return false;
+  if (!ring_.prepare_search_read(ailego::kVectorPageSize,
+                                 ailego::kVectorPageSize)) {
+    close();
+    return false;
+  }
+  return true;
+}
+
+void DiskAnnReadReserve::close() {
+  ring_.teardown();
+}
+
+size_t DiskAnnReadReserve::read(int fd, const AlignedRead *requests,
+                                size_t count) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ring_.is_valid()) return 0;
+  for (size_t i = 0; i < count; ++i) {
+    const auto &req = requests[i];
+    const uint64_t expected = req.expected_len ? req.expected_len : req.len;
+    if (!req.buf || !req.len || expected > req.len || req.len % 512 ||
+        req.offset % 512 || reinterpret_cast<uintptr_t>(req.buf) % 512 ||
+        req.len > UINT32_MAX || req.offset > UINT64_MAX - req.len)
+      return i;
+    const size_t page_size = ailego::kVectorPageSize;
+    // Splitting must still verify a short completion on its final read.
+    if (expected <= (req.len - 1) / page_size * page_size) return i;
+    auto *dest = static_cast<char *>(req.buf);
+    // A BP plan may have coalesced adjacent pages. Keep this ring's backing
+    // bounded to one page, including an aligned read at the end of a file.
+    for (uint64_t off = 0; off < req.len; off += page_size) {
+      const auto len = std::min<uint64_t>(req.len - off, page_size);
+      AlignedRead page(req.offset + off, len, dest + off,
+                       std::min(len, expected - off));
+      if (ring_.execute(fd, &page, 1) != 0) return i;
+    }
+  }
+  return count;
+}
+#endif
+
+int LinuxAlignedFileReader::read_batch(const AlignedRead *read_reqs,
+                                       size_t count, IOContext ctx) {
+  if (file_desc == -1) {
+    LOG_ERROR("Attempt to read from invalid file descriptor");
+    return IndexError_Runtime;
+  }
 #if defined(__linux__) && !defined(__ANDROID__)
   // A missing asynchronous context falls back to synchronous pread.
   if (ctx == nullptr) {
-    return execute_io_pread(fd, read_reqs);
+    return execute_io_pread(file_desc, read_reqs, count);
   }
   // Dispatch based on the active backend.
   if (ctx->type == ailego::IOBackendType::kIoUring) {
     if (ctx->ring.has_pending_reads()) return IndexError_InvalidArgument;
-    int ret = ctx->ring.execute(fd, read_reqs);
+    size_t completed = 0;
+    int ret = ctx->ring.execute(file_desc, read_reqs, count, &completed);
     if (ret == 0) {
       return 0;
+    }
+    if (ret == ailego::IoUringRing::kReadWorkspaceUnavailable &&
+        read_reserve_) {
+      completed += read_reserve_->read(file_desc, read_reqs + completed,
+                                       count - completed);
+      if (completed == count) return 0;
     }
     // The kernel only ever writes into the ring-owned staging pool, never
     // into the caller's buffers, so a pread fallback can never race with
     // requests that are still in flight.
     LOG_WARN("io_uring execute failed; falling back to pread");
-    return execute_io_pread(fd, read_reqs);
+    return execute_io_pread(file_desc, read_reqs + completed,
+                            count - completed);
   }
 
   if (ctx->type == ailego::IOBackendType::kLibAio) {
-    return execute_io_libaio(*ctx, fd, read_reqs, n_retries);
+    return execute_io_libaio(*ctx, file_desc, read_reqs, count, 0);
   }
 
   // NONE backend — synchronous pread.
-  return execute_io_pread(fd, read_reqs);
+  return execute_io_pread(file_desc, read_reqs, count);
 #else
   (void)ctx;
-  (void)n_retries;
-  return execute_io_pread(fd, read_reqs);
+  return execute_io_pread(file_desc, read_reqs, count);
 #endif
 }
 
@@ -1058,9 +1128,7 @@ int LinuxAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     return 0;
   }
 #endif
-  int ret = execute_io(ctx, this->file_desc, read_reqs);
-
-  return ret;
+  return read_batch(read_reqs.data(), read_reqs.size(), ctx);
 }
 
 void LinuxAlignedFileReader::release_io_ctx(IOContext &ctx) {
@@ -1090,6 +1158,10 @@ void BufferPoolAlignedFileReader::open(const std::string &fname) {
 int BufferPoolAlignedFileReader::open_from_pool(const std::string &fname) {
   opened_ = false;
   bypass_reader_.close();
+#if defined(__linux__) && !defined(__ANDROID__)
+  bypass_reader_.read_reserve_ = nullptr;
+  read_reserve_.close();
+#endif
   if (!pool_) {
     return IndexError_InvalidArgument;
   }
@@ -1105,9 +1177,23 @@ int BufferPoolAlignedFileReader::open_from_pool(const std::string &fname) {
   return ret;
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+void BufferPoolAlignedFileReader::prepare_search_read_reserve() {
+  if (opened_ && !pool_->writable() &&
+      ailego::IOBackend::Instance().available() ==
+          ailego::IOBackendType::kIoUring &&
+      read_reserve_.open())
+    bypass_reader_.read_reserve_ = &read_reserve_;
+}
+#endif
+
 void BufferPoolAlignedFileReader::close() {
   opened_ = false;
   bypass_reader_.close();
+#if defined(__linux__) && !defined(__ANDROID__)
+  bypass_reader_.read_reserve_ = nullptr;
+  read_reserve_.close();
+#endif
   pool_.reset();
 }
 
@@ -1126,6 +1212,12 @@ static bool admit_graph_page(ailego::VecBufferPool &pool,
 
 int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
                                       IOContext &ctx, bool /*async*/) {
+  return read_for_search(read_reqs, ctx, 0);
+}
+
+int BufferPoolAlignedFileReader::read_for_search(
+    std::vector<AlignedRead> &read_reqs, IOContext &ctx,
+    size_t workspace_bytes) {
   if (!pool_ || !opened_) {
     LOG_ERROR("BufferPoolAlignedFileReader: backing file is not open");
     return IndexError_Runtime;
@@ -1188,6 +1280,7 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     if (!pool_->cache_enabled()) {
       const int status = prepare_bypass_read_context(ctx);
       if (status != 0) return status;
+      set_search_workspace(ctx, workspace_bytes);
       return bypass();
     }
 
@@ -1431,6 +1524,7 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     if (!bypass_requests.empty()) {
       const int status = prepare_bypass_read_context(ctx);
       if (status != 0) return status;
+      set_search_workspace(ctx, workspace_bytes);
       const int read_ret = bypass_reader_.read(bypass_requests, ctx);
       if (read_ret != 0) {
         return read_ret;
@@ -1468,6 +1562,9 @@ struct BufferReadBatch {
   std::shared_ptr<ailego::VecBufferPool> pool;
   const BufferPoolAlignedFileReader *owner{nullptr};
   PendingBatch native;
+#if defined(__linux__) && !defined(__ANDROID__)
+  size_t reusable_pages{0};
+#endif
   struct Page {
     ailego::block_id_t id;
     char *destination;
@@ -1594,6 +1691,63 @@ bool BufferPoolAlignedFileReader::try_submit_cached_nodes(
 int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
                                         std::vector<AlignedRead> &requests,
                                         IOContext &ctx) {
+  return submit_for_search(batch, requests, ctx, 0);
+}
+
+#if defined(__linux__) && !defined(__ANDROID__)
+// The caller validated read-only, disjoint, full-page destinations and bounded
+// the total number of pages. A plan allocation may have just been denied:
+// use the caller's destinations and a bounded list of cold pages.
+int BufferPoolAlignedFileReader::read_without_admission(
+    const std::vector<AlignedRead> &requests, IOContext &ctx,
+    size_t workspace_bytes) {
+  const size_t page_size = ailego::kVectorPageSize;
+  std::array<AlignedRead, MAX_IO_DEPTH> cold;
+  size_t count = 0;
+  struct Copy {
+    char *destination;
+    const void *source;
+  };
+  std::array<Copy, MAX_IO_DEPTH> duplicates;
+  size_t copies = 0;
+  for (const auto &request : requests) {
+    for (size_t offset = 0; offset < request.len; offset += page_size) {
+      const auto file_offset = request.offset + offset;
+      auto *destination = static_cast<char *>(request.buf) + offset;
+      const auto end = cold.begin() + count;
+      const auto prior = std::find_if(cold.begin(), end, [&](const auto &read) {
+        return read.offset == file_offset;
+      });
+      if (prior != end) {
+        duplicates[copies++] = {destination, prior->buf};
+        continue;
+      }
+      const ailego::block_id_t id = file_offset / page_size;
+      char *page = pool_->try_acquire_buffer(id);
+      if (!page && pool_->should_join_cache_path(id))
+        page = pool_->acquire_buffer(id);
+      if (page) {
+        std::memcpy(destination, page, page_size);
+        pool_->release_pages(&id, 1);
+      } else {
+        cold[count++] = AlignedRead(file_offset, page_size, destination);
+      }
+    }
+  }
+  if (!count) return 0;
+  set_search_workspace(ctx, workspace_bytes);
+  const int ret = bypass_reader_.read_batch(cold.data(), count, ctx);
+  if (ret != 0) return ret;
+  pool_->record_bypass_read(count * page_size, count);
+  for (size_t i = 0; i < copies; ++i)
+    std::memcpy(duplicates[i].destination, duplicates[i].source, page_size);
+  return 0;
+}
+#endif
+
+int BufferPoolAlignedFileReader::submit_for_search(
+    PendingBatch &batch, std::vector<AlignedRead> &requests, IOContext &ctx,
+    size_t workspace_bytes) {
   if (batch.has_async_requests()) return IndexError_InvalidArgument;
 #if defined(__linux__) && !defined(__ANDROID__)
   if (ctx && (ctx->aio_active || ctx->ring.has_pending_reads()))
@@ -1643,13 +1797,16 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
         full_pages = false;
     }
   }
-  const auto synchronous = [&] {
-    const int ret = read(requests, ctx);
+  const auto complete_synchronously = [&](int ret) {
     if (!ret) {
       batch.used_pread = true;
       batch.n_submitted = requests.size();
     }
     return ret;
+  };
+  const auto synchronous = [&] {
+    return complete_synchronously(
+        read_for_search(requests, ctx, workspace_bytes));
   };
   if (!pool_->cache_enabled() || !full_pages || occurrences > MAX_IO_DEPTH)
     return synchronous();
@@ -1693,11 +1850,25 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
       return 0;
     }
   }
+  bool cache_new_pages = true;
 #if defined(__linux__) && !defined(__ANDROID__)
-  if ((ctx && ctx->type == ailego::IOBackendType::kPread) ||
-      (!ctx && pool_->cache_enabled() &&
-       pool_->io_backend_type() == ailego::IOBackendType::kPread))
+  const auto read_under_pressure = [&] {
+    return complete_synchronously(
+        read_without_admission(requests, ctx, workspace_bytes));
+  };
+  if (workspace_bytes) {
+    // Give this frontier's I/O backing priority over installing new graph
+    // pages. Fully resident searches never reach this point.
+    if (!ctx && setup_io_ctx(ctx, /*report_failure=*/false) != 0)
+      return read_under_pressure();
+    if (ctx->type == ailego::IOBackendType::kIoUring)
+      cache_new_pages = ctx->ring.prepare_search_read(workspace_bytes,
+                                                      occurrences * page_size);
+  } else if ((ctx && ctx->type == ailego::IOBackendType::kPread) ||
+             (!ctx &&
+              pool_->io_backend_type() == ailego::IOBackendType::kPread)) {
     return synchronous();
+  }
 #elif !defined(_WIN32) && !defined(_WIN64)
   // In particular, preserve Darwin's native batched cache loader instead of
   // replacing it with the portable file reader's scalar pread fallback.
@@ -1707,22 +1878,35 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
   try {
     // Overlap is optional. Do not wait for cache capacity that a
     // synchronous read can bypass.
-    plan = std::allocate_shared<BufferReadBatch>(
-        ailego::OptionalBudgetedAllocator<BufferReadBatch>{});
-    plan->pool = pool_;
-    plan->owner = this;
-    plan->pages.reserve(occurrences);
-    plan->pieces.reserve(occurrences);
-    plan->order.reserve(occurrences);
-    plan->ends.reserve(occurrences);
-    plan->ready.reserve(requests.size());
+#if defined(__linux__) && !defined(__ANDROID__)
+    plan = std::move(batch.idle_buffer);
+    if (plan &&
+        (!workspace_bytes || plan.use_count() != 1 || plan->pool != pool_ ||
+         plan->owner != this || plan->reusable_pages < occurrences))
+      plan.reset();
+#endif
+    if (!plan) {
+      plan = std::allocate_shared<BufferReadBatch>(
+          ailego::OptionalBudgetedAllocator<BufferReadBatch>{});
+      plan->pool = pool_;
+      plan->owner = this;
+      plan->pages.reserve(occurrences);
+      plan->pieces.reserve(occurrences);
+      plan->order.reserve(occurrences);
+      plan->ends.reserve(occurrences);
+      plan->ready.reserve(occurrences);
+      plan->remaining.reserve(occurrences);
+#if defined(__linux__) && !defined(__ANDROID__)
+      if (workspace_bytes) plan->reusable_pages = occurrences;
+#endif
+      plan->io_memory.add_for_allocation<false>(
+          occurrences * sizeof(AlignedRead),
+          [&] { plan->reads.reserve(occurrences); });
+      plan->io_memory.add_for_allocation<false>(
+          occurrences * sizeof(uint32_t),
+          [&] { plan->completed.reserve(occurrences); });
+    }
     plan->remaining.resize(requests.size());
-    plan->io_memory.add_for_allocation<false>(
-        occurrences * sizeof(AlignedRead),
-        [&] { plan->reads.reserve(occurrences); });
-    plan->io_memory.add_for_allocation<false>(
-        occurrences * sizeof(uint32_t),
-        [&] { plan->completed.reserve(occurrences); });
     for (size_t r = 0; r < requests.size(); ++r) {
       const auto &request = requests[r];
       plan->remaining[r] = request.len / page_size;
@@ -1746,7 +1930,7 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
           plan->finish(i);
           continue;
         }
-        if (admit_graph_page(*pool_, page.id)) {
+        if (cache_new_pages && admit_graph_page(*pool_, page.id)) {
           const auto claim = pool_->claim_read_page(page.id, page.claimed);
           if (claim == ailego::VecBufferPool::ReadPageClaim::kJoin) {
             // Join the existing page load; do not issue duplicate disk I/O.
@@ -1783,6 +1967,9 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
     }
   } catch (const std::bad_alloc &) {
     plan.reset();
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (workspace_bytes) return read_under_pressure();
+#endif
     return synchronous();
   }
   if (!plan->reads.empty()) {
@@ -1804,7 +1991,13 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
       }
     }
     pool_->record_bypass_recheck(rechecked, 0);
+    set_search_workspace(ctx, workspace_bytes);
+#if defined(__linux__) && !defined(__ANDROID__)
+    const int ret = bypass_reader_.submit_impl(plan->native, plan->reads, ctx,
+                                               /*plan_owns_requests=*/true);
+#else
     const int ret = bypass_reader_.submit(plan->native, plan->reads, ctx);
+#endif
     if (ret) return ret;
   } else {
     plan->native.used_pread = true;
@@ -1869,7 +2062,21 @@ int BufferPoolAlignedFileReader::get_completed(
   completed_indices.assign(plan->ready.begin(), plan->ready.end());
   plan->ready.clear();
   batch.n_reaped += completed_indices.size();
-  if (batch.n_reaped == batch.n_submitted) batch.buffer.reset();
+  if (batch.n_reaped == batch.n_submitted) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (plan->reusable_pages && plan.use_count() == 2) {
+      plan->pages.clear();
+      plan->pieces.clear();
+      plan->remaining.clear();
+      plan->order.clear();
+      plan->ends.clear();
+      plan->reads.clear();
+      plan->completed.clear();
+      batch.idle_buffer = std::move(batch.buffer);
+    }
+#endif
+    batch.buffer.reset();
+  }
   return completed_indices.size();
 }
 
@@ -1882,6 +2089,13 @@ void BufferPoolAlignedFileReader::release_io_ctx(IOContext &ctx) {
 int LinuxAlignedFileReader::submit(PendingBatch &batch,
                                    std::vector<AlignedRead> &read_reqs,
                                    IOContext &ctx) {
+  return submit_impl(batch, read_reqs, ctx, /*plan_owns_requests=*/false);
+}
+
+int LinuxAlignedFileReader::submit_impl(PendingBatch &batch,
+                                        std::vector<AlignedRead> &read_reqs,
+                                        IOContext &ctx,
+                                        bool plan_owns_requests) {
   if ((ctx && (ctx->aio_active || ctx->ring.has_pending_reads())) ||
       batch.has_async_requests())
     return IndexError_InvalidArgument;
@@ -1905,8 +2119,10 @@ int LinuxAlignedFileReader::submit(PendingBatch &batch,
   if (read_reqs.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
     return IndexError_InvalidArgument;
   const auto n_ops = static_cast<uint32_t>(read_reqs.size());
-  const auto read_synchronously = [&] {
-    const int ret = execute_io_pread(this->file_desc, read_reqs);
+  const auto read_synchronously = [&](bool try_ring = false) {
+    const int ret = try_ring
+                        ? read_batch(read_reqs.data(), n_ops, ctx)
+                        : execute_io_pread(file_desc, read_reqs.data(), n_ops);
     if (ret == 0) {
       batch.used_pread = true;
       batch.n_submitted = n_ops;
@@ -1917,19 +2133,25 @@ int LinuxAlignedFileReader::submit(PendingBatch &batch,
     return read_synchronously();
 
   if (ctx->type == ailego::IOBackendType::kIoUring) {
-    if (n_ops > ailego::kIoUringMaxBatch) return read_synchronously();
-    try {
-      batch.ring_reads.assign(read_reqs.begin(), read_reqs.end());
-    } catch (const std::bad_alloc &) {
-      return read_synchronously();
+    const bool search = ctx->ring.has_read_workspace();
+    if (n_ops > ailego::kIoUringMaxBatch) return read_synchronously(search);
+    if (!plan_owns_requests) {
+      try {
+        batch.ring_reads.assign(read_reqs.begin(), read_reqs.end());
+      } catch (const std::bad_alloc &) {
+        return read_synchronously(search);
+      }
     }
     const int ret =
         ctx->ring.submit_reads(file_desc, read_reqs.data(), read_reqs.size());
     if (ret != 0) {
       batch.ring_reads.clear();
+      if (search && ret == ailego::IoUringRing::kReadWorkspaceUnavailable)
+        return read_synchronously(true);
       LOG_WARN("submit: io_uring submission failed; falling back to pread");
       return read_synchronously();
     }
+    batch.plan_ring_reads = plan_owns_requests ? read_reqs.data() : nullptr;
     ctx->ring_batch = &batch;
     batch.n_submitted = n_ops;
     return 0;
@@ -2074,13 +2296,16 @@ int LinuxAlignedFileReader::get_completed(
     std::array<uint32_t, ailego::kIoUringMaxBatch> indices{};
     const int count = ctx->ring.get_completed_reads(
         std::max(0, min_completed), indices.data(), indices.size());
+    auto *requests = batch.plan_ring_reads ? batch.plan_ring_reads
+                                           : batch.ring_reads.data();
     if (count < 0) {
       // The ring has drained or quarantined its staging. Retry only requests
       // that were not delivered by an earlier call to get_completed().
       ctx->ring_batch = nullptr;
       batch.n_reaped = batch.n_submitted;
-      for (uint32_t index = 0; index < batch.ring_reads.size(); ++index) {
-        const auto &request = batch.ring_reads[index];
+      batch.plan_ring_reads = nullptr;
+      for (uint32_t index = 0; index < batch.n_submitted; ++index) {
+        const auto &request = requests[index];
         if (!request.buf) continue;
         const int status = execute_one_pread(file_desc, request);
         if (status != 0) {
@@ -2094,10 +2319,10 @@ int LinuxAlignedFileReader::get_completed(
       return static_cast<int>(completed_indices.size());
     }
     completed_indices.assign(indices.begin(), indices.begin() + count);
-    for (const auto index : completed_indices)
-      batch.ring_reads[index].buf = nullptr;
+    for (const auto index : completed_indices) requests[index].buf = nullptr;
     batch.n_reaped += count;
     if (batch.n_reaped == batch.n_submitted) {
+      batch.plan_ring_reads = nullptr;
       ctx->ring_batch = nullptr;
       batch.ring_reads.clear();
     }

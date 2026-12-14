@@ -19,6 +19,7 @@
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
+#include <zvec/core/framework/index_ordinal_access.h>
 #include <zvec/core/framework/index_provider.h>
 
 namespace zvec {
@@ -36,54 +37,22 @@ class SequentialIteratorHolder {
       IndexHolder::Iterator::Pointer *iter) = 0;
 };
 
-// Internal, optional capability; does not change the public IndexHolder ABI.
-// The source must remain immutable and outlive its readers. Ordinals refer to
-// the holder's iteration order, not its keys. Each reader is single-threaded.
-class OrdinalAccessHolder : public SequentialIteratorHolder {
- public:
-  class Reader {
-   public:
-    using Pointer = std::unique_ptr<Reader>;
-    virtual ~Reader() = default;
-
-    // On success, data is valid until the next read/reset or reader
-    // destruction. Consumers must copy it before then; it may be a provider's
-    // scratch buffer.
-    virtual int read(size_t ordinal, uint64_t *key, const void **data) = 0;
-
-    // Release the current provider/buffers, retaining the ordinal mapping so
-    // that a later dump can read the source again.
-    virtual void reset() = 0;
-  };
-
-  ~OrdinalAccessHolder() override = default;
-
-  // All errors must leave reader unchanged. NotImplemented must consume no
-  // source data; other errors are not a request to fall back to
-  // materialization.
-  virtual int create_ordinal_reader(Reader::Pointer *reader) = 0;
-
-  int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer * /*iter*/) override {
-    return IndexError_NotImplemented;
-  }
-};
-
 inline int CreateHolderIterator(IndexHolder *holder,
-                                IndexHolder::Iterator::Pointer *out) {
+                                IndexHolder::Iterator::Pointer *out,
+                                int null_error = IndexError_Runtime) {
   if (!holder || !out) return IndexError_InvalidArgument;
   if (auto *sequential = dynamic_cast<SequentialIteratorHolder *>(holder)) {
     IndexHolder::Iterator::Pointer candidate;
     const int ret = sequential->create_sequential_iterator(&candidate);
     if (ret != IndexError_NotImplemented) {
       if (ret != 0) return ret;
-      if (!candidate) return IndexError_Runtime;
+      if (!candidate) return null_error;
       *out = std::move(candidate);
       return 0;
     }
   }
   auto candidate = holder->create_iterator();
-  if (!candidate) return IndexError_Runtime;
+  if (!candidate) return null_error;
   *out = std::move(candidate);
   return 0;
 }

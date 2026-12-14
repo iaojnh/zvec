@@ -47,13 +47,20 @@ class IndexBuilder : public IndexRunner {
     return IndexError_NotImplemented;
   }
 
+  //! Whether train and build may both iterate the same input.
+  virtual bool needs_two_pass_holder() const {
+    return true;
+  }
+
   //! Train and build the index
   static int TrainAndBuild(const IndexBuilder::Pointer &builder,
                            IndexHolder::Pointer holder) {
-    auto two_pass_holder = IndexHelper::MakeTwoPassHolder(std::move(holder));
-    int ret = builder->train(two_pass_holder);
+    if (builder->needs_two_pass_holder()) {
+      holder = IndexHelper::MakeTwoPassHolder(std::move(holder));
+    }
+    int ret = builder->train(holder);
     if (ret == 0) {
-      ret = builder->build(std::move(two_pass_holder));
+      ret = builder->build(std::move(holder));
     }
     return ret;
   }
