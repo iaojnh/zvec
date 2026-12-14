@@ -18,6 +18,7 @@
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_factory.h>
 #include "utility/graph_scratch_target.h"
+#include "utility/mapped_vector_holder.h"
 #include "diskann_algorithm.h"
 #include "diskann_builder_entity.h"
 
@@ -69,10 +70,12 @@ class DiskAnnBuilder : public IndexBuilder, public GraphScratchTarget {
 
  private:
   int train_quantized_data(IndexThreads::Pointer threads);
-  int generate_quantized_data(IndexThreads::Pointer threads);
+  int generate_quantized_data(
+      IndexThreads::Pointer threads,
+      const MappedVectorHolder::Mapping *mapped = nullptr);
 
-  void encode_pq_batch(const uint8_t *block_data, uint64_t block_start_id,
-                       uint64_t begin, uint64_t end);
+  void encode_pq_batch(const uint8_t *block_data, size_t row_stride,
+                       uint64_t block_start_id, uint64_t begin, uint64_t end);
   int build_internal(IndexThreads::Pointer threads);
   int prune_internal(IndexThreads::Pointer threads);
 

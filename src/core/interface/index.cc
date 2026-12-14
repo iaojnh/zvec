@@ -22,7 +22,6 @@
 #include <ailego/pattern/defer.h>
 #include <magic_enum/magic_enum.hpp>
 #include <turbo/quantizer/quantizer.h>
-#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
@@ -1819,8 +1818,7 @@ int Index::merge_impl(const std::vector<Index::Pointer> &indexes,
   const auto can_map_graph = [&] {
     if (graph_scratch_target.empty() || !allow_deferred_dump || !storage_ ||
         param_.index_type != IndexType::kDiskAnn ||
-        storage_->name() != "FileReadStorage" ||
-        !ailego::StagedPath::supported()) {
+        storage_->name() != "FileReadStorage") {
       return false;
     }
     bool has_diskann = false;
@@ -1837,10 +1835,16 @@ int Index::merge_impl(const std::vector<Index::Pointer> &indexes,
     }
     return has_diskann;
   };
+  core::GraphScratchTarget *scratch_target = nullptr;
   if (can_map_graph()) {
-    auto *target = dynamic_cast<core::GraphScratchTarget *>(builder_.get());
-    if (target) target->set_graph_scratch_target(graph_scratch_target);
+    scratch_target = dynamic_cast<core::GraphScratchTarget *>(builder_.get());
+    if (scratch_target) {
+      scratch_target->set_graph_scratch_target(graph_scratch_target);
+    }
   }
+  AILEGO_DEFER([&] {
+    if (scratch_target) scratch_target->set_graph_scratch_target({});
+  });
   const bool is_buffer_pool_storage =
       storage_ && (storage_->name() == "BufferStorage" ||
                    storage_->name() == "BufferReadStorage");

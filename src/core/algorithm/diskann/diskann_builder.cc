@@ -28,12 +28,12 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/interface/index_factory.h>
 #include "algorithm/cluster/vector_mean.h"
+#include "utility/mapped_vector_holder.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/owned_vector_holder.h"
 #include "utility/prefix_index_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "diskann_context.h"
-#include "diskann_mapped_graph_holder.h"
 #include "diskann_params.h"
 #include "diskann_util.h"
 
@@ -486,7 +486,8 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
   return 0;
 }
 
-int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
+int DiskAnnBuilder::generate_quantized_data(
+    IndexThreads::Pointer threads, const MappedVectorHolder::Mapping *mapped) {
   LOG_INFO("Starting PQ Generate: Query Memory Limit: %lf, Chunk Num: %u",
            memory_limit_, pq_chunk_num_);
 
@@ -497,9 +498,49 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
     return IndexError_NoReady;
   }
 
-  size_t num_vecs = holder_->count();
+  const size_t num_vecs = holder_->count();
+  const size_t elem_size = build_meta_.element_size();
   auto &codes = entity_.block_compressed_data();
   codes.resize(num_vecs * pq_chunk_num_);
+
+  const size_t thread_count =
+      threads ? std::max<size_t>(1, threads->count()) : 1;
+
+  if (mapped != nullptr) {
+    if (!mapped->data() || mapped->count() != num_vecs ||
+        mapped->stride() < elem_size) {
+      return IndexError_Mismatch;
+    }
+    const auto *base = static_cast<const uint8_t *>(mapped->data());
+    const size_t stride = mapped->stride();
+    if (thread_count > 1) {
+      auto task_group = threads->make_group();
+      if (!task_group) {
+        LOG_ERROR("Failed to create task group");
+        return IndexError_Runtime;
+      }
+      // Each worker borrows mapped->data() until it finishes, even on partial
+      // submission failure.
+      AILEGO_DEFER([&] { task_group->wait_finish(); });
+      const size_t stripe = DiskAnnUtil::div_round_up(num_vecs, thread_count);
+      for (size_t t = 0; t < thread_count; ++t) {
+        const uint64_t begin = t * stripe;
+        const uint64_t end = std::min<uint64_t>(begin + stripe, num_vecs);
+        if (begin >= end) {
+          break;
+        }
+        task_group->submit(ailego::Closure::New(
+            this, &DiskAnnBuilder::encode_pq_batch, base, stride,
+            static_cast<uint64_t>(0), begin, end));
+      }
+    } else {
+      encode_pq_batch(base, stride, 0, 0, num_vecs);
+    }
+
+    size_t pq_time = timer.milli_seconds();
+    LOG_INFO("Generate Quantized Data Done (mapped), time: %zu ms", pq_time);
+    return 0;
+  }
 
   IndexHolder::Iterator::Pointer iter;
   if (const int iter_ret = CreateHolderIterator(holder_.get(), &iter);
@@ -508,9 +549,6 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
     return iter_ret;
   }
 
-  const size_t elem_size = build_meta_.element_size();
-  const size_t thread_count =
-      threads ? std::max<size_t>(1, threads->count()) : 1;
   constexpr size_t kEncodeMemoryBudget = 4u * 1024u * 1024u;
   const size_t batch_size =
       std::min(num_vecs, std::max<size_t>(1, kEncodeMemoryBudget / elem_size));
@@ -551,10 +589,11 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
         task_group->submit(
             ailego::Closure::New(this, &DiskAnnBuilder::encode_pq_batch,
                                  static_cast<const uint8_t *>(block.data()),
-                                 static_cast<uint64_t>(id), begin, end));
+                                 elem_size, static_cast<uint64_t>(id), begin,
+                                 end));
       }
     } else {
-      encode_pq_batch(block.data(), id, 0, cur);
+      encode_pq_batch(block.data(), elem_size, id, 0, cur);
     }
 
     id += cur;
@@ -574,13 +613,12 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
 }
 
 void DiskAnnBuilder::encode_pq_batch(const uint8_t *block_data,
-                                     uint64_t block_start_id, uint64_t begin,
-                                     uint64_t end) {
-  const size_t elem_size = build_meta_.element_size();
+                                     size_t row_stride, uint64_t block_start_id,
+                                     uint64_t begin, uint64_t end) {
   auto &codes = entity_.block_compressed_data();
   for (uint64_t i = begin; i < end; ++i) {
     quantizer_->quantize_data(
-        block_data + i * elem_size,
+        block_data + i * row_stride,
         codes.data() + (block_start_id + i) * pq_chunk_num_);
   }
 }
@@ -806,10 +844,10 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   }
 
   // The graph may need an owned snapshot of temporary iterator buffers.
-  // Keep holder_ as the original source for PQ encoding and deferred dump
-  // reads.
+  // Keep holder_ as the original source for deferred dump reads (and PQ
+  // encoding when no mapped snapshot is created).
   IndexHolder::Pointer graph_holder = holder;
-  std::shared_ptr<DiskAnnMappedGraphHolder::Mapping> mapping;
+  std::shared_ptr<MappedVectorHolder::Mapping> mapping;
   std::shared_ptr<const void> lifetime;
   auto *stable = dynamic_cast<StableVectorHolder *>(holder.get());
   int ret = stable ? stable->retain_stable_data(&lifetime)
@@ -820,8 +858,8 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
         "Using stable source vectors for graph: count=%zu, saved_bytes=%zu",
         holder->count(), holder->count() * raw_meta_.element_size());
   } else if (ret == IndexError_NotImplemented && !scratch_target.empty()) {
-    ret = DiskAnnMappedGraphHolder::CopyFrom(holder, scratch_target,
-                                             &graph_holder, &mapping);
+    ret = MappedVectorHolder::CopyFrom(holder, scratch_target, &graph_holder,
+                                       &mapping);
     if (ret != 0) return ret;
     lifetime = mapping;
     LOG_INFO("Mapped DiskANN graph vectors: count=%zu, stride=%zu, bytes=%zu",
@@ -893,20 +931,22 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     return ret;
   }
 
-  // All graph workers have joined. Subsequent stages consume holder_, so
-  // release the vector copy or borrowed view before allocating PQ buffers.
+  // All graph workers have joined. Release the vector pointer table before PQ
+  // encoding, but reuse the contiguous mapped snapshot for PQ encoding so we
+  // avoid re-scanning source DiskANN sectors. Always release the scratch
+  // mapping before dump() writes the final output file.
   entity_.release_vectors();
+  LOG_INFO("Start to generate quantized data");
+  ret = generate_quantized_data(threads, mapping.get());
+  if (ailego_unlikely(ret != 0)) {
+    return ret;
+  }
   if (mapping) {
-    ret = DiskAnnMappedGraphHolder::Mapping::Release(&mapping);
+    ret = MappedVectorHolder::Mapping::Release(&mapping);
     if (ret != 0) {
       LOG_ERROR("Failed to release DiskANN graph scratch: %d", ret);
       return ret;
     }
-  }
-  LOG_INFO("Start to generate quantized data");
-  ret = generate_quantized_data(threads);
-  if (ailego_unlikely(ret != 0)) {
-    return ret;
   }
 
   state_ = BUILD_STATE_BUILT;

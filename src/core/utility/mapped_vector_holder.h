@@ -26,18 +26,30 @@
 
 namespace zvec::core {
 
-// Graph-only snapshot for iterators that reuse a row buffer. The mapping
-// outlives the key table, which is needed only until add_vector() finishes.
-class DiskAnnMappedGraphHolder final : public IndexHolder,
-                                       public StableVectorHolder {
+// Read-only file-backed snapshot for sources whose iterator reuses a row
+// buffer. The mapping outlives the key table, which is needed only until row
+// registration finishes. Backed by an OS-managed anonymous/delete-on-close
+// temporary file beside the output target so pages are reclaimable and never
+// leak on crash.
+class MappedVectorHolder final : public IndexHolder, public StableVectorHolder {
  public:
-  // Keep the scratch file next to the output, on the same volume. Never
-  // publish the staged path. On POSIX drop its name before writing any rows.
   class Mapping {
    public:
     ~Mapping() {
       if (base) ailego::File::TryMemoryUnmapFile(base, bytes, 0);
-      // File and StagedPath clean up in that order on all error paths.
+      // File closes next; the OS reclaims the temporary backing file on close.
+    }
+
+    const void *data() const {
+      return base;
+    }
+
+    size_t count() const {
+      return row_count;
+    }
+
+    size_t stride() const {
+      return row_stride;
     }
 
     size_t size() const {
@@ -46,6 +58,7 @@ class DiskAnnMappedGraphHolder final : public IndexHolder,
 
     // Never invalidate a view still pinned by a holder, iterator or worker.
     static int Release(std::shared_ptr<Mapping> *owner) {
+      if (!owner) return IndexError_InvalidArgument;
       if (owner->use_count() != 1) return IndexError_Runtime;
       int ret = (*owner)->close();
       if (ret == 0) owner->reset();
@@ -53,23 +66,15 @@ class DiskAnnMappedGraphHolder final : public IndexHolder,
     }
 
    private:
-    friend class DiskAnnMappedGraphHolder;
-    ailego::StagedPath path;
+    friend class MappedVectorHolder;
     ailego::File file;
     void *base{nullptr};
     size_t bytes{0};
+    size_t row_count{0};
+    size_t row_stride{0};
 
     int open(const std::string &target) {
-      if (!path.prepare(target) ||
-          !file.create_exclusive(path.path().c_str())) {
-        return IndexError_CreateFile;
-      }
-#if !defined(_WIN32)
-      if (!ailego::FileHelper::DeleteFile(path.path().c_str())) {
-        return IndexError_CloseFile;
-      }
-#endif
-      return 0;
+      return file.create_temporary_beside(target) ? 0 : IndexError_CreateFile;
     }
 
     int close() {
@@ -80,15 +85,7 @@ class DiskAnnMappedGraphHolder final : public IndexHolder,
         base = nullptr;
       }
       if (file.is_valid()) {
-#if defined(_WIN32)
-        const auto identity = file.identity();
-#endif
         file.close();
-#if defined(_WIN32)
-        if (!ailego::File::DeleteIfSame(path.path(), identity)) {
-          return IndexError_CloseFile;
-        }
-#endif
       }
       return 0;
     }
@@ -107,14 +104,16 @@ class DiskAnnMappedGraphHolder final : public IndexHolder,
         count > (std::numeric_limits<size_t>::max)() / sizeof(uint64_t)) {
       return IndexError_Overflow;
     }
-    auto snapshot = std::shared_ptr<DiskAnnMappedGraphHolder>(
-        new DiskAnnMappedGraphHolder(*source));
+    auto snapshot =
+        std::shared_ptr<MappedVectorHolder>(new MappedVectorHolder(*source));
     auto &rows = *snapshot->rows_;
     auto &view = *rows.mapping;
     view.bytes = count * stride;
+    view.row_count = count;
+    view.row_stride = stride;
     const int open_ret = view.open(target);
     if (open_ret != 0) {
-      LOG_ERROR("Cannot create DiskANN graph scratch for %s, bytes=%zu: %s",
+      LOG_ERROR("Cannot create mapped vector scratch for %s, bytes=%zu: %s",
                 target.c_str(), view.bytes,
                 ailego::FileHelper::GetLastErrorString().c_str());
       return open_ret;
@@ -145,7 +144,7 @@ class DiskAnnMappedGraphHolder final : public IndexHolder,
         const size_t n = view.file.write(buffer.data(), buffer.size());
         written += n;
         if (n != buffer.size()) {
-          LOG_ERROR("DiskANN graph scratch short write: %zu/%zu bytes: %s",
+          LOG_ERROR("Mapped vector scratch short write: %zu/%zu bytes: %s",
                     written, view.bytes,
                     ailego::FileHelper::GetLastErrorString().c_str());
           return IndexError_WriteData;
@@ -162,7 +161,7 @@ class DiskAnnMappedGraphHolder final : public IndexHolder,
         ailego::File::MMAP_READONLY | ailego::File::MMAP_SHARED;
     view.base = view.file.map(0, view.bytes, flags);
     if (!view.base) {
-      LOG_ERROR("Cannot map DiskANN graph scratch, bytes=%zu: %s", view.bytes,
+      LOG_ERROR("Cannot map vector scratch, bytes=%zu: %s", view.bytes,
                 ailego::FileHelper::GetLastErrorString().c_str());
       return IndexError_MMapFile;
     }
@@ -225,7 +224,7 @@ class DiskAnnMappedGraphHolder final : public IndexHolder,
     size_t position_{0};
   };
 
-  explicit DiskAnnMappedGraphHolder(const IndexHolder &source)
+  explicit MappedVectorHolder(const IndexHolder &source)
       : dimension_(source.dimension()), type_(source.data_type()) {
     rows_->stride = source.element_size();
   }

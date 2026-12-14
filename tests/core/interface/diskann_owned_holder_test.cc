@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <future>
@@ -21,10 +22,10 @@
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_framework.h>
 #include "algorithm/diskann/diskann_builder_entity.h"
-#include "algorithm/diskann/diskann_mapped_graph_holder.h"
 #include "interface/indexes/holder_builder.h"
 #include "tests/test_util.h"
 #include "utility/graph_scratch_target.h"
+#include "utility/mapped_vector_holder.h"
 #include "utility/owned_vector_holder.h"
 
 #if DISKANN_SUPPORTED
@@ -157,7 +158,11 @@ class ScratchVectorHolder : public core::IndexHolder {
   enum class Fault { kNone, kKey, kData, kNext };
   class Iterator : public core::IndexHolder::Iterator {
    public:
-    Iterator(size_t count, Fault fault) : count_(count), fault_(fault) {}
+    Iterator(size_t count, Fault fault, size_t extra_floats)
+        : count_(count),
+          fault_(fault),
+          extra_floats_(extra_floats),
+          buffer_(16 + extra_floats) {}
     bool is_valid() const override {
       return position_ < count_ && status_ == 0;
     }
@@ -168,8 +173,20 @@ class ScratchVectorHolder : public core::IndexHolder {
       return position_ * 7 + 3;
     }
     const void *data() const override {
-      std::fill(buffer_.begin(), buffer_.end(),
-                static_cast<float>(position_ + 1));
+      if (extra_floats_ == 0) {
+        std::fill(buffer_.begin(), buffer_.end(),
+                  static_cast<float>(position_ + 1));
+      } else {
+        float norm_sq = 0.0F;
+        for (size_t d = 0; d < 16; ++d) {
+          const float v = std::sin(static_cast<float>(position_ * 13 + d + 1));
+          buffer_[d] = v;
+          norm_sq += v * v;
+        }
+        const float norm = std::sqrt(norm_sq);
+        for (size_t d = 0; d < 16; ++d) buffer_[d] /= norm;
+        for (size_t e = 0; e < extra_floats_; ++e) buffer_[16 + e] = norm;
+      }
       if (fault_ == Fault::kData && position_ == count_ - 1) {
         status_ = core::IndexError_ReadData;
       }
@@ -189,9 +206,10 @@ class ScratchVectorHolder : public core::IndexHolder {
    private:
     size_t count_;
     Fault fault_;
+    size_t extra_floats_;
     size_t position_{0};
     mutable int status_{0};
-    mutable std::vector<float> buffer_ = std::vector<float>(16);
+    mutable std::vector<float> buffer_;
   };
   size_t count() const override {
     return declared_count;
@@ -203,16 +221,19 @@ class ScratchVectorHolder : public core::IndexHolder {
     return DataType::DT_FP32;
   }
   size_t element_size() const override {
-    return 16 * sizeof(float);
+    return (16 + extra_floats) * sizeof(float);
   }
   bool multipass() const override {
     return true;
   }
   core::IndexHolder::Iterator::Pointer create_iterator() override {
-    return std::make_unique<Iterator>(actual_count, fault);
+    ++iterator_calls;
+    return std::make_unique<Iterator>(actual_count, fault, extra_floats);
   }
   size_t declared_count{3};
   size_t actual_count{3};
+  size_t extra_floats{0};
+  size_t iterator_calls{0};
   Fault fault{Fault::kNone};
 };
 
@@ -297,12 +318,22 @@ TEST(DiskAnnOwnedHolder, MappedGraphPinsRowsAcrossWriteBatches) {
   constexpr size_t kRows = 65539;
   source->declared_count = source->actual_count = kRows;
   core::IndexHolder::Pointer snapshot;
-  using Holder = core::DiskAnnMappedGraphHolder;
+  using Holder = core::MappedVectorHolder;
   std::shared_ptr<Holder::Mapping> mapping;
   ASSERT_EQ(0,
             Holder::CopyFrom(source, parent + "/index", &snapshot, &mapping));
   source.reset();
   ASSERT_EQ(kRows * 16 * sizeof(float), mapping->size());
+  ASSERT_EQ(kRows, mapping->count());
+  ASSERT_EQ(16 * sizeof(float), mapping->stride());
+  ASSERT_NE(nullptr, mapping->data());
+#if !defined(_WIN32)
+  // POSIX backing files are anonymous (O_TMPFILE or immediately unlinked) with
+  // no staging subdirectory, leaving zero directory entries even while mapped.
+  EXPECT_TRUE(std::filesystem::is_empty(parent));
+#endif
+  EXPECT_EQ(core::IndexError_InvalidArgument,
+            Holder::Mapping::Release(nullptr));
   auto *stable = dynamic_cast<core::StableVectorHolder *>(snapshot.get());
   ASSERT_NE(nullptr, stable);
   std::shared_ptr<const void> lifetime;
@@ -327,12 +358,55 @@ TEST(DiskAnnOwnedHolder, MappedGraphPinsRowsAcrossWriteBatches) {
   test_util::RemoveTestPath(parent);
 }
 
+TEST(DiskAnnOwnedHolder, MappedScratchReusedForPqEncodingWithCosineTail) {
+  const std::string parent = "diskann_mapped_pq_reuse";
+  test_util::RemoveTestPath(parent);
+  auto source = std::make_shared<ScratchVectorHolder>();
+  source->declared_count = source->actual_count = 64;
+  // Append a 4-byte Cosine norm tail so raw_meta_.element_size() >
+  // build_meta_.element_size().
+  source->extra_floats = 1;
+
+  core::IndexMeta meta(core::IndexMeta::DataType::DT_FP32, 16);
+  meta.set_metric("Cosine", 0, ailego::Params());
+  meta.set_extra_meta_size(sizeof(float));
+
+  ailego::Params params;
+  params.set("zvec.diskann.builder.thread_count", 2U);
+  params.set("zvec.diskann.builder.max_pq_chunk_num", 4U);
+
+  auto builder = core::IndexFactory::CreateBuilder("DiskAnnBuilder");
+  ASSERT_NE(nullptr, builder);
+  ASSERT_EQ(0, builder->init(meta, params));
+  ASSERT_EQ(0, builder->train(source));
+  source->iterator_calls = 0;
+
+  auto *target = dynamic_cast<core::GraphScratchTarget *>(builder.get());
+  ASSERT_NE(nullptr, target);
+  target->set_graph_scratch_target(parent + "/index");
+  ASSERT_EQ(0, builder->build(source));
+  // build() reads source once during MappedVectorHolder::CopyFrom and reuses
+  // the contiguous mapping for PQ encoding without re-iterating source.
+  EXPECT_EQ(1U, source->iterator_calls);
+  EXPECT_TRUE(std::filesystem::is_empty(parent));
+
+  // Dump still reads from the retained original holder_ and succeeds after the
+  // scratch mapping has been released.
+  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(parent + "/index"));
+  ASSERT_EQ(0, builder->dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+  EXPECT_EQ(2U, source->iterator_calls);
+  test_util::RemoveTestPath(parent);
+}
+
 TEST(DiskAnnOwnedHolder, MappedGraphDiscardsIncompleteSnapshots) {
   const std::string parent = "diskann_mapped_graph_error";
   test_util::RemoveTestPath(parent);
   auto source = std::make_shared<ScratchVectorHolder>();
   core::IndexHolder::Pointer snapshot = source;
-  using Holder = core::DiskAnnMappedGraphHolder;
+  using Holder = core::MappedVectorHolder;
   std::shared_ptr<Holder::Mapping> mapping;
   auto check = [&](int expected) {
     EXPECT_EQ(expected,

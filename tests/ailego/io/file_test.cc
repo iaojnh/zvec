@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
@@ -557,4 +559,41 @@ TEST(File, MemoryWarmup) {
     file.close();
     File::Delete(file_path);
   }
+}
+
+TEST(File, CreateTemporaryBeside) {
+  const std::string dir = "file_create_temp_beside_dir";
+  File::RemovePath(dir.c_str());
+
+  File file;
+  EXPECT_FALSE(file.create_temporary_beside(""));
+  EXPECT_FALSE(file.create_temporary_beside(".."));
+
+  ASSERT_TRUE(file.create_temporary_beside(dir + "/index"));
+  ExpectNonInheritable(file);
+  const std::string payload(8192, 'z');
+  ASSERT_EQ(payload.size(), file.write(payload.data(), payload.size()));
+  ASSERT_EQ(payload.size(), file.size());
+
+  void *addr = file.map(0, payload.size(),
+                        File::MMAP_READONLY | File::MMAP_SHARED);
+  ASSERT_NE(nullptr, addr);
+  EXPECT_EQ(0, std::memcmp(addr, payload.data(), payload.size()));
+#if !defined(_WIN32) && !defined(_WIN64)
+  EXPECT_TRUE(std::filesystem::is_empty(dir));
+#endif
+  EXPECT_TRUE(File::TryMemoryUnmapFile(addr, payload.size(), 0));
+  file.close();
+  EXPECT_TRUE(std::filesystem::is_empty(dir));
+
+  // Creating beside a blocked parent path (regular file) must fail.
+  File::RemovePath(dir.c_str());
+  {
+    std::ofstream blocker(dir);
+    ASSERT_TRUE(blocker.good());
+  }
+  File blocked;
+  EXPECT_FALSE(blocked.create_temporary_beside(dir + "/index"));
+  EXPECT_FALSE(blocked.is_valid());
+  File::RemovePath(dir.c_str());
 }

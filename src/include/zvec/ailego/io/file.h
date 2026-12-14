@@ -109,6 +109,11 @@ class ZVEC_AILEGO_API File {
   //! Create an empty file only when the path is unused.
   bool create_exclusive(const char *path);
 
+  //! Create an unlinked/delete-on-close temporary file beside \p target
+  //! (creating parent directories if needed). The OS reclaims the file as soon
+  //! as this handle and any mappings derived from it close, even on crash.
+  bool create_temporary_beside(const std::string &target);
+
   //! Open a local file
   bool open(const char *path, bool rdonly, bool direct);
 

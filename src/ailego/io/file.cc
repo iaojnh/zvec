@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
+#include <chrono>
+#include <filesystem>
 #include <limits>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/internal/platform.h>
@@ -82,6 +85,49 @@ void FinishMappedPages(size_t bytes, bool materialized) {
 #else
   errno = error;
 #endif
+}
+
+bool PrepareTemporaryParent(const std::string &target,
+                            std::filesystem::path *out_parent) {
+  if (target.empty() || !out_parent) {
+#if defined(_WIN64) || defined(_WIN32)
+    ::SetLastError(ERROR_INVALID_PARAMETER);
+#else
+    errno = EINVAL;
+#endif
+    return false;
+  }
+  std::error_code absolute_error;
+  auto path = std::filesystem::absolute(FileHelper::PathFromUtf8(target),
+                                        absolute_error);
+  if (absolute_error) {
+#if defined(_WIN64) || defined(_WIN32)
+    ::SetLastError(ERROR_INVALID_PARAMETER);
+#else
+    errno = absolute_error.value() ? absolute_error.value() : EINVAL;
+#endif
+    return false;
+  }
+  while (path.has_relative_path() &&
+         (!path.has_filename() || path.filename() == ".")) {
+    path = path.parent_path();
+  }
+  if (!path.has_filename() || path.filename() == "..") {
+#if defined(_WIN64) || defined(_WIN32)
+    ::SetLastError(ERROR_INVALID_PARAMETER);
+#else
+    errno = EINVAL;
+#endif
+    return false;
+  }
+  auto parent = path.parent_path();
+  if (parent.empty()) parent = ".";
+  const std::string parent_utf8 = FileHelper::PathToUtf8(parent);
+  if (!FileHelper::MakePath(parent_utf8.c_str())) {
+    return false;
+  }
+  *out_parent = std::move(parent);
+  return true;
 }
 
 }  // namespace
@@ -269,6 +315,64 @@ bool File::create_exclusive(const char *path) {
   read_only_ = false;
   native_handle_ = fd;
   return true;
+}
+
+bool File::create_temporary_beside(const std::string &target) {
+  ailego_false_if_false(native_handle_ == File::InvalidHandle &&
+                        !target.empty());
+  std::filesystem::path parent;
+  if (!PrepareTemporaryParent(target, &parent)) {
+    return false;
+  }
+  const std::string parent_utf8 = FileHelper::PathToUtf8(parent);
+#if defined(__linux__) && defined(O_TMPFILE)
+  int tmp_fd = ::open(parent_utf8.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC,
+                      S_IRUSR | S_IWUSR);
+  while (tmp_fd == -1 && errno == EINTR) {
+    tmp_fd = ::open(parent_utf8.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC,
+                    S_IRUSR | S_IWUSR);
+  }
+  if (tmp_fd >= 0) {
+    read_only_ = false;
+    native_handle_ = tmp_fd;
+    return true;
+  }
+  if (errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL &&
+      errno != ENOSYS) {
+    return false;
+  }
+#endif
+  static std::atomic<uint64_t> sequence{0};
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto pid = static_cast<uint64_t>(::getpid());
+  for (unsigned attempt = 0; attempt != 64; ++attempt) {
+    const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
+    const std::string candidate = FileHelper::PathToUtf8(
+        parent / (".zvec-scratch-" + std::to_string(pid) + "-" +
+                  std::to_string(stamp) + "-" + std::to_string(unique)));
+    int fd = ::open(candidate.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+                    S_IRUSR | S_IWUSR);
+    while (fd == -1 && errno == EINTR) {
+      fd = ::open(candidate.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+                  S_IRUSR | S_IWUSR);
+    }
+    if (fd < 0) {
+      if (errno == EEXIST) continue;
+      return false;
+    }
+    if (::unlink(candidate.c_str()) != 0) {
+      const int err = errno;
+      CloseSafely(fd);
+      errno = err;
+      return false;
+    }
+    read_only_ = false;
+    native_handle_ = fd;
+    return true;
+  }
+  errno = EEXIST;
+  return false;
 }
 
 bool File::create_exclusive_at(int dir_fd, const char *path) {
@@ -663,6 +767,43 @@ bool File::create_exclusive(const char *path) {
   read_only_ = false;
   native_handle_ = file_handle;
   return true;
+}
+
+bool File::create_temporary_beside(const std::string &target) {
+  ailego_false_if_false(native_handle_ == File::InvalidHandle &&
+                        !target.empty());
+  std::filesystem::path parent;
+  if (!PrepareTemporaryParent(target, &parent)) {
+    return false;
+  }
+  static std::atomic<uint64_t> sequence{0};
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto pid = static_cast<uint64_t>(::GetCurrentProcessId());
+  for (unsigned attempt = 0; attempt != 64; ++attempt) {
+    const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
+    const auto candidate =
+        parent / (".zvec-scratch-" + std::to_string(pid) + "-" +
+                  std::to_string(stamp) + "-" + std::to_string(unique));
+    const std::wstring wpath = candidate.native();
+    // FILE_ATTRIBUTE_TEMPORARY lets the Windows Cache Manager keep pages in
+    // RAM without eager disk writeback while physical memory allows;
+    // FILE_FLAG_DELETE_ON_CLOSE ensures kernel cleanup even on process crash.
+    HANDLE file_handle = ::CreateFileW(
+        wpath.c_str(), GENERIC_WRITE | GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+        nullptr);
+    if (file_handle == INVALID_HANDLE_VALUE) {
+      if (::GetLastError() == ERROR_FILE_EXISTS) continue;
+      return false;
+    }
+    read_only_ = false;
+    native_handle_ = file_handle;
+    return true;
+  }
+  ::SetLastError(ERROR_FILE_EXISTS);
+  return false;
 }
 
 File::Identity File::Identify(NativeHandle handle) {
