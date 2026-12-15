@@ -372,9 +372,9 @@ int PqInt4Quantizer::train_impl(IndexHolder::Pointer holder,
             ? TrainPqBuffered<ailego::Float16>(
                   holder, num, options, candidate.centroids, candidate.centroid,
                   candidate.opq, refresh_candidate_cache, reconstruct)
-            : TrainPqBuffered<float>(
-                  holder, num, options, candidate.centroids, candidate.centroid,
-                  candidate.opq, refresh_candidate_cache, reconstruct);
+            : TrainPqBuffered<float>(holder, num, options, candidate.centroids,
+                                     candidate.centroid, candidate.opq,
+                                     refresh_candidate_cache, reconstruct);
     if (ret != 0) return ret;
   } else {
     const bool budget_sample_data = budget_memory_;

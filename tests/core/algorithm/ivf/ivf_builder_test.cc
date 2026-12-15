@@ -1568,6 +1568,149 @@ TEST(IVFTurboConfiguration, RejectsColumnOrderAndLegacyPostingQuantization) {
   }
 }
 
+class IVFTurboBudgetedDumpTest
+    : public testing::TestWithParam<std::tuple<std::string, std::string>> {};
+
+TEST_P(IVFTurboBudgetedDumpTest,
+       BudgetedEncodeReturnsNoMemoryWithoutThrowAndRetriesCleanly) {
+  struct RestorePool {
+    ~RestorePool() {
+      EXPECT_EQ(0, ailego::MemoryLimitPool::get_instance().init(prev_cap));
+    }
+    const size_t prev_cap{ailego::MemoryLimitPool::get_instance().capacity()};
+  } restore_pool;
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+
+  const auto &[quantizer_name, metric_name] = GetParam();
+  constexpr uint32_t kDimension = 512;
+  constexpr size_t kVectorCount = 64;
+  constexpr uint32_t kTopK = 5;
+
+  IndexMeta meta;
+  meta.set_meta(IndexMeta::DataType::DT_FP32, kDimension);
+  meta.set_metric(metric_name, 0, ailego::Params());
+  ailego::Params quantizer_params;
+  quantizer_params.set("num_chunk", 8U);
+  quantizer_params.set("use_zero_mean", metric_name == "SquaredEuclidean");
+  quantizer_params.set("thread_count", 1U);
+  meta.set_quantizer(quantizer_name, 0, quantizer_params);
+
+  auto quantizer = IndexFactory::CreateQuantizer(quantizer_name);
+  ASSERT_NE(nullptr, quantizer);
+  ASSERT_EQ(0, quantizer->set_budget_memory(true));
+  ASSERT_EQ(0, quantizer->init(meta, quantizer_params));
+
+  std::mt19937 rng(20261216);
+  std::uniform_real_distribution<float> dist(-2.0f, 3.0f);
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(
+          kDimension);
+  std::vector<float> query(kDimension);
+  constexpr uint64_t kQueryKey = 1007;
+  for (size_t i = 0; i < kVectorCount; ++i) {
+    ailego::NumericalVector<float> row(kDimension);
+    const float scale = 0.5f + 0.05f * static_cast<float>(i % 7);
+    for (uint32_t d = 0; d < kDimension; ++d) {
+      row[d] = dist(rng) * scale;
+    }
+    const uint64_t key = 1000 + i;
+    if (key == kQueryKey) {
+      std::copy(row.data(), row.data() + kDimension, query.begin());
+    }
+    ASSERT_TRUE(holder->emplace(key, row));
+  }
+
+  ailego::Params builder_params;
+  builder_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+  builder_params.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
+  builder_params.set(PARAM_IVF_BUILDER_THREAD_COUNT, 1U);
+  builder_params.set(PARAM_IVF_BUILDER_BLOCK_VECTOR_COUNT, 16U);
+
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(meta, builder_params, quantizer));
+  ASSERT_EQ(0, builder.train(IndexThreads::Pointer(), holder));
+  ASSERT_EQ(0, builder.build(IndexThreads::Pointer(), holder));
+
+  const std::string fail_path =
+      "./ivf_budgeted_dump_fail_" + quantizer_name + "_" + metric_name + ".idx";
+  const std::string ok_path =
+      "./ivf_budgeted_dump_ok_" + quantizer_name + "_" + metric_name + ".idx";
+  struct RemoveFiles {
+    std::string a;
+    std::string b;
+    ~RemoveFiles() {
+      ailego::File::RemovePath(a);
+      ailego::File::RemovePath(b);
+    }
+  } cleanup{fail_path, ok_path};
+
+  const size_t used_before = pool.used();
+  {
+    constexpr size_t kTightHeadroom = 512;
+    ASSERT_GT(pool.available(), kTightHeadroom);
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(filler.add(pool.available() - kTightHeadroom));
+
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(fail_path));
+    int ret = 0;
+    EXPECT_NO_THROW(ret = builder.dump(dumper));
+    EXPECT_EQ(IndexError_NoMemory, ret);
+    EXPECT_EQ(0, dumper->close());
+  }
+  EXPECT_EQ(used_before, pool.used());
+
+  {
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(ok_path));
+    ASSERT_EQ(0, builder.dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    EXPECT_EQ(kVectorCount, builder.stats().dumped_count());
+  }
+
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init(ailego::Params()));
+  ASSERT_EQ(0, storage->open(ok_path, false));
+
+  auto searcher = IndexFactory::CreateSearcher("IVFSearcher");
+  ASSERT_NE(nullptr, searcher);
+  ailego::Params search_params;
+  search_params.set(PARAM_IVF_SEARCHER_NPROBE, 4U);
+  search_params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
+  ASSERT_EQ(0, searcher->init(search_params));
+  ASSERT_EQ(0, searcher->load(storage, IndexMetric::Pointer()));
+
+  auto ctx = searcher->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ctx->set_topk(kTopK);
+  IndexQueryMeta qmeta(IndexMeta::DataType::DT_FP32, kDimension);
+  ASSERT_EQ(0, searcher->search_impl(query.data(), qmeta, ctx));
+  const auto &result = ctx->result();
+  ASSERT_EQ(kTopK, result.size());
+  bool found_self = false;
+  for (const auto &doc : result) {
+    if (doc.key() == kQueryKey) {
+      found_self = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_self);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BudgetedTurboPqDump, IVFTurboBudgetedDumpTest,
+    testing::Values(std::make_tuple("PqInt4Quantizer", "Cosine"),
+                    std::make_tuple("PqInt8Quantizer", "Cosine"),
+                    std::make_tuple("PqFastQuantizer", "Cosine"),
+                    std::make_tuple("PqInt4Quantizer", "SquaredEuclidean"),
+                    std::make_tuple("PqInt8Quantizer", "SquaredEuclidean"),
+                    std::make_tuple("PqFastQuantizer", "SquaredEuclidean")));
+
 }  // namespace
 }  // namespace core
 }  // namespace zvec

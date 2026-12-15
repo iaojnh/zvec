@@ -396,11 +396,11 @@ int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
   };
 
   if (use_buffered) {
-    int ret = input_data_type_ == DataType::kFp16
-                  ? train_buffered<ailego::Float16>(holder, num, workers,
-                                                    factory, &candidate)
-                  : train_buffered<float>(holder, num, workers, factory,
-                                          &candidate);
+    int ret =
+        input_data_type_ == DataType::kFp16
+            ? train_buffered<ailego::Float16>(holder, num, workers, factory,
+                                              &candidate)
+            : train_buffered<float>(holder, num, workers, factory, &candidate);
     if (ret != 0) return ret;
   } else {
     const bool budget_sample_data = budget_memory_;
@@ -413,9 +413,9 @@ int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
           ailego::ConditionalBudgetedAllocator<const void *>(
               budget_sampling_workspace)};
       std::shared_ptr<const void> lifetime;
-      int ret = BorrowPqTrainingSamples(holder, kMaxTrainVectors, vec_bytes,
-                                        &rows, &lifetime,
-                                        budget_sampling_workspace);
+      int ret =
+          BorrowPqTrainingSamples(holder, kMaxTrainVectors, vec_bytes, &rows,
+                                  &lifetime, budget_sampling_workspace);
       if (ret == 0) {
         holder.reset();
         train_all_chunks(nullptr, num, 0, kMaxKmeansIters, workers,

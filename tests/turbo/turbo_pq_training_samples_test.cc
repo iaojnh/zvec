@@ -818,41 +818,62 @@ TEST_F(PqTrainingBudgetTest, FailedFactoryPreservesModelDistTableAndBudget) {
   verify(fast, false);
 }
 
-class CountingFailingMatrixStorage final
+struct ChunkFailSpec {
+  size_t chunk0_matrix_begin{0};
+  size_t chunk0_matrix_end{0};
+  size_t chunk1_subspace_begin{0};
+  size_t chunk1_subspace_end{0};
+  int error_code{core::IndexError_ReadData};
+  std::atomic<size_t> chunk0_matrix_reads{0};
+  std::atomic<size_t> injected_failures{0};
+
+  void configure(size_t samples_bytes, size_t chunk0_bytes, int err) {
+    chunk0_matrix_begin = 2 * samples_bytes;
+    chunk0_matrix_end = 2 * samples_bytes + chunk0_bytes;
+    chunk1_subspace_begin = samples_bytes + chunk0_bytes;
+    chunk1_subspace_end = 2 * samples_bytes;
+    error_code = err;
+    chunk0_matrix_reads.store(0, std::memory_order_relaxed);
+    injected_failures.store(0, std::memory_order_relaxed);
+  }
+};
+
+class ChunkBoundaryFailingMatrixStorage final
     : public ailego::LloydClusterMatrixStorage {
  public:
-  CountingFailingMatrixStorage(
+  ChunkBoundaryFailingMatrixStorage(
       std::shared_ptr<ailego::LloydClusterMatrixStorage> inner,
-      size_t fail_read_after, int error_code)
-      : inner_(std::move(inner)),
-        fail_read_after_(fail_read_after),
-        error_code_(error_code) {}
+      ChunkFailSpec *spec)
+      : inner_(std::move(inner)), spec_(spec) {}
 
   int write(size_t offset, const void *data, size_t len) override {
     return inner_->write(offset, data, len);
   }
 
   int read(size_t offset, void *data, size_t len) const override {
-    const size_t n = reads_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n > fail_read_after_) return error_code_;
+    if (spec_) {
+      if (offset >= spec_->chunk0_matrix_begin &&
+          offset < spec_->chunk0_matrix_end) {
+        spec_->chunk0_matrix_reads.fetch_add(1, std::memory_order_relaxed);
+      } else if (offset >= spec_->chunk1_subspace_begin &&
+                 offset < spec_->chunk1_subspace_end &&
+                 spec_->chunk0_matrix_reads.load(std::memory_order_relaxed) >
+                     0) {
+        spec_->injected_failures.fetch_add(1, std::memory_order_relaxed);
+        return spec_->error_code;
+      }
+    }
     return inner_->read(offset, data, len);
-  }
-
-  size_t read_count() const {
-    return reads_.load(std::memory_order_relaxed);
   }
 
  private:
   std::shared_ptr<ailego::LloydClusterMatrixStorage> inner_;
-  size_t fail_read_after_{0};
-  int error_code_{core::IndexError_ReadData};
-  mutable std::atomic<size_t> reads_{0};
+  ChunkFailSpec *spec_{nullptr};
 };
 
 TEST_F(PqTrainingBudgetTest,
        FirstTrainMidwayFailureRestoresInitStateAndAvoidsDoubleCentroids) {
-  static std::atomic<size_t> g_fail_read_after{0};
-  static std::atomic<int> g_fail_error{core::IndexError_ReadData};
+  static ChunkFailSpec g_fail_spec;
   static Quantizer::ScratchStorageFactory g_base_factory = nullptr;
   g_base_factory = Quantizer::DefaultScratchStorageFactory();
   ASSERT_NE(nullptr, g_base_factory);
@@ -863,15 +884,17 @@ TEST_F(PqTrainingBudgetTest,
     std::shared_ptr<ailego::LloydClusterMatrixStorage> inner;
     int ret = g_base_factory(prefix, bytes, &inner);
     if (ret != 0) return ret;
-    *out = std::make_shared<CountingFailingMatrixStorage>(
-        std::move(inner), g_fail_read_after.load(std::memory_order_relaxed),
-        g_fail_error.load(std::memory_order_relaxed));
+    *out = std::make_shared<ChunkBoundaryFailingMatrixStorage>(std::move(inner),
+                                                               &g_fail_spec);
     return 0;
   };
 
+  constexpr size_t kNum = 64;
   constexpr size_t kDim = 64;
   constexpr uint32_t kChunks = 8;
-  auto source = MakeSource<IndexMeta::DT_FP32>(64, kDim);
+  constexpr size_t kSamplesBytes = kNum * kDim * sizeof(float);
+  constexpr size_t kChunk0Bytes = kNum * (kDim / kChunks) * sizeof(float);
+  auto source = MakeSource<IndexMeta::DT_FP32>(kNum, kDim);
   PqTrainingConfig config(kDim, kChunks);
   config.params.set("rotate_type", std::string("opq"));
   config.params.set("opq_iter", uint32_t{1});
@@ -885,12 +908,14 @@ TEST_F(PqTrainingBudgetTest,
     ASSERT_EQ(0, q.serialize(&init_blob));
     const size_t init_used = pool.external_used();
 
-    // Fail mid-way during paged training after partial chunks have been
-    // trained (reads > 10 hits inside OPQ/final chunk training).
-    g_fail_read_after.store(10, std::memory_order_relaxed);
-    g_fail_error.store(core::IndexError_ReadData, std::memory_order_relaxed);
+    // With workers=1, fail on chunk 1's first subspace read strictly after
+    // chunk 0 has completed Lloyd KMeans and written its centroids back.
+    g_fail_spec.configure(kSamplesBytes, kChunk0Bytes,
+                          core::IndexError_ReadData);
     q.set_buffered_training(true, "", failing_read_factory);
     EXPECT_EQ(core::IndexError_ReadData, q.train(source, 1));
+    EXPECT_GT(g_fail_spec.chunk0_matrix_reads.load(), 0u);
+    EXPECT_EQ(1u, g_fail_spec.injected_failures.load());
     EXPECT_EQ(init_used, pool.external_used());
     std::string after_blob;
     ASSERT_EQ(0, q.serialize(&after_blob));
@@ -957,8 +982,7 @@ TEST_F(PqTrainingBudgetTest,
 
 TEST_F(PqTrainingBudgetTest,
        RetrainMidwayFailurePreservesTrainedDeserializedAndImportedModels) {
-  static std::atomic<size_t> g_fail_read_after{0};
-  static std::atomic<int> g_fail_error{core::IndexError_ReadData};
+  static ChunkFailSpec g_fail_spec;
   static Quantizer::ScratchStorageFactory g_base_factory = nullptr;
   g_base_factory = Quantizer::DefaultScratchStorageFactory();
   ASSERT_NE(nullptr, g_base_factory);
@@ -969,16 +993,18 @@ TEST_F(PqTrainingBudgetTest,
     std::shared_ptr<ailego::LloydClusterMatrixStorage> inner;
     int ret = g_base_factory(prefix, bytes, &inner);
     if (ret != 0) return ret;
-    *out = std::make_shared<CountingFailingMatrixStorage>(
-        std::move(inner), g_fail_read_after.load(std::memory_order_relaxed),
-        g_fail_error.load(std::memory_order_relaxed));
+    *out = std::make_shared<ChunkBoundaryFailingMatrixStorage>(std::move(inner),
+                                                               &g_fail_spec);
     return 0;
   };
 
+  constexpr size_t kNumB = 80;
   constexpr size_t kDim = 256;
   constexpr uint32_t kChunks = 8;
+  constexpr size_t kSamplesBytesB = kNumB * kDim * sizeof(float);
+  constexpr size_t kChunk0BytesB = kNumB * (kDim / kChunks) * sizeof(float);
   auto source_a = MakeSource<IndexMeta::DT_FP32>(64, kDim);
-  auto source_b = MakeSource<IndexMeta::DT_FP32>(80, kDim);
+  auto source_b = MakeSource<IndexMeta::DT_FP32>(kNumB, kDim);
   PqTrainingConfig config(kDim, kChunks);
   config.params.set("rotate_type", std::string("opq"));
   config.params.set("opq_iter", uint32_t{1});
@@ -1029,11 +1055,14 @@ TEST_F(PqTrainingBudgetTest,
     ASSERT_EQ(0, q->serialize(&before_blob));
     const size_t used_before = pool.external_used();
 
-    // 1. Fail after partial chunks have been updated during paged OPQ re-train.
-    g_fail_read_after.store(12, std::memory_order_relaxed);
-    g_fail_error.store(core::IndexError_ReadData, std::memory_order_relaxed);
+    // 1. Fail after chunk 0 has written centroids back during paged OPQ
+    // re-train (on chunk 1's first subspace read).
+    g_fail_spec.configure(kSamplesBytesB, kChunk0BytesB,
+                          core::IndexError_ReadData);
     q->set_buffered_training(true, "", failing_read_factory);
     EXPECT_EQ(core::IndexError_ReadData, q->train(source_b, 1));
+    EXPECT_GT(g_fail_spec.chunk0_matrix_reads.load(), 0u);
+    EXPECT_EQ(1u, g_fail_spec.injected_failures.load());
     EXPECT_EQ(used_before, pool.external_used());
     ASSERT_NO_FATAL_FAILURE(
         check_in_memory_matches_reloaded(*q, before_blob, check_sdc, make_q()));
@@ -1059,8 +1088,12 @@ TEST_F(PqTrainingBudgetTest,
     ASSERT_EQ(0, deserialized->deserialize(before_blob));
     if (check_sdc) ASSERT_EQ(0, deserialized->prepare_build());
     const size_t deser_used = pool.external_used();
+    g_fail_spec.configure(kSamplesBytesB, kChunk0BytesB,
+                          core::IndexError_ReadData);
     deserialized->set_buffered_training(true, "", failing_read_factory);
     EXPECT_EQ(core::IndexError_ReadData, deserialized->train(source_b, 1));
+    EXPECT_GT(g_fail_spec.chunk0_matrix_reads.load(), 0u);
+    EXPECT_EQ(1u, g_fail_spec.injected_failures.load());
     EXPECT_EQ(deser_used, pool.external_used());
     ASSERT_NO_FATAL_FAILURE(check_in_memory_matches_reloaded(
         *deserialized, before_blob, check_sdc, make_q()));
@@ -1129,12 +1162,18 @@ TEST_F(PqTrainingBudgetTest,
     ASSERT_EQ(0, imported.serialize(&before_blob));
     const size_t used_before = pool.external_used();
 
-    auto imp_source = MakeSource<IndexMeta::DT_FP32>(48, kImpDim);
-    g_fail_read_after.store(2, std::memory_order_relaxed);
-    g_fail_error.store(core::IndexError_ReadData, std::memory_order_relaxed);
+    constexpr size_t kImpNum = 48;
+    constexpr size_t kImpSamplesBytes = kImpNum * kImpDim * sizeof(float);
+    constexpr size_t kImpChunk0Bytes =
+        kImpNum * (kImpDim / kImpChunks) * sizeof(float);
+    auto imp_source = MakeSource<IndexMeta::DT_FP32>(kImpNum, kImpDim);
+    g_fail_spec.configure(kImpSamplesBytes, kImpChunk0Bytes,
+                          core::IndexError_ReadData);
     imported.set_buffered_training(true, "", failing_read_factory);
     EXPECT_EQ(core::IndexError_ReadData,
               imported.train_for_encoding(imp_source, 1));
+    EXPECT_GT(g_fail_spec.chunk0_matrix_reads.load(), 0u);
+    EXPECT_EQ(1u, g_fail_spec.injected_failures.load());
     EXPECT_EQ(used_before, pool.external_used());
     std::string after_blob;
     ASSERT_EQ(0, imported.serialize(&after_blob));

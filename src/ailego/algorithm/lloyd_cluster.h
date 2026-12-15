@@ -322,8 +322,7 @@ class LloydCluster {
     if (!feature_cache_.empty() || feature_cache_.has_heap_allocation() ||
         !feature_matrix_.empty() || feature_matrix_.has_heap_allocation() ||
         !centroids_.empty() || centroids_.has_heap_allocation() ||
-        !centroids_matrix_.empty() ||
-        centroids_matrix_.has_heap_allocation() ||
+        !centroids_matrix_.empty() || centroids_matrix_.has_heap_allocation() ||
         stored_matrix_count_ != 0 || matrix_storage_ != nullptr ||
         !matrix_write_buffer_.empty() || matrix_write_buffer_.capacity() != 0 ||
         !context_.clusters().empty() || context_.clusters().capacity() != 0) {
