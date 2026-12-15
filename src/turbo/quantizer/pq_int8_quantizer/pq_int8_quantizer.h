@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -84,7 +85,8 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   // A writable reopen can restore the codebook without a training session.
   int prepare_build() override {
-    return use_sdc_table() && dist_table_.empty() ? compute_dist_table() : 0;
+    return use_sdc_table() && model_.dist_table.empty() ? compute_dist_table()
+                                                        : 0;
   }
 
   size_t quantized_datapoint_vector_length() const override {
@@ -108,6 +110,9 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   // It does not change the regular metric, codes, or serialization format.
   // A cosine reader can reuse these norms for the lifetime of its codebook.
   ailego::ConditionalBudgetedVector<float> cosine_centroid_norms() const;
+  uint64_t cosine_centroid_norm_computations() const noexcept {
+    return cosine_centroid_norm_computations_.load(std::memory_order_relaxed);
+  }
   bool quantize_cosine_query(const void *input, void *output,
                              bool include_norms = true,
                              const float *centroid_norms = nullptr) const;
@@ -195,6 +200,50 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   template <typename T>
   using ModelVector = ailego::ConditionalBudgetedVector<T>;
+  using CentroidPtrCache = ModelVector<ModelVector<const void *>>;
+
+  struct ModelState {
+    explicit ModelState(bool budgeted = false)
+        : centroids(ailego::ConditionalBudgetedAllocator<uint8_t>(budgeted)),
+          centroid(ailego::ConditionalBudgetedAllocator<float>(budgeted)),
+          dist_table(ailego::ConditionalBudgetedAllocator<float>(budgeted)),
+          centroid_ptrs_cache(
+              ailego::ConditionalBudgetedAllocator<ModelVector<const void *>>(
+                  budgeted)) {}
+
+    void swap(ModelState &other) noexcept {
+      centroids.swap(other.centroids);
+      centroid.swap(other.centroid);
+      dist_table.swap(other.dist_table);
+      centroid_ptrs_cache.swap(other.centroid_ptrs_cache);
+      opq.swap(other.opq);
+      std::swap(has_model, other.has_model);
+    }
+
+    //! Centroids stored as raw bytes in the original data type:
+    //! consecutive [kNumCentroids][chunk_dim(m)] blocks, totaling
+    //! kNumCentroids * original_dim_ * sizeof(T) bytes.
+    //! T = float for kFp32, ailego::Float16 for kFp16.
+    ModelVector<uint8_t> centroids;
+
+    //! Global centroid (per-dimension mean) for zero-mean centering.
+    //! Size: original_dim_ floats.  Only populated when use_zero_mean_ = true.
+    ModelVector<float> centroid;
+
+    //! Centroid-to-centroid distance table for SDC:
+    //! [num_chunk * kNumCentroids * kNumCentroids]
+    ModelVector<float> dist_table;
+
+    //! Pre-built centroid pointer arrays for each chunk.
+    //! Layout: centroid_ptrs_cache[sub_idx][centroid_idx] -> centroid.
+    CentroidPtrCache centroid_ptrs_cache;
+
+    //! Shared OPQ training, rotation and persistence.
+    PqOpq opq;
+
+    //! True once a valid codebook has been trained, deserialized, or imported.
+    bool has_model{false};
+  };
 
   template <typename T>
   ailego::ConditionalBudgetedAllocator<T> model_alloc(bool budgeted) const {
@@ -223,25 +272,26 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   template <typename T>
   void train_chunk(const T *data, size_t num, size_t stride, size_t sub_idx,
                    uint32_t max_iters, const void *const *rows,
-                   bool budget_workspace);
+                   bool budget_workspace, uint8_t *centroids_out);
 
   //! Train every chunk of \p data in parallel (one KMeans per chunk).
   //! This is OPQ step 2: fix the rotation matrix, train the codebook.
   void train_all_chunks(const void *data, size_t num, size_t stride,
                         uint32_t max_iters, uint32_t workers,
                         bool budget_workspace,
+                        ModelVector<uint8_t> *centroids_out,
                         const void *const *rows = nullptr);
 
   template <class T>
   int train_buffered(const IndexHolder::Pointer &holder, size_t num,
-                     uint32_t workers, ScratchStorageFactory factory);
+                     uint32_t workers, ScratchStorageFactory factory,
+                     ModelState *candidate);
 
-  //! Encode \p rotated with the current codebook and write the reconstruction
-  //! back into \p x_hat (num * original_dim floats, rotated space).  Returns
-  //! the mean squared reconstruction error per vector.  fp32-only, used by the
-  //! OPQ loop to feed the preprocessor's two-input train().
-  float encode_reconstruct_batch(const float *rotated, size_t num,
-                                 float *x_hat) const;
+  //! Encode \p rotated with the given codebook pointers and write the
+  //! reconstruction back into \p x_hat (num * original_dim floats, rotated
+  //! space).  Returns the mean squared reconstruction error per vector.
+  float encode_reconstruct_batch(const float *rotated, size_t num, float *x_hat,
+                                 const CentroidPtrCache &centroid_ptrs) const;
 
   //! L2-normalize a batch of vectors in-place (train-time use).
   template <typename T>
@@ -250,13 +300,14 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   //! Compute the per-dimension mean (accumulated in float to avoid FP16
   //! overflow) and subtract it from all training vectors in-place.
   template <typename T>
-  void compute_and_subtract_center(T *data, size_t num);
+  void compute_and_subtract_center(T *data, size_t num,
+                                   ModelVector<float> *center_out) const;
 
   //! L2-normalize a single vector in-place; optionally writes the norm out.
   template <typename T>
   void normalize(T *vec, float *norm_out = nullptr) const;
 
-  //! Subtract the pre-computed centroid_ from a single vector.
+  //! Subtract the pre-computed centroid from a single vector.
   template <typename T>
   void subtract_center(T *vec) const;
 
@@ -271,21 +322,23 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   //! Compute the centroid-to-centroid distance table for SDC.
   int compute_dist_table();
+  int compute_dist_table(const CentroidPtrCache &centroid_ptrs,
+                         ModelVector<float> *out) const;
 
   //! Compute the squared norms of all sub-centroids ([num_chunk * 256]).
   void compute_sub_centroid_norms(float *norms) const;
 
   bool supports_cosine_adc() const {
-    return initialized_ && num_chunk_ && !use_zero_mean_ && !opq_.enabled() &&
-           centroid_ptrs_cache_.size() == num_chunk_;
+    return initialized_ && num_chunk_ && !use_zero_mean_ &&
+           !model_.opq.enabled() &&
+           model_.centroid_ptrs_cache.size() == num_chunk_;
   }
 
-  //! Build centroid_ptrs_cache_ from current centroids_.
+  //! Build centroid_ptrs_cache from current centroids.
   //! Called after train() and deserialize() when centroids are available.
   void build_centroid_ptrs_cache();
-  void build_centroid_ptrs_cache(
-      const uint8_t *base, bool budgeted,
-      ModelVector<ModelVector<const void *>> *out) const;
+  void build_centroid_ptrs_cache(const uint8_t *base, bool budgeted,
+                                 CentroidPtrCache *out) const;
 
   //! Re-dispatch kernels and batch distance functions (init/deserialize).
   //! Yields kErrUnsupported if any of them is unavailable for the configured
@@ -337,26 +390,8 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   uint32_t num_chunk_{0};
   ModelVector<uint32_t> chunk_offsets_{model_alloc<uint32_t>(false)};
 
-  //! Centroids stored as raw bytes in the original data type:
-  //! consecutive [kNumCentroids][chunk_dim(m)] blocks, totaling
-  //! kNumCentroids * original_dim_ * sizeof(T) bytes.
-  //! T = float for kFp32, ailego::Float16 for kFp16.
-  ModelVector<uint8_t> centroids_{model_alloc<uint8_t>(false)};
-
-  //! Global centroid (per-dimension mean) for zero-mean centering.
-  //! Size: original_dim_ floats.  Only populated when use_zero_mean_ = true.
-  ModelVector<float> centroid_{model_alloc<float>(false)};
-
-  //! Centroid-to-centroid distance table for SDC:
-  //! [num_chunk * kNumCentroids * kNumCentroids]
-  ModelVector<float> dist_table_{model_alloc<float>(false)};
-
-  //! Pre-built centroid pointer arrays for each chunk.
-  //! Layout: centroid_ptrs_cache_[sub_idx][centroid_idx] = pointer to centroid.
-  //! Built once during init/deserialize, reused by compute_dist_table
-  //! and quantize_query to avoid repeated allocations.
-  ModelVector<ModelVector<const void *>> centroid_ptrs_cache_{
-      model_alloc<ModelVector<const void *>>(false)};
+  ModelState model_{false};
+  mutable std::atomic<uint64_t> cosine_centroid_norm_computations_{0};
 
   //! ISA-dispatched kernel function pointers (ADC / SDC / Batch ADC).
   CodebookAsymmetricDistanceFunc adc_fn_{nullptr};
@@ -378,9 +413,6 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   //! tables (build_centroid_distance_table / quantize_precomputed_query).
   //! Independent of the configured metric; returns -<a, b> per element.
   BatchDistanceFunc ip_batch_fn_{};
-
-  //! Shared OPQ training, rotation and persistence.
-  PqOpq opq_;
 };
 
 }  // namespace turbo

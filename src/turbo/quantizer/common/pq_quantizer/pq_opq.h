@@ -45,6 +45,23 @@ class PqOpq {
   }
   int set_budget_memory(bool enabled);
 
+  PqOpq make_training_copy() const {
+    PqOpq copy;
+    copy.dim_ = dim_;
+    copy.opq_iter_ = opq_iter_;
+    copy.opq_pq_iter_ = opq_pq_iter_;
+    copy.budget_memory_ = budget_memory_;
+    return copy;
+  }
+
+  void swap(PqOpq &other) noexcept {
+    preprocessor_.swap(other.preprocessor_);
+    std::swap(dim_, other.dim_);
+    std::swap(opq_iter_, other.opq_iter_);
+    std::swap(opq_pq_iter_, other.opq_pq_iter_);
+    std::swap(budget_memory_, other.budget_memory_);
+  }
+
   bool enabled() const {
     return dim_ != 0;
   }
@@ -101,8 +118,9 @@ class PqOpq {
   }
 
  private:
-  int prepare_training();
-  void rotate_batch(const float *input, size_t num, float *output) const;
+  int prepare_training(OpqRotator::Pointer *out) const;
+  static void rotate_batch(const OpqRotator &rotator, const float *input,
+                           size_t num, float *output);
 
   static constexpr float kMinImprovement = 1e-4f;
   OpqRotator::Pointer preprocessor_;

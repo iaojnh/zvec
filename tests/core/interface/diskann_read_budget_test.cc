@@ -1152,6 +1152,53 @@ TEST_P(DiskAnnReadBudgetTest, NestedInternalIdsStayIsolated) {
   ASSERT_EQ(0, first->close());
 }
 
+TEST_P(DiskAnnReadBudgetTest, TrainsWithSamplesExceedingPoolBudget) {
+  // 1,536 x 1,024 FP32 = 6 MiB of training samples under a 4 MiB pool.
+  // Cosine forces the copied all_data path inside PqInt8Quantizer::train().
+  constexpr uint32_t kTrainDim = 1024;
+  constexpr uint32_t kTrainDocs = 1536;
+  constexpr size_t kTightPoolBytes = 4UL << 20;
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(kTightPoolBytes));
+
+  auto param = DiskAnnIndexParamBuilder()
+                   .with_metric_type(MetricType::kCosine)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_dimension(kTrainDim)
+                   .with_max_degree(16)
+                   .with_list_size(32)
+                   .with_pq_chunk_num(16)
+                   .build();
+  const auto path = (directory_ / "train_over_pool.index").string();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {GetParam(), true}));
+
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> first_row(kTrainDim);
+  std::vector<float> row(kTrainDim);
+  for (uint32_t id = 0; id < kTrainDocs; ++id) {
+    for (float &v : row) v = dist(rng);
+    if (id == 0) first_row = row;
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, index->train());
+  ASSERT_EQ(0, index->close());
+
+  auto reopened = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, reopened);
+  ASSERT_EQ(0, reopened->open(path, {GetParam(), false, true}));
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 5;
+  query->list_size = 32;
+  SearchResult result;
+  ASSERT_EQ(0, reopened->search(VectorData{DenseVector{first_row.data()}},
+                                query, &result));
+  ASSERT_EQ(5u, result.doc_list_.size());
+  EXPECT_EQ(0u, result.doc_list_.front().key());
+  ASSERT_EQ(0, reopened->close());
+}
+
 INSTANTIATE_TEST_SUITE_P(Backends, DiskAnnReadBudgetTest,
                          ::testing::Values(StorageType::kMMAP,
                                            StorageType::kBufferPool));

@@ -18,6 +18,7 @@
 #include <random>
 #include <tuple>
 #include <type_traits>
+#include <ailego/algorithm/lloyd_cluster.h>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include "core/utility/prefix_index_holder.h"
@@ -815,6 +816,334 @@ TEST_F(PqTrainingBudgetTest, FailedFactoryPreservesModelDistTableAndBudget) {
   verify(pq4, true);
   verify(pq8, true);
   verify(fast, false);
+}
+
+class CountingFailingMatrixStorage final
+    : public ailego::LloydClusterMatrixStorage {
+ public:
+  CountingFailingMatrixStorage(
+      std::shared_ptr<ailego::LloydClusterMatrixStorage> inner,
+      size_t fail_read_after, int error_code)
+      : inner_(std::move(inner)),
+        fail_read_after_(fail_read_after),
+        error_code_(error_code) {}
+
+  int write(size_t offset, const void *data, size_t len) override {
+    return inner_->write(offset, data, len);
+  }
+
+  int read(size_t offset, void *data, size_t len) const override {
+    const size_t n = reads_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > fail_read_after_) return error_code_;
+    return inner_->read(offset, data, len);
+  }
+
+  size_t read_count() const {
+    return reads_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  std::shared_ptr<ailego::LloydClusterMatrixStorage> inner_;
+  size_t fail_read_after_{0};
+  int error_code_{core::IndexError_ReadData};
+  mutable std::atomic<size_t> reads_{0};
+};
+
+TEST_F(PqTrainingBudgetTest,
+       FirstTrainMidwayFailureRestoresInitStateAndAvoidsDoubleCentroids) {
+  static std::atomic<size_t> g_fail_read_after{0};
+  static std::atomic<int> g_fail_error{core::IndexError_ReadData};
+  static Quantizer::ScratchStorageFactory g_base_factory = nullptr;
+  g_base_factory = Quantizer::DefaultScratchStorageFactory();
+  ASSERT_NE(nullptr, g_base_factory);
+
+  auto failing_read_factory =
+      +[](const std::string &prefix, size_t bytes,
+          std::shared_ptr<ailego::LloydClusterMatrixStorage> *out) -> int {
+    std::shared_ptr<ailego::LloydClusterMatrixStorage> inner;
+    int ret = g_base_factory(prefix, bytes, &inner);
+    if (ret != 0) return ret;
+    *out = std::make_shared<CountingFailingMatrixStorage>(
+        std::move(inner), g_fail_read_after.load(std::memory_order_relaxed),
+        g_fail_error.load(std::memory_order_relaxed));
+    return 0;
+  };
+
+  constexpr size_t kDim = 64;
+  constexpr uint32_t kChunks = 8;
+  auto source = MakeSource<IndexMeta::DT_FP32>(64, kDim);
+  PqTrainingConfig config(kDim, kChunks);
+  config.params.set("rotate_type", std::string("opq"));
+  config.params.set("opq_iter", uint32_t{1});
+  config.params.set("opq_pq_iter", uint32_t{1});
+  config.params.set("markov_chain_length", uint32_t{0});
+
+  auto verify_first_train_failure = [&](Quantizer &q) {
+    ASSERT_EQ(0, q.set_budget_memory(true));
+    ASSERT_EQ(0, q.init(config.meta, config.params));
+    std::string init_blob;
+    ASSERT_EQ(0, q.serialize(&init_blob));
+    const size_t init_used = pool.external_used();
+
+    // Fail mid-way during paged training after partial chunks have been
+    // trained (reads > 10 hits inside OPQ/final chunk training).
+    g_fail_read_after.store(10, std::memory_order_relaxed);
+    g_fail_error.store(core::IndexError_ReadData, std::memory_order_relaxed);
+    q.set_buffered_training(true, "", failing_read_factory);
+    EXPECT_EQ(core::IndexError_ReadData, q.train(source, 1));
+    EXPECT_EQ(init_used, pool.external_used());
+    std::string after_blob;
+    ASSERT_EQ(0, q.serialize(&after_blob));
+    EXPECT_EQ(init_blob, after_blob);
+
+    // Retry with working factory succeeds cleanly.
+    q.set_buffered_training(true, "", g_base_factory);
+    ASSERT_EQ(0, q.train(source, 2));
+    std::string trained_blob;
+    ASSERT_EQ(0, q.serialize(&trained_blob));
+    EXPECT_GT(trained_blob.size(), init_blob.size());
+  };
+
+  PqInt4Quantizer pq4;
+  PqInt8Quantizer pq8;
+  PqFastQuantizer fast;
+  verify_first_train_failure(pq4);
+  verify_first_train_failure(pq8);
+  verify_first_train_failure(fast);
+
+  // Verify first train reuses pre-allocated centroids_ without allocating a
+  // second full copy, while re-train requires a candidate copy to protect the
+  // existing model and fails cleanly with IndexError_NoMemory if headroom is
+  // smaller than a second centroids_ copy.
+  constexpr size_t kLargeDim = 512;
+  constexpr uint32_t kLargeChunks = 8;
+  PqTrainingConfig no_opq_config(kLargeDim, kLargeChunks);
+  no_opq_config.params.set("markov_chain_length", uint32_t{0});
+  no_opq_config.params.set("precompute_sdc", false);
+  auto small_source = MakeSource<IndexMeta::DT_FP32>(16, kLargeDim);
+
+  PqInt8Quantizer budget_q;
+  ASSERT_EQ(0, budget_q.set_budget_memory(true));
+  ASSERT_EQ(0, budget_q.init(no_opq_config.meta, no_opq_config.params));
+  // PQ8 centroids_ = 256 * 512 * 4 = 512 KiB. Leave 480 KiB headroom (< 512 KiB
+  // so a second full centroids_ allocation cannot fit, while single-threaded
+  // non-buffered training workspace for 16 rows + 1 chunk of 64 dims fits).
+  constexpr size_t kHeadroom = 480UL << 10;
+  {
+    ASSERT_GT(pool.available(), kHeadroom);
+    ailego::MemoryReservation filler;
+    filler.add(pool.available() - kHeadroom);
+    ASSERT_EQ(0, budget_q.train_for_encoding(small_source, 1));
+  }
+
+  std::string first_blob;
+  ASSERT_EQ(0, budget_q.serialize(&first_blob));
+  const size_t used_after_first = pool.external_used();
+  // Re-train under the same < 512 KiB headroom cannot allocate a second
+  // candidate centroids_ buffer, so it must return NoMemory and keep the
+  // first trained model intact.
+  {
+    ASSERT_GT(pool.available(), kHeadroom);
+    ailego::MemoryReservation filler;
+    filler.add(pool.available() - kHeadroom);
+    EXPECT_EQ(core::IndexError_NoMemory,
+              budget_q.train_for_encoding(small_source, 1));
+  }
+  EXPECT_EQ(used_after_first, pool.external_used());
+  std::string preserved_blob;
+  ASSERT_EQ(0, budget_q.serialize(&preserved_blob));
+  EXPECT_EQ(first_blob, preserved_blob);
+}
+
+TEST_F(PqTrainingBudgetTest,
+       RetrainMidwayFailurePreservesTrainedDeserializedAndImportedModels) {
+  static std::atomic<size_t> g_fail_read_after{0};
+  static std::atomic<int> g_fail_error{core::IndexError_ReadData};
+  static Quantizer::ScratchStorageFactory g_base_factory = nullptr;
+  g_base_factory = Quantizer::DefaultScratchStorageFactory();
+  ASSERT_NE(nullptr, g_base_factory);
+
+  auto failing_read_factory =
+      +[](const std::string &prefix, size_t bytes,
+          std::shared_ptr<ailego::LloydClusterMatrixStorage> *out) -> int {
+    std::shared_ptr<ailego::LloydClusterMatrixStorage> inner;
+    int ret = g_base_factory(prefix, bytes, &inner);
+    if (ret != 0) return ret;
+    *out = std::make_shared<CountingFailingMatrixStorage>(
+        std::move(inner), g_fail_read_after.load(std::memory_order_relaxed),
+        g_fail_error.load(std::memory_order_relaxed));
+    return 0;
+  };
+
+  constexpr size_t kDim = 256;
+  constexpr uint32_t kChunks = 8;
+  auto source_a = MakeSource<IndexMeta::DT_FP32>(64, kDim);
+  auto source_b = MakeSource<IndexMeta::DT_FP32>(80, kDim);
+  PqTrainingConfig config(kDim, kChunks);
+  config.params.set("rotate_type", std::string("opq"));
+  config.params.set("opq_iter", uint32_t{1});
+  config.params.set("opq_pq_iter", uint32_t{1});
+  config.params.set("markov_chain_length", uint32_t{0});
+
+  auto check_in_memory_matches_reloaded =
+      [&](const Quantizer &q, const std::string &expected_blob, bool check_sdc,
+          std::unique_ptr<Quantizer> fresh_for_reload) {
+        std::string actual_blob;
+        ASSERT_EQ(0, q.serialize(&actual_blob));
+        ASSERT_EQ(expected_blob, actual_blob);
+
+        ASSERT_EQ(0, fresh_for_reload->init(config.meta, config.params));
+        ASSERT_EQ(0, fresh_for_reload->deserialize(actual_blob));
+        if (check_sdc) ASSERT_EQ(0, fresh_for_reload->prepare_build());
+
+        auto iter = source_a->create_iterator();
+        ASSERT_TRUE(iter && iter->is_valid());
+        std::vector<uint8_t> code_a1(q.quantized_datapoint_vector_length());
+        std::vector<uint8_t> code_a2(q.quantized_datapoint_vector_length());
+        q.quantize_data(iter->data(), code_a1.data());
+        fresh_for_reload->quantize_data(iter->data(), code_a2.data());
+        EXPECT_EQ(code_a1, code_a2);
+
+        iter->next();
+        ASSERT_TRUE(iter->is_valid());
+        std::vector<uint8_t> code_b1(q.quantized_datapoint_vector_length());
+        q.quantize_data(iter->data(), code_b1.data());
+        if (check_sdc) {
+          const float mem_sdc =
+              q.calc_distance_dp_dp(code_a1.data(), code_b1.data());
+          const float reloaded_sdc = fresh_for_reload->calc_distance_dp_dp(
+              code_a1.data(), code_b1.data());
+          EXPECT_FLOAT_EQ(reloaded_sdc, mem_sdc);
+        }
+      };
+
+  auto verify_quantizer = [&](auto make_q, bool check_sdc) {
+    auto q = make_q();
+    ASSERT_EQ(0, q->set_budget_memory(true));
+    ASSERT_EQ(0, q->init(config.meta, config.params));
+    q->set_buffered_training(true, "", g_base_factory);
+    ASSERT_EQ(0, q->train(source_a, 2));
+    ASSERT_EQ(0, q->prepare_build());
+
+    std::string before_blob;
+    ASSERT_EQ(0, q->serialize(&before_blob));
+    const size_t used_before = pool.external_used();
+
+    // 1. Fail after partial chunks have been updated during paged OPQ re-train.
+    g_fail_read_after.store(12, std::memory_order_relaxed);
+    g_fail_error.store(core::IndexError_ReadData, std::memory_order_relaxed);
+    q->set_buffered_training(true, "", failing_read_factory);
+    EXPECT_EQ(core::IndexError_ReadData, q->train(source_b, 1));
+    EXPECT_EQ(used_before, pool.external_used());
+    ASSERT_NO_FATAL_FAILURE(
+        check_in_memory_matches_reloaded(*q, before_blob, check_sdc, make_q()));
+
+    // 2. Fail during OPQ SVD solver due to insufficient budget (OPQ SVD needs
+    // (4*d^2 + d)*8 = ~2 MiB for d=256).
+    q->set_buffered_training(true, "", g_base_factory);
+    {
+      constexpr size_t kTightOpqHeadroom = 1536UL << 10;
+      ASSERT_GT(pool.available(), kTightOpqHeadroom);
+      ailego::MemoryReservation filler;
+      filler.add(pool.available() - kTightOpqHeadroom);
+      EXPECT_EQ(core::IndexError_NoMemory, q->train(source_b, 1));
+    }
+    EXPECT_EQ(used_before, pool.external_used());
+    ASSERT_NO_FATAL_FAILURE(
+        check_in_memory_matches_reloaded(*q, before_blob, check_sdc, make_q()));
+
+    // 3. Deserialized model must also be protected on mid-way re-train failure.
+    auto deserialized = make_q();
+    ASSERT_EQ(0, deserialized->set_budget_memory(true));
+    ASSERT_EQ(0, deserialized->init(config.meta, config.params));
+    ASSERT_EQ(0, deserialized->deserialize(before_blob));
+    if (check_sdc) ASSERT_EQ(0, deserialized->prepare_build());
+    const size_t deser_used = pool.external_used();
+    deserialized->set_buffered_training(true, "", failing_read_factory);
+    EXPECT_EQ(core::IndexError_ReadData, deserialized->train(source_b, 1));
+    EXPECT_EQ(deser_used, pool.external_used());
+    ASSERT_NO_FATAL_FAILURE(check_in_memory_matches_reloaded(
+        *deserialized, before_blob, check_sdc, make_q()));
+
+    // 4. Subsequent retry succeeds cleanly.
+    q->set_buffered_training(true, "", g_base_factory);
+    ASSERT_EQ(0, q->train(source_b, 2));
+    std::string retried_blob;
+    ASSERT_EQ(0, q->serialize(&retried_blob));
+    EXPECT_EQ(before_blob.size(), retried_blob.size());
+  };
+
+  verify_quantizer([] { return std::make_unique<PqInt4Quantizer>(); }, true);
+  verify_quantizer([] { return std::make_unique<PqInt8Quantizer>(); }, true);
+  verify_quantizer([] { return std::make_unique<PqFastQuantizer>(); }, false);
+
+  // 5. Final compute_dist_table() OOM failure on PQ4 preserves previous model.
+  {
+    constexpr size_t kDistDim = 64;
+    constexpr uint32_t kDistChunks = 64;
+    // centroids_ = 16 * 64 * 4 = 4 KiB, dist_table_ = 64 * 256 * 4 = 64 KiB.
+    PqTrainingConfig dist_config(kDistDim, kDistChunks);
+    dist_config.params.set("markov_chain_length", uint32_t{0});
+    auto tiny_source = MakeSource<IndexMeta::DT_FP32>(16, kDistDim);
+    PqInt4Quantizer pq4;
+    ASSERT_EQ(0, pq4.set_budget_memory(true));
+    ASSERT_EQ(0, pq4.init(dist_config.meta, dist_config.params));
+    ASSERT_EQ(0, pq4.train(tiny_source, 1));
+    std::string before_blob;
+    ASSERT_EQ(0, pq4.serialize(&before_blob));
+    const size_t used_before = pool.external_used();
+    {
+      // Enough for candidate centroids (4 KiB), all_data (4 KiB), and 1-dim
+      // KMeans workspaces (~8 KiB), but not for the 64 KiB dist_table_.
+      constexpr size_t kNoDistHeadroom = 48UL << 10;
+      ASSERT_GT(pool.available(), kNoDistHeadroom);
+      ailego::MemoryReservation filler;
+      filler.add(pool.available() - kNoDistHeadroom);
+      EXPECT_EQ(core::IndexError_NoMemory, pq4.train(tiny_source, 1));
+    }
+    EXPECT_EQ(used_before, pool.external_used());
+    std::string after_blob;
+    ASSERT_EQ(0, pq4.serialize(&after_blob));
+    EXPECT_EQ(before_blob, after_blob);
+    ASSERT_EQ(0, pq4.train(tiny_source, 1));
+  }
+
+  // 6. Imported codebook (PQ8::import_codebook) must also be protected on
+  // mid-way re-train failure.
+  {
+    constexpr size_t kImpDim = 32;
+    constexpr uint32_t kImpChunks = 4;
+    PqTrainingConfig imp_config(kImpDim, kImpChunks);
+    imp_config.params.set("markov_chain_length", uint32_t{0});
+    imp_config.params.set("precompute_sdc", false);
+    std::vector<float> book(kImpDim * 256);
+    for (size_t i = 0; i < book.size(); ++i) {
+      book[i] = static_cast<float>((i % 37) - 18) * 0.25f;
+    }
+    PqInt8Quantizer imported;
+    ASSERT_EQ(0, imported.set_budget_memory(true));
+    ASSERT_EQ(0, imported.init(imp_config.meta, imp_config.params));
+    ASSERT_EQ(0, imported.import_codebook(book.data(),
+                                          book.size() * sizeof(float)));
+    std::string before_blob;
+    ASSERT_EQ(0, imported.serialize(&before_blob));
+    const size_t used_before = pool.external_used();
+
+    auto imp_source = MakeSource<IndexMeta::DT_FP32>(48, kImpDim);
+    g_fail_read_after.store(2, std::memory_order_relaxed);
+    g_fail_error.store(core::IndexError_ReadData, std::memory_order_relaxed);
+    imported.set_buffered_training(true, "", failing_read_factory);
+    EXPECT_EQ(core::IndexError_ReadData,
+              imported.train_for_encoding(imp_source, 1));
+    EXPECT_EQ(used_before, pool.external_used());
+    std::string after_blob;
+    ASSERT_EQ(0, imported.serialize(&after_blob));
+    EXPECT_EQ(before_blob, after_blob);
+
+    // Retry succeeds cleanly.
+    imported.set_buffered_training(true, "", g_base_factory);
+    ASSERT_EQ(0, imported.train_for_encoding(imp_source, 1));
+  }
 }
 
 }  // namespace

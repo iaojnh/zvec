@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/internal/platform.h>
 
@@ -34,7 +35,9 @@ class NumericalVectorArray {
   NumericalVectorArray() = default;
 
   //! Constructor
-  explicit NumericalVectorArray(size_t dim) : dimension_(dim) {}
+  explicit NumericalVectorArray(size_t dim, bool budgeted = false)
+      : dimension_(dim),
+        buffer_(ConditionalBudgetedAllocator<char>(budgeted)) {}
 
   //! Constructor
   NumericalVectorArray(const NumericalVectorArray &rhs) = default;
@@ -187,9 +190,26 @@ class NumericalVectorArray {
     return buffer_.size();
   }
 
+  //! Test if storage allocations are charged to MemoryLimitPool
+  bool budgeted() const noexcept {
+    return buffer_.get_allocator().enabled();
+  }
+
+  //! Test if the internal buffer currently owns a heap allocation
+  bool has_heap_allocation() const noexcept {
+    return buffer_.capacity() >
+           ConditionalBudgetedString(buffer_.get_allocator()).capacity();
+  }
+
+  //! Rebind allocator on an empty, unallocated buffer
+  void rebind_empty_budgeted(bool budgeted) noexcept {
+    ConditionalBudgetedString(ConditionalBudgetedAllocator<char>(budgeted))
+        .swap(buffer_);
+  }
+
  private:
   size_t dimension_{0u};
-  std::string buffer_{};
+  ConditionalBudgetedString buffer_{ConditionalBudgetedAllocator<char>(false)};
 };
 
 /*! Nibble Vector Array
@@ -206,10 +226,11 @@ class NibbleVectorArray {
   NibbleVectorArray() = default;
 
   //! Constructor
-  explicit NibbleVectorArray(size_t dim)
+  explicit NibbleVectorArray(size_t dim, bool budgeted = false)
       : dimension_((dim + (sizeof(ValueType) << 1) - 1) /
                        (sizeof(ValueType) << 1) * sizeof(ValueType)
-                   << 1) {}
+                   << 1),
+        buffer_(ConditionalBudgetedAllocator<char>(budgeted)) {}
 
   //! Constructor
   NibbleVectorArray(const NibbleVectorArray &rhs) = default;
@@ -361,9 +382,26 @@ class NibbleVectorArray {
     return buffer_.size();
   }
 
+  //! Test if storage allocations are charged to MemoryLimitPool
+  bool budgeted() const noexcept {
+    return buffer_.get_allocator().enabled();
+  }
+
+  //! Test if the internal buffer currently owns a heap allocation
+  bool has_heap_allocation() const noexcept {
+    return buffer_.capacity() >
+           ConditionalBudgetedString(buffer_.get_allocator()).capacity();
+  }
+
+  //! Rebind allocator on an empty, unallocated buffer
+  void rebind_empty_budgeted(bool budgeted) noexcept {
+    ConditionalBudgetedString(ConditionalBudgetedAllocator<char>(budgeted))
+        .swap(buffer_);
+  }
+
  private:
   size_t dimension_{0u};
-  std::string buffer_{};
+  ConditionalBudgetedString buffer_{ConditionalBudgetedAllocator<char>(false)};
 };
 
 /*! Binary Vector Array
@@ -532,9 +570,26 @@ class BinaryVectorArray {
     return buffer_.size();
   }
 
+  //! Test if storage allocations are charged to MemoryLimitPool
+  bool budgeted() const noexcept {
+    return buffer_.get_allocator().enabled();
+  }
+
+  //! Test if the internal buffer currently owns a heap allocation
+  bool has_heap_allocation() const noexcept {
+    return buffer_.capacity() >
+           ConditionalBudgetedString(buffer_.get_allocator()).capacity();
+  }
+
+  //! Rebind allocator on an empty, unallocated buffer
+  void rebind_empty_budgeted(bool budgeted) noexcept {
+    ConditionalBudgetedString(ConditionalBudgetedAllocator<char>(budgeted))
+        .swap(buffer_);
+  }
+
  private:
   size_t dimension_{0u};
-  std::string buffer_{};
+  ConditionalBudgetedString buffer_{ConditionalBudgetedAllocator<char>(false)};
 };
 
 }  // namespace ailego

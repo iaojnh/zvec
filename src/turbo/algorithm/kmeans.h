@@ -96,7 +96,7 @@ class Kmc2CentroidsGenerator {
 
     std::uniform_real_distribution<float> dist(0.0, 1.0);
 
-    ContainerType benches(cache.dimension());
+    ContainerType benches = owner->make_vector_array(cache.dimension());
     const ailego::ConditionalBudgetedAllocator<float> alloc(owner->budgeted());
     ailego::ConditionalBudgetedVector<float> scores(alloc);
     ailego::ConditionalBudgetedVector<float> centroid_norms(alloc);
@@ -188,7 +188,7 @@ class Kmc2CentroidsGenerator {
 
     std::mt19937 mt((std::random_device())());
     std::uniform_real_distribution<float> dist(0.0, 1.0);
-    ContainerType benches(cache.dimension());
+    ContainerType benches = owner->make_vector_array(cache.dimension());
     ailego::ConditionalBudgetedVector<float> scores(alloc);
     ailego::ConditionalBudgetedVector<float> bench_probs(alloc);
     ailego::ConditionalBudgetedVector<float> centroid_norms(alloc);

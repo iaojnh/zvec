@@ -68,6 +68,23 @@ class DiskAnnCacheTestPeer {
   static size_t neighbor_cache_size(const DiskAnnSearcher *searcher) {
     return searcher->diskann_indexer_->neighbor_cache_.size();
   }
+
+  static size_t cosine_centroid_norms_size(const DiskAnnSearcher *searcher) {
+    return searcher->diskann_indexer_->cosine_centroid_norms_.size();
+  }
+
+  static std::vector<float> cosine_centroid_norms(
+      const DiskAnnSearcher *searcher) {
+    const auto &norms = searcher->diskann_indexer_->cosine_centroid_norms_;
+    return std::vector<float>(norms.begin(), norms.end());
+  }
+
+  static uint64_t cosine_centroid_norm_computations(
+      const DiskAnnSearcher *searcher) {
+    auto *pq = dynamic_cast<const turbo::PqInt8Quantizer *>(
+        searcher->diskann_indexer_->quantizer_.get());
+    return pq ? pq->cosine_centroid_norm_computations() : 0;
+  }
 };
 
 class DiskAnnProviderTestPeer {
@@ -2649,4 +2666,148 @@ TEST_F(DiskAnnSearcherTest, TestRnnSearchTurbo) {
   ASSERT_EQ(0, searcher->search_impl(vec.data(), qmeta, ctx));
   ASSERT_EQ(topk, results.size());
   ASSERT_LT(radius, results[topk - 1].score());
+}
+
+TEST_F(DiskAnnSearcherTest, CosineCentroidNormsCachedPerCodebookAndSkippedOnMetricOverride) {
+  constexpr size_t kDim = 64;
+  constexpr uint32_t kPqChunks = 4;
+  constexpr size_t kDocs = 160;
+  constexpr size_t kExpectedNorms = static_cast<size_t>(kPqChunks) * 256;
+
+  auto build_cosine_index = [&](const std::string &path, uint32_t seed,
+                                std::vector<float> *rows_out) {
+    IndexMeta meta(IndexMeta::DataType::DT_FP32, kDim);
+    meta.set_metric("Cosine", 0, Params());
+    auto holder =
+        std::make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(
+            kDim);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    rows_out->resize(kDocs * kDim);
+    for (size_t i = 0; i < kDocs; ++i) {
+      NumericalVector<float> vec(kDim);
+      for (size_t d = 0; d < kDim; ++d) {
+        const float val = dist(rng) + (seed == 1 ? 0.5f : -2.0f);
+        vec[d] = val;
+        (*rows_out)[i * kDim + d] = val;
+      }
+      ASSERT_TRUE(holder->emplace(static_cast<uint64_t>(i), vec));
+    }
+    auto builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
+    ASSERT_NE(nullptr, builder);
+    Params params;
+    params.set("zvec.diskann.builder.max_degree", 16);
+    params.set("zvec.diskann.builder.list_size", 64);
+    params.set("zvec.diskann.builder.max_pq_chunk_num", kPqChunks);
+    params.set("zvec.diskann.builder.threads", 2);
+    ASSERT_EQ(0, builder->init(meta, params));
+    ASSERT_EQ(0, builder->train(holder));
+    ASSERT_EQ(0, builder->build(holder));
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, builder->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+  };
+
+  std::vector<float> rows_a;
+  std::vector<float> rows_b;
+  const std::string path_a = _dir + "/cosine_norms_a.index";
+  const std::string path_b = _dir + "/cosine_norms_b.index";
+  ASSERT_NO_FATAL_FAILURE(build_cosine_index(path_a, 1, &rows_a));
+  ASSERT_NO_FATAL_FAILURE(build_cosine_index(path_b, 2, &rows_b));
+
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore_pool = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  // BufferReadStorage never builds the macOS per-doc inverse-norm table, so it
+  // exercises the fused per-centroid norm path on every platform.
+  auto open_buffer_storage = [](const std::string &path) {
+    auto storage = IndexFactory::CreateStorage("BufferReadStorage");
+    if (!storage) return IndexStorage::Pointer{};
+    Params storage_params;
+    if (storage->init(storage_params) != 0) return IndexStorage::Pointer{};
+    if (storage->open(path, false) != 0) return IndexStorage::Pointer{};
+    return storage;
+  };
+
+  auto searcher = IndexFactory::CreateSearcher("DiskAnnSearcher");
+  ASSERT_NE(nullptr, searcher);
+  Params search_params;
+  search_params.set("zvec.diskann.searcher.list_size", 64);
+  ASSERT_EQ(0, searcher->init(search_params));
+  auto *diskann_searcher = dynamic_cast<DiskAnnSearcher *>(searcher.get());
+  ASSERT_NE(nullptr, diskann_searcher);
+
+  auto storage_a = open_buffer_storage(path_a);
+  ASSERT_NE(nullptr, storage_a);
+  ASSERT_EQ(0, searcher->load(storage_a, IndexMetric::Pointer()));
+  EXPECT_EQ(kExpectedNorms,
+            DiskAnnCacheTestPeer::cosine_centroid_norms_size(diskann_searcher));
+  EXPECT_EQ(1u, DiskAnnCacheTestPeer::cosine_centroid_norm_computations(
+                    diskann_searcher));
+  const auto norms_a =
+      DiskAnnCacheTestPeer::cosine_centroid_norms(diskann_searcher);
+
+  auto ctx = searcher->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ctx->set_topk(10);
+  IndexQueryMeta qmeta(IndexMeta::DataType::DT_FP32, kDim);
+  ASSERT_EQ(0, searcher->search_impl(rows_a.data(), qmeta, ctx));
+  const auto baseline_result = ctx->result();
+  ASSERT_EQ(10u, baseline_result.size());
+  for (size_t repeat = 0; repeat < 8; ++repeat) {
+    ASSERT_EQ(0, searcher->search_impl(
+                     rows_a.data() + (repeat % 5) * kDim, qmeta, ctx));
+    ASSERT_EQ(10u, ctx->result().size());
+    if (repeat % 5 == 0) {
+      for (size_t i = 0; i < baseline_result.size(); ++i) {
+        EXPECT_EQ(baseline_result[i].key(), ctx->result()[i].key());
+        EXPECT_FLOAT_EQ(baseline_result[i].score(), ctx->result()[i].score());
+      }
+    }
+  }
+  EXPECT_EQ(1u, DiskAnnCacheTestPeer::cosine_centroid_norm_computations(
+                    diskann_searcher));
+
+  // Reloading a different codebook replaces the cached norms and still
+  // computes them only once for the reloaded codebook.
+  ASSERT_EQ(0, searcher->unload());
+  auto storage_b = open_buffer_storage(path_b);
+  ASSERT_NE(nullptr, storage_b);
+  ASSERT_EQ(0, searcher->load(storage_b, IndexMetric::Pointer()));
+  EXPECT_EQ(kExpectedNorms,
+            DiskAnnCacheTestPeer::cosine_centroid_norms_size(diskann_searcher));
+  EXPECT_EQ(1u, DiskAnnCacheTestPeer::cosine_centroid_norm_computations(
+                    diskann_searcher));
+  const auto norms_b =
+      DiskAnnCacheTestPeer::cosine_centroid_norms(diskann_searcher);
+  EXPECT_NE(norms_a, norms_b);
+  for (size_t repeat = 0; repeat < 4; ++repeat) {
+    ASSERT_EQ(0, searcher->search_impl(rows_b.data() + repeat * kDim, qmeta,
+                                       ctx));
+    ASSERT_EQ(10u, ctx->result().size());
+  }
+  EXPECT_EQ(1u, DiskAnnCacheTestPeer::cosine_centroid_norm_computations(
+                    diskann_searcher));
+
+  // Loading a persisted Cosine index with an explicit non-Cosine metric
+  // override must not compute or retain unused cosine centroid norms.
+  ASSERT_EQ(0, searcher->unload());
+  auto l2_metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, l2_metric);
+  auto storage_override = open_buffer_storage(path_a);
+  ASSERT_NE(nullptr, storage_override);
+  ASSERT_EQ(0, searcher->load(storage_override, l2_metric));
+  EXPECT_EQ(0u,
+            DiskAnnCacheTestPeer::cosine_centroid_norms_size(diskann_searcher));
+  EXPECT_EQ(0u, DiskAnnCacheTestPeer::cosine_centroid_norm_computations(
+                    diskann_searcher));
+  ASSERT_EQ(0, searcher->search_impl(rows_a.data(), qmeta, ctx));
+  ASSERT_EQ(10u, ctx->result().size());
+  EXPECT_EQ(0u, DiskAnnCacheTestPeer::cosine_centroid_norm_computations(
+                    diskann_searcher));
 }

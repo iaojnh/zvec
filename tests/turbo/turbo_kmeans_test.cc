@@ -127,30 +127,57 @@ TEST(LloydMatrix, ChargesOnlyLiveBatchesAndPreservesLayout) {
     ASSERT_EQ(2 * batch, matrix->contents.size());
     const size_t write = matrix->write_usage - baseline;
     if (budgeted) {
-      EXPECT_GE(write, batch);
-      EXPECT_LT(write, 2 * batch);
+      // Both feature_cache_ and matrix_write_buffer_ are live during flush.
+      EXPECT_GE(write, 2 * batch);
+      EXPECT_LT(write, 3 * batch);
     } else {
       EXPECT_EQ(0u, write);
     }
 
     algorithm.init_centroids(threads);
     ASSERT_EQ(0, algorithm.matrix_status());
-    // The first read has released the writer and has no output rows yet.
-    EXPECT_EQ(write, matrix->read_usage.load() - baseline);
-    EXPECT_EQ(baseline, pool.external_used());
-    // On a second read in one K-MC2 task, both batches are still live.
+    // release_matrix_writer() frees matrix_write_buffer_ and empty
+    // feature_cache_ capacity; only the resident centroid remains charged.
+    const size_t resident_after_init = pool.external_used() - baseline;
+    if (budgeted) {
+      EXPECT_GE(resident_after_init, row_bytes);
+      EXPECT_LT(resident_after_init, batch);
+      const size_t first_read = matrix->read_usage.load() - baseline;
+      EXPECT_GE(first_read, batch);
+      EXPECT_LT(first_read, 2 * batch);
+    } else {
+      EXPECT_EQ(0u, resident_after_init);
+      EXPECT_EQ(0u, matrix->read_usage.load() - baseline);
+    }
+    // On a second read in one K-MC2 task, both read batches are live together
+    // with the resident centroid and temporary benches.
     using Generator =
         turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool>;
-    typename Algorithm::ContainerType benches(dim);
-    ASSERT_TRUE(Generator::RandomSelectBenches(&algorithm, 2, &benches));
-    EXPECT_EQ(2 * write, matrix->read_usage.load() - baseline);
-    EXPECT_EQ(baseline, pool.external_used());
+    {
+      auto benches = algorithm.make_vector_array(dim);
+      ASSERT_TRUE(Generator::RandomSelectBenches(&algorithm, 2, &benches));
+      const size_t second_read = matrix->read_usage.load() - baseline;
+      if (budgeted) {
+        EXPECT_GE(second_read, resident_after_init + 2 * batch);
+        EXPECT_LT(second_read, resident_after_init + 3 * batch);
+      } else {
+        EXPECT_EQ(0u, second_read);
+      }
+    }
+    // Temporary benches and read scratch are released; resident centroid stays.
+    EXPECT_EQ(baseline + resident_after_init, pool.external_used());
     ASSERT_EQ(1u, algorithm.centroids().count());
     EXPECT_EQ(0, std::memcmp(algorithm.centroids()[0], row.data(), row_bytes));
     double cost = -1;
     ASSERT_TRUE(algorithm.cluster_once(threads, &cost));
     EXPECT_DOUBLE_EQ(0.0, cost);
     EXPECT_EQ(2 * Algorithm::BatchCount, algorithm.context()[0].count());
+    if (budgeted) {
+      EXPECT_GE(pool.external_used() - baseline,
+                2 * row_bytes + dim * sizeof(double));
+    } else {
+      EXPECT_EQ(baseline, pool.external_used());
+    }
   };
   for (bool budgeted : {false, true}) {
     SCOPED_TRACE(budgeted);
@@ -198,7 +225,10 @@ TEST(LloydMatrix, RejectsOverBudgetBatchesAndReleasesScratch) {
     Algorithm algorithm(1, dim);
     algorithm.set_budgeted(true);
     algorithm.set_feature_matrix_storage(matrix);
-    for (size_t i = 0; i < Algorithm::BatchCount; ++i)
+    // Keep one tail row in feature_cache_ so release_matrix_writer() releases
+    // only matrix_write_buffer_ (one batch), letting one read batch fit while
+    // two read batches exceed the remaining budget.
+    for (size_t i = 0; i <= Algorithm::BatchCount; ++i)
       algorithm.append(row.data(), dim);
     algorithm.mutable_centroids()->append(row.data(), dim);
     // With a supplied centroid, cluster_once must release the writer before
@@ -211,6 +241,270 @@ TEST(LloydMatrix, RejectsOverBudgetBatchesAndReleasesScratch) {
     EXPECT_GT(matrix->read_usage.load(), 0u);
     EXPECT_EQ(Algorithm::kWorkspaceNoMemory, algorithm.matrix_status());
   }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+TEST(LloydBudget, RejectsSetBudgetedAfterStateAllocated) {
+  using Algorithm = turbo::NumericalKmeans<float, ailego::ThreadPool>;
+  constexpr size_t dim = 32;
+  std::array<float, dim> row{};
+  ailego::ThreadPool threads(1, false);
+
+  // Idempotent and empty transitions succeed.
+  {
+    Algorithm algorithm(2, dim);
+    EXPECT_TRUE(algorithm.set_budgeted(false));
+    EXPECT_TRUE(algorithm.set_budgeted(true));
+    EXPECT_TRUE(algorithm.budgeted());
+    EXPECT_TRUE(algorithm.set_budgeted(true));
+    EXPECT_TRUE(algorithm.set_budgeted(false));
+    EXPECT_FALSE(algorithm.budgeted());
+  }
+
+  // Reject after append() into feature_cache_.
+  {
+    Algorithm algorithm(2, dim, Algorithm::WorkspacePolicy::kBudgeted);
+    algorithm.append(row.data(), dim);
+    EXPECT_FALSE(algorithm.set_budgeted(false));
+    EXPECT_TRUE(algorithm.budgeted());
+  }
+
+  // Reject after reserve() allocates heap capacity even when empty.
+  {
+    Algorithm algorithm(2, dim, Algorithm::WorkspacePolicy::kBudgeted);
+    algorithm.feature_matrix_reserve(Algorithm::BatchCount);
+    EXPECT_FALSE(algorithm.set_budgeted(false));
+    EXPECT_TRUE(algorithm.budgeted());
+  }
+
+  // Reject after paged batch flush leaves feature_cache_ empty but
+  // stored_matrix_count_ > 0 and matrix_write_buffer_ allocated.
+  {
+    Algorithm algorithm(2, dim, Algorithm::WorkspacePolicy::kBudgeted);
+    auto matrix = std::make_shared<TestLloydMatrix>();
+    algorithm.set_feature_matrix_storage(matrix);
+    EXPECT_FALSE(algorithm.set_budgeted(false));
+    for (size_t i = 0; i < Algorithm::BatchCount; ++i) {
+      algorithm.append(row.data(), dim);
+    }
+    EXPECT_TRUE(algorithm.feature_cache().empty());
+    EXPECT_TRUE(algorithm.feature_matrix().empty());
+    EXPECT_FALSE(algorithm.set_budgeted(false));
+    EXPECT_TRUE(algorithm.budgeted());
+  }
+
+  // Reject after centroids_ or cluster_once() allocates state.
+  {
+    Algorithm algorithm(2, dim, Algorithm::WorkspacePolicy::kBudgeted);
+    algorithm.mutable_centroids()->append(row.data(), dim);
+    EXPECT_FALSE(algorithm.set_budgeted(false));
+    algorithm.mutable_centroids()->append(row.data(), dim);
+    algorithm.append(row.data(), dim);
+    double cost = 0.0;
+    ASSERT_TRUE(algorithm.cluster_once(threads, &cost));
+    EXPECT_FALSE(algorithm.set_budgeted(false));
+    EXPECT_TRUE(algorithm.budgeted());
+  }
+}
+
+TEST(LloydBudget, ChargesCentroidsTransposeAndKmc2Benches) {
+  using Algorithm = turbo::NumericalKmeans<float, ailego::ThreadPool>;
+  using Generator = turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool>;
+  constexpr size_t kCentroids = 64;
+  constexpr size_t kDim = 256;
+  constexpr size_t kChainLen = 32;
+  constexpr size_t kCentroidsBytes = kCentroids * kDim * sizeof(float);
+  constexpr size_t kBenchesBytes = kChainLen * kDim * sizeof(float);
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  ailego::ThreadPool threads(2, false);
+  const size_t baseline = pool.external_used();
+
+  std::vector<float> row(kDim, 1.0f);
+  {
+    Algorithm algorithm(kCentroids, kDim, Algorithm::WorkspacePolicy::kBudgeted);
+    auto matrix = std::make_shared<TestLloydMatrix>();
+    algorithm.set_feature_matrix_storage(matrix);
+    for (size_t i = 0; i < 2 * Algorithm::BatchCount; ++i) {
+      row[0] = static_cast<float>(i);
+      algorithm.append(row.data(), kDim);
+    }
+    ASSERT_EQ(0, algorithm.matrix_status());
+
+    // 1. KMC2 benches + centroids exceed a tiny headroom -> bad_alloc and no
+    // leaked temporary benches/scores.
+    for (bool assumption_free : {false, true}) {
+      SCOPED_TRACE(assumption_free);
+      Algorithm small(kCentroids, kDim, Algorithm::WorkspacePolicy::kBudgeted);
+      auto small_matrix = std::make_shared<TestLloydMatrix>();
+      small.set_feature_matrix_storage(small_matrix);
+      for (size_t i = 0; i < Algorithm::BatchCount; ++i) {
+        row[0] = static_cast<float>(i);
+        small.append(row.data(), kDim);
+      }
+      const size_t before_init = pool.external_used();
+      {
+        ailego::MemoryReservation filler;
+        ASSERT_GT(pool.available(), kBenchesBytes / 2);
+        filler.add(pool.available() - kBenchesBytes / 2);
+        Generator gen;
+        gen.set_chain_length(kChainLen);
+        gen.set_assumption_free(assumption_free);
+        EXPECT_THROW(small.init_centroids(threads, gen), std::bad_alloc);
+      }
+      // Temporary benches/scores/probs are released; small still owns only its
+      // partial centroids (if any) until destroyed.
+      EXPECT_LE(pool.external_used(), before_init + kCentroidsBytes);
+    }
+    EXPECT_GE(pool.external_used(), baseline);
+
+    // 2. Successful KMC2 init charges centroids_ while releasing benches.
+    Generator gen;
+    gen.set_chain_length(kChainLen);
+    gen.set_assumption_free(false);
+    algorithm.init_centroids(threads, gen);
+    ASSERT_EQ(kCentroids, algorithm.centroids().count());
+    const size_t after_init_used = pool.external_used() - baseline;
+    EXPECT_GE(after_init_used, kCentroidsBytes);
+
+    // 3. Insufficient headroom for centroids_matrix_ + context_ rejects
+    // cluster_once() with bad_alloc and leaves no leaked temporary memory.
+    const size_t before_oom_cluster = pool.external_used();
+    {
+      ailego::MemoryReservation filler;
+      ASSERT_GT(pool.available(), kCentroidsBytes / 2);
+      filler.add(pool.available() - kCentroidsBytes / 2);
+      double cost = 0.0;
+      EXPECT_THROW(algorithm.cluster_once(threads, &cost), std::bad_alloc);
+    }
+    EXPECT_LE(pool.external_used(), before_oom_cluster + kCentroidsBytes);
+
+    // 4. Sufficient headroom completes cluster_once() and keeps centroids_,
+    // centroids_matrix_, and double accumulators charged while alive.
+    double cost = 0.0;
+    ASSERT_TRUE(algorithm.cluster_once(threads, &cost));
+    const size_t expected_resident =
+        2 * kCentroidsBytes + kCentroids * kDim * sizeof(double);
+    EXPECT_GE(pool.external_used() - baseline, expected_resident);
+  }
+  // Destruction releases all budgeted containers back to baseline.
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+TEST(LloydBudget, PagedPqTrainingEnforcesLloydCentroidBudgetAndRetry) {
+  // Reproduces PQ8 4096-dim, 1-chunk, 256-centroid budget accounting:
+  // PQ centroids_ (4 MiB) + Lloyd accumulators (8 MiB) + Lloyd centroids_
+  // (4 MiB) + Lloyd centroids_matrix_ (4 MiB) = >= 20 MiB live simultaneously.
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(28UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  // Single-chunk large-dim test via NumericalKmeans with 256 centroids x 4096.
+  using Algorithm = turbo::NumericalKmeans<float, ailego::ThreadPool>;
+  constexpr size_t kCentroids = 256;
+  constexpr size_t kDim = 4096;
+  constexpr size_t kRows = 256;
+  ailego::ThreadPool threads(2, false);
+  const size_t baseline = pool.external_used();
+
+  auto run_chunk = [&](size_t headroom_bytes) -> bool {
+    ailego::MemoryReservation filler;
+    if (pool.available() > headroom_bytes) {
+      filler.add(pool.available() - headroom_bytes);
+    }
+    try {
+      Algorithm algorithm(kCentroids, kDim,
+                          Algorithm::WorkspacePolicy::kBudgeted);
+      auto matrix = std::make_shared<TestLloydMatrix>();
+      algorithm.set_feature_matrix_storage(matrix);
+      std::vector<float> row(kDim, 0.0f);
+      for (size_t i = 0; i < kRows; ++i) {
+        row[i % kDim] = static_cast<float>(i + 1);
+        algorithm.append(row.data(), kDim);
+        if (algorithm.matrix_status() != 0) return false;
+      }
+      turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool> gen;
+      gen.set_chain_length(0);
+      algorithm.init_centroids(threads, gen);
+      if (algorithm.matrix_status() != 0) return false;
+      double cost = 0.0;
+      if (!algorithm.cluster_once(threads, &cost)) return false;
+      return algorithm.matrix_status() == 0;
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
+  };
+
+  // 14 MiB headroom covers 8 MiB accumulators + batch I/O, but NOT the extra
+  // 8 MiB for Lloyd centroids_ (4 MiB) + centroids_matrix_ (4 MiB).
+  EXPECT_FALSE(run_chunk(14UL << 20));
+  EXPECT_EQ(baseline, pool.external_used());
+
+  // 24 MiB headroom covers all 16 MiB of Lloyd resident state + batch scratch.
+  EXPECT_TRUE(run_chunk(24UL << 20));
+  EXPECT_EQ(baseline, pool.external_used());
+
+  // Multi-threaded multi-chunk overlapping workspaces fail cleanly under tight
+  // headroom, release all budget, and succeed once headroom is sufficient.
+  auto run_parallel = [&](size_t headroom_bytes) -> int {
+    ailego::MemoryReservation filler;
+    if (pool.available() > headroom_bytes) {
+      filler.add(pool.available() - headroom_bytes);
+    }
+    constexpr int kWorkers = 4;
+    ailego::ThreadPool workers(kWorkers, false);
+    auto group = workers.make_group();
+    std::atomic<int> arrived{0};
+    std::atomic<int> failures{0};
+    for (int c = 0; c < kWorkers; ++c) {
+      group->submit(ailego::Closure::New([&, c]() {
+        bool counted = false;
+        auto mark_done = ailego::ScopeGuard::Make([&] {
+          if (!counted) arrived.fetch_add(1, std::memory_order_release);
+        });
+        try {
+          ailego::ThreadPool local(1, false);
+          // 128 x 512 FP32 per chunk: centroids (256 KiB) + transpose (256 KiB)
+          // + double context (512 KiB) = >= 1 MiB per concurrent chunk.
+          Algorithm algo(128, 512, Algorithm::WorkspacePolicy::kBudgeted);
+          auto matrix = std::make_shared<TestLloydMatrix>();
+          algo.set_feature_matrix_storage(matrix);
+          std::vector<float> row(512, static_cast<float>(c + 1));
+          for (size_t i = 0; i < 128; ++i) {
+            row[i % 512] = static_cast<float>(i + c);
+            algo.append(row.data(), 512);
+          }
+          turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool> gen;
+          gen.set_chain_length(4);
+          algo.init_centroids(local, gen);
+          arrived.fetch_add(1, std::memory_order_release);
+          counted = true;
+          while (arrived.load(std::memory_order_acquire) < kWorkers) {
+            std::this_thread::yield();
+          }
+          double cost = 0.0;
+          if (!algo.cluster_once(local, &cost) || algo.matrix_status() != 0) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+          }
+        } catch (const std::bad_alloc &) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }));
+    }
+    group->wait_finish();
+    return failures.load(std::memory_order_relaxed);
+  };
+
+  // 4 concurrent chunks need >= 4 MiB total; 2 MiB headroom must reject.
+  EXPECT_GT(run_parallel(2UL << 20), 0);
+  EXPECT_EQ(baseline, pool.external_used());
+  EXPECT_EQ(0, run_parallel(16UL << 20));
   EXPECT_EQ(baseline, pool.external_used());
 }
 

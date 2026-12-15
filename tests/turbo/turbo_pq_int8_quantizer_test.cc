@@ -47,7 +47,7 @@ namespace zvec::turbo {
 class PqInt8QuantizerTestAccess {
  public:
   static size_t sdc_entries(const PqInt8Quantizer &q) {
-    return q.dist_table_.size();
+    return q.model_.dist_table.size();
   }
 };
 }  // namespace zvec::turbo

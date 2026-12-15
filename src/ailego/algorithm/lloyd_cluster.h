@@ -101,22 +101,32 @@ class LloydCluster {
   using ValueType = typename TContext::ValueType;
   using StoreType = typename TContext::StoreType;
 
+  enum class WorkspacePolicy : uint8_t {
+    kUnbudgeted = 0,
+    kBudgeted = 1,
+  };
+
   //! Constructor
   LloydCluster(size_t k, size_t dim)
-      : k_value_(k),
-        feature_cache_(dim),
-        feature_matrix_(dim),
-        centroids_matrix_(dim),
-        centroids_(dim) {}
+      : LloydCluster(k, dim, false, WorkspacePolicy::kUnbudgeted) {}
 
   //! Constructor
   LloydCluster(size_t k, size_t dim, bool spherical)
+      : LloydCluster(k, dim, spherical, WorkspacePolicy::kUnbudgeted) {}
+
+  //! Constructor
+  LloydCluster(size_t k, size_t dim, WorkspacePolicy policy)
+      : LloydCluster(k, dim, false, policy) {}
+
+  //! Constructor
+  LloydCluster(size_t k, size_t dim, bool spherical, WorkspacePolicy policy)
       : k_value_(k),
-        feature_cache_(dim),
-        feature_matrix_(dim),
-        centroids_matrix_(dim),
-        centroids_(dim),
-        spherical_{spherical} {}
+        feature_cache_(dim, policy == WorkspacePolicy::kBudgeted),
+        feature_matrix_(dim, policy == WorkspacePolicy::kBudgeted),
+        centroids_matrix_(dim, policy == WorkspacePolicy::kBudgeted),
+        centroids_(dim, policy == WorkspacePolicy::kBudgeted),
+        spherical_{spherical},
+        budgeted_{policy == WorkspacePolicy::kBudgeted} {}
 
   //! Constructor
   LloydCluster() = default;
@@ -305,12 +315,34 @@ class LloydCluster {
     matrix_storage_ = std::move(storage);
   }
 
-  void set_budgeted(bool budgeted) noexcept {
+  bool set_budgeted(bool budgeted) noexcept {
+    if (budgeted == budgeted_) return true;
+    // Reject switching once any container, paged matrix state, or context has
+    // been populated or reserved, in both Debug and Release builds.
+    if (!feature_cache_.empty() || feature_cache_.has_heap_allocation() ||
+        !feature_matrix_.empty() || feature_matrix_.has_heap_allocation() ||
+        !centroids_.empty() || centroids_.has_heap_allocation() ||
+        !centroids_matrix_.empty() ||
+        centroids_matrix_.has_heap_allocation() ||
+        stored_matrix_count_ != 0 || matrix_storage_ != nullptr ||
+        !matrix_write_buffer_.empty() || matrix_write_buffer_.capacity() != 0 ||
+        !context_.clusters().empty() || context_.clusters().capacity() != 0) {
+      return false;
+    }
+    feature_cache_.rebind_empty_budgeted(budgeted);
+    feature_matrix_.rebind_empty_budgeted(budgeted);
+    centroids_.rebind_empty_budgeted(budgeted);
+    centroids_matrix_.rebind_empty_budgeted(budgeted);
     budgeted_ = budgeted;
+    return true;
   }
 
   bool budgeted() const noexcept {
     return budgeted_;
+  }
+
+  ContainerType make_vector_array(size_t dim) const {
+    return ContainerType(dim, budgeted_);
   }
 
   size_t feature_matrix_count() const {
@@ -469,6 +501,9 @@ class LloydCluster {
   void release_matrix_writer() {
     if (!matrix_write_buffer_.empty()) {
       MatrixBuffer().swap(matrix_write_buffer_);
+    }
+    if (feature_cache_.empty() && feature_cache_.has_heap_allocation()) {
+      feature_cache_.rebind_empty_budgeted(budgeted_);
     }
   }
 

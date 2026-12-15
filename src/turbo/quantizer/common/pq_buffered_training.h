@@ -214,8 +214,8 @@ int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
       const size_t offset = offsets[m] * num * sizeof(T);
       const size_t bytes = num * width * sizeof(T);
       using Algorithm = NumericalKmeans<T, PqInlineExecutor>;
-      Algorithm algorithm(options.centroid_count, width);
-      algorithm.set_budgeted(true);
+      Algorithm algorithm(options.centroid_count, width,
+                          Algorithm::WorkspacePolicy::kBudgeted);
       auto matrix_status = [&] {
         const int status = algorithm.matrix_status();
         return status == Algorithm::kWorkspaceNoMemory
@@ -293,9 +293,10 @@ int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
     group->wait_finish();
     return error.load();
   };
-  if (opq.enabled()) {
+  PqOpq next_opq = opq.make_training_copy();
+  if (next_opq.enabled()) {
     if constexpr (std::is_same<T, float>::value) {
-      ret = opq.train_rows(
+      ret = next_opq.train_rows(
           num, options.name,
           [&](size_t first, size_t count, float *rows) {
             return file->read(first * row_bytes, rows, count * row_bytes);
@@ -320,14 +321,10 @@ int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
       return core::IndexError_InvalidArgument;
     }
   }
-  bool committed = false;
-  auto rollback_opq = ailego::ScopeGuard::Make([&] {
-    if (!committed) opq.reset_training();
-  });
   ret = train_chunks(options.max_iters);
   if (ret != 0) return ret;
   if (options.zero_mean) center.swap(next_center);
-  committed = true;
+  if (next_opq.enabled()) opq.swap(next_opq);
   return 0;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;

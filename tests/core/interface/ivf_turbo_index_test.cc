@@ -23,9 +23,11 @@
 #include <tuple>
 #include <vector>
 #include <ailego/pattern/defer.h>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
@@ -901,6 +903,86 @@ TEST(IVFPqValidation, InvalidParameters) {
                    .build();
   EXPECT_EQ(nullptr, IndexFactory::CreateAndInitIndex(*param));
 }
+
+using IVFPqSmallPoolCase = std::tuple<int, StorageOptions::StorageType>;
+
+class IVFPqSmallPoolTest : public testing::TestWithParam<IVFPqSmallPoolCase> {};
+
+TEST_P(IVFPqSmallPoolTest, TrainsWhenSamplesExceedPoolBudget) {
+  // 17,408 x 512 FP32 = 34 MiB of PQ training samples under a 32 MiB pool.
+  // Must succeed through the real IVFIndex::train() path without manually
+  // toggling buffered_training.
+  constexpr uint32_t kDim = 512;
+  constexpr uint32_t kDocs = 17408;
+  constexpr uint32_t kChunks = 16;
+  constexpr size_t kPoolBytes = 32UL << 20;
+
+  const int mode = std::get<0>(GetParam());
+  const auto storage = std::get<1>(GetParam());
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(kPoolBytes));
+  auto restore_pool = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  const std::string path =
+      "ivf_pq_small_pool_" + std::to_string(mode) + "_" +
+      std::to_string(static_cast<int>(storage)) + ".index";
+  struct Cleanup {
+    std::string path;
+    ~Cleanup() {
+      test_util::RemoveTestFiles(path);
+    }
+  } cleanup{path};
+
+  PqQuantizerParam pq(kChunks, mode == 8 ? 8 : 4);
+  pq.fast_scan = (mode == 0);
+  pq.enable_rotate = false;
+  auto config = IVFIndexParamBuilder()
+                    .with_dimension(kDim)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_n_list(16)
+                    .with_n_iters(2)
+                    .with_quantizer_param(pq)
+                    .build();
+
+  auto index = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {storage, true}));
+
+  std::mt19937 rng(7070);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> first_row(kDim);
+  std::vector<float> row(kDim);
+  for (uint32_t id = 0; id < kDocs; ++id) {
+    const float base = static_cast<float>(id % 16) * 2.0f;
+    for (uint32_t d = 0; d < kDim; ++d) {
+      row[d] = base + dist(rng) * 0.1f;
+    }
+    if (id == 0) first_row = row;
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, index->train());
+  ASSERT_EQ(0, index->close());
+
+  auto reopened = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_NE(nullptr, reopened);
+  ASSERT_EQ(0, reopened->open(path, {storage, false}));
+  auto query = IVFQueryParamBuilder().with_topk(5).with_nprobe(4).build();
+  SearchResult result;
+  ASSERT_EQ(0, reopened->search(VectorData{DenseVector{first_row.data()}},
+                                query, &result));
+  ASSERT_EQ(5u, result.doc_list_.size());
+  ASSERT_EQ(0, reopened->close());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SmallPool, IVFPqSmallPoolTest,
+    testing::Combine(testing::Values(4, 8, 0),
+                     testing::Values(StorageOptions::StorageType::kBufferPool,
+                                     StorageOptions::StorageType::kMMAP)));
 
 }  // namespace
 }  // namespace zvec::core_interface

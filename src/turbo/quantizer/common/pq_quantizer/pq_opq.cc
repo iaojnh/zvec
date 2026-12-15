@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "pq_opq.h"
-#include <ailego/pattern/scope_guard.h>
 #include <turbo/preprocessor/opq_rotator/opq_rotator.h>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/logger/logger.h>
@@ -55,10 +54,10 @@ int PqOpq::set_budget_memory(bool enabled) {
   return 0;
 }
 
-int PqOpq::prepare_training() {
+int PqOpq::prepare_training(OpqRotator::Pointer *out) const {
   // Each attempt starts from the same rotation, even after a failed fit.
-  return OpqRotator::create_for_training(static_cast<int>(dim_), &preprocessor_,
-                                         42, budget_memory_);
+  return OpqRotator::create_for_training(static_cast<int>(dim_), out, 42,
+                                         budget_memory_);
 }
 
 int PqOpq::train(void *data, size_t num, const char *name,
@@ -69,14 +68,11 @@ int PqOpq::train(void *data, size_t num, const char *name,
   const size_t dim = dim_;
   if (num > std::numeric_limits<size_t>::max() / sizeof(float) / dim)
     return kErrInvalidArgument;
-  bool committed = false;
-  auto rollback = ailego::ScopeGuard::Make([&] {
-    if (!committed) preprocessor_.reset();
-  });
-  const int status = prepare_training();
+  OpqRotator::Pointer candidate;
+  const int status = prepare_training(&candidate);
   if (status != 0) return status;
   float *rotated = reinterpret_cast<float *>(data);
-  const size_t total = num * static_cast<size_t>(preprocessor_->in_dim());
+  const size_t total = num * static_cast<size_t>(candidate->in_dim());
   const bool budgeted = budget_memory_ || budget_workspace;
   ailego::ConditionalBudgetedVector<float> x(
       rotated, rotated + total,
@@ -86,7 +82,7 @@ int PqOpq::train(void *data, size_t num, const char *name,
   float prev_mse = 0.0f;
 
   for (uint32_t it = 0; it < opq_iter_; ++it) {
-    rotate_batch(x.data(), num, rotated);
+    rotate_batch(*candidate, x.data(), num, rotated);
     train_codebook(opq_pq_iter_);
     float mse = reconstruct(rotated, num, x_hat.data());
     LOG_INFO("%s OPQ round %u/%u: reconstruction mse=%f", name, it + 1,
@@ -96,13 +92,13 @@ int PqOpq::train(void *data, size_t num, const char *name,
       break;
     }
     prev_mse = mse;
-    const int ret = preprocessor_->fit(x.data(), x_hat.data(), num, budgeted);
+    const int ret = candidate->fit(x.data(), x_hat.data(), num, budgeted);
     if (ret != 0) return ret;
   }
 
   // The final PQ codebook must be trained using the final rotation.
-  rotate_batch(x.data(), num, rotated);
-  committed = true;
+  rotate_batch(*candidate, x.data(), num, rotated);
+  preprocessor_.swap(candidate);
   return 0;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
@@ -124,11 +120,8 @@ int PqOpq::train_rows(size_t num, const char *name,
   const size_t dim = dim_;
   if (num > std::numeric_limits<size_t>::max() / sizeof(float) / dim)
     return kErrInvalidArgument;
-  bool committed = false;
-  auto rollback = ailego::ScopeGuard::Make([&] {
-    if (!committed) preprocessor_.reset();
-  });
-  int ret = prepare_training();
+  OpqRotator::Pointer candidate;
+  int ret = prepare_training(&candidate);
   if (ret != 0) return ret;
   const size_t row_bytes = dim * sizeof(float);
   const size_t tile =
@@ -140,7 +133,7 @@ int PqOpq::train_rows(size_t num, const char *name,
       const size_t count = std::min(tile, num - first);
       int status = read_original(first, count, original.data());
       if (status != 0) return status;
-      rotate_batch(original.data(), count, rotated.data());
+      rotate_batch(*candidate, original.data(), count, rotated.data());
       status = write_rotated(first, count, rotated.data());
       if (status != 0) return status;
     }
@@ -162,7 +155,7 @@ int PqOpq::train_rows(size_t num, const char *name,
         const size_t count = std::min(tile, num - first);
         ret = read_original(first, count, original.data());
         if (ret != 0) return ret;
-        rotate_batch(original.data(), count, rotated.data());
+        rotate_batch(*candidate, original.data(), count, rotated.data());
         error += reconstruct(rotated.data(), count, reconstructed.data());
         ret = write_reconstruction(first, count, reconstructed.data());
         if (ret != 0) return ret;
@@ -175,15 +168,15 @@ int PqOpq::train_rows(size_t num, const char *name,
         (mse >= previous || previous - mse <= previous * kMinImprovement))
       break;
     previous = mse;
-    ret = preprocessor_->fit_rows(num, [&](size_t first, size_t count, float *x,
-                                           float *x_hat) {
+    ret = candidate->fit_rows(num, [&](size_t first, size_t count, float *x,
+                                       float *x_hat) {
       int status = read_original(first, count, x);
       return status != 0 ? status : read_reconstruction(first, count, x_hat);
     });
     if (ret != 0) return ret;
   }
   ret = publish_rotation();
-  if (ret == 0) committed = true;
+  if (ret == 0) preprocessor_.swap(candidate);
   return ret;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
@@ -191,10 +184,11 @@ int PqOpq::train_rows(size_t num, const char *name,
   return core::IndexError_Runtime;
 }
 
-void PqOpq::rotate_batch(const float *input, size_t num, float *output) const {
-  const size_t dim = static_cast<size_t>(preprocessor_->in_dim());
+void PqOpq::rotate_batch(const OpqRotator &rotator, const float *input,
+                         size_t num, float *output) {
+  const size_t dim = static_cast<size_t>(rotator.in_dim());
   for (size_t i = 0; i < num; ++i)
-    preprocessor_->apply(input + i * dim, output + i * dim);
+    rotator.apply(input + i * dim, output + i * dim);
 }
 
 void PqOpq::rotate(const float *input, float *output) const {
