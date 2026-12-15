@@ -15,9 +15,11 @@
 #include <algorithm>
 #include <limits>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include "preprocessor/opq_rotator/opq_rotator.h"
 #include "quantizer/common/pq_quantizer/pq_opq.h"
+#include "../ailego/buffer/pool_payload_budget.h"
 
 namespace zvec {
 namespace turbo {
@@ -99,7 +101,7 @@ TEST(PqOpq, ReinitializationClearsRotation) {
     EXPECT_FALSE(opq.enabled());
     EXPECT_EQ(0, opq.rotate_type());
     float input[] = {1.0f, 2.0f, 3.0f};
-    std::vector<float> buffer;
+    ailego::BudgetedVector<float> buffer;
     EXPECT_EQ(static_cast<const void *>(input), opq.apply(input, &buffer));
     EXPECT_TRUE(buffer.empty());
     std::string blob("old contents");
@@ -116,6 +118,7 @@ TEST(PqOpq, InvalidConfiguration) {
     params = opq_params();
     params.set(key, uint32_t{0});
     EXPECT_EQ(kErrInvalidArgument, opq.init(2, DataType::kFp32, params));
+    EXPECT_EQ(0, opq.init(2, DataType::kFp32, opq_params()));
   }
   params.set("rotate_type", std::string("unknown"));
   EXPECT_EQ(kErrUnsupported, opq.init(2, DataType::kFp32, params));
@@ -137,41 +140,58 @@ TEST(PqOpq, DisabledAndEmptyTrainingSkipCallbacks) {
 }
 
 TEST(PqOpq, TrainingAppliesFinalMatrixAndStopsOnPlateau) {
-  for (uint32_t rounds : {1u, 4u}) {
-    PqOpq opq;
-    auto params = opq_params();
-    params.set("opq_iter", rounds);
-    params.set("opq_pq_iter", uint32_t{2});
-    ASSERT_EQ(0, opq.init(2, DataType::kFp32, params));
-    const std::vector<float> original{1, 0, 0, 1, 1, 1};
-    const std::vector<float> target{0, 1, -1, 0, -1, 1};
-    std::vector<float> data = original;
-    size_t trained = 0;
-    size_t reconstructed = 0;
-    opq.train(
-        data.data(), 3, "test",
-        [&](uint32_t max_iters) {
-          EXPECT_EQ(2u, max_iters);
-          EXPECT_EQ(reconstructed, trained);
-          ++trained;
-        },
-        [&](const float *rotated, size_t num, float *x_hat) {
-          EXPECT_EQ(trained, reconstructed + 1);
-          EXPECT_EQ(3u, num);
-          EXPECT_EQ(data.data(), rotated);
-          std::copy(target.begin(), target.end(), x_hat);
-          ++reconstructed;
-          return 1.0f;  // Constant error triggers the plateau condition.
-        });
-    EXPECT_EQ(rounds == 1 ? 1u : 2u, trained);
-    EXPECT_EQ(trained, reconstructed);
-    for (size_t i = 0; i < data.size(); ++i) {
-      EXPECT_NEAR(target[i], data[i], 1e-5f);
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0u, pool.used());
+  ASSERT_EQ(0, pool.init(4UL << 20));
+  auto restore = ailego::ScopeGuard::Make([&] {
+    EXPECT_EQ(0u, pool.used());
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  for (bool budgeted : {false, true}) {
+    for (uint32_t rounds : {1u, 4u}) {
+      PqOpq opq;
+      ASSERT_EQ(0, opq.set_budget_memory(budgeted));
+      auto params = opq_params();
+      params.set("opq_iter", rounds);
+      params.set("opq_pq_iter", uint32_t{2});
+      ASSERT_EQ(0, opq.init(2, DataType::kFp32, params));
+      const std::vector<float> original{1, 0, 0, 1, 1, 1};
+      const std::vector<float> target{0, 1, -1, 0, -1, 1};
+      std::vector<float> data = original;
+      size_t trained = 0;
+      size_t reconstructed = 0;
+      ASSERT_EQ(0, opq.train(
+                       data.data(), 3, "test",
+                       [&](uint32_t max_iters) {
+                         EXPECT_EQ(2u, max_iters);
+                         EXPECT_EQ(reconstructed, trained);
+                         ++trained;
+                       },
+                       [&](const float *rotated, size_t num, float *x_hat) {
+                         EXPECT_EQ(trained, reconstructed + 1);
+                         EXPECT_EQ(3u, num);
+                         EXPECT_EQ(data.data(), rotated);
+                         std::copy(target.begin(), target.end(), x_hat);
+                         ++reconstructed;
+                         return 1.0f;  // Constant error triggers plateau.
+                       },
+                       budgeted));
+      if (budgeted) {
+        EXPECT_GT(pool.used(), 0u);
+      } else {
+        EXPECT_EQ(0u, pool.used());
+      }
+      EXPECT_EQ(rounds == 1 ? 1u : 2u, trained);
+      EXPECT_EQ(trained, reconstructed);
+      for (size_t i = 0; i < data.size(); ++i) {
+        EXPECT_NEAR(target[i], data[i], 1e-5f);
+      }
+      float restored[2];
+      opq.rotate_inverse(data.data(), restored);
+      EXPECT_NEAR(original[0], restored[0], 1e-5f);
+      EXPECT_NEAR(original[1], restored[1], 1e-5f);
     }
-    float restored[2];
-    opq.rotate_inverse(data.data(), restored);
-    EXPECT_NEAR(original[0], restored[0], 1e-5f);
-    EXPECT_NEAR(original[1], restored[1], 1e-5f);
   }
 }
 
@@ -189,7 +209,7 @@ TEST(PqOpq, PreservesRotatorBlobAndRejectsInvalidDimension) {
   float input[] = {1, 2, 3};
   float expected[3];
   rotator->apply(input, expected);
-  std::vector<float> actual;
+  ailego::BudgetedVector<float> actual;
   opq.apply(input, &actual);
   ASSERT_EQ(3u, actual.size());
   for (size_t i = 0; i < actual.size(); ++i) {

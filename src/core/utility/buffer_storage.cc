@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 #include <ailego/pattern/defer.h>
+#include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
@@ -42,6 +43,7 @@
 #include <zvec/core/framework/index_version.h>
 #include "core/framework/index_file_write_lock.h"
 #include "utility/staged_write_segment.h"
+#include "utility/temporary_buffer_storage.h"
 #include "reusable_read_scratch.h"
 #include "utility_params.h"
 
@@ -2922,6 +2924,16 @@ class BufferStorage : public IndexStorage {
 };
 
 INDEX_FACTORY_REGISTER_STORAGE(BufferStorage);
+
+namespace {
+struct TurboScratchStorageFactoryRegistrar {
+  TurboScratchStorageFactoryRegistrar() {
+    zvec::turbo::Quantizer::RegisterDefaultScratchStorageFactory(
+        &TemporaryBufferStorage::CreateMatrixStorage);
+  }
+};
+TurboScratchStorageFactoryRegistrar g_turbo_scratch_storage_factory_registrar;
+}  // namespace
 
 }  // namespace core
 }  // namespace zvec

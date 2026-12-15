@@ -14,16 +14,24 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <turbo/preprocessor/preprocessor.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/turbo/turbo.h>
 #include "distance.h"
 
 namespace zvec {
+namespace ailego {
+class LloydClusterMatrixStorage;
+}  // namespace ailego
+
 namespace turbo {
 
 using namespace zvec::core;
@@ -91,6 +99,55 @@ class Quantizer {
 
   virtual ~Quantizer() = default;
 
+  using ScratchStorageFactory =
+      int (*)(const std::string &prefix, size_t bytes,
+              std::shared_ptr<ailego::LloydClusterMatrixStorage> *out);
+
+  static void RegisterDefaultScratchStorageFactory(
+      ScratchStorageFactory factory) noexcept {
+    default_scratch_storage_factory_slot().store(factory,
+                                                 std::memory_order_release);
+  }
+
+  static ScratchStorageFactory DefaultScratchStorageFactory() noexcept {
+    return default_scratch_storage_factory_slot().load(
+        std::memory_order_acquire);
+  }
+
+  // Training workspace policy belongs to the index being built, not to
+  // other collections sharing its process-wide memory pool. This runtime
+  // policy does not change the serialized codebook or distance semantics.
+  // Passing factory == nullptr preserves any previously injected factory.
+  void set_buffered_training(bool enabled, std::string scratch_prefix = {},
+                             ScratchStorageFactory factory = nullptr) {
+    buffered_training_ = enabled;
+    training_scratch_prefix_ = std::move(scratch_prefix);
+    if (factory != nullptr) {
+      scratch_storage_factory_ = factory;
+    }
+  }
+
+  void set_scratch_storage_factory(ScratchStorageFactory factory) noexcept {
+    scratch_storage_factory_ = factory;
+  }
+
+  ScratchStorageFactory resolve_scratch_storage_factory() const noexcept {
+    return scratch_storage_factory_ != nullptr ? scratch_storage_factory_
+                                               : DefaultScratchStorageFactory();
+  }
+
+  bool budget_memory() const {
+    return budget_memory_;
+  }
+
+  // Controls whether resident model buffers and query/encode workspaces are
+  // accounted against the shared Buffer Pool budget. Must be called before
+  // publishing the quantizer to concurrent readers.
+  virtual int set_budget_memory(bool enabled) {
+    budget_memory_ = enabled;
+    return 0;
+  }
+
   //! Initialize quantizer with index metadata and parameters
   virtual int init(const IndexMeta &meta, const ailego::Params &params) = 0;
 
@@ -127,6 +184,12 @@ class Quantizer {
     return train(holder);
   }
 
+  //! Encoding and ADC do not need distances between two encoded vectors.
+  virtual int train_for_encoding(IndexHolder::Pointer holder,
+                                 int thread_count) {
+    return train(std::move(holder), thread_count);
+  }
+
   //! Prepare derived state for graph construction before concurrent inserts.
   virtual int prepare_build() {
     return 0;
@@ -140,6 +203,48 @@ class Quantizer {
 
   //! Quantize a datapoint vector
   virtual void quantize_data(const void *input, void *output) const = 0;
+
+  struct QuantizeWorkspace {
+    QuantizeWorkspace()
+        : normalized(ailego::ConditionalBudgetedAllocator<uint8_t>(false)),
+          centered(ailego::ConditionalBudgetedAllocator<uint8_t>(false)),
+          rotated(ailego::ConditionalBudgetedAllocator<float>(false)) {}
+
+    void set_budgeted(bool enabled) {
+      if (normalized.get_allocator().enabled() != enabled) {
+        ailego::ConditionalBudgetedVector<uint8_t>(
+            ailego::ConditionalBudgetedAllocator<uint8_t>(enabled))
+            .swap(normalized);
+      }
+      if (centered.get_allocator().enabled() != enabled) {
+        ailego::ConditionalBudgetedVector<uint8_t>(
+            ailego::ConditionalBudgetedAllocator<uint8_t>(enabled))
+            .swap(centered);
+      }
+      if (rotated.get_allocator().enabled() != enabled) {
+        ailego::ConditionalBudgetedVector<float>(
+            ailego::ConditionalBudgetedAllocator<float>(enabled))
+            .swap(rotated);
+      }
+    }
+
+    ailego::ConditionalBudgetedVector<uint8_t> normalized, centered;
+    ailego::ConditionalBudgetedVector<float> rotated;
+  };
+
+  //! Pre-admit and size per-worker encoding scratch before writing any rows.
+  virtual int prepare_encode_workspace(QuantizeWorkspace &workspace) const {
+    workspace.set_budgeted(budget_memory_);
+    return 0;
+  }
+
+  //! Builders and streaming writers can reuse scratch and receive status codes
+  //! while keeping the caller-configured workspace budget policy.
+  virtual int quantize_data(const void *input, void *output,
+                            QuantizeWorkspace & /*workspace*/) const {
+    quantize_data(input, output);
+    return 0;
+  }
 
   //! Quantize a query vector
   virtual void quantize_query(const void *input, void *output) const = 0;
@@ -215,9 +320,23 @@ class Quantizer {
     return 0;
   }
 
+  //! Dequantize using caller-owned scratch (respects workspace budget policy).
+  virtual int dequantize(const void *in, const IndexQueryMeta &qmeta,
+                         std::string *out,
+                         QuantizeWorkspace & /*workspace*/) const {
+    return dequantize(in, qmeta, out);
+  }
+
   virtual DistanceImpl distance(const void * /*query*/,
                                 const IndexQueryMeta & /*qmeta*/) const {
     return DistanceImpl{};
+  }
+
+  //! Like distance(), but may borrow `query` directly when the caller keeps
+  //! the buffer alive for the lifetime of the returned DistanceImpl.
+  virtual DistanceImpl distance_borrowed(const void *query,
+                                         const IndexQueryMeta &qmeta) const {
+    return distance(query, qmeta);
   }
 
   //! Optional many-to-many kernel for the same encoded layout and arithmetic
@@ -245,6 +364,12 @@ class Quantizer {
     return 0;
   }
 
+  virtual size_t serialized_size() const {
+    return 0;
+  }
+  virtual int serialize_to(const SerializationSink &) const {
+    return kErrUnsupported;
+  }
   //! Deserialize quantizer parameters
   virtual int deserialize(std::string & /*in*/) {
     return 0;
@@ -264,7 +389,24 @@ class Quantizer {
     return kErrUnsupported;
   }
 
+ private:
+  // Constant-initialized inline atomic coalesces across static/shared images
+  // without a magic-static guard variable (matching ailego::Factory).
+  static std::atomic<ScratchStorageFactory> &
+  default_scratch_storage_factory_slot() noexcept {
+    static std::atomic<ScratchStorageFactory> factory{nullptr};
+    return factory;
+  }
+
  protected:
+  bool init_buffered_training(const ailego::Params &params) {
+    bool enabled = false;
+    const bool valid = !params.has("buffered_training") ||
+                       params.get<bool>("buffered_training", &enabled);
+    set_buffered_training(valid && enabled);
+    return valid;
+  }
+
   //! Subclasses must declare which QuantizeType they implement.
   explicit Quantizer(QuantizeType type) : type_(type) {}
 
@@ -288,6 +430,10 @@ class Quantizer {
 
   QuantizeType type_;
   uint32_t extra_meta_size_{0};
+  bool budget_memory_{false};
+  bool buffered_training_{false};
+  std::string training_scratch_prefix_;
+  ScratchStorageFactory scratch_storage_factory_{nullptr};
 };
 
 }  // namespace turbo
