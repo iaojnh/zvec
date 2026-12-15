@@ -116,7 +116,8 @@ class KmeansCluster : public IndexCluster,
     return features_ ? features_->count() : 0;
   }
 
-  int read_feature(size_t i, ailego::BudgetedAlignedBuffer *scratch,
+  int read_feature(size_t i, OrdinalAccessHolder::Reader *reader,
+                   ailego::BudgetedAlignedBuffer *scratch,
                    const void **row) const;
   int validate_dimension(size_t dimension) const;
   int cluster_impl(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
@@ -168,8 +169,9 @@ class KmeansCluster : public IndexCluster,
   void update_labels(IndexThreads *threads, std::vector<uint32_t> *labels);
 
   //! Split Clusters in Thread
-  void split_clusters_thread(size_t index_begin, size_t index_end,
-                             const IndexThreads *threads);
+  void split_clusters_thread(
+      size_t index_begin, size_t index_end, const IndexThreads *threads,
+      std::vector<OrdinalAccessHolder::Reader::Pointer> *readers);
 
   //! Update Centroid in Thread
   void update_centroid_thread(size_t column, IndexCluster::CentroidList *out);
@@ -467,8 +469,8 @@ int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
     cosine_dimensions_ = meta.dimension() - extra;
   }
   meta_ = meta;
-  budget_workspace_ = params.get_as_bool(CLUSTER_BUDGET_WORKSPACE);
-  training_path_ = params.get_as_string(CLUSTER_TRAINING_STORAGE_PATH);
+  budget_workspace_ = false;
+  training_path_.clear();
   this->update_params(params);
 
   return this->init_seeker();
@@ -565,10 +567,11 @@ int KmeansCluster::cluster_holder(IndexThreads::Pointer threads,
   return cluster_impl(std::move(threads), std::move(holder), cents);
 }
 
-int KmeansCluster::read_feature(size_t i,
+int KmeansCluster::read_feature(size_t i, OrdinalAccessHolder::Reader *reader,
                                 ailego::BudgetedAlignedBuffer *scratch,
                                 const void **row) const {
-  if (pages_.feature_count()) return pages_.read_feature(i, scratch, row);
+  if (pages_.feature_count())
+    return pages_.read_feature(i, reader, scratch, row);
   *row = features_->element(i);
   return *row ? 0 : IndexError_ReadData;
 }
@@ -612,12 +615,29 @@ int KmeansCluster::cluster_impl(IndexThreads::Pointer threads,
   if (cosine_dimensions_) workspace.add_array(workers, meta_.element_size());
   if (batch_) workspace.add(meta_.element_size());
 
+  OrdinalAccessHolder *ordinal_holder =
+      holder ? dynamic_cast<OrdinalAccessHolder *>(holder.get()) : nullptr;
+  bool direct_ordinal_input = false;
+  if (ordinal_holder) {
+    OrdinalAccessHolder::Reader::Pointer probe;
+    const int probe_ret = ordinal_holder->create_ordinal_reader(&probe);
+    if (probe_ret == 0) {
+      if (!probe) return IndexError_Runtime;
+      direct_ordinal_input = true;
+    } else if (probe_ret != IndexError_NotImplemented) {
+      return probe_ret;
+    }
+  }
+
   AILEGO_DEFER([&] { pages_ = {}; });
-  int ret =
-      pages_.init(training_path_, holder ? count : 0, meta_.element_size(),
-                  batch_ ? k : 0, workers * k, accumulator_bytes);
+  const size_t staged_count = (holder && !direct_ordinal_input) ? count : 0;
+  int ret = pages_.init(training_path_, staged_count, meta_.element_size(),
+                        batch_ ? k : 0, workers * k, accumulator_bytes);
   if (ret != 0) return ret;
-  if (holder) {
+  if (direct_ordinal_input) {
+    ret = pages_.bind_ordinal_input(std::move(holder), ordinal_holder, count);
+    if (ret != 0) return ret;
+  } else if (holder) {
     ret = pages_.stage(holder.get());
     if (ret != 0) return ret;
     holder.reset();
@@ -793,6 +813,8 @@ void KmeansCluster::update_params(const ailego::Params &params) {
   params.get(KMEANS_CLUSTER_MAX_ITERATIONS, &max_iterations_);
   params.get(KMEANS_CLUSTER_BATCH, &batch_);
   params.get(KMEANS_CLUSTER_PURGE_EMPTY, &purge_empty_);
+  params.get(CLUSTER_BUDGET_WORKSPACE, &budget_workspace_);
+  params.get(CLUSTER_TRAINING_STORAGE_PATH, &training_path_);
 }
 
 int KmeansCluster::init_seeker() {
@@ -846,10 +868,15 @@ int KmeansCluster::init_centroids(size_t count,
 
   // Save centroids
   out->reserve(sampler.pool().size());
+  OrdinalAccessHolder::Reader::Pointer reader;
+  if (pages_.uses_ordinal_input()) {
+    const int reader_ret = pages_.create_feature_reader(&reader);
+    if (reader_ret != 0) return reader_ret;
+  }
   ailego::BudgetedAlignedBuffer scratch;
   for (auto i : sampler.pool()) {
     const void *row = nullptr;
-    int ret = read_feature(i, &scratch, &row);
+    int ret = read_feature(i, reader.get(), &scratch, &row);
     if (ret != 0) return ret;
     out->emplace_back(row, feature_size);
   }
@@ -881,6 +908,14 @@ int KmeansCluster::split_clusters(IndexThreads *threads,
     int ret = pages_.clear_shards();
     if (ret != 0) return ret;
   }
+  std::vector<OrdinalAccessHolder::Reader::Pointer> readers;
+  if (pages_.uses_ordinal_input()) {
+    readers.resize(threads->count());
+    for (auto &reader : readers) {
+      int ret = pages_.create_feature_reader(&reader);
+      if (ret != 0) return ret;
+    }
+  }
   auto task_group = threads->make_group();
   AILEGO_DEFER([&] { task_group->wait_finish(); });
   const size_t features_count = feature_count();
@@ -898,7 +933,7 @@ int KmeansCluster::split_clusters(IndexThreads *threads,
     // Process in work thread
     task_group->submit(
         ailego::Closure::New(this, &KmeansCluster::split_clusters_thread, index,
-                             next_index, threads));
+                             next_index, threads, &readers));
 
     // Next index
     index = next_index;
@@ -983,11 +1018,21 @@ void KmeansCluster::update_labels(IndexThreads *threads,
   task_group->wait_finish();
 }
 
-void KmeansCluster::split_clusters_thread(size_t index_begin, size_t index_end,
-                                          const IndexThreads *threads) try {
+void KmeansCluster::split_clusters_thread(
+    size_t index_begin, size_t index_end, const IndexThreads *threads,
+    std::vector<OrdinalAccessHolder::Reader::Pointer> *readers) try {
   size_t feature_size = meta_.element_size();
   ailego::BudgetedAlignedBuffer feature_scratch;
-  size_t thread_offset = threads->indexof_this() * seeker_->original()->count();
+  const size_t thread_idx = threads->indexof_this();
+  OrdinalAccessHolder::Reader *reader = nullptr;
+  if (readers && !readers->empty()) {
+    if (thread_idx >= readers->size()) {
+      record_error(IndexError_Logic);
+      return;
+    }
+    reader = (*readers)[thread_idx].get();
+  }
+  size_t thread_offset = thread_idx * seeker_->original()->count();
   auto mean = use_pages() ? NewVectorMean(meta_) : nullptr;
   PagedKmeansWorkspace::Scratch scratch;
   size_t current = std::numeric_limits<size_t>::max();
@@ -999,7 +1044,7 @@ void KmeansCluster::split_clusters_thread(size_t index_begin, size_t index_end,
   for (size_t i = index_begin; i != index_end; ++i) {
     if (workspace_error_.load(std::memory_order_relaxed) != 0) return;
     const void *feat = nullptr;
-    const int read_status = read_feature(i, &feature_scratch, &feat);
+    const int read_status = read_feature(i, reader, &feature_scratch, &feat);
     if (read_status != 0) {
       record_error(read_status);
       return;

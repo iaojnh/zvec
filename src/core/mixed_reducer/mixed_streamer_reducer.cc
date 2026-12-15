@@ -190,7 +190,6 @@ int MixedStreamerReducer::cleanup() {
   source_streamers_reformers_.clear();
   source_streamers_quantizers_.clear();
   source_streamers_sessions_.clear();
-  source_streamers_budget_reads_.clear();
   merged_holder_.reset();
   if (target_streamer_) {
     target_streamer_->cleanup();
@@ -234,14 +233,13 @@ int MixedStreamerReducer::feed_streamer_with_reformer(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer reformer,
     const std::shared_ptr<zvec::turbo::Quantizer> &quantizer) {
   return feed_streamer_with_reformer_session(std::move(streamer), reformer,
-                                             quantizer, nullptr, false);
+                                             quantizer, nullptr);
 }
 
 int MixedStreamerReducer::feed_streamer_with_reformer_session(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
     const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
-    const std::shared_ptr<const std::atomic<bool>> &session_active,
-    bool budget_read) {
+    const std::shared_ptr<const std::atomic<bool>> &session_active) {
   if (!(state_ == STATE_STREAMER_SET || state_ == STATE_FEED)) {
     LOG_ERROR("Set target streamer or feed before feed");
     return IndexError_Uninitialized;
@@ -302,7 +300,6 @@ int MixedStreamerReducer::feed_streamer_with_reformer_session(
   source_streamers_reformers_.push_back(reformer);
   source_streamers_quantizers_.push_back(quantizer);
   source_streamers_sessions_.push_back(session_active);
-  source_streamers_budget_reads_.push_back(budget_read);
 
   state_ = STATE_FEED;
   return 0;
@@ -909,8 +906,6 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
     source.reformer = source_streamers_reformers_[i];
     source.quantizer = source_streamers_quantizers_[i];
     source.session_active = source_streamers_sessions_[i];
-    source.budget_read = i < source_streamers_budget_reads_.size() &&
-                         source_streamers_budget_reads_[i];
     const auto &meta = streamers_[i]->meta();
     source.provider_meta = IndexQueryMeta{
         meta.meta_type(),

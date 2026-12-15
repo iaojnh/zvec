@@ -30,14 +30,14 @@ class PagedKmeansWorkspace {
  public:
   using Scratch = ailego::BudgetedVector<uint8_t>;
 
-  int init(const std::string &path, size_t count, size_t width, size_t priors,
-           size_t shards, size_t accumulator_bytes) {
+  int init(const std::string &path, size_t staged_count, size_t width,
+           size_t priors, size_t shards, size_t accumulator_bytes) {
     if (!width || !shards) return IndexError_InvalidArgument;
-    if (count > SIZE_MAX / width || priors > SIZE_MAX - shards ||
+    if (staged_count > SIZE_MAX / width || priors > SIZE_MAX - shards ||
         accumulator_bytes > SIZE_MAX - sizeof(size_t))
       return IndexError_Overflow;
     const size_t stride = sizeof(size_t) + accumulator_bytes;
-    const size_t input_bytes = count * width;
+    const size_t input_bytes = staged_count * width;
     if (priors + shards > (SIZE_MAX - input_bytes) / stride)
       return IndexError_Overflow;
     const size_t total = input_bytes + (priors + shards) * stride;
@@ -45,11 +45,27 @@ class PagedKmeansWorkspace {
     int ret = TemporaryBufferStorage::CreateWithDefault(path, "zvec-kmeans",
                                                         total, &storage_);
     if (ret != 0) return ret;
+    source_holder_.reset();
+    ordinal_source_ = nullptr;
     width_ = width;
-    count_ = count;
+    staged_count_ = staged_count;
+    logical_count_ = staged_count;
     stride_ = stride;
     priors_ = priors;
     shards_ = shards;
+    return 0;
+  }
+
+  // Bind an ordinal-readable source directly without staging input_bytes into
+  // the temporary file. Retains a strong reference to keep the source alive.
+  int bind_ordinal_input(IndexHolder::Pointer source_holder,
+                         OrdinalAccessHolder *ordinal_source, size_t count) {
+    if (!source_holder || !ordinal_source || !count || staged_count_ != 0) {
+      return IndexError_InvalidArgument;
+    }
+    source_holder_ = std::move(source_holder);
+    ordinal_source_ = ordinal_source;
+    logical_count_ = count;
     return 0;
   }
 
@@ -61,7 +77,7 @@ class PagedKmeansWorkspace {
     size_t loaded = 0;
     for (; it->is_valid(); it->next()) {
       if (int error = it->status()) return error;
-      if (loaded == count_) return IndexError_Mismatch;
+      if (loaded == staged_count_) return IndexError_Mismatch;
       const void *row = it->data();
       if (int error = it->status()) return error;
       if (!row) return IndexError_ReadData;
@@ -70,18 +86,52 @@ class PagedKmeansWorkspace {
       ++loaded;
     }
     if (int error = it->status()) return error;
-    if (loaded != count_) return IndexError_Mismatch;
+    if (loaded != staged_count_) return IndexError_Mismatch;
     it.reset();
     return storage_->flush();
   }
 
   size_t feature_count() const {
-    return count_;
+    return logical_count_;
   }
 
-  int read_feature(size_t i, ailego::BudgetedAlignedBuffer *scratch,
+  size_t staged_feature_count() const {
+    return staged_count_;
+  }
+
+  bool uses_ordinal_input() const {
+    return ordinal_source_ != nullptr;
+  }
+
+  int create_feature_reader(OrdinalAccessHolder::Reader::Pointer *out) const {
+    if (!out) return IndexError_InvalidArgument;
+    out->reset();
+    if (!ordinal_source_) return 0;
+    const int ret = ordinal_source_->create_ordinal_reader(out);
+    if (ret != 0) return ret;
+    return *out ? 0 : IndexError_Runtime;
+  }
+
+  int read_feature(size_t i, OrdinalAccessHolder::Reader *reader,
+                   ailego::BudgetedAlignedBuffer *scratch,
                    const void **row) const {
-    if (i >= count_) return IndexError_InvalidArgument;
+    if (i >= logical_count_) return IndexError_InvalidArgument;
+    if (ordinal_source_) {
+      if (!reader) return IndexError_InvalidArgument;
+      uint64_t ignored_key = 0;
+      const void *src = nullptr;
+      const int ret = reader->read(i, &ignored_key, &src);
+      if (ret != 0) return ret;
+      if (!src) return IndexError_ReadData;
+      if (reinterpret_cast<uintptr_t>(src) % 64 == 0) {
+        *row = src;
+        return 0;
+      }
+      scratch->resize(width_, 64);
+      std::memcpy(scratch->data(), src, width_);
+      *row = scratch->data();
+      return 0;
+    }
     scratch->resize(width_, 64);
     int ret = storage_->read(i * width_, scratch->data(), width_);
     if (ret == 0) *row = scratch->data();
@@ -132,12 +182,15 @@ class PagedKmeansWorkspace {
 
  private:
   size_t offset(size_t row) const {
-    return count_ * width_ + row * stride_;
+    return staged_count_ * width_ + row * stride_;
   }
 
+  IndexHolder::Pointer source_holder_;
+  OrdinalAccessHolder *ordinal_source_{nullptr};
   TemporaryBufferStorage::Pointer storage_;
   size_t width_{0};
-  size_t count_{0};
+  size_t staged_count_{0};
+  size_t logical_count_{0};
   size_t stride_{0};
   size_t priors_{0};
   size_t shards_{0};

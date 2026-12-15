@@ -15,11 +15,16 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <random>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/algorithm/kmeans.h>
@@ -1153,3 +1158,104 @@ TEST(OptKmeansCluster, DistanceQuantizerTracksTrainingDimension) {
   CheckQuantizerDimensionChanges<float>();
   CheckQuantizerDimensionChanges<Float16>();
 }
+
+TEST(OptKmeansCluster, BudgetedEmptyPathEnforcesBudgetAndPagesLargeMatrix) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+
+  // 1. Small matrix with CLUSTER_BUDGET_WORKSPACE=true and empty path must
+  //    still charge its feature matrix against MemoryLimitPool.
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  {
+    constexpr size_t kDim = 256;
+    constexpr size_t kCount = 64;  // 64 KiB feature matrix
+    auto holder = std::make_shared<StreamingTestHolder>(kDim, kCount);
+    auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+    ASSERT_NE(nullptr, cluster);
+    Params params;
+    params.set(CLUSTER_BUDGET_WORKSPACE, true);
+    ASSERT_EQ(0, cluster->init(holder->meta_, params));
+    cluster->suggest(2);
+    auto *fast = dynamic_cast<HolderCluster *>(cluster.get());
+    ASSERT_NE(nullptr, fast);
+    IndexCluster::CentroidList cents;
+    {
+      MemoryReservation filler;
+      ASSERT_GT(pool.available(), 32UL << 10);
+      filler.add(pool.available() - (32UL << 10));
+      EXPECT_EQ(IndexError_NoMemory,
+                fast->cluster_holder(threads, holder, cents));
+    }
+    ASSERT_EQ(0, fast->cluster_holder(threads, holder, cents));
+    EXPECT_EQ(2u, cents.size());
+  }
+
+  // 2. Large matrix (> available pool budget) with
+  // CLUSTER_BUDGET_WORKSPACE=true
+  //    and empty path must automatically page via CreateWithDefault.
+  {
+    constexpr size_t kDim = 256;
+    constexpr size_t kCount = 6144;  // 6 MiB > 4 MiB available budget
+    auto holder = std::make_shared<StreamingTestHolder>(kDim, kCount);
+    auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+    ASSERT_NE(nullptr, cluster);
+    Params params;
+    params.set(CLUSTER_BUDGET_WORKSPACE, true);
+    params.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1u);
+    ASSERT_EQ(0, cluster->init(holder->meta_, params));
+    cluster->suggest(2);
+    auto *fast = dynamic_cast<HolderCluster *>(cluster.get());
+    ASSERT_NE(nullptr, fast);
+    MemoryReservation filler;
+    ASSERT_GT(pool.available(), 4UL << 20);
+    filler.add(pool.available() - (4UL << 20));
+    IndexCluster::CentroidList cents;
+    ASSERT_EQ(0, fast->cluster_holder(threads, holder, cents));
+    ASSERT_EQ(2u, cents.size());
+    EXPECT_EQ(kCount, cents[0].follows() + cents[1].follows());
+  }
+}
+
+#if !defined(_WIN32)
+TEST(OptKmeansCluster, UnwritableStoragePathFallsBackToTempDirectory) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root bypasses directory write permissions";
+  }
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  const std::filesystem::path ro_dir =
+      std::filesystem::temp_directory_path() / "zvec-optkmeans-ro-test";
+  std::error_code ec;
+  std::filesystem::remove_all(ro_dir, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(ro_dir, ec));
+  ASSERT_EQ(0, ::chmod(ro_dir.c_str(), 0500));
+  auto cleanup_dir = ScopeGuard::Make([&] {
+    ::chmod(ro_dir.c_str(), 0700);
+    std::error_code remove_ec;
+    std::filesystem::remove_all(ro_dir, remove_ec);
+  });
+
+  constexpr size_t kDim = 32;
+  constexpr size_t kCount = 64;
+  auto holder = std::make_shared<StreamingTestHolder>(kDim, kCount);
+  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  Params params;
+  params.set(CLUSTER_TRAINING_STORAGE_PATH, (ro_dir / "kmeans").string());
+  ASSERT_EQ(0, cluster->init(holder->meta_, params));
+  cluster->suggest(2);
+  auto *fast = dynamic_cast<HolderCluster *>(cluster.get());
+  ASSERT_NE(nullptr, fast);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  IndexCluster::CentroidList cents;
+  ASSERT_EQ(0, fast->cluster_holder(threads, holder, cents));
+  ASSERT_EQ(2u, cents.size());
+  EXPECT_EQ(kCount, cents[0].follows() + cents[1].follows());
+}
+#endif

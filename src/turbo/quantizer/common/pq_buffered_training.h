@@ -26,8 +26,8 @@
 #include <turbo/algorithm/kmeans.h>
 #include <turbo/norm/normalizer.h>
 #include <zvec/core/framework/index_threads.h>
-#include "core/utility/temporary_buffer_storage.h"
 #include "pq_quantizer/pq_opq.h"
+#include "quantizer/quantizer.h"
 #include "pq_training_samples.h"
 
 namespace zvec::turbo {
@@ -47,6 +47,35 @@ struct PqBufferedTrainingOptions {
   bool normalize;
   bool zero_mean;
   const std::string &scratch_prefix;
+  Quantizer::ScratchStorageFactory scratch_storage_factory{nullptr};
+};
+
+class MatrixStorageSlice final : public ailego::LloydClusterMatrixStorage {
+ public:
+  MatrixStorageSlice(std::shared_ptr<ailego::LloydClusterMatrixStorage> parent,
+                     size_t base, size_t size)
+      : parent_(std::move(parent)), base_(base), size_(size) {}
+
+  int read(size_t offset, void *out, size_t bytes) const override {
+    if (!parent_ || offset > size_ || bytes > size_ - offset ||
+        offset > std::numeric_limits<size_t>::max() - base_) {
+      return core::IndexError_InvalidArgument;
+    }
+    return parent_->read(base_ + offset, out, bytes);
+  }
+
+  int write(size_t offset, const void *data, size_t bytes) override {
+    if (!parent_ || offset > size_ || bytes > size_ - offset ||
+        offset > std::numeric_limits<size_t>::max() - base_) {
+      return core::IndexError_InvalidArgument;
+    }
+    return parent_->write(base_ + offset, data, bytes);
+  }
+
+ private:
+  std::shared_ptr<ailego::LloydClusterMatrixStorage> parent_;
+  size_t base_;
+  size_t size_;
 };
 
 // Subspaces already run in parallel. Run each subspace's Lloyd tasks on
@@ -86,13 +115,15 @@ int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
   const size_t regions = opq.enabled() ? 4 : 3;
   if (num > std::numeric_limits<size_t>::max() / row_bytes / regions)
     return core::IndexError_Overflow;
+  if (!options.scratch_storage_factory) return core::IndexError_NotImplemented;
   const size_t samples_bytes = num * row_bytes;
-  core::TemporaryBufferStorage::Pointer file;
+  std::shared_ptr<ailego::LloydClusterMatrixStorage> file;
   // The file holds selected rows, contiguous subspaces, transposed Lloyd
   // matrices, and a reconstruction region when OPQ is enabled.
-  int ret = core::TemporaryBufferStorage::CreateWithDefault(
-      options.scratch_prefix, "zvec-pq-train", regions * samples_bytes, &file);
+  int ret = options.scratch_storage_factory(options.scratch_prefix,
+                                            regions * samples_bytes, &file);
   if (ret != 0) return ret;
+  if (!file) return core::IndexError_Runtime;
   ret = CollectPqTrainingSamplesTo(
       holder, options.sample_limit, row_bytes,
       [&](size_t slot, const void *row) {
@@ -191,9 +222,7 @@ int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
                    ? static_cast<int>(core::IndexError_NoMemory)
                    : status;
       };
-      using MatrixSlice = core::TemporaryBufferStorage::Slice<
-          ailego::LloydClusterMatrixStorage>;
-      algorithm.set_feature_matrix_storage(std::make_shared<MatrixSlice>(
+      algorithm.set_feature_matrix_storage(std::make_shared<MatrixStorageSlice>(
           file, 2 * samples_bytes + offset, bytes));
       const size_t batch =
           TrainingTileRows(num, width * sizeof(T), threads->count(), 64 * 1024);

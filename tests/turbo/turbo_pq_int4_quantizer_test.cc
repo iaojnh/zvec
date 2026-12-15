@@ -1570,3 +1570,79 @@ TEST(PqInt4Quantizer, SymmetricBatchAndRestoredAdc) {
       EXPECT_NEAR(original_adc(rows[i]), out[i], 1e-4f);
   }
 }
+
+TEST(PqInt4Quantizer, TablelessSdcMatchesPreparedTableForSingleAndBatch) {
+  constexpr size_t kCount = 24;
+  for (const char *metric : {"SquaredEuclidean", "InnerProduct", "Cosine"}) {
+    for (size_t chunks : {4u, 5u}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "metric=" << metric << " chunks=" << chunks);
+      const size_t dim = chunks * 4;
+      IndexMeta meta(IndexMeta::DataType::DT_FP32, dim);
+      meta.set_metric(metric, 0, Params());
+      Params params;
+      params.set("num_chunk", static_cast<uint32_t>(chunks));
+      params.set("thread_count", uint32_t{1});
+
+      auto holder = std::strcmp(metric, "Cosine") == 0
+                        ? make_cosine_holder(256, dim, 123)
+                        : make_random_holder(256, dim, 123);
+      auto q = std::make_shared<zvec::turbo::PqInt4Quantizer>();
+      ASSERT_EQ(0, q->init(meta, params));
+      ASSERT_EQ(0, q->train_for_encoding(holder, 2));
+
+      std::vector<std::vector<uint8_t>> codes(
+          kCount + 1,
+          std::vector<uint8_t>(q->quantized_datapoint_vector_length()));
+      auto iter = holder->create_iterator();
+      for (size_t i = 0; i < codes.size(); ++i, iter->next()) {
+        ASSERT_TRUE(iter->is_valid());
+        q->quantize_data(iter->data(), codes[i].data());
+      }
+      std::vector<const void *> rows;
+      rows.reserve(kCount);
+      for (size_t i = 1; i < codes.size(); ++i) rows.push_back(codes[i].data());
+
+      // Capture direct (tableless) single and batch SDC outputs.
+      IndexQueryMeta qmeta(IndexMeta::DataType::DT_FP32, dim);
+      auto direct_sym = q->sym_distance(codes[0].data(), qmeta);
+      ASSERT_TRUE(direct_sym.valid());
+      ASSERT_TRUE(direct_sym.batch_valid());
+      std::vector<float> direct_single(kCount);
+      std::vector<float> direct_batch(kCount, -999.0f);
+      for (size_t i = 0; i < kCount; ++i) {
+        direct_single[i] = q->calc_distance_dp_dp(rows[i], codes[0].data());
+        EXPECT_NEAR(direct_single[i], direct_sym(rows[i]), 1e-6f);
+      }
+      direct_sym.batch(rows.data(), kCount, direct_batch.data());
+      for (size_t i = 0; i < kCount; ++i) {
+        EXPECT_NEAR(direct_single[i], direct_batch[i], 1e-6f);
+      }
+
+      // Also verify deserialized (tableless) quantizer matches identically.
+      std::string blob;
+      ASSERT_EQ(0, q->serialize(&blob));
+      auto restored = std::make_shared<zvec::turbo::PqInt4Quantizer>();
+      ASSERT_EQ(0, restored->init(meta, params));
+      ASSERT_EQ(0, restored->deserialize(blob));
+      auto restored_sym = restored->sym_distance(codes[0].data(), qmeta);
+      ASSERT_TRUE(restored_sym.valid());
+      ASSERT_TRUE(restored_sym.batch_valid());
+      std::vector<float> restored_batch(kCount, -999.0f);
+      restored_sym.batch(rows.data(), kCount, restored_batch.data());
+
+      // Build the SDC table and verify exact agreement.
+      ASSERT_EQ(0, q->prepare_build());
+      auto table_sym = q->sym_distance(codes[0].data(), qmeta);
+      ASSERT_TRUE(table_sym.valid());
+      for (size_t i = 0; i < kCount; ++i) {
+        const float expected = q->calc_distance_dp_dp(rows[i], codes[0].data());
+        const float tol = 1e-5f * std::max(1.0f, std::fabs(expected));
+        EXPECT_NEAR(expected, direct_single[i], tol);
+        EXPECT_NEAR(expected, direct_batch[i], tol);
+        EXPECT_NEAR(expected, restored_batch[i], tol);
+        EXPECT_NEAR(expected, table_sym(rows[i]), tol);
+      }
+    }
+  }
+}

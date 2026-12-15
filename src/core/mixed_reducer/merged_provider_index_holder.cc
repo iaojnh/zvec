@@ -954,9 +954,9 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     }
 
     if (source.need_revert) {
-      int ret =
-          DecodeRow(source, source_data, owner_->element_size(),
-                    owner_->budget_memory_ || source.budget_read, reverted_);
+      int ret = DecodeRow(
+          source, source_data, owner_->element_size(),
+          owner_->budget_memory_ || source.source_budget_workspace, reverted_);
       if (ret != 0) return this->fail(ret, "Failed to revert source vector");
       source_data = reverted_.value.data();
     }
@@ -2056,7 +2056,6 @@ MergedProviderIndexHolder::MergedProviderIndexHolder(
   sources_ = std::move(sources);
   for (auto &source : sources_) {
     source.filter_blocks.set_budgeted(budget_memory_);
-    any_source_budgeted_ = any_source_budgeted_ || source.budget_read;
   }
 }
 
@@ -2101,6 +2100,11 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       this->set_status(ret);
       return this->status();
     }
+    source.source_budget_workspace =
+        ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
+        ShouldBudgetWorkspace(provider.get());
+    any_source_budgeted_ =
+        any_source_budgeted_ || source.source_budget_workspace;
     source.provider_count = provider->count();
     if (source.provider_count >
         std::numeric_limits<uint64_t>::max() - logical_id_base) {
@@ -2202,8 +2206,9 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
             return this->status();
           }
           if (source.need_revert) {
-            int ret = DecodeRow(source, source_data, element_size(),
-                                budget_memory_ || source.budget_read, decoded);
+            int ret = DecodeRow(
+                source, source_data, element_size(),
+                budget_memory_ || source.source_budget_workspace, decoded);
             if (ret != 0) {
               LOG_ERROR("Failed to decode source vector, source=%zu ret=%d",
                         source_index, ret);

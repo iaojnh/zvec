@@ -31,7 +31,7 @@ class ReservoirHolder final
       public std::enable_shared_from_this<ReservoirHolder> {
  public:
   bool budget_workspace() const override {
-    return file_ != nullptr;
+    return budget_workspace_;
   }
   size_t count() const override {
     return count_;
@@ -51,11 +51,14 @@ class ReservoirHolder final
 
   class Cursor : public Iterator {
    public:
-    explicit Cursor(std::shared_ptr<ReservoirHolder> holder)
+    explicit Cursor(
+        std::shared_ptr<ReservoirHolder> holder,
+        OrdinalAccessHolder::Reader::Pointer source_reader = nullptr)
         : holder_(std::move(holder)),
+          source_reader_(std::move(source_reader)),
           row_((holder_->bytes_ + 7) / 8, uint64_t{0},
-               ailego::ConditionalBudgetedAllocator<uint64_t>(holder_->file_ !=
-                                                              nullptr)) {
+               ailego::ConditionalBudgetedAllocator<uint64_t>(
+                   holder_->budget_workspace_)) {
       load();
     }
     const void *data() const override {
@@ -77,10 +80,25 @@ class ReservoirHolder final
 
    private:
     void load() {
-      if (position_ < holder_->count_ && status_ == 0)
-        status_ = holder_->read_row(position_, row_.data());
+      if (position_ >= holder_->count_ || status_ != 0) return;
+      if (source_reader_) {
+        uint64_t ignored_key = 0;
+        const void *src = nullptr;
+        status_ = source_reader_->read(holder_->selected_ordinals_[position_],
+                                       &ignored_key, &src);
+        if (status_ == 0) {
+          if (!src) {
+            status_ = IndexError_ReadData;
+          } else {
+            std::memcpy(row_.data(), src, holder_->bytes_);
+          }
+        }
+        return;
+      }
+      status_ = holder_->read_row(position_, row_.data());
     }
     std::shared_ptr<ReservoirHolder> holder_;
+    OrdinalAccessHolder::Reader::Pointer source_reader_;
     ailego::ConditionalBudgetedVector<uint64_t> row_;
     size_t position_{0};
     int status_{0};
@@ -88,7 +106,14 @@ class ReservoirHolder final
   int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override
       try {
     if (!out) return IndexError_InvalidArgument;
-    *out = std::make_unique<Cursor>(shared_from_this());
+    OrdinalAccessHolder::Reader::Pointer source_reader;
+    if (ordinal_source_) {
+      const int ret = ordinal_source_->create_ordinal_reader(&source_reader);
+      if (ret != 0) return ret;
+      if (!source_reader) return IndexError_Runtime;
+    }
+    *out =
+        std::make_unique<Cursor>(shared_from_this(), std::move(source_reader));
     return 0;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
@@ -97,7 +122,8 @@ class ReservoirHolder final
   }
 
   Iterator::Pointer create_iterator() override try {
-    return std::make_unique<Cursor>(shared_from_this());
+    Iterator::Pointer iter;
+    return create_sequential_iterator(&iter) == 0 ? std::move(iter) : nullptr;
   } catch (const std::bad_alloc &) {
     return nullptr;
   }
@@ -106,16 +132,33 @@ class ReservoirHolder final
   // multi-pass consumers can borrow it instead of spooling a second copy.
   int create_ordinal_reader(Reader::Pointer *out) override try {
     if (!out) return IndexError_InvalidArgument;
+    OrdinalAccessHolder::Reader::Pointer source_reader;
+    if (ordinal_source_) {
+      const int ret = ordinal_source_->create_ordinal_reader(&source_reader);
+      if (ret != 0) return ret;
+      if (!source_reader) return IndexError_Runtime;
+    }
     class SampleReader : public Reader {
      public:
-      explicit SampleReader(std::shared_ptr<ReservoirHolder> holder)
+      explicit SampleReader(std::shared_ptr<ReservoirHolder> holder,
+                            OrdinalAccessHolder::Reader::Pointer source_reader)
           : holder_(std::move(holder)),
+            source_reader_(std::move(source_reader)),
             row_(ailego::ConditionalBudgetedAllocator<uint64_t>(
-                holder_->file_ != nullptr)) {}
+                holder_->budget_workspace_)) {}
       int read(size_t ordinal, uint64_t *key, const void **data) override try {
         if (!key || !data) return IndexError_InvalidArgument;
         *data = nullptr;
         if (ordinal >= holder_->count_) return IndexError_OutOfRange;
+        if (source_reader_) {
+          uint64_t ignored_key = 0;
+          const int ret = source_reader_->read(
+              holder_->selected_ordinals_[ordinal], &ignored_key, data);
+          if (ret != 0) return ret;
+          if (!*data) return IndexError_ReadData;
+          *key = ordinal;
+          return 0;
+        }
         row_.resize((holder_->bytes_ + 7) / 8);
         int ret = holder_->read_row(ordinal, row_.data());
         if (ret != 0) return ret;
@@ -128,15 +171,18 @@ class ReservoirHolder final
         return IndexError_ReadData;
       }
       void reset() override {
+        if (source_reader_) source_reader_->reset();
         ailego::ConditionalBudgetedVector<uint64_t>(row_.get_allocator())
             .swap(row_);
       }
 
      private:
       std::shared_ptr<ReservoirHolder> holder_;
+      OrdinalAccessHolder::Reader::Pointer source_reader_;
       ailego::ConditionalBudgetedVector<uint64_t> row_;
     };
-    *out = std::make_unique<SampleReader>(shared_from_this());
+    *out = std::make_unique<SampleReader>(shared_from_this(),
+                                          std::move(source_reader));
     return 0;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
@@ -154,14 +200,40 @@ class ReservoirHolder final
     if (!capacity || !bytes_ ||
         capacity > std::numeric_limits<size_t>::max() / bytes_)
       return IndexError_InvalidArgument;
-    const size_t total_bytes = capacity * bytes_;
-    if (ailego::MemoryLimitPool::get_instance().capacity() != 0) {
-      int ret = TemporaryBufferStorage::CreateWithDefault(
-          scratch_prefix, "zvec-build", total_bytes, &file_);
-      if (ret != 0) return ret;
-    } else {
-      memory_.resize(total_bytes);
+    budget_workspace_ = ailego::MemoryLimitPool::get_instance().capacity() != 0;
+
+    // Probe ordinal capability before consuming the source so a fallback to
+    // materialization never rereads a single-pass input.
+    auto *ordinal_source = dynamic_cast<OrdinalAccessHolder *>(input.get());
+    bool use_ordinal_view = false;
+    if (ordinal_source != nullptr) {
+      OrdinalAccessHolder::Reader::Pointer probe;
+      const int probe_ret = ordinal_source->create_ordinal_reader(&probe);
+      if (probe_ret == 0) {
+        if (!probe) return IndexError_Runtime;
+        use_ordinal_view = true;
+      } else if (probe_ret != IndexError_NotImplemented) {
+        return probe_ret;
+      }
     }
+
+    ailego::ConditionalBudgetedVector<size_t> ordinals{
+        ailego::ConditionalBudgetedAllocator<size_t>(budget_workspace_)};
+    if (use_ordinal_view) {
+      if (capacity > std::numeric_limits<size_t>::max() / sizeof(size_t))
+        return IndexError_InvalidArgument;
+      ordinals.assign(capacity, 0);
+    } else {
+      const size_t total_bytes = capacity * bytes_;
+      if (budget_workspace_) {
+        int ret = TemporaryBufferStorage::CreateWithDefault(
+            scratch_prefix, "zvec-build", total_bytes, &file_);
+        if (ret != 0) return ret;
+      } else {
+        memory_.resize(total_bytes);
+      }
+    }
+
     IndexHolder::Iterator::Pointer iter;
     if (const int iter_ret = CreateHolderIterator(input.get(), &iter);
         iter_ret != 0) {
@@ -182,15 +254,26 @@ class ReservoirHolder final
               ? total
               : std::uniform_int_distribution<size_t>(0, total)(rng);
       if (slot < capacity) {
-        const int ret = write_row(slot, data);
-        if (ret != 0) return ret;
+        if (use_ordinal_view) {
+          ordinals[slot] = total;
+        } else {
+          const int ret = write_row(slot, data);
+          if (ret != 0) return ret;
+        }
       }
     }
     if (iter->status() != 0) return iter->status();
     if (expected != std::numeric_limits<size_t>::max() && total != expected)
       return IndexError_InvalidLength;
     count_ = std::min(total, capacity);
-    return count_ ? 0 : IndexError_InvalidLength;
+    if (!count_) return IndexError_InvalidLength;
+    if (use_ordinal_view) {
+      ordinals.resize(count_);
+      selected_ordinals_.swap(ordinals);
+      source_holder_ = input;
+      ordinal_source_ = ordinal_source;
+    }
+    return 0;
   }
 
  private:
@@ -206,6 +289,11 @@ class ReservoirHolder final
     return 0;
   }
 
+  bool budget_workspace_{false};
+  IndexHolder::Pointer source_holder_;
+  OrdinalAccessHolder *ordinal_source_{nullptr};
+  ailego::ConditionalBudgetedVector<size_t> selected_ordinals_{
+      ailego::ConditionalBudgetedAllocator<size_t>(false)};
   TemporaryBufferStorage::Pointer file_;
   ailego::ConditionalBudgetedVector<uint8_t> memory_{
       ailego::ConditionalBudgetedAllocator<uint8_t>(false)};

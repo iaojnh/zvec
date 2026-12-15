@@ -64,8 +64,7 @@ class MixedStreamerReducer : public IndexStreamerReducer,
   int feed_streamer_with_reformer_session(
       IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
       const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
-      const std::shared_ptr<const std::atomic<bool>> &session_active,
-      bool budget_read = false) override;
+      const std::shared_ptr<const std::atomic<bool>> &session_active) override;
 
  private:
   struct AddWorkerBuffers;
@@ -123,7 +122,6 @@ class MixedStreamerReducer : public IndexStreamerReducer,
       source_streamers_quantizers_;
   std::vector<std::shared_ptr<const std::atomic<bool>>>
       source_streamers_sessions_;
-  std::vector<bool> source_streamers_budget_reads_;
 
   IndexBuilder::Pointer target_builder_{nullptr};
   IndexConverter::Pointer target_builder_converter_{nullptr};

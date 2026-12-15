@@ -43,6 +43,7 @@ class StratifiedCluster : public IndexCluster, public BudgetedClusterWorkspace {
   int cleanup() override {
     features_.reset();
     budget_workspace_ = false;
+    training_storage_path_.clear();
     return 0;
   }
 
@@ -127,6 +128,10 @@ class StratifiedCluster : public IndexCluster, public BudgetedClusterWorkspace {
     if (budget_workspace_ || !params.has(CLUSTER_BUDGET_WORKSPACE)) {
       params.set(CLUSTER_BUDGET_WORKSPACE, budget_workspace_);
     }
+    if (!training_storage_path_.empty() &&
+        !params.has(CLUSTER_TRAINING_STORAGE_PATH)) {
+      params.set(CLUSTER_TRAINING_STORAGE_PATH, training_storage_path_);
+    }
     return params;
   }
 
@@ -140,6 +145,7 @@ class StratifiedCluster : public IndexCluster, public BudgetedClusterWorkspace {
   uint32_t second_cluster_count_{0u};
   bool auto_tuning_{false};
   bool budget_workspace_{false};
+  std::string training_storage_path_;
   std::string first_cluster_class_{"OptKmeansCluster"};
   std::string second_cluster_class_{"OptKmeansCluster"};
   ailego::Params first_cluster_params_{};
@@ -411,6 +417,7 @@ void StratifiedCluster::update_params(const ailego::Params &params) {
   params.get(STRATIFIED_CLUSTER_AUTO_TUNING, &auto_tuning_);
   params.get(STRATIFIED_CLUSTER_SECOND_POOL_COUNT, &second_threads_count_);
   params.get(CLUSTER_BUDGET_WORKSPACE, &budget_workspace_);
+  params.get(CLUSTER_TRAINING_STORAGE_PATH, &training_storage_path_);
 }
 
 bool StratifiedCluster::check_centroids(

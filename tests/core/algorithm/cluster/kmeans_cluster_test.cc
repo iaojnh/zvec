@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -271,6 +272,168 @@ TEST(KmeansCluster, PagesTrainingCorpusLargerThanPoolAndPreservesMount) {
     ASSERT_EQ(0, cluster->label(threads, cents, &labels));
     EXPECT_EQ(std::vector<uint32_t>{1}, labels);
   }
+}
+
+TEST(KmeansCluster, OrdinalInputSkipsStagingAndUsesPerWorkerReaders) {
+  class OrdinalKmeansHolder final : public IndexHolder,
+                                    public OrdinalAccessHolder {
+   public:
+    OrdinalKmeansHolder(size_t count, size_t dim) : dim_(dim) {
+      rows_.resize(count * dim, 0.0f);
+      for (size_t i = 0; i < count; ++i) {
+        rows_[i * dim] = static_cast<float>((i % 4) * 2);
+      }
+    }
+
+    size_t count() const override {
+      return rows_.size() / dim_;
+    }
+    size_t dimension() const override {
+      return dim_;
+    }
+    size_t element_size() const override {
+      return dim_ * sizeof(float);
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DT_FP32;
+    }
+    bool multipass() const override {
+      return true;
+    }
+
+    int create_ordinal_reader(Reader::Pointer *out) override {
+      reader_calls.fetch_add(1, std::memory_order_relaxed);
+      if (reader_error != 0) return reader_error;
+      class GuardedReader : public Reader {
+       public:
+        explicit GuardedReader(OrdinalKmeansHolder *owner) : owner_(owner) {}
+        int read(size_t ordinal, uint64_t *key, const void **data) override {
+          if (in_use_.exchange(true, std::memory_order_acq_rel)) {
+            owner_->concurrent_reader_conflict.store(true,
+                                                     std::memory_order_relaxed);
+          }
+          auto release = ScopeGuard::Make(
+              [&] { in_use_.store(false, std::memory_order_release); });
+          if (ordinal >= owner_->count()) return IndexError_OutOfRange;
+          owner_->ordinal_reads.fetch_add(1, std::memory_order_relaxed);
+          *key = ordinal;
+          *data = owner_->rows_.data() + ordinal * owner_->dim_;
+          return 0;
+        }
+        void reset() override {}
+
+       private:
+        OrdinalKmeansHolder *owner_;
+        std::atomic<bool> in_use_{false};
+      };
+      *out = std::make_unique<GuardedReader>(this);
+      return 0;
+    }
+
+    Iterator::Pointer create_iterator() override {
+      iterator_calls.fetch_add(1, std::memory_order_relaxed);
+      class Iter : public Iterator {
+       public:
+        explicit Iter(const OrdinalKmeansHolder *owner) : owner_(owner) {}
+        const void *data() const override {
+          return owner_->rows_.data() + pos_ * owner_->dim_;
+        }
+        uint64_t key() const override {
+          return pos_;
+        }
+        bool is_valid() const override {
+          return pos_ < owner_->count();
+        }
+        void next() override {
+          ++pos_;
+        }
+
+       private:
+        const OrdinalKmeansHolder *owner_;
+        size_t pos_{0};
+      };
+      return std::make_unique<Iter>(this);
+    }
+
+    size_t dim_;
+    std::vector<float> rows_;
+    int reader_error{0};
+    std::atomic<size_t> reader_calls{0};
+    std::atomic<size_t> iterator_calls{0};
+    std::atomic<size_t> ordinal_reads{0};
+    std::atomic<bool> concurrent_reader_conflict{false};
+  };
+
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  ASSERT_EQ(0, pool.init(4u << 20));
+
+  constexpr size_t kDim = 256;
+  constexpr size_t kCount = 4096;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  auto input = std::make_shared<OrdinalKmeansHolder>(kCount, kDim);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(4, false);
+
+  // 1. PagedKmeansWorkspace skips input_bytes reservation on ordinal bind.
+  {
+    PagedKmeansWorkspace ws;
+    ASSERT_EQ(0, ws.init("", /*staged_count=*/0, meta.element_size(), 0, 8,
+                         kDim * sizeof(double)));
+    ASSERT_EQ(0, ws.bind_ordinal_input(input, input.get(), kCount));
+    EXPECT_EQ(0u, ws.staged_feature_count());
+    EXPECT_EQ(kCount, ws.feature_count());
+    EXPECT_TRUE(ws.uses_ordinal_input());
+  }
+
+  // 2. Multi-threaded KmeansCluster reads ordinal input directly (no stage())
+  //    with per-worker readers and zero sharing conflicts; also exercises
+  //    KmeansCluster::update() for CLUSTER_BUDGET_WORKSPACE.
+  auto cluster = IndexFactory::CreateCluster("KmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  auto *streaming = dynamic_cast<HolderCluster *>(cluster.get());
+  ASSERT_NE(nullptr, streaming);
+  Params init_params;
+  init_params.set(KMEANS_CLUSTER_MAX_ITERATIONS, 2u);
+  ASSERT_EQ(0, cluster->init(meta, init_params));
+  Params update_params;
+  update_params.set(CLUSTER_BUDGET_WORKSPACE, true);
+  ASSERT_EQ(0, cluster->update(update_params));
+
+  std::vector<float> a(kDim, 0.0f), b(kDim, 0.0f);
+  b[0] = 6.0f;
+  IndexCluster::CentroidList seeds;
+  seeds.emplace_back(a.data(), meta.element_size());
+  seeds.emplace_back(b.data(), meta.element_size());
+
+  // Reader creation OOM propagates immediately without consuming input.
+  input->reader_error = IndexError_NoMemory;
+  IndexCluster::CentroidList cents = seeds;
+  EXPECT_EQ(IndexError_NoMemory,
+            streaming->cluster_holder(threads, input, cents));
+  EXPECT_EQ(0u, input->iterator_calls.load());
+
+  // Retry succeeds via direct ordinal path (iterator_calls stays 0).
+  input->reader_error = 0;
+  cents = seeds;
+  ASSERT_EQ(0, streaming->cluster_holder(threads, input, cents));
+  EXPECT_EQ(0u, input->iterator_calls.load());
+  EXPECT_GT(input->ordinal_reads.load(), 0u);
+  EXPECT_FALSE(input->concurrent_reader_conflict.load());
+  ASSERT_EQ(2u, cents.size());
+  EXPECT_EQ(kCount / 2, cents[0].follows());
+  EXPECT_EQ(kCount / 2, cents[1].follows());
+  EXPECT_FLOAT_EQ(1.f, cents[0].vector<float>()[0]);
+  EXPECT_FLOAT_EQ(5.f, cents[1].vector<float>()[0]);
+
+  // 3. NotImplemented falls back cleanly to stage() in one pass.
+  input->reader_error = IndexError_NotImplemented;
+  cents = seeds;
+  ASSERT_EQ(0, streaming->cluster_holder(threads, input, cents));
+  EXPECT_EQ(1u, input->iterator_calls.load());
+  EXPECT_EQ(kCount / 2, cents[0].follows());
+  EXPECT_EQ(kCount / 2, cents[1].follows());
 }
 
 }  // namespace

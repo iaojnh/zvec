@@ -253,9 +253,13 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
 
   IndexCluster::CentroidList().swap(centroids_);
   auto streaming_cluster = dynamic_cast<HolderCluster *>(cluster_.get());
+  const bool use_reservoir_holder =
+      !training_storage_path_.empty() ||
+      (budget_workspace_ &&
+       ailego::MemoryLimitPool::get_instance().capacity() != 0);
   if (streaming_cluster && train_sample_count > 0 &&
       (!has_known_count || train_sample_count < holder_count) &&
-      !training_storage_path_.empty()) {
+      use_reservoir_holder) {
     // Keep the legacy reservoir order, but do not materialize a second heap
     // corpus before the streaming cluster creates its pageable matrix.
     IndexHolder::Pointer sample;

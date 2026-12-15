@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <set>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
@@ -25,6 +27,9 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/holder_cluster.h"
 #include "utility/budgeted_input_policy.h"
+#include "utility/ordinal_access_holder.h"
+#include "utility/reservoir_sample_holder.h"
+#include "utility/temporary_buffer_storage.h"
 
 using zvec::ailego::Params;
 
@@ -37,6 +42,8 @@ struct ClusterCalls {
   size_t holder_calls{0};
   size_t mount_calls{0};
   std::vector<float> values;
+  std::vector<bool> init_budgets;
+  std::vector<std::string> init_paths;
 };
 
 ClusterCalls calls;
@@ -44,7 +51,10 @@ ClusterCalls calls;
 // Record the actual trainer input independently of KMeans' implementation.
 class RecordingHolderCluster : public IndexCluster, public HolderCluster {
  public:
-  int init(const IndexMeta &, const Params &) override {
+  int init(const IndexMeta &, const Params &params) override {
+    calls.init_budgets.push_back(params.get_as_bool(CLUSTER_BUDGET_WORKSPACE));
+    calls.init_paths.push_back(
+        params.get_as_string(CLUSTER_TRAINING_STORAGE_PATH));
     return 0;
   }
   int cleanup() override {
@@ -60,6 +70,7 @@ class RecordingHolderCluster : public IndexCluster, public HolderCluster {
   void suggest(uint32_t) override {}
   int mount(IndexFeatures::Pointer features) override {
     ++calls.mount_calls;
+    mounted_features_ = features;
     calls.values.clear();
     for (size_t i = 0; i < features->count(); ++i) {
       append(features->element(i));
@@ -74,8 +85,13 @@ class RecordingHolderCluster : public IndexCluster, public HolderCluster {
     cents.back().set_follows(calls.values.size());
     return 0;
   }
-  int classify(IndexThreads::Pointer, CentroidList &) override {
-    return IndexError_NotImplemented;
+  int classify(IndexThreads::Pointer, CentroidList &cents) override {
+    if (cents.empty() || !mounted_features_) return IndexError_NotImplemented;
+    for (size_t i = 0; i < mounted_features_->count(); ++i) {
+      cents[i % cents.size()].mutable_similars()->push_back(
+          mounted_features_->element(i));
+    }
+    return 0;
   }
   int label(IndexThreads::Pointer, const CentroidList &,
             std::vector<uint32_t> *) override {
@@ -100,6 +116,7 @@ class RecordingHolderCluster : public IndexCluster, public HolderCluster {
     std::memcpy(&value, data, sizeof(value));
     calls.values.push_back(value);
   }
+  IndexFeatures::Pointer mounted_features_;
 };
 
 INDEX_FACTORY_REGISTER_CLUSTER(RecordingHolderCluster);
@@ -551,6 +568,237 @@ TEST(StratifiedTrainerBudgetRestore,
     // Retry with the original heap policy, including sub-clusters.
     train(false, 4UL << 10, 0);
   }
+}
+
+TEST(StratifiedTrainerBudgetRestore,
+     TwoLevelStratifiedForwardsBudgetAndTrainingStoragePath) {
+  calls = {};
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  auto input = std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(1);
+  for (size_t i = 0; i < 8; ++i) {
+    ailego::NumericalVector<float> row(1);
+    row[0] = static_cast<float>(i);
+    input->emplace(i, std::move(row));
+  }
+
+  Params params;
+  params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "2*2");
+  params.set(STRATIFIED_TRAINER_CLASS_NAME,
+             "RecordingHolderCluster*RecordingHolderCluster");
+  params.set(CLUSTER_BUDGET_WORKSPACE, true);
+  params.set(CLUSTER_TRAINING_STORAGE_PATH, std::string("./two-level-scratch"));
+
+  auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+  ASSERT_NE(nullptr, trainer);
+  ASSERT_EQ(0, trainer->init(meta, params));
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  ASSERT_EQ(0, trainer->train(threads, input));
+  // First level + at least one second-level sub-cluster initialized.
+  ASSERT_GE(calls.init_budgets.size(), 2u);
+  ASSERT_EQ(calls.init_budgets.size(), calls.init_paths.size());
+  for (size_t i = 0; i < calls.init_budgets.size(); ++i) {
+    EXPECT_TRUE(calls.init_budgets[i]);
+    EXPECT_EQ("./two-level-scratch", calls.init_paths[i]);
+  }
+}
+
+TEST(ReservoirSampleHolderTest,
+     OrdinalFastPathMatchesMaterializedAndPreservesErrorSemantics) {
+  class OrdinalTestHolder final : public IndexHolder,
+                                  public OrdinalAccessHolder {
+   public:
+    OrdinalTestHolder(size_t count, size_t dim) : dim_(dim) {
+      rows_.resize(count * dim);
+      for (size_t i = 0; i < count; ++i) {
+        for (size_t d = 0; d < dim; ++d) {
+          rows_[i * dim + d] = static_cast<float>(i * 100 + d);
+        }
+      }
+    }
+
+    size_t count() const override {
+      return rows_.size() / dim_;
+    }
+    size_t dimension() const override {
+      return dim_;
+    }
+    size_t element_size() const override {
+      return dim_ * sizeof(float);
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DT_FP32;
+    }
+    bool multipass() const override {
+      return true;
+    }
+
+    int create_ordinal_reader(Reader::Pointer *out) override {
+      ++reader_calls;
+      if (reader_error != 0) return reader_error;
+      class DirectReader : public Reader {
+       public:
+        explicit DirectReader(const OrdinalTestHolder *owner) : owner_(owner) {}
+        int read(size_t ordinal, uint64_t *key, const void **data) override {
+          if (ordinal >= owner_->count()) return IndexError_OutOfRange;
+          *key = ordinal;
+          *data = owner_->rows_.data() + ordinal * owner_->dim_;
+          return 0;
+        }
+        void reset() override {}
+
+       private:
+        const OrdinalTestHolder *owner_;
+      };
+      *out = std::make_unique<DirectReader>(this);
+      return 0;
+    }
+
+    int create_sequential_iterator(
+        IndexHolder::Iterator::Pointer *out) override {
+      *out = create_iterator();
+      return *out ? 0 : IndexError_NoMemory;
+    }
+
+    Iterator::Pointer create_iterator() override {
+      ++iterator_calls;
+      class Iter : public Iterator {
+       public:
+        explicit Iter(const OrdinalTestHolder *owner) : owner_(owner) {}
+        const void *data() const override {
+          if (pos_ == owner_->fail_row) {
+            status_ = IndexError_ReadData;
+            return nullptr;
+          }
+          return owner_->rows_.data() + pos_ * owner_->dim_;
+        }
+        uint64_t key() const override {
+          return pos_;
+        }
+        bool is_valid() const override {
+          return status_ == 0 && pos_ < owner_->count();
+        }
+        int status() const override {
+          return status_;
+        }
+        void next() override {
+          ++pos_;
+        }
+
+       private:
+        const OrdinalTestHolder *owner_;
+        size_t pos_{0};
+        mutable int status_{0};
+      };
+      return std::make_unique<Iter>(this);
+    }
+
+    size_t dim_;
+    std::vector<float> rows_;
+    int reader_error{0};
+    size_t fail_row{std::numeric_limits<size_t>::max()};
+    size_t reader_calls{0};
+    size_t iterator_calls{0};
+  };
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore_pool =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr size_t kRows = 200;
+  constexpr size_t kDim = 8;
+  constexpr size_t kSample = 32;
+
+  // 1. Reader creation OOM propagates immediately without consuming input.
+  auto oom_src = std::make_shared<OrdinalTestHolder>(kRows, kDim);
+  oom_src->reader_error = IndexError_NoMemory;
+  IndexHolder::Pointer sample;
+  EXPECT_EQ(IndexError_NoMemory,
+            CreateReservoirSampleHolder(oom_src, kSample, "", &sample));
+  EXPECT_EQ(0u, oom_src->iterator_calls);
+  EXPECT_EQ(nullptr, sample);
+
+  // Retry after clearing OOM succeeds cleanly via ordinal view.
+  oom_src->reader_error = 0;
+#if !defined(_WIN32)
+  static std::atomic<size_t> temp_files_created{0};
+  temp_files_created.store(0);
+  auto *prev_hook = TemporaryBufferStorage::before_early_unlink_hook();
+  TemporaryBufferStorage::before_early_unlink_hook() =
+      +[](int, const std::string &, const std::string &) {
+        temp_files_created.fetch_add(1, std::memory_order_relaxed);
+      };
+  auto restore_hook = ailego::ScopeGuard::Make(
+      [&] { TemporaryBufferStorage::before_early_unlink_hook() = prev_hook; });
+#endif
+  ASSERT_EQ(0, CreateReservoirSampleHolder(oom_src, kSample, "", &sample));
+  ASSERT_NE(nullptr, sample);
+  EXPECT_EQ(kSample, sample->count());
+  EXPECT_TRUE(ShouldBudgetWorkspace(sample.get()));
+#if !defined(_WIN32)
+  EXPECT_EQ(0u, temp_files_created.load());
+#endif
+
+  // 2. Ordinal NotImplemented falls back to materialization in a single pass.
+  auto fallback_src = std::make_shared<OrdinalTestHolder>(kRows, kDim);
+  fallback_src->reader_error = IndexError_NotImplemented;
+  IndexHolder::Pointer materialized;
+  ASSERT_EQ(
+      0, CreateReservoirSampleHolder(fallback_src, kSample, "", &materialized));
+  ASSERT_NE(nullptr, materialized);
+  EXPECT_EQ(1u, fallback_src->iterator_calls);
+  EXPECT_TRUE(ShouldBudgetWorkspace(materialized.get()));
+#if !defined(_WIN32)
+  EXPECT_GE(temp_files_created.load(), 1u);
+#endif
+
+  // 3. Ordinal and materialized samples match row-for-row via both iterator
+  //    and ordinal reader.
+  auto it_ord = sample->create_iterator();
+  auto it_mat = materialized->create_iterator();
+  auto *ord_access = dynamic_cast<OrdinalAccessHolder *>(sample.get());
+  ASSERT_NE(nullptr, ord_access);
+  OrdinalAccessHolder::Reader::Pointer ord_reader;
+  ASSERT_EQ(0, ord_access->create_ordinal_reader(&ord_reader));
+  for (size_t i = 0; i < kSample; ++i, it_ord->next(), it_mat->next()) {
+    ASSERT_TRUE(it_ord->is_valid());
+    ASSERT_TRUE(it_mat->is_valid());
+    EXPECT_EQ(
+        0, std::memcmp(it_ord->data(), it_mat->data(), kDim * sizeof(float)));
+    uint64_t key = 0;
+    const void *row = nullptr;
+    ASSERT_EQ(0, ord_reader->read(i, &key, &row));
+    EXPECT_EQ(i, key);
+    EXPECT_EQ(0, std::memcmp(row, it_mat->data(), kDim * sizeof(float)));
+  }
+  EXPECT_FALSE(it_ord->is_valid());
+  EXPECT_FALSE(it_mat->is_valid());
+
+  // 4. An unselected row's read error is never masked on the ordinal path.
+  std::set<size_t> selected_rows;
+  for (size_t i = 0; i < kSample; ++i) {
+    uint64_t key = 0;
+    const void *row = nullptr;
+    ASSERT_EQ(0, ord_reader->read(i, &key, &row));
+    selected_rows.insert(
+        static_cast<size_t>(static_cast<const float *>(row)[0]) / 100);
+  }
+  size_t unselected = kRows;
+  for (size_t i = 0; i < kRows; ++i) {
+    if (selected_rows.count(i) == 0) {
+      unselected = i;
+      break;
+    }
+  }
+  ASSERT_LT(unselected, kRows);
+  auto err_src = std::make_shared<OrdinalTestHolder>(kRows, kDim);
+  err_src->fail_row = unselected;
+  IndexHolder::Pointer failed_sample;
+  EXPECT_EQ(IndexError_ReadData,
+            CreateReservoirSampleHolder(err_src, kSample, "", &failed_sample));
+  EXPECT_EQ(nullptr, failed_sample);
 }
 
 }  // namespace

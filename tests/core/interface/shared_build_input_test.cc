@@ -297,7 +297,7 @@ TEST_F(SharedBuildInputTest, FailedReplacementKeepsPendingIvfOpqModel) {
   ASSERT_TRUE(fs::create_directory(path));
   auto target = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(path),
-                             {kBufferPool, true}));
+                            {kBufferPool, true}));
   ASSERT_EQ(core::IndexError_CreateFile, target->merge({original}, {}));
   {
     // Allow the replacement to start training but deny its 8 MiB OPQ solver.
@@ -903,8 +903,8 @@ TEST_F(SharedBuildInputTest, HnswPqStreamsWritesUnderTightBudget) {
   {
     // A normalized row is larger than the remaining pool budget.
     auto filler = leave_headroom(48UL << 10);
-    ASSERT_EQ(0, target->add(VectorData{DenseVector{added_row.data()}},
-                             kInitCount));
+    ASSERT_EQ(
+        0, target->add(VectorData{DenseVector{added_row.data()}}, kInitCount));
     EXPECT_EQ(kInitCount + 1, target->get_doc_count());
 
     ASSERT_EQ(0, target->merge({extra_src}, {}, opts));
@@ -969,8 +969,8 @@ TEST_F(SharedBuildInputTest,
     query->nprobe = 2;
     const auto row = make_row(kDim, 7, 1.0F);
     SearchResult result;
-    ASSERT_EQ(0, reader->search(VectorData{DenseVector{row.data()}}, query,
-                                &result));
+    ASSERT_EQ(
+        0, reader->search(VectorData{DenseVector{row.data()}}, query, &result));
     EXPECT_FALSE(result.doc_list_.empty());
     ASSERT_EQ(0, reader->close());
   }
@@ -984,9 +984,9 @@ TEST_F(SharedBuildInputTest,
       touch << "existing-target";
     }
     auto bp_target = IndexFactory::CreateAndInitIndex(*ivf_opq_param);
-    ASSERT_EQ(
-        0, bp_target->open(ailego::FileHelper::PathToUtf8(bp_overwrite_dst),
-                           {kBufferPool, true}));
+    ASSERT_EQ(0,
+              bp_target->open(ailego::FileHelper::PathToUtf8(bp_overwrite_dst),
+                              {kBufferPool, true}));
     auto filler = leave_headroom(kMidBudget);
     EXPECT_EQ(core::IndexError_NoMemory, bp_target->merge({bp_pq_src}, {}));
     EXPECT_FALSE(bp_target->is_trained());
@@ -1104,7 +1104,8 @@ TEST_F(SharedBuildInputTest, IvfPqColdReadPreservesNoMemoryAndCanRetry) {
     // The 16 KiB LUT fits even during reservation. At least one list has
     // 320 codes, so its cold 10-block read requires 320 * 128 = 40 KiB.
     auto filler = leave_headroom(36UL << 10);
-    EXPECT_EQ(core::IndexError_NoMemory, reader->search(vector, query, &result));
+    EXPECT_EQ(core::IndexError_NoMemory,
+              reader->search(vector, query, &result));
     EXPECT_TRUE(result.doc_list_.empty());
   }
   ASSERT_EQ(0, reader->search(vector, query, &result));
@@ -1117,8 +1118,8 @@ TEST_F(SharedBuildInputTest, HnswPqReleasesQueryLutBeforeFlatRefinement) {
   constexpr uint32_t kDim = 16384;
   constexpr uint32_t kChunks = 32;
   constexpr size_t kTopk = 3;
-  auto flat =
-      build_flat_source(directory_ / "refine.flat", kDim, 32, 1.0F, kBufferPool);
+  auto flat = build_flat_source(directory_ / "refine.flat", kDim, 32, 1.0F,
+                                kBufferPool);
   auto param = hnsw_builder(kDim)
                    .with_quantizer_param(PqQuantizerParam(kChunks, 8))
                    .build();
@@ -1199,8 +1200,8 @@ TEST_F(SharedBuildInputTest, MergeContextFailureStopsBeforeQueueingWrites) {
   };
 
   // More records than the queue can hold with a single failed writer.
-  auto source = build_flat_source(directory_ / "ctx_fail_src.flat", 8, 1100,
-                                   1.0F, kMmap);
+  auto source =
+      build_flat_source(directory_ / "ctx_fail_src.flat", 8, 1100, 1.0F, kMmap);
   for (bool throw_bad_alloc : {false, true}) {
     SCOPED_TRACE(throw_bad_alloc);
     ailego::ThreadPool reduce_pool(1, false);
@@ -1215,8 +1216,8 @@ TEST_F(SharedBuildInputTest, MergeContextFailureStopsBeforeQueueingWrites) {
     const core::IndexQueryMeta meta(core::IndexMeta::DT_FP32, 8);
     ASSERT_EQ(0, reducer->set_target_streamer_wiht_info(
                      nullptr, target, nullptr, nullptr, meta, nullptr));
-    ASSERT_EQ(0, reducer->feed_streamer_with_reformer(
-                     source->index_searcher(), nullptr, nullptr));
+    ASSERT_EQ(0, reducer->feed_streamer_with_reformer(source->index_searcher(),
+                                                      nullptr, nullptr));
     EXPECT_EQ(core::IndexError_NoMemory, reducer->reduce(core::IndexFilter{}));
     EXPECT_TRUE(target->attempted);
   }
@@ -1282,8 +1283,8 @@ TEST_F(SharedBuildInputTest,
   qparam->nprobe = 2;
   const auto q = make_row(kDim, 3, 1.0F);
   SearchResult res;
-  ASSERT_EQ(0, mmap_target->search(VectorData{DenseVector{q.data()}}, qparam,
-                                   &res));
+  ASSERT_EQ(
+      0, mmap_target->search(VectorData{DenseVector{q.data()}}, qparam, &res));
   EXPECT_FALSE(res.doc_list_.empty());
 
   ASSERT_EQ(0, mmap_target->close());
@@ -1296,9 +1297,10 @@ TEST_F(SharedBuildInputTest,
   static constexpr uint32_t kDim = 16384;
   static constexpr size_t kHeadroom = 48UL << 10;
 
-  auto int8_param = hnsw_builder(kDim)
-                        .with_quantizer_param(QuantizerParam(QuantizerType::kInt8))
-                        .build();
+  auto int8_param =
+      hnsw_builder(kDim)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kInt8))
+          .build();
 
   auto make_int8_index = [&](const char *name, StorageType storage_type,
                              bool reopen_read_only, float base) {
@@ -1334,6 +1336,90 @@ TEST_F(SharedBuildInputTest,
   ASSERT_EQ(0, target->close());
   ASSERT_EQ(0, same_src->close());
   ASSERT_EQ(0, fp32_src->close());
+}
+
+TEST_F(SharedBuildInputTest,
+       MixedSourceMergeDerivesPerSourceBudgetFromProviders) {
+  using namespace core_interface;
+  static constexpr uint32_t kDim = 1024;
+  static constexpr uint32_t kCount = 32;
+  static constexpr size_t kHeadroom = 6UL << 10;
+
+  // Build one MMAP PQ source and one Buffer Pool PQ source (both need decode).
+  auto make_pq_src = [&](const char *name, StorageType storage_type,
+                         float base) {
+    auto flat = build_flat_source(directory_ / (std::string(name) + ".flat"),
+                                  kDim, kCount, base, kMmap);
+    auto param = hnsw_builder(kDim)
+                     .with_quantizer_param(PqQuantizerParam(32, 8, false))
+                     .build();
+    auto idx = IndexFactory::CreateAndInitIndex(*param);
+    EXPECT_NE(nullptr, idx);
+    const auto path = index_path(name);
+    EXPECT_EQ(0, idx->open(path, {kMmap, true}));
+    EXPECT_EQ(0, idx->merge({flat}, {}));
+    EXPECT_EQ(0, idx->flush());
+    EXPECT_EQ(0, idx->close());
+    EXPECT_EQ(0, flat->close());
+    EXPECT_EQ(0, idx->open(path, {storage_type, false, true}));
+    return idx;
+  };
+
+  auto mmap_pq_src = make_pq_src("mix_mmap.hnsw", kMmap, 1.0F);
+  auto bp_pq_src = make_pq_src("mix_bp.hnsw", kBufferPool, 2.0F);
+
+  auto ivf_param = ivf_builder(kDim).with_n_iters(1).build();
+
+  // 1. MMAP source -> MMAP IVF succeeds even with only 6 KiB pool headroom
+  //    (provider reports budget_workspace()==false).
+  {
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    const auto path = index_path("mix_mmap_only.ivf");
+    ASSERT_EQ(0, target->open(path, {kMmap, true}));
+    {
+      auto filler = leave_headroom(kHeadroom);
+      ASSERT_EQ(0, target->merge({mmap_pq_src}, {}));
+    }
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(0, target->close());
+  }
+
+  // 2. Mixed [MMAP source, BP source] -> MMAP IVF rejects BP source decode
+  //    (4 KiB decoded row -> > 6 KiB workspace) at 6 KiB headroom, then
+  //    succeeds cleanly when headroom is restored.
+  {
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    const auto path = index_path("mix_mmap_bp.ivf");
+    ASSERT_EQ(0, target->open(path, {kMmap, true}));
+    {
+      auto filler = leave_headroom(kHeadroom);
+      EXPECT_EQ(core::IndexError_NoMemory,
+                target->merge({mmap_pq_src, bp_pq_src}, {}));
+      EXPECT_FALSE(target->is_trained());
+    }
+    ASSERT_EQ(0, target->merge({mmap_pq_src, bp_pq_src}, {}));
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(0, target->close());
+  }
+
+  // 3. MMAP source -> BP IVF still enforces target budget at 6 KiB headroom,
+  //    then succeeds when headroom is restored.
+  {
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    const auto path = index_path("mix_mmap_to_bp.ivf");
+    ASSERT_EQ(0, target->open(path, {kBufferPool, true}));
+    {
+      auto filler = leave_headroom(kHeadroom);
+      EXPECT_EQ(core::IndexError_NoMemory, target->merge({mmap_pq_src}, {}));
+      EXPECT_FALSE(target->is_trained());
+    }
+    ASSERT_EQ(0, target->merge({mmap_pq_src}, {}));
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(0, target->close());
+  }
+
+  ASSERT_EQ(0, mmap_pq_src->close());
+  ASSERT_EQ(0, bp_pq_src->close());
 }
 
 }  // namespace

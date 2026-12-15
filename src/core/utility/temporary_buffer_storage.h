@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_storage.h>
+#include "ailego/algorithm/lloyd_cluster.h"
 
 #if !defined(_WIN32)
 #include <sys/stat.h>
@@ -45,23 +46,47 @@ class TemporaryBufferStorage {
   TemporaryBufferStorage(const TemporaryBufferStorage &) = delete;
   TemporaryBufferStorage &operator=(const TemporaryBufferStorage &) = delete;
 
-  static int CreateWithDefault(const std::string &prefix,
-                               const std::string &default_name, size_t bytes,
-                               Pointer *out) try {
-    if (!prefix.empty()) return Create(prefix, bytes, out);
+  static int CreateEmptyWithDefault(const std::string &prefix,
+                                    const std::string &default_name,
+                                    Pointer *out) try {
+    if (!out || default_name.empty()) return IndexError_InvalidArgument;
+    if (!prefix.empty()) {
+      bool directory_unwritable = false;
+      const int ret = CreateEmpty(prefix, out, &directory_unwritable);
+      if (ret != IndexError_OpenFile || !directory_unwritable) {
+        return ret;
+      }
+    }
     std::error_code error;
     const auto temp_dir = std::filesystem::temp_directory_path(error);
     if (!error) {
-      const int ret = Create(
-          ailego::FileHelper::PathToUtf8(temp_dir / default_name), bytes, out);
+      const int ret = CreateEmpty(
+          ailego::FileHelper::PathToUtf8(temp_dir / default_name), out);
       if (ret == 0 || ret == IndexError_NoMemory ||
           ret == IndexError_InvalidArgument) {
         return ret;
       }
     }
-    return Create(ailego::FileHelper::PathToUtf8(std::filesystem::path(".") /
-                                                 default_name),
-                  bytes, out);
+    return CreateEmpty(ailego::FileHelper::PathToUtf8(
+                           std::filesystem::path(".") / default_name),
+                       out);
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  } catch (const std::exception &) {
+    return IndexError_Runtime;
+  }
+
+  static int CreateWithDefault(const std::string &prefix,
+                               const std::string &default_name, size_t bytes,
+                               Pointer *out) try {
+    if (!out || bytes == 0 ||
+        bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+      return IndexError_InvalidArgument;
+    }
+    Pointer candidate;
+    int ret = CreateEmptyWithDefault(prefix, default_name, &candidate);
+    if (ret != 0) return ret;
+    return initialize_workspace(std::move(candidate), bytes, out);
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
   } catch (const std::exception &) {
@@ -76,16 +101,25 @@ class TemporaryBufferStorage {
     Pointer candidate;
     int ret = CreateEmpty(prefix, &candidate);
     if (ret != 0) return ret;
-    constexpr const char *kWorkspace = "workspace";
-    ret = candidate->storage_->append(kWorkspace, bytes);
+    return initialize_workspace(std::move(candidate), bytes, out);
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
+  static int CreateMatrixStorage(
+      const std::string &prefix, size_t bytes,
+      std::shared_ptr<ailego::LloydClusterMatrixStorage> *out) try {
+    if (!out) return IndexError_InvalidArgument;
+    Pointer file;
+    const int ret = CreateWithDefault(prefix, "zvec-pq-train", bytes, &file);
     if (ret != 0) return ret;
-    candidate->segment_ = candidate->storage_->get(kWorkspace);
-    if (!candidate->segment_) return IndexError_ReadData;
-    candidate->size_ = bytes;
-    *out = std::move(candidate);
+    *out = std::make_shared<Slice<ailego::LloydClusterMatrixStorage>>(
+        std::move(file), 0, bytes);
     return 0;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
+  } catch (const std::exception &) {
+    return IndexError_Runtime;
   }
 
   static int CreateEmpty(const std::string &prefix, Pointer *out,
@@ -188,6 +222,18 @@ class TemporaryBufferStorage {
   }
 
  private:
+  static int initialize_workspace(Pointer candidate, size_t bytes,
+                                  Pointer *out) {
+    constexpr const char *kWorkspace = "workspace";
+    const int ret = candidate->storage_->append(kWorkspace, bytes);
+    if (ret != 0) return ret;
+    candidate->segment_ = candidate->storage_->get(kWorkspace);
+    if (!candidate->segment_) return IndexError_ReadData;
+    candidate->size_ = bytes;
+    *out = std::move(candidate);
+    return 0;
+  }
+
   TemporaryBufferStorage() = default;
 
 #if !defined(_WIN32)

@@ -16,6 +16,8 @@
 #include <cstring>
 #include <ailego/container/reservoir.h>
 #include <turbo/algorithm/kmeans.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
@@ -179,7 +181,8 @@ class OptKmeansAlgorithm : public IndexCluster {
   // Consume each input before advancing its iterator. The optional backing
   // stores exactly the same transposed matrix without retaining it on the heap.
   template <typename Algorithm>
-  int load_features(Algorithm &algorithm, const IndexHolder::Pointer &holder) {
+  int load_features(Algorithm &algorithm, const IndexHolder::Pointer &holder,
+                    ailego::MemoryReservation *matrix_reservation) {
     using StoreType = typename Algorithm::StoreType;
     const size_t count = holder ? holder->count() : features_->count();
     const size_t dimensions = cluster_dimension();
@@ -193,15 +196,30 @@ class OptKmeansAlgorithm : public IndexCluster {
     std::shared_ptr<TemporaryBufferStorage> storage;
     const size_t matrix_count =
         count / Algorithm::BatchCount * Algorithm::BatchCount;
-    if (!buffered_storage_path_.empty() && matrix_count != 0) {
-      const size_t matrix_bytes = matrix_count * bytes;
-      int ret = TemporaryBufferStorage::Create(buffered_storage_path_,
-                                               matrix_bytes, &storage);
+    const size_t matrix_bytes = matrix_count * bytes;
+    const size_t tail_bytes = (count - matrix_count) * bytes;
+    const bool pool_active =
+        ailego::MemoryLimitPool::get_instance().capacity() != 0;
+    const bool page_matrix =
+        !buffered_storage_path_.empty() ||
+        (budget_workspace_ && pool_active &&
+         matrix_bytes >
+             ailego::VecBufferPool::metadata_bytes_for_page_count(1, true));
+    if (page_matrix && matrix_count != 0) {
+      int ret = TemporaryBufferStorage::CreateWithDefault(
+          buffered_storage_path_, "zvec-kmeans", matrix_bytes, &storage);
       if (ret != 0) return ret;
       using MatrixSlice =
           TemporaryBufferStorage::Slice<ailego::LloydClusterMatrixStorage>;
       algorithm.set_feature_matrix_storage(
           std::make_shared<MatrixSlice>(storage, 0, matrix_bytes));
+      if (algorithm.budgeted() && matrix_reservation && tail_bytes != 0) {
+        matrix_reservation->add(tail_bytes);
+      }
+    } else if (algorithm.budgeted() && matrix_reservation) {
+      // NumericalVectorArray holds unpaged rows in a plain std::string;
+      // reserve their exact payload up front against MemoryLimitPool.
+      matrix_reservation->add(matrix_bytes + tail_bytes);
     }
     ailego::ConditionalBudgetedVector<StoreType> aligned(
         ailego::ConditionalBudgetedAllocator<StoreType>(algorithm.budgeted()));
@@ -855,7 +873,8 @@ int NumericalKmeansAlgorithm<T, Context>::cluster_impl(
   algorithm.set_budgeted(budgeted);
 
   // Mount directly into the algorithm's matrix.
-  int ret = load_features(algorithm, holder);
+  ailego::MemoryReservation matrix_reservation;
+  int ret = load_features(algorithm, holder, &matrix_reservation);
   if (ret != 0) {
     return ret;
   }
@@ -994,7 +1013,8 @@ int NibbleKmeansAlgorithm<T>::cluster_impl(
                                                  meta_.dimension());
   algorithm.set_budgeted(budgeted);
 
-  int ret = load_features(algorithm, holder);
+  ailego::MemoryReservation matrix_reservation;
+  int ret = load_features(algorithm, holder, &matrix_reservation);
   if (ret != 0) {
     return ret;
   }
@@ -1138,7 +1158,8 @@ int NumericalInnerProductKmeansAlgorithm<T, Context>::cluster_impl(
       centroid_count, cluster_dimension(), true);
   algorithm.set_budgeted(budgeted);
 
-  int ret = load_features(algorithm, holder);
+  ailego::MemoryReservation matrix_reservation;
+  int ret = load_features(algorithm, holder, &matrix_reservation);
   if (ret != 0) {
     return ret;
   }
@@ -1279,7 +1300,8 @@ int NibbleInnerProductKmeansAlgorithm<T>::cluster_impl(
                                                              meta_.dimension());
   algorithm.set_budgeted(budgeted);
 
-  int ret = load_features(algorithm, holder);
+  ailego::MemoryReservation matrix_reservation;
+  int ret = load_features(algorithm, holder, &matrix_reservation);
   if (ret != 0) {
     return ret;
   }

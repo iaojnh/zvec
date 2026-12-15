@@ -331,6 +331,8 @@ int PqFastQuantizer::train(IndexHolder::Pointer holder, int thread_count) try {
       thread_count > 0 ? static_cast<uint32_t>(thread_count) : thread_count_;
   if (buffered_training_ &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+    const auto factory = resolve_scratch_storage_factory();
+    if (!factory) return core::IndexError_NotImplemented;
     ModelVector<uint32_t> offsets(num_chunk_ + 1, 0,
                                   model_alloc<uint32_t>(true));
     for (size_t m = 0; m <= num_chunk_; ++m) offsets[m] = m * sub_dim_;
@@ -345,7 +347,8 @@ int PqFastQuantizer::train(IndexHolder::Pointer holder, int thread_count) try {
                                             epsilon_,
                                             meta_.metric_name() == "Cosine",
                                             use_zero_mean_,
-                                            training_scratch_prefix_};
+                                            training_scratch_prefix_,
+                                            factory};
     const auto refresh = [this]() { build_centroid_ptrs_cache(); };
     const auto reconstruct = [this](const float *rows, size_t count,
                                     float *out) {

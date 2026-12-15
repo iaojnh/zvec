@@ -73,11 +73,17 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   }
 
   int train(IndexHolder::Pointer holder) override {
-    return train_impl(std::move(holder), /*precompute_sdc=*/true);
+    return train(std::move(holder), static_cast<int>(thread_count_));
   }
 
-  int train_for_encoding(IndexHolder::Pointer holder, int) override {
-    return train_impl(std::move(holder), /*precompute_sdc=*/false);
+  int train(IndexHolder::Pointer holder, int thread_count) override {
+    return train_impl(std::move(holder), /*precompute_sdc=*/true, thread_count);
+  }
+
+  int train_for_encoding(IndexHolder::Pointer holder,
+                         int thread_count) override {
+    return train_impl(std::move(holder), /*precompute_sdc=*/false,
+                      thread_count);
   }
 
   // Rebuild the centroid-pair table for SDC before graph inserts.
@@ -173,7 +179,8 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   int deserialize(const void *data, size_t len) override;
 
  private:
-  int train_impl(IndexHolder::Pointer holder, bool precompute_sdc);
+  int train_impl(IndexHolder::Pointer holder, bool precompute_sdc,
+                 int thread_count);
 
   template <typename T>
   using ModelVector = ailego::ConditionalBudgetedVector<T>;
@@ -201,7 +208,8 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   //! Train every sub-quantizer of \p data in parallel.
   //! This is OPQ step 2: fix the rotation matrix, train the codebook.
   void train_all_chunks(const void *data, size_t num, size_t stride,
-                        uint32_t max_iters, bool budget_workspace);
+                        uint32_t max_iters, uint32_t workers,
+                        bool budget_workspace);
 
   //! Encode \p rotated with the current codebook and write the reconstruction
   //! back into \p x_hat (num * original_dim floats, rotated space).  Returns

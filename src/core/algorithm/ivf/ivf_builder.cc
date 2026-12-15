@@ -15,11 +15,13 @@
 #include <algorithm>
 #include <limits>
 #include <ailego/pattern/defer.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/stratified_cluster_trainer.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
+#include "utility/temporary_buffer_storage.h"
 #include "ivf_dumper.h"
 
 namespace zvec {
@@ -1092,10 +1094,22 @@ int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
     int ret = turbo_quantizer_->set_budget_memory(budget_workspace_);
     ivf_check_with_msg(ret, "Failed to configure Turbo IVF quantizer budget");
     if (turbo_quantizer_->require_train()) {
-      turbo_quantizer_->set_buffered_training(!training_storage_path_.empty(),
-                                              training_storage_path_);
-      ret = turbo_quantizer_->train_for_encoding(
-          source_holder_ ? source_holder_ : holder_, thread_count_);
+      const auto &training_holder = source_holder_ ? source_holder_ : holder_;
+      bool buffered_pq = !training_storage_path_.empty();
+      if (!buffered_pq && budget_workspace_ && training_holder &&
+          ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+        const size_t metadata =
+            ailego::VecBufferPool::metadata_bytes_for_page_count(1, true);
+        const size_t row_bytes = training_holder->element_size();
+        const size_t rows = training_holder->count();
+        buffered_pq = row_bytes == 0 || rows == static_cast<size_t>(-1) ||
+                      rows > metadata / row_bytes;
+      }
+      turbo_quantizer_->set_buffered_training(
+          buffered_pq, training_storage_path_,
+          &TemporaryBufferStorage::CreateMatrixStorage);
+      ret =
+          turbo_quantizer_->train_for_encoding(training_holder, thread_count_);
       ivf_check_with_msg(ret, "Failed to train Turbo IVF posting quantizer");
     }
     quantized_meta_ = turbo_quantizer_->meta();

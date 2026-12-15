@@ -668,5 +668,154 @@ TEST_F(PqTrainingBudgetTest, SamplingRespectsSourceAndTargetBudgets) {
             pq8.train(std::make_shared<BudgetedSource>(source)));
 }
 
+TEST_F(PqTrainingBudgetTest, ScratchStorageFactoryPriorityAndPreservation) {
+  static std::atomic<int> custom_calls{0};
+  static std::atomic<int> default_calls{0};
+  static Quantizer::ScratchStorageFactory original_default = nullptr;
+  original_default = Quantizer::DefaultScratchStorageFactory();
+  ASSERT_NE(nullptr, original_default);
+  auto restore_default = ailego::ScopeGuard::Make([&] {
+    Quantizer::RegisterDefaultScratchStorageFactory(original_default);
+  });
+
+  auto custom_factory =
+      +[](const std::string &prefix, size_t bytes,
+          std::shared_ptr<ailego::LloydClusterMatrixStorage> *out) -> int {
+    custom_calls.fetch_add(1, std::memory_order_relaxed);
+    return original_default(prefix, bytes, out);
+  };
+  auto counting_default =
+      +[](const std::string &prefix, size_t bytes,
+          std::shared_ptr<ailego::LloydClusterMatrixStorage> *out) -> int {
+    default_calls.fetch_add(1, std::memory_order_relaxed);
+    return original_default(prefix, bytes, out);
+  };
+
+  constexpr size_t kDim = 16;
+  auto source = MakeSource<IndexMeta::DT_FP32>(64, kDim);
+  PqTrainingConfig config(kDim, 4);
+  config.params.set("buffered_training", true);
+  config.params.set("markov_chain_length", uint32_t{0});
+
+  // 1. Instance factory takes priority over default factory AND is preserved
+  //    across init_buffered_training() inside init().
+  Quantizer::RegisterDefaultScratchStorageFactory(counting_default);
+  {
+    custom_calls.store(0);
+    default_calls.store(0);
+    PqInt8Quantizer pq8;
+    PqInt4Quantizer pq4;
+    PqFastQuantizer fast;
+    for (Quantizer *q : std::array<Quantizer *, 3>{&pq8, &pq4, &fast}) {
+      q->set_scratch_storage_factory(custom_factory);
+      ASSERT_EQ(0, q->init(config.meta, config.params));
+      ASSERT_EQ(0, q->train_for_encoding(source, 2));
+    }
+    EXPECT_EQ(3, custom_calls.load());
+    EXPECT_EQ(0, default_calls.load());
+  }
+
+  // 2. Without an instance factory, default registered factory is used.
+  {
+    custom_calls.store(0);
+    default_calls.store(0);
+    PqInt8Quantizer pq8;
+    ASSERT_EQ(0, pq8.init(config.meta, config.params));
+    ASSERT_EQ(0, pq8.train(source, 2));
+    EXPECT_EQ(0, custom_calls.load());
+    EXPECT_EQ(1, default_calls.load());
+  }
+
+  // 3. Without either factory, buffered training fails with NotImplemented.
+  Quantizer::RegisterDefaultScratchStorageFactory(nullptr);
+  {
+    PqInt8Quantizer pq8;
+    PqInt4Quantizer pq4;
+    PqFastQuantizer fast;
+    for (Quantizer *q : std::array<Quantizer *, 3>{&pq8, &pq4, &fast}) {
+      ASSERT_EQ(0, q->init(config.meta, config.params));
+      EXPECT_EQ(core::IndexError_NotImplemented, q->train(source));
+      EXPECT_EQ(core::IndexError_NotImplemented,
+                q->train_for_encoding(source, 1));
+    }
+  }
+}
+
+TEST_F(PqTrainingBudgetTest, FailedFactoryPreservesModelDistTableAndBudget) {
+  static std::atomic<int> injected_factory_error{0};
+  auto failing_factory =
+      +[](const std::string &, size_t,
+          std::shared_ptr<ailego::LloydClusterMatrixStorage> *) -> int {
+    return injected_factory_error.load(std::memory_order_relaxed);
+  };
+  const auto original_default = Quantizer::DefaultScratchStorageFactory();
+  ASSERT_NE(nullptr, original_default);
+  auto restore_default = ailego::ScopeGuard::Make([&] {
+    Quantizer::RegisterDefaultScratchStorageFactory(original_default);
+  });
+
+  constexpr size_t kDim = 16;
+  auto source = MakeSource<IndexMeta::DT_FP32>(64, kDim);
+  PqTrainingConfig config(kDim, 4);
+  config.params.set("markov_chain_length", uint32_t{0});
+
+  auto verify = [&](Quantizer &quantizer, bool check_sdc) {
+    ASSERT_EQ(0, quantizer.set_budget_memory(true));
+    ASSERT_EQ(0, quantizer.init(config.meta, config.params));
+    ASSERT_EQ(0, quantizer.train(source, 2));
+    ASSERT_EQ(0, quantizer.prepare_build());
+
+    std::string before_blob;
+    ASSERT_EQ(0, quantizer.serialize(&before_blob));
+    std::vector<uint8_t> code_a(quantizer.quantized_datapoint_vector_length());
+    std::vector<uint8_t> code_b(quantizer.quantized_datapoint_vector_length());
+    auto iter = source->create_iterator();
+    ASSERT_TRUE(iter && iter->is_valid());
+    quantizer.quantize_data(iter->data(), code_a.data());
+    iter->next();
+    ASSERT_TRUE(iter->is_valid());
+    quantizer.quantize_data(iter->data(), code_b.data());
+    const float sdc_before =
+        check_sdc ? quantizer.calc_distance_dp_dp(code_a.data(), code_b.data())
+                  : 0.0f;
+    const size_t used_before = pool.external_used();
+
+    // Missing factory before any state mutation leaves old model & dist_table_.
+    Quantizer::RegisterDefaultScratchStorageFactory(nullptr);
+    quantizer.set_scratch_storage_factory(nullptr);
+    quantizer.set_buffered_training(true);
+    EXPECT_EQ(core::IndexError_NotImplemented,
+              quantizer.train_for_encoding(source, 1));
+    EXPECT_EQ(used_before, pool.external_used());
+
+    // Factory returning NoMemory or OpenFile preserves model & dist_table_.
+    for (int err : {core::IndexError_NoMemory, core::IndexError_OpenFile}) {
+      injected_factory_error.store(err, std::memory_order_relaxed);
+      quantizer.set_scratch_storage_factory(failing_factory);
+      EXPECT_EQ(err, quantizer.train_for_encoding(source, 1));
+      EXPECT_EQ(used_before, pool.external_used());
+      std::string after_blob;
+      ASSERT_EQ(0, quantizer.serialize(&after_blob));
+      EXPECT_EQ(before_blob, after_blob);
+      if (check_sdc) {
+        EXPECT_FLOAT_EQ(sdc_before, quantizer.calc_distance_dp_dp(
+                                        code_a.data(), code_b.data()));
+      }
+    }
+
+    // Retry with working factory succeeds cleanly.
+    Quantizer::RegisterDefaultScratchStorageFactory(original_default);
+    quantizer.set_scratch_storage_factory(original_default);
+    ASSERT_EQ(0, quantizer.train_for_encoding(source, 2));
+  };
+
+  PqInt4Quantizer pq4;
+  PqInt8Quantizer pq8;
+  PqFastQuantizer fast;
+  verify(pq4, true);
+  verify(pq8, true);
+  verify(fast, false);
+}
+
 }  // namespace
 }  // namespace zvec::turbo

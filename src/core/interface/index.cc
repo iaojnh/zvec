@@ -31,6 +31,7 @@
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
+#include "utility/temporary_buffer_storage.h"
 #include "utility/utility_params.h"
 
 namespace zvec::core_interface {
@@ -53,7 +54,6 @@ class MergeSourceIndexHolder final : public core::IndexHolder,
     core::IndexReformer::Pointer reformer;
     std::shared_ptr<turbo::Quantizer> quantizer;
     core::IndexQueryMeta stored_meta;
-    bool budget_read{false};
   };
 
   class Iterator final : public core::IndexHolder::Iterator {
@@ -135,7 +135,10 @@ class MergeSourceIndexHolder final : public core::IndexHolder,
                     : source_->stored_meta.dimension();
             decode_bytes = std::max(decode_bytes, raw_dim * sizeof(float));
           }
-          if (source_->budget_read) {
+          const bool source_budgeted =
+              ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
+              core::ShouldBudgetWorkspace(source_->holder.get());
+          if (source_budgeted) {
             if (decoded_.memory.bytes() == 0 && decoded_.value.capacity() > 0) {
               std::string().swap(decoded_.value);
             }
@@ -181,8 +184,12 @@ class MergeSourceIndexHolder final : public core::IndexHolder,
   MergeSourceIndexHolder(std::vector<Source> sources,
                          core::IndexQueryMeta source_meta)
       : sources_(std::move(sources)), source_meta_(std::move(source_meta)) {
+    const bool pool_active =
+        ailego::MemoryLimitPool::get_instance().capacity() != 0;
     for (const auto &source : sources_) {
-      any_source_budgeted_ = any_source_budgeted_ || source.budget_read;
+      any_source_budgeted_ =
+          any_source_budgeted_ ||
+          (pool_active && core::ShouldBudgetWorkspace(source.holder.get()));
       if (source.holder->count() >
           (std::numeric_limits<size_t>::max)() - count_) {
         error_ = core::IndexError_InvalidArgument;
@@ -2065,11 +2072,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
               ? static_cast<uint32_t>(index->turbo_quantizer_->type())
               : 0,
           meta.extra_meta_size()};
-      const bool source_budget_read =
-          memory_budget_enabled && is_buffer_pool(index->storage_);
       sources.push_back({std::move(provider), index->reformer_,
-                         index->turbo_quantizer_, std::move(stored_meta),
-                         source_budget_read});
+                         index->turbo_quantizer_, std::move(stored_meta)});
     }
     auto holder = std::make_shared<MergeSourceIndexHolder>(std::move(sources),
                                                            input_vector_meta_);
@@ -2081,8 +2085,9 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     const bool buffered_pq = pending_quantizer_training_ && budget_build_input;
     if (buffered_pq) {
       // OPQ workspaces and PQ8's SDC table can exceed the sample size.
-      turbo_quantizer_->set_buffered_training(true,
-                                              storage_->file_path() + ".train");
+      turbo_quantizer_->set_buffered_training(
+          true, storage_->file_path() + ".train",
+          &core::TemporaryBufferStorage::CreateMatrixStorage);
     }
     int ret = pending_quantizer_training_ ? turbo_quantizer_->train(holder)
                                           : converter_->train(holder);
@@ -2134,13 +2139,11 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   auto *session_reducer =
       dynamic_cast<core::SourceSessionStreamerReducer *>(reducer.get());
   for (const auto &index : indexes) {
-    const bool source_budget_read =
-        memory_budget_enabled && is_buffer_pool(index->storage_);
     const int feed_ret =
         session_reducer
             ? session_reducer->feed_streamer_with_reformer_session(
                   index->streamer_, index->reformer_, index->turbo_quantizer_,
-                  index->open_session_, source_budget_read)
+                  index->open_session_)
             : reducer->feed_streamer_with_reformer(
                   index->streamer_, index->reformer_, index->turbo_quantizer_);
     if (feed_ret != 0) {

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -27,6 +28,10 @@
 #include "distance.h"
 
 namespace zvec {
+namespace ailego {
+class LloydClusterMatrixStorage;
+}  // namespace ailego
+
 namespace turbo {
 
 using namespace zvec::core;
@@ -94,12 +99,41 @@ class Quantizer {
 
   virtual ~Quantizer() = default;
 
+  using ScratchStorageFactory =
+      int (*)(const std::string &prefix, size_t bytes,
+              std::shared_ptr<ailego::LloydClusterMatrixStorage> *out);
+
+  static void RegisterDefaultScratchStorageFactory(
+      ScratchStorageFactory factory) noexcept {
+    default_scratch_storage_factory_slot().store(factory,
+                                                 std::memory_order_release);
+  }
+
+  static ScratchStorageFactory DefaultScratchStorageFactory() noexcept {
+    return default_scratch_storage_factory_slot().load(
+        std::memory_order_acquire);
+  }
+
   // Training workspace policy belongs to the index being built, not to
   // other collections sharing its process-wide memory pool. This runtime
   // policy does not change the serialized codebook or distance semantics.
-  void set_buffered_training(bool enabled, std::string scratch_prefix = {}) {
+  // Passing factory == nullptr preserves any previously injected factory.
+  void set_buffered_training(bool enabled, std::string scratch_prefix = {},
+                             ScratchStorageFactory factory = nullptr) {
     buffered_training_ = enabled;
     training_scratch_prefix_ = std::move(scratch_prefix);
+    if (factory != nullptr) {
+      scratch_storage_factory_ = factory;
+    }
+  }
+
+  void set_scratch_storage_factory(ScratchStorageFactory factory) noexcept {
+    scratch_storage_factory_ = factory;
+  }
+
+  ScratchStorageFactory resolve_scratch_storage_factory() const noexcept {
+    return scratch_storage_factory_ != nullptr ? scratch_storage_factory_
+                                               : DefaultScratchStorageFactory();
   }
 
   bool budget_memory() const {
@@ -355,6 +389,15 @@ class Quantizer {
     return kErrUnsupported;
   }
 
+ private:
+  // Constant-initialized inline atomic coalesces across static/shared images
+  // without a magic-static guard variable (matching ailego::Factory).
+  static std::atomic<ScratchStorageFactory> &
+  default_scratch_storage_factory_slot() noexcept {
+    static std::atomic<ScratchStorageFactory> factory{nullptr};
+    return factory;
+  }
+
  protected:
   bool init_buffered_training(const ailego::Params &params) {
     bool enabled = false;
@@ -390,6 +433,7 @@ class Quantizer {
   bool budget_memory_{false};
   bool buffered_training_{false};
   std::string training_scratch_prefix_;
+  ScratchStorageFactory scratch_storage_factory_{nullptr};
 };
 
 }  // namespace turbo

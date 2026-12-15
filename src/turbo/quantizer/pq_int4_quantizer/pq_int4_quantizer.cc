@@ -291,7 +291,7 @@ void PqInt4Quantizer::train_subquantizer(const T *data, size_t num,
 }
 
 int PqInt4Quantizer::train_impl(IndexHolder::Pointer holder,
-                                bool precompute_sdc) try {
+                                bool precompute_sdc, int thread_count) try {
   if (!initialized_ || !holder) {
     return kErrUnsupported;
   }
@@ -312,22 +312,29 @@ int PqInt4Quantizer::train_impl(IndexHolder::Pointer holder,
   if (num > std::numeric_limits<size_t>::max() / vec_bytes)
     return kErrUnsupported;
 
-  // A reused quantizer may still own a table for the previous codebook.
-  if (!precompute_sdc)
-    ModelVector<float>(model_alloc<float>()).swap(dist_table_);
+  const uint32_t workers =
+      thread_count > 0 ? static_cast<uint32_t>(thread_count) : thread_count_;
 
   if (buffered_training_ &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+    const auto factory = resolve_scratch_storage_factory();
+    if (!factory) return core::IndexError_NotImplemented;
     ModelVector<uint32_t> offsets(num_chunk_ + 1, 0,
                                   model_alloc<uint32_t>(true));
     for (size_t m = 0; m <= num_chunk_; ++m) offsets[m] = m * sub_dim_;
-    const PqBufferedTrainingOptions options{
-        "PqInt4Quantizer",  original_dim_,
-        std::move(offsets), kNumCentroids,
-        kMaxTrainVectors,   kMaxKmeansIters,
-        thread_count_,      markov_chain_length_,
-        epsilon_,           meta_.metric_name() == "Cosine",
-        use_zero_mean_,     training_scratch_prefix_};
+    const PqBufferedTrainingOptions options{"PqInt4Quantizer",
+                                            original_dim_,
+                                            std::move(offsets),
+                                            kNumCentroids,
+                                            kMaxTrainVectors,
+                                            kMaxKmeansIters,
+                                            workers,
+                                            markov_chain_length_,
+                                            epsilon_,
+                                            meta_.metric_name() == "Cosine",
+                                            use_zero_mean_,
+                                            training_scratch_prefix_,
+                                            factory};
     const auto refresh = [this]() { build_centroid_ptrs_cache(); };
     const auto reconstruct = [this](const float *rows, size_t count,
                                     float *out) {
@@ -348,7 +355,11 @@ int PqInt4Quantizer::train_impl(IndexHolder::Pointer holder,
       if (!committed) opq_.reset_training();
     });
     build_centroid_ptrs_cache();
-    if (precompute_sdc) compute_dist_table();
+    if (precompute_sdc) {
+      compute_dist_table();
+    } else {
+      ModelVector<float>(model_alloc<float>()).swap(dist_table_);
+    }
     committed = true;
     return 0;
   }
@@ -403,7 +414,7 @@ int PqInt4Quantizer::train_impl(IndexHolder::Pointer holder,
   const int opq_status = opq_.train(
       all_data.data(), num, "PqInt4Quantizer",
       [&](uint32_t max_iters) {
-        train_all_chunks(all_data.data(), num, data_stride, max_iters,
+        train_all_chunks(all_data.data(), num, data_stride, max_iters, workers,
                          budget_memory_);
         build_centroid_ptrs_cache();
       },
@@ -417,13 +428,17 @@ int PqInt4Quantizer::train_impl(IndexHolder::Pointer holder,
     if (!committed) opq_.reset_training();
   });
 
-  train_all_chunks(all_data.data(), num, data_stride, kMaxKmeansIters,
+  train_all_chunks(all_data.data(), num, data_stride, kMaxKmeansIters, workers,
                    budget_memory_);
   ailego::ConditionalBudgetedVector<uint8_t>(all_data.get_allocator())
       .swap(all_data);
 
   build_centroid_ptrs_cache();
-  if (precompute_sdc) compute_dist_table();
+  if (precompute_sdc) {
+    compute_dist_table();
+  } else {
+    ModelVector<float>(model_alloc<float>()).swap(dist_table_);
+  }
   committed = true;
 
   return 0;
@@ -433,10 +448,10 @@ int PqInt4Quantizer::train_impl(IndexHolder::Pointer holder,
 
 void PqInt4Quantizer::train_all_chunks(const void *data, size_t num,
                                        size_t stride, uint32_t max_iters,
+                                       uint32_t workers,
                                        bool budget_workspace) {
   // Create thread pool.
-  auto threads =
-      std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(workers, false);
   auto task_group = threads->make_group();
 
   // Distribute chunks across threads.
@@ -770,6 +785,23 @@ void PqInt4Quantizer::calc_distance_dp_query_batch_unquantized(
 
 float PqInt4Quantizer::calc_distance_dp_dp(const void *dp1,
                                            const void *dp2) const {
+  if (dist_table_.empty()) {
+    const auto *a = static_cast<const uint8_t *>(dp1);
+    const auto *b = static_cast<const uint8_t *>(dp2);
+    float distance = 0.0f;
+    for (uint32_t m = 0; m < num_chunk_; ++m) {
+      const uint8_t ca =
+          static_cast<uint8_t>((a[m >> 1] >> ((m & 1) * 4)) & 0x0F);
+      const uint8_t cb =
+          static_cast<uint8_t>((b[m >> 1] >> ((m & 1) * 4)) & 0x0F);
+      const void *candidate = centroid_ptrs_cache_[m][cb];
+      float part = 0.0f;
+      batch_fn_(&candidate, centroid_ptrs_cache_[m][ca], 1, sub_dim_, &part,
+                nullptr);
+      distance += part;
+    }
+    return distance;
+  }
   float d = 0.0f;
   sdc_fn_(reinterpret_cast<const uint8_t *>(dp1),
           reinterpret_cast<const uint8_t *>(dp2), dist_table_.data(),
@@ -1132,6 +1164,24 @@ DistanceImpl PqInt4Quantizer::distance_borrowed(
 DistanceImpl PqInt4Quantizer::sym_distance(const void *query,
                                            const IndexQueryMeta &qmeta) const {
   (void)qmeta;
+
+  if (dist_table_.empty()) {
+    DistanceFunc direct = [this](const void *a, const void *b, size_t,
+                                 float *out) {
+      *out = calc_distance_dp_dp(a, b);
+    };
+    BatchDistanceFunc batch_direct =
+        [this](const void *const *vectors, const void *query_code, size_t count,
+               size_t, float *out, const void *const *) {
+          for (size_t i = 0; i < count; ++i) {
+            out[i] = calc_distance_dp_dp(vectors[i], query_code);
+          }
+        };
+    return DistanceImpl(std::move(direct), std::move(batch_direct),
+                        std::string(static_cast<const char *>(query),
+                                    quantized_datapoint_vector_length()),
+                        static_cast<size_t>(num_chunk_));
+  }
 
   // SDC kernel needs a lambda: 5 parameters (extra dist_table pointer)
   // vs DistanceFunc's 4.

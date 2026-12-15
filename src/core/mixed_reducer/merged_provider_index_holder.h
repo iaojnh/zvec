@@ -178,8 +178,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
     uint64_t key_seq_hash_hi{0};
     // Decode with the quantizer (preferred) or the legacy reformer.
     bool need_revert{false};
-    // Source-owned read/decode budget policy (true when backed by Buffer Pool).
-    bool budget_read{false};
+    // Derived in init() from the acquired StorageBackedIndexProvider.
+    bool source_budget_workspace{false};
     bool wide_ordinals{false};
     // True when at least one retained source key exceeds UINT32_MAX, requiring
     // 64-bit entries if this source uses a per-row key table in OrdinalMap.

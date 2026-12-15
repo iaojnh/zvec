@@ -300,7 +300,8 @@ void PqInt8Quantizer::train_chunk(const T *data, size_t num, size_t stride,
 
 template <class T>
 int PqInt8Quantizer::train_buffered(const IndexHolder::Pointer &holder,
-                                    size_t num) {
+                                    size_t num, uint32_t workers,
+                                    ScratchStorageFactory factory) {
   const PqBufferedTrainingOptions options{
       "PqInt8Quantizer",
       original_dim_,
@@ -309,12 +310,13 @@ int PqInt8Quantizer::train_buffered(const IndexHolder::Pointer &holder,
       kNumCentroids,
       kMaxTrainVectors,
       kMaxKmeansIters,
-      thread_count_,
+      workers,
       markov_chain_length_,
       epsilon_,
       meta_.metric_name() == "Cosine",
       use_zero_mean_,
-      training_scratch_prefix_};
+      training_scratch_prefix_,
+      factory};
   return TrainPqBuffered<T>(
       holder, num, options, centroids_, centroid_, opq_,
       [this]() { build_centroid_ptrs_cache(); },
@@ -328,7 +330,7 @@ int PqInt8Quantizer::train_buffered(const IndexHolder::Pointer &holder,
 }
 
 int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
-                                bool precompute_sdc) try {
+                                bool precompute_sdc, int thread_count) try {
   if (!initialized_ || !holder) {
     return kErrUnsupported;
   }
@@ -349,23 +351,29 @@ int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
     return kErrUnsupported;
   }
 
-  if (!precompute_sdc)
-    ModelVector<float>(model_alloc<float>()).swap(dist_table_);
+  const uint32_t workers =
+      thread_count > 0 ? static_cast<uint32_t>(thread_count) : thread_count_;
 
   // Buffered builds retain bounded, pageable matrices. Mmap DiskANN builds
   // explicitly keep the upstream borrowed-sample/in-memory chunk path even
   // when another collection has initialized the process-wide memory pool.
   if (buffered_training_ &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0) {
-    int ret = input_data_type_ == DataType::kFp16
-                  ? train_buffered<ailego::Float16>(holder, num)
-                  : train_buffered<float>(holder, num);
+    const auto factory = resolve_scratch_storage_factory();
+    if (!factory) return core::IndexError_NotImplemented;
+    int ret =
+        input_data_type_ == DataType::kFp16
+            ? train_buffered<ailego::Float16>(holder, num, workers, factory)
+            : train_buffered<float>(holder, num, workers, factory);
     if (ret != 0) return ret;
     bool committed = false;
     auto rollback_opq = ailego::ScopeGuard::Make([&] {
       if (!committed) opq_.reset_training();
     });
     build_centroid_ptrs_cache();
+    if (!precompute_sdc) {
+      ModelVector<float>(model_alloc<float>()).swap(dist_table_);
+    }
     committed = true;
     return 0;
   }
@@ -380,13 +388,15 @@ int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
                                       &rows, &lifetime, budget_samples);
     if (ret == 0) {
       holder.reset();
-      train_all_chunks(nullptr, num, 0, kMaxKmeansIters, budget_memory_,
-                       rows.data());
+      train_all_chunks(nullptr, num, 0, kMaxKmeansIters, workers,
+                       budget_memory_, rows.data());
       ailego::ConditionalBudgetedVector<const void *>(rows.get_allocator())
           .swap(rows);
       lifetime.reset();
       build_centroid_ptrs_cache();
-      return precompute_sdc ? compute_dist_table() : 0;
+      if (precompute_sdc) return compute_dist_table();
+      ModelVector<float>(model_alloc<float>()).swap(dist_table_);
+      return 0;
     }
     if (ret != IndexError_NotImplemented) return ret;
   }
@@ -437,7 +447,7 @@ int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
   const int opq_status = opq_.train(
       all_data.data(), num, "PqInt8Quantizer",
       [&](uint32_t max_iters) {
-        train_all_chunks(all_data.data(), num, data_stride, max_iters,
+        train_all_chunks(all_data.data(), num, data_stride, max_iters, workers,
                          budget_memory_);
         build_centroid_ptrs_cache();
       },
@@ -451,7 +461,7 @@ int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
     if (!committed) opq_.reset_training();
   });
 
-  train_all_chunks(all_data.data(), num, data_stride, kMaxKmeansIters,
+  train_all_chunks(all_data.data(), num, data_stride, kMaxKmeansIters, workers,
                    budget_memory_);
 
   // Training tasks have joined and the codebook owns its centroids. Do not
@@ -466,6 +476,8 @@ int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
   if (precompute_sdc) {
     int ret = compute_dist_table();
     if (ret != 0) return ret;
+  } else {
+    ModelVector<float>(model_alloc<float>()).swap(dist_table_);
   }
   committed = true;
 
@@ -476,11 +488,10 @@ int PqInt8Quantizer::train_impl(IndexHolder::Pointer holder,
 
 void PqInt8Quantizer::train_all_chunks(const void *data, size_t num,
                                        size_t stride, uint32_t max_iters,
-                                       bool budget_workspace,
+                                       uint32_t workers, bool budget_workspace,
                                        const void *const *rows) {
   // Create thread pool.
-  auto threads =
-      std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(workers, false);
   auto task_group = threads->make_group();
 
   // Distribute chunks across threads, dispatched by data type.

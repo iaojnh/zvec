@@ -23,6 +23,7 @@
 #include <ailego/pattern/defer.h>
 #include <turbo/distance/matrix.h>
 #include <turbo/norm/normalizer.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
@@ -32,6 +33,7 @@
 #include "utility/owned_vector_holder.h"
 #include "utility/prefix_index_holder.h"
 #include "utility/stable_vector_holder.h"
+#include "utility/temporary_buffer_storage.h"
 #include "diskann_context.h"
 #include "diskann_params.h"
 #include "diskann_util.h"
@@ -481,8 +483,20 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
     return ret;
   }
 
-  quantizer_->set_buffered_training(!pq_training_storage_path_.empty(),
-                                    pq_training_storage_path_);
+  bool buffered_pq = !pq_training_storage_path_.empty();
+  if (!buffered_pq && budget_workspace_ && holder_ &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+    const size_t metadata =
+        ailego::VecBufferPool::metadata_bytes_for_page_count(1, true);
+    const size_t row_bytes = build_meta_.element_size();
+    const size_t rows =
+        std::min<size_t>(holder_->count(), max_train_sample_count_);
+    buffered_pq = row_bytes == 0 || rows == static_cast<size_t>(-1) ||
+                  rows > metadata / row_bytes;
+  }
+  quantizer_->set_buffered_training(
+      buffered_pq, pq_training_storage_path_,
+      &TemporaryBufferStorage::CreateMatrixStorage);
 
   // Keep the legacy prefix and sample order without materializing a second
   // training holder. The quantizer copies only its selected training rows.
