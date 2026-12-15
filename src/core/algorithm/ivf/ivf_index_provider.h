@@ -89,8 +89,8 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
   }
 
   //! Return independently owned bytes, including for decoded Turbo postings.
-  int get_vector(uint64_t key,
-                 IndexStorage::MemoryBlock &block) const override try {
+  int get_vector(uint64_t key, IndexStorage::MemoryBlock &block) const override
+      try {
     std::lock_guard<std::mutex> lock(*read_mutex_);
     IndexStorage::MemoryBlock data;
     int ret = entity_->get_vector_by_key(key, data);

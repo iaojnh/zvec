@@ -54,8 +54,8 @@ class ReservoirHolder final
     explicit Cursor(std::shared_ptr<ReservoirHolder> holder)
         : holder_(std::move(holder)),
           row_((holder_->bytes_ + 7) / 8, uint64_t{0},
-               ailego::ConditionalBudgetedAllocator<uint64_t>(
-                   holder_->file_ != nullptr)) {
+               ailego::ConditionalBudgetedAllocator<uint64_t>(holder_->file_ !=
+                                                              nullptr)) {
       load();
     }
     const void *data() const override {
@@ -85,8 +85,8 @@ class ReservoirHolder final
     size_t position_{0};
     int status_{0};
   };
-  int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer *out) override try {
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override
+      try {
     if (!out) return IndexError_InvalidArgument;
     *out = std::make_unique<Cursor>(shared_from_this());
     return 0;

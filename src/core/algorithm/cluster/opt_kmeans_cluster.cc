@@ -105,8 +105,7 @@ class OptKmeansAlgorithm : public IndexCluster {
 
   template <typename T>
   const T *training_feature(
-      const void *data,
-      ailego::ConditionalBudgetedVector<T> &scratch) const {
+      const void *data, ailego::ConditionalBudgetedVector<T> &scratch) const {
     if constexpr (std::is_same_v<T, float>) {
       if (record_dimension_) {
         scratch.resize(record_dimension_);
@@ -205,8 +204,7 @@ class OptKmeansAlgorithm : public IndexCluster {
           std::make_shared<MatrixSlice>(storage, 0, matrix_bytes));
     }
     ailego::ConditionalBudgetedVector<StoreType> aligned(
-        ailego::ConditionalBudgetedAllocator<StoreType>(
-            algorithm.budgeted()));
+        ailego::ConditionalBudgetedAllocator<StoreType>(algorithm.budgeted()));
     auto append = [&](const void *data) -> int {
       if (!data) {
         return IndexError_InvalidArgument;
@@ -387,9 +385,9 @@ int OptKmeansAlgorithm::init_distance_func() {
 void OptKmeansAlgorithm::update_clusters(
     IndexThreads *threads, const IndexCluster::CentroidList &cents) {
   // Initilize containers
-  this->init_features_containers(threads->count() * cents.size(),
-                                 budget_workspace_ ||
-                                     !buffered_storage_path_.empty());
+  this->init_features_containers(
+      threads->count() * cents.size(),
+      budget_workspace_ || !buffered_storage_path_.empty());
   auto task_group = threads->make_group();
   AILEGO_DEFER([&] { task_group->wait_finish(); });
 

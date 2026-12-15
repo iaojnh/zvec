@@ -52,7 +52,7 @@ const std::string HNSW_TURBO_QUANTIZER_SEG_ID = "hnsw.turbo_quantizer";
 // padding. Consume each chunk while the quantizer still owns its bytes.
 template <typename Write>
 int WriteQuantizerState(const TurboQuantizer &quantizer, size_t size,
-                         const Write &write, uint32_t *crc) try {
+                        const Write &write, uint32_t *crc) try {
   size_t offset = 0;
   *crc = 0;
   const int ret =
@@ -76,8 +76,8 @@ int DumpTurboQuantizerSegment(const IndexStorage::Pointer &storage,
   const size_t size = quantizer.serialized_size();
   if (!size) return IndexError_InvalidFormat;
   if (size > SIZE_MAX - 31u) return IndexError_Overflow;
-  int ret = storage->append(HNSW_TURBO_QUANTIZER_SEG_ID,
-                            (size + 31u) & ~size_t(31u));
+  int ret =
+      storage->append(HNSW_TURBO_QUANTIZER_SEG_ID, (size + 31u) & ~size_t(31u));
   if (ret != 0) return ret;
   auto segment = storage->get(HNSW_TURBO_QUANTIZER_SEG_ID);
   if (!segment) return IndexError_WriteData;
@@ -966,10 +966,10 @@ int HnswStreamer::create_context_with_status(Context::Pointer &context) const
   ctx->set_force_padding_topk(force_padding_topk_enabled_);
   ctx->set_bruteforce_threshold(bruteforce_threshold_);
 
-  const int init_ret =
-      reuse ? ctx->update_context(HnswContext::kStreamerContext, meta_, metric_,
-                                  entity, magic_)
-            : ctx->init(HnswContext::kStreamerContext);
+  const int init_ret = reuse
+                           ? ctx->update_context(HnswContext::kStreamerContext,
+                                                 meta_, metric_, entity, magic_)
+                           : ctx->init(HnswContext::kStreamerContext);
   if (ailego_unlikely(init_ret != 0)) {
     LOG_ERROR("Init HnswContext failed, ret=%d", init_ret);
     return init_ret;

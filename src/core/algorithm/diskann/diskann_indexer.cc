@@ -303,9 +303,9 @@ int DiskAnnIndexer::init(DiskAnnSearcherEntity &entity,
         entity.doc_cnt() <= cache_bytes / (2 * sizeof(float))) {
       try {
         cosine_inverse_norms_.resize(entity.doc_cnt());
-        if (cosine_pq->cosine_inverse_norms(
-                quant_codes_, entity.doc_cnt(), entity.pq_chunk_num(),
-                cosine_inverse_norms_.data())) {
+        if (cosine_pq->cosine_inverse_norms(quant_codes_, entity.doc_cnt(),
+                                            entity.pq_chunk_num(),
+                                            cosine_inverse_norms_.data())) {
           // Per-document inverse norms replace the per-centroid table.
           cosine_pq = nullptr;
           norm_bytes = cosine_inverse_norms_.capacity() * sizeof(float);
@@ -1375,10 +1375,10 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
 #if defined(__APPLE__)
   if (!cosine_inverse_norms_.empty()) norms = cosine_inverse_norms_.data();
 #endif
-  dc.bind_quantizer(
-      quantizer_.get(), quant_codes_, quant_code_size_, paged_quant_codes_,
-      storage_ ? storage_->vec_buffer_pool().get() : nullptr, norms,
-      cosine_centroid_norms_.data());
+  dc.bind_quantizer(quantizer_.get(), quant_codes_, quant_code_size_,
+                    paged_quant_codes_,
+                    storage_ ? storage_->vec_buffer_pool().get() : nullptr,
+                    norms, cosine_centroid_norms_.data());
   const int quantize_status = dc.quantize_query(ctx->query_rotated());
   if (quantize_status != 0) return quantize_status;
 

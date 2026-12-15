@@ -490,7 +490,7 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
       holder_, max_train_sample_count_, build_meta_);
   // Graph construction uses raw vectors. PQ only encodes the vectors.
   ret = quantizer_->train_for_encoding(std::move(training_holder),
-                                        pq_thread_count);
+                                       pq_thread_count);
   if (ret != 0) {
     LOG_ERROR("PqInt8Quantizer train failed, ret=%d", ret);
     return ret;

@@ -389,16 +389,15 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
       }
       if (is_sparse_) {
         for (size_t i = 0; i < num_of_add_threads_; ++i) {
-          add_group->submit(ailego::Closure::New(
-              this, &MixedStreamerReducer::add_sparse_vec, &add_results[i],
-              &worker_buffers[i]));
+          add_group->submit(
+              ailego::Closure::New(this, &MixedStreamerReducer::add_sparse_vec,
+                                   &add_results[i], &worker_buffers[i]));
         }
       } else {
         for (size_t i = 0; i < num_of_add_threads_; ++i) {
-          add_group->submit(ailego::Closure::New(this,
-                                                 &MixedStreamerReducer::add_vec,
-                                                 &add_results[i],
-                                                 &worker_buffers[i]));
+          add_group->submit(
+              ailego::Closure::New(this, &MixedStreamerReducer::add_vec,
+                                   &add_results[i], &worker_buffers[i]));
         }
       }
       writers_started = true;
@@ -417,8 +416,8 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
         read_results[i] = IndexError_Runtime;
         break;
       }
-      read_results[i] = read_sparse_vec(i, filter, id_offset, &next_id,
-                                        ensure_writers_ready);
+      read_results[i] =
+          read_sparse_vec(i, filter, id_offset, &next_id, ensure_writers_ready);
       if (read_results[i] != 0) {
         break;
       }
@@ -577,9 +576,9 @@ int MixedStreamerReducer::read_vec(
     bool needs_convert = false;
     if (quantizer != nullptr && need_encode) {
       decode_buf.clear();
-      const int dret = quantizer->dequantize(
-          vector_data, source_streamer_query_meta, &decode_buf,
-          decode_workspace);
+      const int dret =
+          quantizer->dequantize(vector_data, source_streamer_query_meta,
+                                &decode_buf, decode_workspace);
       if (dret != 0) {
         LOG_ERROR("Failed to dequantize the vector, index=%zu key=%zu ret=%d",
                   source_streamer_index, static_cast<size_t>(iterator->key()),

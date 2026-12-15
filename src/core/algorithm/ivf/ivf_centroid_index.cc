@@ -476,7 +476,8 @@ int IVFCentroidIndex::build_index(
   return 0;
 }
 
-int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list) try {
+int IVFCentroidIndex::build(
+    const IndexCluster::CentroidList &centroid_list) try {
   index_building_ = true;
   //! Build and dump the index
   IndexDumper::Pointer dumper = IndexFactory::CreateDumper("MemoryDumper");

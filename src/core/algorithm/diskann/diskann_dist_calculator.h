@@ -152,10 +152,9 @@ class DistCalculator {
                      : nullptr;
     quant_query_scratch_.resize(quantizer_->quantized_query_vector_length() *
                                 (cosine_pq_ && !inverse_norms_ ? 2 : 1));
-    if (cosine_pq_ &&
-        cosine_pq_->quantize_cosine_query(query_rotated,
-                                          quant_query_scratch_.data(),
-                                          !inverse_norms_, centroid_norms_)) {
+    if (cosine_pq_ && cosine_pq_->quantize_cosine_query(
+                          query_rotated, quant_query_scratch_.data(),
+                          !inverse_norms_, centroid_norms_)) {
       return 0;
     }
     cosine_pq_ = nullptr;

@@ -18,7 +18,10 @@ foreach(CC_SRCS ${ALL_TEST_SRCS})
         STRICT
         SRCS ${CC_SRCS}
         INCS . ${PROJECT_ROOT_DIR}/src/turbo/
-             ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.7.0/include
+      )
+    target_include_directories(
+        ${CC_TARGET} SYSTEM PRIVATE
+        ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.7.0/include
       )
   else()
     cc_gtest(

@@ -323,9 +323,11 @@ class DiskAnnUtil {
   //! `index_meta` before deserialize(), so the metric policy comes from the
   //! meta instead of the default-constructed one. The layout comes from the
   //! DiskAnn header; legacy codebooks are adopted after repacking.
-  static int create_quantizer_from_meta_buffer(
-      std::string &meta_buffer, const IndexMeta &index_meta, uint32_t chunk_num,
-      bool legacy, bool budget_memory, turbo::Quantizer::Pointer *out) {
+  static int create_quantizer_from_meta_buffer(std::string &meta_buffer,
+                                               const IndexMeta &index_meta,
+                                               uint32_t chunk_num, bool legacy,
+                                               bool budget_memory,
+                                               turbo::Quantizer::Pointer *out) {
     if (!out) return IndexError_InvalidArgument;
     out->reset();
     const char *name = legacy ? "PqInt8Quantizer"

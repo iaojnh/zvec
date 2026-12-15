@@ -235,9 +235,9 @@ int TrainPqBuffered(const core::IndexHolder::Pointer &holder, size_t num,
       auto *out =
           centroids.data() + offsets[m] * options.centroid_count * sizeof(T);
       if (cents.count() < options.centroid_count) {
-        std::memset(out + cents.count() * width * sizeof(T), 0,
-                    (options.centroid_count - cents.count()) * width *
-                        sizeof(T));
+        std::memset(
+            out + cents.count() * width * sizeof(T), 0,
+            (options.centroid_count - cents.count()) * width * sizeof(T));
       }
       for (size_t c = 0; c < cents.count(); ++c)
         std::memcpy(out + c * width * sizeof(T), cents[c], width * sizeof(T));

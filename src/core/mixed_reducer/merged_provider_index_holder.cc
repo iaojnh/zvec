@@ -803,10 +803,9 @@ int DecodeRow(const MergedProviderIndexHolder::Source &source, const void *data,
               ailego::BudgetedStringWorkspace &scratch) {
   size_t decode_bytes = row_bytes;
   if (source.quantizer) {
-    const size_t raw_dim =
-        source.quantizer->dim() > 0
-            ? static_cast<size_t>(source.quantizer->dim())
-            : source.provider_meta.dimension();
+    const size_t raw_dim = source.quantizer->dim() > 0
+                               ? static_cast<size_t>(source.quantizer->dim())
+                               : source.provider_meta.dimension();
     decode_bytes = std::max(decode_bytes, raw_dim * sizeof(float));
   }
   if (budgeted) {
@@ -955,9 +954,9 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     }
 
     if (source.need_revert) {
-      int ret = DecodeRow(source, source_data, owner_->element_size(),
-                          owner_->budget_memory_ || source.budget_read,
-                          reverted_);
+      int ret =
+          DecodeRow(source, source_data, owner_->element_size(),
+                    owner_->budget_memory_ || source.budget_read, reverted_);
       if (ret != 0) return this->fail(ret, "Failed to revert source vector");
       source_data = reverted_.value.data();
     }

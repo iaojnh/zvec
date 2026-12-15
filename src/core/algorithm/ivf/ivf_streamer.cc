@@ -353,8 +353,8 @@ int IVFStreamer::create_context_with_status(Context::Pointer &context) const
   }
 
   if (reused) {
-    const int ret = reused->update_context(entity, centroid_index_ctx, params_,
-                                           magic_);
+    const int ret =
+        reused->update_context(entity, centroid_index_ctx, params_, magic_);
     if (ret == 0) context = std::move(idle);
     return ret;
   }

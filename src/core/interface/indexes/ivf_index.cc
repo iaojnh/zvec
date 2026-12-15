@@ -399,9 +399,8 @@ int IVFIndex::reset_builder(const turbo::Quantizer::Pointer &quantizer) {
   params.set(core::CLUSTER_BUDGET_WORKSPACE, target_uses_buffer_pool_);
   if (buffered_input_)
     params.set(core::CLUSTER_TRAINING_STORAGE_PATH, file_path_ + ".train");
-  int ret =
-      next_builder->init(converter_ ? converter_->meta() : proxima_index_meta_,
-                         params, quantizer);
+  int ret = next_builder->init(
+      converter_ ? converter_->meta() : proxima_index_meta_, params, quantizer);
   if (ret != 0) {
     return ret;
   }

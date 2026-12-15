@@ -222,12 +222,11 @@ void OpqRotator::solve_and_commit_rotation(
         block
             .topLeftCorner(static_cast<Eigen::Index>(ib),
                            static_cast<Eigen::Index>(jb))
-            .noalias() =
-            v.middleRows(static_cast<Eigen::Index>(i),
-                         static_cast<Eigen::Index>(ib)) *
-            u.middleRows(static_cast<Eigen::Index>(j),
-                         static_cast<Eigen::Index>(jb))
-                .transpose();
+            .noalias() = v.middleRows(static_cast<Eigen::Index>(i),
+                                      static_cast<Eigen::Index>(ib)) *
+                         u.middleRows(static_cast<Eigen::Index>(j),
+                                      static_cast<Eigen::Index>(jb))
+                             .transpose();
         for (size_t r = 0; r < ib; ++r) {
           float *dst = candidate.data() + (i + r) * width + j;
           for (size_t c = 0; c < jb; ++c) {

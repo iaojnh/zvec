@@ -493,22 +493,21 @@ void PqInt8Quantizer::train_all_chunks(const void *data, size_t num,
   auto submit_training = [&](const auto *typed_data) {
     using T = std::remove_const_t<std::remove_pointer_t<decltype(typed_data)>>;
     for (size_t i = 0; i < pool_count; ++i) {
-      task_group->submit(ailego::Closure::New([this, typed_data, num, stride,
-                                               rows, i, pool_count, max_iters,
-                                               budget_workspace, &finished,
-                                               &no_memory]() {
-        try {
-          for (uint32_t m = static_cast<uint32_t>(i); m < num_chunk_;
-               m += static_cast<uint32_t>(pool_count)) {
-            if (no_memory.load(std::memory_order_relaxed)) break;
-            train_chunk<T>(typed_data, num, stride, m, max_iters, rows,
-                           budget_workspace);
-            finished++;
-          }
-        } catch (const std::bad_alloc &) {
-          no_memory.store(true, std::memory_order_relaxed);
-        }
-      }));
+      task_group->submit(ailego::Closure::New(
+          [this, typed_data, num, stride, rows, i, pool_count, max_iters,
+           budget_workspace, &finished, &no_memory]() {
+            try {
+              for (uint32_t m = static_cast<uint32_t>(i); m < num_chunk_;
+                   m += static_cast<uint32_t>(pool_count)) {
+                if (no_memory.load(std::memory_order_relaxed)) break;
+                train_chunk<T>(typed_data, num, stride, m, max_iters, rows,
+                               budget_workspace);
+                finished++;
+              }
+            } catch (const std::bad_alloc &) {
+              no_memory.store(true, std::memory_order_relaxed);
+            }
+          }));
     }
   };
 
@@ -791,9 +790,9 @@ void PqInt8Quantizer::quantize_query(const void *input, void *output) const {
   }
 }
 
-bool PqInt8Quantizer::quantize_cosine_query(
-    const void *input, void *output, bool include_norms,
-    const float *centroid_norms) const {
+bool PqInt8Quantizer::quantize_cosine_query(const void *input, void *output,
+                                            bool include_norms,
+                                            const float *centroid_norms) const {
   if (!input || !output || !supports_cosine_adc()) return false;
   const auto *bytes = static_cast<const uint8_t *>(input);
   auto *lut = static_cast<float *>(output);
@@ -957,8 +956,8 @@ float PqInt8Quantizer::calc_distance_dp_dp(const void *dp1,
 }
 
 int PqInt8Quantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
-                              std::string *out,
-                              IndexQueryMeta *ometa) const try {
+                              std::string *out, IndexQueryMeta *ometa) const
+    try {
   // Validate unit_size against the input data type.
   size_t expected_unit = 0;
   switch (input_data_type_) {

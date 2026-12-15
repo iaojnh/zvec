@@ -284,7 +284,7 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
   if (core::IndexHelper::DeserializeFromStorage(storage_.get(),
                                                 &persisted_meta) != 0) {
     return pending_quantizer_training_ ? core::IndexError_InvalidFormat
-                                        : Index::open_streamer(options);
+                                       : Index::open_streamer(options);
   }
   if (persisted_meta.quantizer_name().empty()) {
     if (pending_quantizer_training_) return core::IndexError_InvalidFormat;

@@ -59,8 +59,8 @@ class TemporaryBufferStorage {
         return ret;
       }
     }
-    return Create(ailego::FileHelper::PathToUtf8(
-                      std::filesystem::path(".") / default_name),
+    return Create(ailego::FileHelper::PathToUtf8(std::filesystem::path(".") /
+                                                 default_name),
                   bytes, out);
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;

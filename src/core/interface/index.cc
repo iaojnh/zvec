@@ -148,11 +148,12 @@ class MergeSourceIndexHolder final : public core::IndexHolder,
             decoded_.value.reserve(decode_bytes);
           }
           decoded_.value.clear();
-          const int ret = source_->quantizer
-                              ? source_->quantizer->dequantize(
-                                    data_, source_->stored_meta, &decoded_.value)
-                              : source_->reformer->revert(
-                                    data_, source_->stored_meta, &decoded_.value);
+          const int ret =
+              source_->quantizer
+                  ? source_->quantizer->dequantize(data_, source_->stored_meta,
+                                                   &decoded_.value)
+                  : source_->reformer->revert(data_, source_->stored_meta,
+                                              &decoded_.value);
           if (ret != 0) {
             owner_->error_ = ret;
             return;
@@ -1533,9 +1534,9 @@ int Index::_prepare_dense_query(const VectorData &vector_data,
       query_storage->value.reserve(query_bytes);
     }
     query_storage->value.clear();
-    const int qret = turbo_quantizer_->quantize(
-        dense_vector.data, input_vector_meta_, &query_storage->value,
-        prepared_meta);
+    const int qret =
+        turbo_quantizer_->quantize(dense_vector.data, input_vector_meta_,
+                                   &query_storage->value, prepared_meta);
     if (qret != 0) {
       LOG_ERROR("Failed to quantize query with turbo quantizer, ret=%d", qret);
       return qret == core::IndexError_NoMemory ? qret
@@ -1728,8 +1729,8 @@ int Index::_collect_dense_result(
           return;
         }
         std::string reverted_vector;
-        const int ret = turbo_quantizer_->dequantize(
-            vec, streamer_vector_meta_, &reverted_vector);
+        const int ret = turbo_quantizer_->dequantize(vec, streamer_vector_meta_,
+                                                     &reverted_vector);
         if (ret != 0) {
           LOG_ERROR("Failed to dequantize vector");
           revert_err = normalize_read_status(ret);
@@ -2080,8 +2081,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     const bool buffered_pq = pending_quantizer_training_ && budget_build_input;
     if (buffered_pq) {
       // OPQ workspaces and PQ8's SDC table can exceed the sample size.
-      turbo_quantizer_->set_buffered_training(
-          true, storage_->file_path() + ".train");
+      turbo_quantizer_->set_buffered_training(true,
+                                              storage_->file_path() + ".train");
     }
     int ret = pending_quantizer_training_ ? turbo_quantizer_->train(holder)
                                           : converter_->train(holder);

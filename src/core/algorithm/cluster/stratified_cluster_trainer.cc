@@ -321,9 +321,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
             "TrainCount=%lu",
             sample_count_, sample_ratio_, holder->count(), train_sample_count);
 
-        auto sampler =
-            std::make_shared<SampleIndexFeatures<CompactFeatures>>(
-                meta_, train_sample_count);
+        auto sampler = std::make_shared<SampleIndexFeatures<CompactFeatures>>(
+            meta_, train_sample_count);
         size_t pre_reserve = train_sample_count < holder->count()
                                  ? train_sample_count
                                  : holder->count();

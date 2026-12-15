@@ -331,7 +331,8 @@ int PqFastQuantizer::train(IndexHolder::Pointer holder, int thread_count) try {
       thread_count > 0 ? static_cast<uint32_t>(thread_count) : thread_count_;
   if (buffered_training_ &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0) {
-    ModelVector<uint32_t> offsets(num_chunk_ + 1, 0, model_alloc<uint32_t>(true));
+    ModelVector<uint32_t> offsets(num_chunk_ + 1, 0,
+                                  model_alloc<uint32_t>(true));
     for (size_t m = 0; m <= num_chunk_; ++m) offsets[m] = m * sub_dim_;
     const PqBufferedTrainingOptions options{"PqFastQuantizer",
                                             original_dim_,
@@ -468,10 +469,9 @@ void PqFastQuantizer::train_all_chunks(const void *data, size_t num,
   auto submit_training = [&](const auto *typed_data) {
     using T = std::remove_const_t<std::remove_pointer_t<decltype(typed_data)>>;
     for (size_t i = 0; i < pool_count; ++i) {
-      task_group->submit(
-          ailego::Closure::New([this, typed_data, num, stride, i, pool_count,
-                                max_iters, budget_workspace, &finished,
-                                &no_memory]() {
+      task_group->submit(ailego::Closure::New(
+          [this, typed_data, num, stride, i, pool_count, max_iters,
+           budget_workspace, &finished, &no_memory]() {
             try {
               for (uint32_t m = static_cast<uint32_t>(i); m < num_chunk_;
                    m += static_cast<uint32_t>(pool_count)) {
@@ -1048,8 +1048,8 @@ float PqFastQuantizer::calc_distance_dp_dp(const void * /*dp1*/,
 }
 
 int PqFastQuantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
-                              std::string *out,
-                              IndexQueryMeta *ometa) const try {
+                              std::string *out, IndexQueryMeta *ometa) const
+    try {
   // Validate unit_size against the input data type.
   size_t expected_unit = 0;
   switch (input_data_type_) {
@@ -1210,15 +1210,16 @@ int PqFastQuantizer::deserialize(const void *data, size_t len) try {
   const uint64_t unit = restored_data_type == DataType::kFp16
                             ? sizeof(ailego::Float16)
                             : sizeof(float);
-  const uint64_t centroids_bytes64 = uint64_t{payload.num_chunk} *
-                                     kNumCentroids * payload.sub_dim * unit;
+  const uint64_t centroids_bytes64 =
+      uint64_t{payload.num_chunk} * kNumCentroids * payload.sub_dim * unit;
   const uint64_t centroid_bytes64 =
       payload.use_zero_mean ? uint64_t{payload.original_dim} * sizeof(float)
                             : 0;
   // Both blob sizes are derived from payload fields, so a truncated or
   // corrupted buffer would otherwise be read past its end.
   if (centroids_bytes64 > std::numeric_limits<size_t>::max() ||
-      centroid_bytes64 > std::numeric_limits<size_t>::max() - centroids_bytes64 ||
+      centroid_bytes64 >
+          std::numeric_limits<size_t>::max() - centroids_bytes64 ||
       len - sizeof(QuantizerSerHeader) - sizeof(PqFastSerPayload) <
           static_cast<size_t>(centroids_bytes64 + centroid_bytes64)) {
     return kErrUnsupported;

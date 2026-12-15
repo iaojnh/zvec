@@ -24,8 +24,7 @@ namespace core {
 
 /*! Stratified Cluster
  */
-class StratifiedCluster : public IndexCluster,
-                          public BudgetedClusterWorkspace {
+class StratifiedCluster : public IndexCluster, public BudgetedClusterWorkspace {
  public:
   //! Constructor
   StratifiedCluster() = default;

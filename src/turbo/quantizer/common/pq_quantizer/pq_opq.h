@@ -57,8 +57,8 @@ class PqOpq {
   //! train_codebook must refresh its centroid pointer cache each round.
   //! The caller performs the final full PQ training after this returns.
   int train(void *data, size_t num, const char *name,
-            const TrainCodebook &train_codebook,
-            const Reconstruct &reconstruct, bool budget_workspace = false);
+            const TrainCodebook &train_codebook, const Reconstruct &reconstruct,
+            bool budget_workspace = false);
 
   using ReadRows = std::function<int(size_t, size_t, float *)>;
   using WriteRows = std::function<int(size_t, size_t, const float *)>;
