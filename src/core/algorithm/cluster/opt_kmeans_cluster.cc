@@ -80,6 +80,13 @@ class OptKmeansAlgorithm : public IndexCluster {
                            IndexHolder::Pointer holder,
                            IndexCluster::CentroidList &cents) = 0;
 
+  template <typename Algorithm>
+  static int matrix_status(const Algorithm &algorithm, int fallback = 0) {
+    const int status = algorithm.matrix_status();
+    if (status == Algorithm::kWorkspaceNoMemory) return IndexError_NoMemory;
+    return status != 0 ? status : fallback;
+  }
+
   int check_dimension() const;
 
   size_t cluster_dimension() const {
@@ -765,6 +772,7 @@ int NumericalKmeansAlgorithm<T, Context>::cluster_impl(
     g.set_chain_length(markov_chain_length_);
     g.set_assumption_free(assumption_free_);
     algorithm.init_centroids(*threads, g);
+    if (int status = matrix_status(algorithm)) return status;
   }
 
   double cost = 0.0;
@@ -776,7 +784,7 @@ int NumericalKmeansAlgorithm<T, Context>::cluster_impl(
     bool result = algorithm.cluster_once(*threads, &cost);
     if (result != true) {
       LOG_ERROR("(%u) Failed to cluster.", i + 1);
-      return -1;
+      return matrix_status(algorithm, IndexError_Runtime);
     }
 
     new_epsilon = std::abs(cost - old_cost);
@@ -895,6 +903,7 @@ int NibbleKmeansAlgorithm<T>::cluster_impl(IndexThreads::Pointer threads,
     g.set_chain_length(markov_chain_length_);
     g.set_assumption_free(assumption_free_);
     algorithm.init_centroids(*threads, g);
+    if (int status = matrix_status(algorithm)) return status;
   }
 
   double cost = 0.0;
@@ -906,7 +915,7 @@ int NibbleKmeansAlgorithm<T>::cluster_impl(IndexThreads::Pointer threads,
     bool result = algorithm.cluster_once(*threads, &cost);
     if (result != true) {
       LOG_ERROR("(%u) Failed to cluster.", i + 1);
-      return -1;
+      return matrix_status(algorithm, IndexError_Runtime);
     }
 
     new_epsilon = std::abs(cost - old_cost);
@@ -1030,6 +1039,7 @@ int NumericalInnerProductKmeansAlgorithm<T, Context>::cluster_impl(
     g.set_chain_length(markov_chain_length_);
     g.set_assumption_free(assumption_free_);
     algorithm.init_centroids(*threads, g);
+    if (int status = matrix_status(algorithm)) return status;
   }
 
   double cost = 0.0;
@@ -1041,7 +1051,7 @@ int NumericalInnerProductKmeansAlgorithm<T, Context>::cluster_impl(
     bool result = algorithm.cluster_once(*threads, &cost);
     if (result != true) {
       LOG_ERROR("(%u) Failed to cluster.", i + 1);
-      return -1;
+      return matrix_status(algorithm, IndexError_Runtime);
     }
 
     new_epsilon = std::abs(cost - old_cost);
@@ -1161,6 +1171,7 @@ int NibbleInnerProductKmeansAlgorithm<T>::cluster_impl(
     g.set_chain_length(markov_chain_length_);
     g.set_assumption_free(assumption_free_);
     algorithm.init_centroids(*threads, g);
+    if (int status = matrix_status(algorithm)) return status;
   }
 
   double cost = 0.0;
@@ -1172,7 +1183,7 @@ int NibbleInnerProductKmeansAlgorithm<T>::cluster_impl(
     bool result = algorithm.cluster_once(*threads, &cost);
     if (result != true) {
       LOG_ERROR("(%u) Failed to cluster.", i + 1);
-      return -1;
+      return matrix_status(algorithm, IndexError_Runtime);
     }
 
     new_epsilon = std::abs(cost - old_cost);

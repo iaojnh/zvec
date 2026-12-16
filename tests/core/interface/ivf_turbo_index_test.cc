@@ -780,6 +780,43 @@ INSTANTIATE_TEST_SUITE_P(
                                      MetricType::kCosine),
                      testing::Bool()));
 
+class IVFLloydStatusTest : public IVFPqTest {};
+
+TEST_P(IVFLloydStatusTest, WorkerAllocationFailureCanRetry) {
+  auto index =
+      IndexFactory::CreateAndInitIndex(*param(std::get<0>(GetParam()) >= 0));
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path_, {storage(), true}));
+  for (uint32_t i = 0; i < kPqCount; ++i)
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{vectors_[i].data()}}, i));
+  {
+    // Only the worker's reverse transpose of a full 32-row Lloyd batch.
+    driving_workers = true;
+    refused_worker_size =
+        AllocationWithHeader(32 * kPqDimension * sizeof(float));
+    auto restore = ailego::ScopeGuard::Make([] {
+      refused_worker_size = 0;
+      driving_workers = false;
+    });
+    EXPECT_EQ(core::IndexError_NoMemory, index->train());
+    ASSERT_EQ(0u, refused_worker_size.load());
+  }
+  ASSERT_EQ(0, index->train());
+  EXPECT_EQ(kPqCount, index->get_doc_count());
+  auto query = IVFQueryParamBuilder().with_nprobe(3).with_topk(kPqTopK).build();
+  SearchResult result;
+  ASSERT_EQ(0, index->search(VectorData{DenseVector{vectors_[7].data()}}, query,
+                             &result));
+  EXPECT_EQ(kPqTopK, result.doc_list_.size());
+  ASSERT_EQ(0, index->close());
+}
+
+INSTANTIATE_TEST_SUITE_P(Turbo, IVFLloydStatusTest,
+                         testing::Combine(testing::Values(-1, 0, 4, 8),
+                                          testing::Values(false),
+                                          testing::Values(MetricType::kL2sq),
+                                          testing::Bool()));
+
 class IVFPqInitStatusTest : public IVFPqTest {};
 
 TEST_P(IVFPqInitStatusTest, ReuseAfterClosePreservesNoMemoryAndRetries) {
