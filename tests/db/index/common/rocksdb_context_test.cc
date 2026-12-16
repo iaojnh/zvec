@@ -19,7 +19,11 @@
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
+#include <rocksdb/advanced_cache.h>
+#include <rocksdb/table.h>
+#include <rocksdb/write_buffer_manager.h>
 #include <zvec/ailego/logger/logger.h>
+#include <zvec/db/config.h>
 
 using namespace zvec;
 namespace fs = std::filesystem;
@@ -28,6 +32,12 @@ namespace {
 
 class RocksdbContextTest : public ::testing::Test {
  protected:
+  static void SetUpTestSuite() {
+    GlobalConfig::ConfigData config;
+    config.memory_limit_bytes = 128ULL << 20;
+    ASSERT_TRUE(GlobalConfig::Instance().initialize(config).ok());
+  }
+
   void SetUp() override {
     root_ = "./rocksdb_context_test_dir";
     fs::remove_all(root_);
@@ -165,4 +175,67 @@ TEST_F(RocksdbContextTest, CreateFailureLeavesNoOpenHandles) {
     db->DestroyColumnFamilyHandle(handle);
   }
   delete db;
+}
+
+TEST_F(RocksdbContextTest, StoresAndColumnFamiliesShareMemoryAcrossReopen) {
+  RocksdbContext first;
+  RocksdbContext second;
+  ASSERT_TRUE(first.create(path("first")).ok());
+  ASSERT_TRUE(
+      second.create(path("second"), std::vector<std::string>{"a"}).ok());
+  ASSERT_TRUE(second.create_cf("b").ok());
+
+  const auto manager = first.create_opts_.write_buffer_manager;
+  ASSERT_NE(nullptr, manager);
+  const auto *table = first.create_opts_.table_factory
+                          ->GetOptions<rocksdb::BlockBasedTableOptions>();
+  ASSERT_NE(nullptr, table);
+  const auto cache = table->block_cache;
+  ASSERT_NE(nullptr, cache);
+  auto check_options = [&](const RocksdbContext &store) {
+    for (auto *cf : store.cf_handles_) {
+      const auto options = store.db_->GetOptions(cf);
+      EXPECT_EQ(manager, options.write_buffer_manager);
+      const auto *blocks =
+          options.table_factory->GetOptions<rocksdb::BlockBasedTableOptions>();
+      ASSERT_NE(nullptr, blocks);
+      EXPECT_EQ(cache, blocks->block_cache);
+      EXPECT_TRUE(blocks->cache_index_and_filter_blocks);
+    }
+  };
+  check_options(second);
+
+  const std::string value(512 * 1024, 'a');
+  const auto before = manager->memory_usage();
+  ASSERT_TRUE(
+      second.db_->Put(second.write_opts_, second.get_cf("b"), "key", value)
+          .ok());
+  EXPECT_GT(manager->memory_usage(), before);
+  EXPECT_GT(manager->dummy_entries_in_cache_usage(), 0u);
+  ASSERT_TRUE(second.close().ok());
+  ASSERT_TRUE(second.open(path("second"), true).ok());
+  check_options(second);
+  std::string result;
+  ASSERT_TRUE(
+      second.db_->Get(second.read_opts_, second.get_cf("b"), "key", &result)
+          .ok());
+  EXPECT_EQ(value, result);
+  ASSERT_TRUE(second.close().ok());
+  ASSERT_TRUE(first.close().ok());
+}
+
+TEST_F(RocksdbContextTest, EmptyHashFamiliesLeaveRoomForWrites) {
+  RocksdbContext ctx;
+  RocksdbContext::Args args;
+  args.db_path = path("hash");
+  args.column_names = {"postings", "positions", "tf",
+                       "max_tf",   "length",    "stats"};
+  args.enable_hash_skiplist = true;
+  ASSERT_TRUE(ctx.create(std::move(args)).ok());
+  const auto manager = ctx.create_opts_.write_buffer_manager;
+  ASSERT_NE(nullptr, manager);
+  EXPECT_EQ((128ULL << 20) * 15 / 100 / 2, manager->buffer_size());
+  EXPECT_LT(manager->memory_usage(), manager->buffer_size());
+  EXPECT_FALSE(manager->ShouldFlush());
+  EXPECT_TRUE(ctx.close().ok());
 }

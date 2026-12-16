@@ -14,6 +14,7 @@
 
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <zvec/db/config.h>
 #include <zvec/db/status.h>
 #include "db/common/constants.h"
@@ -117,15 +118,17 @@ Status GlobalConfig::validate(const ConfigData &config) const {
 }
 
 Status GlobalConfig::initialize(const ConfigData &config) {
-  // Use atomic compare-exchange to ensure only one initialization
-  bool expected = false;
-  if (!initialized_.compare_exchange_strong(expected, true)) {
-    return Status::OK();
-  }
+  // Publish success only after the shared budget is ready. A failed attempt
+  // must not let later callers bypass validation or resource initialization.
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (initialized_.load()) return Status::OK();
 
   auto s = validate(config);
   CHECK_RETURN_STATUS(s);
 
+  s = GlobalResource::Instance().initialize_memory(config.memory_limit_bytes);
+  CHECK_RETURN_STATUS(s);
   config_ = config;
 
   s = LogUtil::Init(log_dir(), log_file_basename(), int(log_level()),
@@ -138,6 +141,7 @@ Status GlobalConfig::initialize(const ConfigData &config) {
   }
 
   GlobalResource::Instance().initialize();
+  initialized_.store(true);
   return Status::OK();
 }
 
