@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_builder.h"
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
@@ -1567,6 +1569,41 @@ TEST(IVFTurboConfiguration, RejectsColumnOrderAndLegacyPostingQuantization) {
     auto conflicting_params = params;
     conflicting_params.set(PARAM_IVF_BUILDER_QUANTIZE_BY_CENTROID, true);
     EXPECT_NE(0, builder.init(meta, conflicting_params, quantizer));
+  }
+}
+
+TEST_F(IVFBuilderTest, ExplicitPagingUsesInstanceFactoryAndPropagatesFailure) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  using Storage = std::shared_ptr<ailego::LloydClusterMatrixStorage>;
+  static std::atomic<size_t> calls{0};
+  static int failure;
+  auto factory = +[](const std::string &prefix, size_t bytes, Storage *out) {
+    ++calls;
+    if (failure) return failure;
+    return turbo::Quantizer::DefaultScratchStorageFactory()(prefix, bytes, out);
+  };
+  ASSERT_NE(nullptr, turbo::Quantizer::DefaultScratchStorageFactory());
+  prepare_index_holder(0, 128);
+  ailego::Params qp;
+  qp.set("num_chunk", 2U);
+  index_meta_.set_quantizer("PqInt4Quantizer", 0, qp);
+  params_.set(PARAM_IVF_BUILDER_THREAD_COUNT, 1U);
+  for (int result : {int(IndexError_OpenFile), 0}) {
+    auto q = IndexFactory::CreateQuantizer("PqInt4Quantizer");
+    ASSERT_NE(nullptr, q);
+    ASSERT_EQ(0, q->init(index_meta_, qp));
+    q->set_buffered_training(true, "", factory);
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_, q));
+    ASSERT_EQ(0, builder.train(threads_, holder_));
+    calls = 0;
+    failure = result;
+    EXPECT_EQ(result, builder.build(threads_, holder_));
+    EXPECT_GT(calls.load(), 0u);
   }
 }
 

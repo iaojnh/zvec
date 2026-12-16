@@ -1152,9 +1152,10 @@ TEST_P(DiskAnnReadBudgetTest, NestedInternalIdsStayIsolated) {
   ASSERT_EQ(0, first->close());
 }
 
-TEST_P(DiskAnnReadBudgetTest, TrainsWithSamplesExceedingPoolBudget) {
+TEST_P(DiskAnnReadBudgetTest, DefaultUnpagedTrainingWithSamplesLargerThanPool) {
   // 1,536 x 1,024 FP32 = 6 MiB of training samples under a 4 MiB pool.
-  // Cosine forces the copied all_data path inside PqInt8Quantizer::train().
+  // Preserve the default, unpaged DiskAnnIndex path until automatic paging
+  // is enabled at the index layer. Do not override the quantizer policy.
   constexpr uint32_t kTrainDim = 1024;
   constexpr uint32_t kTrainDocs = 1536;
   constexpr size_t kTightPoolBytes = 4UL << 20;

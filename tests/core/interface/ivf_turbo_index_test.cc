@@ -909,10 +909,10 @@ using IVFPqSmallPoolCase = std::tuple<int, StorageOptions::StorageType>;
 
 class IVFPqSmallPoolTest : public testing::TestWithParam<IVFPqSmallPoolCase> {};
 
-TEST_P(IVFPqSmallPoolTest, TrainsWhenSamplesExceedPoolBudget) {
+TEST_P(IVFPqSmallPoolTest, DefaultUnpagedTrainingWithSamplesLargerThanPool) {
   // 17,408 x 512 FP32 = 34 MiB of PQ training samples under a 32 MiB pool.
-  // Must succeed through the real IVFIndex::train() path without manually
-  // toggling buffered_training.
+  // Compatibility before automatic paging is connected to IVFIndex. Leave
+  // the training policy unset. IVFBuilder tests exercise explicit paging.
   constexpr uint32_t kDim = 512;
   constexpr uint32_t kDocs = 17408;
   constexpr uint32_t kChunks = 16;
