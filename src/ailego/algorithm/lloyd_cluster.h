@@ -315,27 +315,6 @@ class LloydCluster {
     matrix_storage_ = std::move(storage);
   }
 
-  bool set_budgeted(bool budgeted) noexcept {
-    if (budgeted == budgeted_) return true;
-    // Reject switching once any container, paged matrix state, or context has
-    // been populated or reserved, in both Debug and Release builds.
-    if (!feature_cache_.empty() || feature_cache_.has_heap_allocation() ||
-        !feature_matrix_.empty() || feature_matrix_.has_heap_allocation() ||
-        !centroids_.empty() || centroids_.has_heap_allocation() ||
-        !centroids_matrix_.empty() || centroids_matrix_.has_heap_allocation() ||
-        stored_matrix_count_ != 0 || matrix_storage_ != nullptr ||
-        !matrix_write_buffer_.empty() || matrix_write_buffer_.capacity() != 0 ||
-        !context_.clusters().empty() || context_.clusters().capacity() != 0) {
-      return false;
-    }
-    feature_cache_.rebind_empty_budgeted(budgeted);
-    feature_matrix_.rebind_empty_budgeted(budgeted);
-    centroids_.rebind_empty_budgeted(budgeted);
-    centroids_matrix_.rebind_empty_budgeted(budgeted);
-    budgeted_ = budgeted;
-    return true;
-  }
-
   bool budgeted() const noexcept {
     return budgeted_;
   }

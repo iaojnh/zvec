@@ -116,7 +116,7 @@ TEST(LloydMatrix, ChargesOnlyLiveBatchesAndPreservesLayout) {
     using Store = typename Algorithm::StoreType;
     const size_t batch = Algorithm::BatchCount * row_bytes;
     auto matrix = std::make_shared<TestLloydMatrix>();
-    algorithm.set_budgeted(budgeted);
+    EXPECT_EQ(budgeted, algorithm.budgeted());
     algorithm.set_feature_matrix_storage(matrix);
     std::vector<Store> row(row_bytes / sizeof(Store));
     for (size_t i = 0; i < row.size(); ++i) row[i] = static_cast<Store>(i % 7);
@@ -182,11 +182,17 @@ TEST(LloydMatrix, ChargesOnlyLiveBatchesAndPreservesLayout) {
   for (bool budgeted : {false, true}) {
     SCOPED_TRACE(budgeted);
     {
-      turbo::NumericalKmeans<float, ailego::ThreadPool> dense(1, dim);
+      using Algorithm = turbo::NumericalKmeans<float, ailego::ThreadPool>;
+      using Policy = Algorithm::WorkspacePolicy;
+      Algorithm dense(1, dim,
+                      budgeted ? Policy::kBudgeted : Policy::kUnbudgeted);
       check(dense, dim * sizeof(float), budgeted);
     }
     {
-      turbo::NibbleKmeans<int32_t, ailego::ThreadPool> packed(1, dim);
+      using Algorithm = turbo::NibbleKmeans<int32_t, ailego::ThreadPool>;
+      using Policy = Algorithm::WorkspacePolicy;
+      Algorithm packed(1, dim,
+                       budgeted ? Policy::kBudgeted : Policy::kUnbudgeted);
       check(packed, dim / 2, budgeted);
     }
     EXPECT_EQ(baseline, pool.external_used());
@@ -207,8 +213,7 @@ TEST(LloydMatrix, RejectsOverBudgetBatchesAndReleasesScratch) {
   std::array<float, dim> row{};
   auto matrix = std::make_shared<TestLloydMatrix>();
   {
-    Algorithm algorithm(1, dim);
-    algorithm.set_budgeted(true);
+    Algorithm algorithm(1, dim, Algorithm::WorkspacePolicy::kBudgeted);
     algorithm.set_feature_matrix_storage(matrix);
     for (size_t i = 1; i < Algorithm::BatchCount; ++i)
       algorithm.append(row.data(), dim);
@@ -222,8 +227,7 @@ TEST(LloydMatrix, RejectsOverBudgetBatchesAndReleasesScratch) {
   }
   EXPECT_EQ(baseline, pool.external_used());
   {
-    Algorithm algorithm(1, dim);
-    algorithm.set_budgeted(true);
+    Algorithm algorithm(1, dim, Algorithm::WorkspacePolicy::kBudgeted);
     algorithm.set_feature_matrix_storage(matrix);
     // Keep one tail row in feature_cache_ so release_matrix_writer() releases
     // only matrix_write_buffer_ (one batch), letting one read batch fit while
@@ -242,69 +246,6 @@ TEST(LloydMatrix, RejectsOverBudgetBatchesAndReleasesScratch) {
     EXPECT_EQ(Algorithm::kWorkspaceNoMemory, algorithm.matrix_status());
   }
   EXPECT_EQ(baseline, pool.external_used());
-}
-
-TEST(LloydBudget, RejectsSetBudgetedAfterStateAllocated) {
-  using Algorithm = turbo::NumericalKmeans<float, ailego::ThreadPool>;
-  constexpr size_t dim = 32;
-  std::array<float, dim> row{};
-  ailego::ThreadPool threads(1, false);
-
-  // Idempotent and empty transitions succeed.
-  {
-    Algorithm algorithm(2, dim);
-    EXPECT_TRUE(algorithm.set_budgeted(false));
-    EXPECT_TRUE(algorithm.set_budgeted(true));
-    EXPECT_TRUE(algorithm.budgeted());
-    EXPECT_TRUE(algorithm.set_budgeted(true));
-    EXPECT_TRUE(algorithm.set_budgeted(false));
-    EXPECT_FALSE(algorithm.budgeted());
-  }
-
-  // Reject after append() into feature_cache_.
-  {
-    Algorithm algorithm(2, dim, Algorithm::WorkspacePolicy::kBudgeted);
-    algorithm.append(row.data(), dim);
-    EXPECT_FALSE(algorithm.set_budgeted(false));
-    EXPECT_TRUE(algorithm.budgeted());
-  }
-
-  // Reject after reserve() allocates heap capacity even when empty.
-  {
-    Algorithm algorithm(2, dim, Algorithm::WorkspacePolicy::kBudgeted);
-    algorithm.feature_matrix_reserve(Algorithm::BatchCount);
-    EXPECT_FALSE(algorithm.set_budgeted(false));
-    EXPECT_TRUE(algorithm.budgeted());
-  }
-
-  // Reject after paged batch flush leaves feature_cache_ empty but
-  // stored_matrix_count_ > 0 and matrix_write_buffer_ allocated.
-  {
-    Algorithm algorithm(2, dim, Algorithm::WorkspacePolicy::kBudgeted);
-    auto matrix = std::make_shared<TestLloydMatrix>();
-    algorithm.set_feature_matrix_storage(matrix);
-    EXPECT_FALSE(algorithm.set_budgeted(false));
-    for (size_t i = 0; i < Algorithm::BatchCount; ++i) {
-      algorithm.append(row.data(), dim);
-    }
-    EXPECT_TRUE(algorithm.feature_cache().empty());
-    EXPECT_TRUE(algorithm.feature_matrix().empty());
-    EXPECT_FALSE(algorithm.set_budgeted(false));
-    EXPECT_TRUE(algorithm.budgeted());
-  }
-
-  // Reject after centroids_ or cluster_once() allocates state.
-  {
-    Algorithm algorithm(2, dim, Algorithm::WorkspacePolicy::kBudgeted);
-    algorithm.mutable_centroids()->append(row.data(), dim);
-    EXPECT_FALSE(algorithm.set_budgeted(false));
-    algorithm.mutable_centroids()->append(row.data(), dim);
-    algorithm.append(row.data(), dim);
-    double cost = 0.0;
-    ASSERT_TRUE(algorithm.cluster_once(threads, &cost));
-    EXPECT_FALSE(algorithm.set_budgeted(false));
-    EXPECT_TRUE(algorithm.budgeted());
-  }
 }
 
 TEST(LloydBudget, ChargesCentroidsTransposeAndKmc2Benches) {
