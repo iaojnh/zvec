@@ -30,10 +30,14 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/vector.h>
 #include "tests/test_util.h"
+#include "../streamer_layout_test_helper.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
 #pragma GCC diagnostic push
@@ -5119,6 +5123,228 @@ TEST_F(HnswStreamerTest, TestTurboInt8QuantizerDistance) {
   EXPECT_EQ(query_index, ann_ctx->result()[0].key());
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
+}
+
+TEST_F(HnswStreamerTest, PqCreationRetriesShortWriteOnSameStorage) {
+  struct ShortSegment : LayoutTestSegment {
+    using LayoutTestSegment::LayoutTestSegment;
+    size_t write(size_t offset, const void *data, size_t len) override {
+      // Leave a partial model after the header has been written.
+      if (++writes == 2 && len) --len;
+      return LayoutTestSegment::write(offset, data, len);
+    }
+    size_t writes{0};
+  };
+  struct Storage : LayoutTestStorage {
+    int append(const std::string &id, size_t size) override {
+      int ret = LayoutTestStorage::append(id, size);
+      if (!ret && id == "hnsw.turbo_quantizer") {
+        model = std::make_shared<ShortSegment>(size);
+        segments[id] = model;
+      }
+      return ret;
+    }
+    std::shared_ptr<ShortSegment> model;
+  };
+  auto storage = std::make_shared<Storage>();
+  auto pq = std::make_shared<turbo::PqInt8Quantizer>();
+  ailego::Params params;
+  params.set("num_chunk", 4U);
+  params.set("precompute_sdc", false);
+  ASSERT_EQ(0, pq->init(*index_meta_ptr_, params));
+  const std::vector<float> centroids(dim * 256, 0.25f);
+  ASSERT_EQ(0, pq->import_codebook(centroids.data(),
+                                   centroids.size() * sizeof(float)));
+  auto meta = pq->meta();
+  meta.set_quantizer("PqInt8Quantizer", 0, params);
+  IndexStreamer::Pointer streamer = std::make_shared<HnswStreamer>();
+  ASSERT_EQ(0, streamer->init(meta, ailego::Params{}, pq));
+  ASSERT_EQ(IndexError_WriteData, streamer->open(storage));
+  ASSERT_NE(nullptr, storage->model);
+  EXPECT_EQ(2u, storage->model->writes);
+  EXPECT_EQ(0u, storage->model->data_size());
+  ASSERT_EQ(0, streamer->open(storage));
+  std::string expected;
+  ASSERT_EQ(0, pq->serialize(&expected));
+  ASSERT_EQ(expected.size(), storage->model->data_size());
+  EXPECT_EQ(0, std::memcmp(expected.data(), storage->model->bytes.data(),
+                           expected.size()));
+  ASSERT_EQ(0, streamer->close());
+}
+
+TEST_F(HnswStreamerTest, PqChecksStreamLengthBeforePublishing) {
+  struct SizedPq : turbo::PqInt8Quantizer {
+    size_t serialized_size() const override {
+      return advertised;
+    }
+    int serialize(std::string *out) const override {
+      ++legacy_calls;
+      return PqInt8Quantizer::serialize_to([&](const void *data, size_t n) {
+        out->append(static_cast<const char *>(data), n);
+        return 0;
+      });
+    }
+    size_t advertised{0};
+    mutable size_t legacy_calls{0};
+  };
+  auto pq = std::make_shared<SizedPq>();
+  ailego::Params params;
+  params.set("num_chunk", 4U);
+  params.set("precompute_sdc", false);
+  ASSERT_EQ(0, pq->init(*index_meta_ptr_, params));
+  const std::vector<float> centroids(dim * 256, 0.25f);
+  ASSERT_EQ(0, pq->import_codebook(centroids.data(),
+                                   centroids.size() * sizeof(float)));
+  auto meta = pq->meta();
+  meta.set_quantizer("PqInt8Quantizer", 0, params);
+  auto storage = std::make_shared<LayoutTestStorage>();
+  IndexStreamer::Pointer writer = std::make_shared<HnswStreamer>();
+  ASSERT_EQ(0, writer->init(meta, ailego::Params{}, pq));
+
+  const size_t size = pq->PqInt8Quantizer::serialized_size();
+  pq->advertised = SIZE_MAX;
+  EXPECT_EQ(IndexError_Overflow, writer->open(storage));
+  EXPECT_FALSE(storage->has("hnsw.turbo_quantizer"));
+  for (size_t length : {size - 1, size + 1}) {
+    pq->advertised = length;
+    ASSERT_EQ(IndexError_InvalidLength, writer->open(storage));
+    EXPECT_EQ(0u, storage->get("hnsw.turbo_quantizer")->data_size());
+    EXPECT_EQ(0u, pq->legacy_calls);
+  }
+  // Only a quantizer without a sizing API may use the string fallback.
+  pq->advertised = 0;
+  ASSERT_EQ(0, writer->open(storage));
+  EXPECT_EQ(1u, pq->legacy_calls);
+  EXPECT_EQ(size, storage->get("hnsw.turbo_quantizer")->data_size());
+  ASSERT_EQ(0, writer->close());
+}
+
+TEST_F(HnswStreamerTest, PqStreamsCreationAndDumpWithLimitedBudget) {
+  struct StreamOnlyPq : turbo::PqInt8Quantizer {
+    int serialize(std::string *) const override {
+      ADD_FAILURE() << "HNSW requested a complete model string";
+      return IndexError_Runtime;
+    }
+  };
+  struct ShortDumper : TestDumper {
+    int append(const std::string &id, size_t, size_t, uint32_t) override {
+      EXPECT_NE("hnsw.turbo_quantizer", id);
+      ++segments;
+      return 0;
+    }
+    size_t write(const void *, size_t len) override {
+      // The first segment is IndexMeta. Fail the second quantizer chunk.
+      if (segments == 1 && ++chunks == 2 && len) return len - 1;
+      return len;
+    }
+    size_t segments{0}, chunks{0};
+  };
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  constexpr uint32_t dimension = 512;
+  constexpr size_t headroom = 256UL << 10;
+  IndexMeta raw(IndexMeta::DT_FP32, dimension);
+  raw.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension);
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> sample(-1, 1);
+  NumericalVector<float> row(dimension);
+  for (size_t i = 0; i < 256; ++i) {
+    for (size_t j = 0; j < dimension; ++j) row[j] = sample(rng);
+    holder->emplace(i, row);
+  }
+  ailego::Params params;
+  params.set("num_chunk", 8U);
+  params.set("precompute_sdc", false);
+  auto pq = std::make_shared<StreamOnlyPq>();
+  ASSERT_EQ(0, pq->set_budget_memory(true));
+  ASSERT_EQ(0, pq->init(raw, params));
+  ASSERT_EQ(0, pq->train(holder));
+  auto meta = pq->meta();
+  meta.set_quantizer("PqInt8Quantizer", 0, params);
+  std::string expected;
+  ASSERT_EQ(0, pq->PqInt8Quantizer::serialize(&expected));
+  ASSERT_GT(expected.size(), headroom);
+  const auto check_model = [&](const IndexStorage::Pointer &storage) {
+    auto segment = storage->get("hnsw.turbo_quantizer");
+    ASSERT_NE(nullptr, segment);
+    ASSERT_EQ(expected.size(), segment->data_size());
+    EXPECT_EQ(ailego::Crc32c::Hash(expected.data(), expected.size(), 0),
+              segment->data_crc());
+    IndexStorage::MemoryBlock data;
+    ASSERT_EQ(expected.size(), segment->read(0, data, expected.size()));
+    EXPECT_EQ(0, std::memcmp(expected.data(), data.data(), expected.size()));
+  };
+  IndexQueryMeta codes, queries;
+  codes.set_meta(meta.data_type(), meta.dimension(),
+                 static_cast<uint32_t>(pq->type()), meta.extra_meta_size());
+  std::string code(pq->quantized_datapoint_vector_length(), '\0'), lut;
+  pq->quantize_data(row.data(), code.data());
+  IndexQueryMeta input(raw.data_type(), dimension);
+  ASSERT_EQ(0, pq->quantize(row.data(), input, &lut, &queries));
+  for (const auto *name : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(name);
+    const auto path = dir_ + name;
+    auto storage = IndexFactory::CreateStorage(name);
+    ASSERT_EQ(0, storage->init(ailego::Params{}));
+    ASSERT_EQ(0, storage->open(path, true));
+    IndexStreamer::Pointer writer = std::make_shared<HnswStreamer>();
+    ASSERT_EQ(0, writer->init(meta, ailego::Params{}, pq));
+    {
+      ailego::MemoryReservation pressure;
+      ASSERT_GT(pool.available(), headroom);
+      pressure.add(pool.available() - headroom);
+      ASSERT_EQ(0, writer->open(storage));
+    }
+    ASSERT_NO_FATAL_FAILURE(check_model(storage));
+    auto ctx = writer->create_context();
+    ASSERT_NE(nullptr, ctx);
+    ASSERT_EQ(0, writer->add_impl(7, code.data(), codes, ctx));
+    auto short_dump = std::make_shared<ShortDumper>();
+    EXPECT_EQ(IndexError_WriteData, writer->dump(short_dump));
+    EXPECT_EQ(1u, short_dump->segments);
+    EXPECT_EQ(2u, short_dump->chunks);
+
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path + ".dump"));
+    {
+      ailego::MemoryReservation pressure;
+      ASSERT_GT(pool.available(), headroom);
+      pressure.add(pool.available() - headroom);
+      ASSERT_EQ(0, writer->dump(dumper));
+    }
+    ASSERT_EQ(0, dumper->close());
+    auto dumped = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_EQ(0, dumped->init(ailego::Params{}));
+    ASSERT_EQ(0, dumped->open(path + ".dump", false));
+    ASSERT_NO_FATAL_FAILURE(check_model(dumped));
+    EXPECT_EQ((32 - expected.size() % 32) % 32,
+              dumped->get("hnsw.turbo_quantizer")->padding_size());
+    ASSERT_EQ(0, dumped->close());
+
+    const auto persisted = writer->meta();
+    ctx.reset();
+    ASSERT_EQ(0, writer->close());
+    ASSERT_EQ(0, storage->close());
+    ASSERT_EQ(0, storage->open(path, true));
+    IndexStreamer::Pointer reader = std::make_shared<HnswStreamer>();
+    ASSERT_EQ(0, reader->init(persisted, ailego::Params{}));
+    ASSERT_EQ(0, reader->open(storage));
+    ctx = reader->create_context();
+    ASSERT_NE(nullptr, ctx);
+    ctx->set_topk(1);
+    ASSERT_EQ(0, reader->search_bf_impl(lut.data(), queries, ctx));
+    ASSERT_EQ(1u, ctx->result().size());
+    EXPECT_EQ(7u, ctx->result()[0].key());
+    ASSERT_EQ(0, reader->add_impl(8, code.data(), codes, ctx));
+    ASSERT_EQ(0, reader->close());
+    ASSERT_EQ(0, storage->close());
+  }
 }
 
 TEST_F(HnswStreamerTest, PqPersistenceAndIncrementalBuild) {
