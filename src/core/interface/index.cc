@@ -1245,7 +1245,7 @@ int Index::_sparse_fetch(const uint32_t doc_id,
 }
 
 int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
-                      core::IndexContext::Pointer &context) {
+                      core::IndexContext::Pointer &context) try {
   if (!std::holds_alternative<DenseVector>(vector_data.vector)) {
     LOG_ERROR("Invalid vector data");
     return core::IndexError_Runtime;
@@ -1255,12 +1255,17 @@ int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
     const int ret = streamer_->add_with_id_impl(doc_id, data, meta, context);
     if (ret == 0) return 0;
     LOG_ERROR("Failed to add vector");
-    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+    return normalize_read_status(ret);
   };
   if (turbo_quantizer_ != nullptr) {
+    turbo::Quantizer::QuantizeWorkspace workspace;
+    int ret = turbo_quantizer_->prepare_encode_workspace(workspace);
+    if (ret != 0) return normalize_read_status(ret);
     auto *new_vector = context->mutable_features();
     new_vector->resize(turbo_quantizer_->quantized_datapoint_vector_length());
-    turbo_quantizer_->quantize_data(dense_vector.data, new_vector->data());
+    ret = turbo_quantizer_->quantize_data(dense_vector.data, new_vector->data(),
+                                           workspace);
+    if (ret != 0) return normalize_read_status(ret);
     return add(new_vector->data(), streamer_vector_meta_);
   }
   if (reformer_ != nullptr) {
@@ -1276,6 +1281,10 @@ int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
     return add(new_vector->data(), new_meta);
   }
   return add(dense_vector.data, input_vector_meta_);
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+} catch (const std::exception &) {
+  return core::IndexError_Runtime;
 }
 
 

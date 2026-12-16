@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <iterator>
 #include <new>
 #include <random>
@@ -2122,6 +2124,26 @@ TEST(HnswPqIndexTest, ReopenAndAddUsesDataCodes) {
 }
 
 namespace {
+template <class ObservedPq>
+struct ObservedPqIndex : HNSWIndex {
+  using Index::init;
+  int create_and_init_converter_reformer(
+      const QuantizerParam &param, const BaseIndexParam &config) override {
+    auto input = proxima_index_meta_;
+    int ret = HNSWIndex::create_and_init_converter_reformer(param, config);
+    if (ret != 0) return ret;
+    const auto &meta = proxima_index_meta_;
+    input.set_quantizer(meta.quantizer_name(), meta.quantizer_revision(),
+                        meta.quantizer_params());
+    ret = pq->set_budget_memory(charge);
+    if (ret != 0) return ret;
+    turbo_quantizer_ = pq;
+    return pq->init(input, meta.quantizer_params());
+  }
+  bool charge{true};
+  std::shared_ptr<ObservedPq> pq{std::make_shared<ObservedPq>()};
+};
+
 template <class Pq>
 void CheckPqReadStatus(int bits) {
   using namespace zvec;
@@ -2153,23 +2175,7 @@ void CheckPqReadStatus(int bits) {
     int query_error{0};
     int decode_error{0};
   };
-  struct TestIndex : HNSWIndex {
-    using Index::init;
-    int create_and_init_converter_reformer(
-        const QuantizerParam &param, const BaseIndexParam &config) override {
-      auto input = proxima_index_meta_;
-      int ret = HNSWIndex::create_and_init_converter_reformer(param, config);
-      if (ret != 0) return ret;
-      const auto &meta = proxima_index_meta_;
-      input.set_quantizer(meta.quantizer_name(), meta.quantizer_revision(),
-                          meta.quantizer_params());
-      ret = pq->set_budget_memory(true);
-      if (ret != 0) return ret;
-      turbo_quantizer_ = pq;
-      return pq->init(input, meta.quantizer_params());
-    }
-    std::shared_ptr<ObservedPq> pq{std::make_shared<ObservedPq>()};
-  };
+  using TestIndex = ObservedPqIndex<ObservedPq>;
 
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();
@@ -2269,7 +2275,122 @@ void CheckPqReadStatus(int bits) {
   ASSERT_EQ(0, index.close());
   ASSERT_EQ(0, raw->close());
 }
+
+template <class Pq>
+void CheckPqWriteStatus(int bits, StorageOptions::StorageType storage) {
+  using namespace zvec;
+  struct ObservedPq : Pq {
+    using Workspace = turbo::Quantizer::QuantizeWorkspace;
+    using Pq::quantize_data;
+    int prepare_encode_workspace(Workspace &ws) const override {
+      if (++prepared != fail_at) return Pq::prepare_encode_workspace(ws);
+      // Pool headroom alone is not deterministic with evictable pages.
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      const auto previous = pool.process_rss_limit();
+      auto restore = ailego::ScopeGuard::Make(
+          [&] { pool.configure_process_rss_limit(previous); });
+      if (!pool.configure_process_rss_limit(1)) return core::IndexError_Runtime;
+      return Pq::prepare_encode_workspace(ws);
+    }
+    int quantize_data(const void *in, void *out, Workspace &ws) const override {
+      ++encoded;
+      if (inject) return inject();
+      return Pq::quantize_data(in, out, ws);
+    }
+    mutable size_t prepared{0};
+    size_t fail_at{2};
+    mutable std::atomic<size_t> encoded{0};
+    std::function<int()> inject;
+  };
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(256UL << 20));
+  const std::string raw_path = "pq_write_source.index";
+  const std::string path = "pq_write_target.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    test_util::RemoveTestFiles(raw_path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  auto flat = FlatIndexParamBuilder()
+                  .with_dimension(kDimension)
+                  .with_data_type(DataType::DT_FP32)
+                  .with_metric_type(MetricType::kCosine)
+                  .build();
+  auto raw = IndexFactory::CreateAndInitIndex(*flat);
+  ASSERT_NE(nullptr, raw);
+  ASSERT_EQ(0, raw->open(raw_path, {StorageOptions::StorageType::kMMAP, true}));
+  auto vectors = RandomVectors(1100);
+  ASSERT_NO_FATAL_FAILURE(AddVectors(raw.get(), vectors));
+  auto param = MakeDefaultParam(MetricType::kCosine);
+  param->quantizer_param = PqQuantizerParam(4, bits, false).clone();
+  ObservedPqIndex<ObservedPq> index;
+  ASSERT_EQ(0, index.init(*param));
+  ASSERT_EQ(0, index.open(path, {storage, true}));
+  auto &pq = *index.pq;
+  MergeOptions opts;
+  opts.write_concurrency = 2;
+  ASSERT_EQ(core::IndexError_NoMemory, index.merge({raw}, IndexFilter{}, opts));
+  EXPECT_EQ(2u, pq.prepared);
+  EXPECT_EQ(0u, pq.encoded.load());
+  EXPECT_EQ(0u, index.get_doc_count());
+
+  // Hold both writers until the producer has filled the 1000-entry queue.
+  // Closing it must not turn the original failure into a producer error.
+  for (int status : {core::IndexError_NoMemory, core::IndexError_Busy}) {
+    std::promise<void> full;
+    const auto ready = full.get_future().share();
+    size_t seen = 0;
+    IndexFilter filter;
+    filter.set([&](uint64_t) {
+      if (++seen == 1003) full.set_value();
+      return false;
+    });
+    pq.inject = [ready, status]() -> int {
+      if (ready.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+        return core::IndexError_Runtime;
+      if (status == core::IndexError_NoMemory) throw std::bad_alloc();
+      return status;
+    };
+    pq.encoded = 0;
+    EXPECT_EQ(status, index.merge({raw}, filter, opts));
+    EXPECT_EQ(1003u, seen);
+    EXPECT_EQ(2u, pq.encoded.load());
+    EXPECT_EQ(0u, index.get_doc_count());
+    pq.inject = {};
+  }
+
+  pq.encoded = 0;
+  ASSERT_EQ(0, index.merge({raw}, IndexFilter{}, opts));
+  EXPECT_EQ(vectors.size(), pq.encoded.load());
+  ASSERT_EQ(vectors.size(), index.get_doc_count());
+  const uint32_t id = vectors.size();
+  const VectorData v{DenseVector{vectors[0].data()}};
+  pq.fail_at = pq.prepared + 1;
+  EXPECT_EQ(core::IndexError_NoMemory, index.add(v, id));
+  EXPECT_EQ(vectors.size(), pq.encoded.load());
+  pq.inject = [] { return core::IndexError_Busy; };
+  EXPECT_EQ(core::IndexError_Busy, index.add(v, id));
+  EXPECT_EQ(id, index.get_doc_count());
+  pq.inject = {};
+  ASSERT_EQ(0, index.add(v, id));
+  EXPECT_EQ(id + 1, index.get_doc_count());
+  ASSERT_EQ(0, index.close());
+  ASSERT_EQ(0, raw->close());
+}
 }  // namespace
+
+TEST(HnswPqIndexTest, PreservesWriteStatusAndRetries) {
+  for (auto storage : {StorageOptions::StorageType::kMMAP,
+                       StorageOptions::StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    ASSERT_NO_FATAL_FAILURE(
+        CheckPqWriteStatus<zvec::turbo::PqInt4Quantizer>(4, storage));
+    ASSERT_NO_FATAL_FAILURE(
+        CheckPqWriteStatus<zvec::turbo::PqInt8Quantizer>(8, storage));
+  }
+}
 
 TEST(HnswPqIndexTest, Pq4PreservesReadStatus) {
   CheckPqReadStatus<zvec::turbo::PqInt4Quantizer>(4);

@@ -67,12 +67,16 @@ class MixedStreamerReducer : public IndexStreamerReducer,
       const std::shared_ptr<const std::atomic<bool>> &session_active) override;
 
  private:
+  struct DenseMerge;
+  struct Conversion;
+  Conversion conversion_for(size_t source) const;
+  int reduce_dense(const IndexFilter &filter, uint32_t next_id);
   int reduce_with_builder(const IndexFilter &filter);
-  int read_vec(size_t source_streamer_index,
+  int read_vec(DenseMerge &merge, size_t source_streamer_index,
                const IndexProvider::Pointer &provider,
                const IndexFilter &filter, const uint32_t id_offset,
                uint32_t *next_id);
-  void add_vec(int *result);
+  int add_vec(DenseMerge &merge, size_t worker);
   int read_sparse_vec(size_t source_streamer_index, const IndexFilter &filter,
                       const uint32_t id_offset, uint32_t *next_id);
   void add_sparse_vec(int *result);
@@ -100,7 +104,6 @@ class MixedStreamerReducer : public IndexStreamerReducer,
   State state_{STATE_UNINITED};
 
   size_t num_of_add_threads_{0};
-  ailego::MultiThreadList<VectorItem> mt_list_;
   ailego::MultiThreadList<SparseVectorItem> sparse_mt_list_;
 
 
