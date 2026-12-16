@@ -162,8 +162,6 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   DistanceImpl distance(const void *query,
                         const IndexQueryMeta &qmeta) const override;
-  DistanceImpl distance_borrowed(const void *query,
-                                 const IndexQueryMeta &qmeta) const override;
 
   DistanceImpl sym_distance(const void *query,
                             const IndexQueryMeta &qmeta) const;

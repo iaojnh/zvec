@@ -1185,13 +1185,6 @@ DistanceImpl PqInt4Quantizer::distance(const void *query,
                       std::move(lut_storage), static_cast<size_t>(num_chunk_));
 }
 
-DistanceImpl PqInt4Quantizer::distance_borrowed(
-    const void *query, const IndexQueryMeta &qmeta) const {
-  (void)qmeta;
-  return DistanceImpl::Borrowed(adc_fn_, batch_adc_fn_, query,
-                                static_cast<size_t>(num_chunk_));
-}
-
 DistanceImpl PqInt4Quantizer::sym_distance(const void *query,
                                            const IndexQueryMeta &qmeta) const {
   (void)qmeta;

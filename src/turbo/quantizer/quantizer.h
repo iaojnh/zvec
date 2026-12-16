@@ -338,13 +338,6 @@ class Quantizer {
     return DistanceImpl{};
   }
 
-  //! Like distance(), but may borrow `query` directly when the caller keeps
-  //! the buffer alive for the lifetime of the returned DistanceImpl.
-  virtual DistanceImpl distance_borrowed(const void *query,
-                                         const IndexQueryMeta &qmeta) const {
-    return distance(query, qmeta);
-  }
-
   //! Optional many-to-many kernel for the same encoded layout and arithmetic
   //! as distance(). Keep the dispatch with the quantizer: function addresses
   //! cannot identify a kernel family across independently linked libraries.
