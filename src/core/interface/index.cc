@@ -596,9 +596,10 @@ int Index::init(const BaseIndexParam &param) {
   const auto quantizer_param = param.quantizer_param
                                    ? param.quantizer_param
                                    : std::make_shared<QuantizerParam>();
-  if (create_and_init_converter_reformer(*quantizer_param, param) != 0) {
-    LOG_ERROR("Failed to create and init converter");
-    return core::IndexError_Runtime;
+  const int ret = create_and_init_converter_reformer(*quantizer_param, param);
+  if (ret != 0) {
+    LOG_ERROR("Failed to create and init converter, ret=%d", ret);
+    return normalize_read_status(ret);
   }
 
   // must after quantizer handled. e.g., cosine doesn't support int8 quantizer

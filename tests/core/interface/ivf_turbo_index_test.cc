@@ -780,6 +780,39 @@ INSTANTIATE_TEST_SUITE_P(
                                      MetricType::kCosine),
                      testing::Bool()));
 
+class IVFPqInitStatusTest : public IVFPqTest {};
+
+TEST_P(IVFPqInitStatusTest, ReuseAfterClosePreservesNoMemoryAndRetries) {
+  auto index = IndexFactory::CreateAndInitIndex(*param());
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path_, {storage(), true}));
+  ASSERT_NO_FATAL_FAILURE(build(index));
+  ASSERT_EQ(0, index->close());
+
+  const auto create = [&] {
+    return index->open(path_ + ".fine", {storage(), true});
+  };
+  const int bits = std::get<0>(GetParam()) == 8 ? 8 : 4;
+  const size_t bytes = kPqDimension * (1u << bits) * sizeof(float);
+  ASSERT_EQ(core::IndexError_NoMemory,
+            test_util::RefusePqAllocation(bytes, create));
+  ASSERT_EQ(0, create());
+  ASSERT_NO_FATAL_FAILURE(build(index));
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(path_ + ".fine", {storage(), false, true}));
+  auto query = IVFQueryParamBuilder().with_nprobe(3).with_topk(kPqTopK).build();
+  SearchResult result;
+  ASSERT_EQ(0, index->search(VectorData{DenseVector{vectors_[7].data()}},
+                             query, &result));
+  EXPECT_EQ(kPqTopK, result.doc_list_.size());
+  ASSERT_EQ(0, index->close());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Turbo, IVFPqInitStatusTest,
+    testing::Combine(testing::Values(0, 4, 8), testing::Values(false),
+                     testing::Values(MetricType::kL2sq), testing::Bool()));
+
 class IVFPqMergeStatusTest : public IVFPqTest {};
 
 TEST_P(IVFPqMergeStatusTest, DecodingFailureReachesHnswTrainingAndRetries) {

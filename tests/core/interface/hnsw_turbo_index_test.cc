@@ -2279,6 +2279,27 @@ TEST(HnswPqIndexTest, Pq8PreservesReadStatus) {
   CheckPqReadStatus<zvec::turbo::PqInt8Quantizer>(8);
 }
 
+TEST(HnswPqIndexTest, InitPreservesOnlyResourceErrors) {
+  using namespace zvec;
+  struct FailingIndex : HNSWIndex {
+    using Index::init;
+    int create_and_init_converter_reformer(const QuantizerParam &,
+                                           const BaseIndexParam &) override {
+      return status;
+    }
+    int status;
+  };
+  auto param = MakeDefaultParam(MetricType::kL2sq);
+  for (int status : {core::IndexError_NoMemory, core::IndexError_Busy,
+                     core::IndexError_Unsupported}) {
+    FailingIndex index;
+    index.status = status;
+    EXPECT_EQ(status == core::IndexError_Unsupported ? core::IndexError_Runtime
+                                                    : status,
+              index.init(*param));
+  }
+}
+
 class HnswPqLifecycleTest
     : public testing::TestWithParam<
           std::tuple<int, bool, MetricType, StorageOptions::StorageType>> {};
@@ -2339,6 +2360,17 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
   ASSERT_EQ(0, index->open(pq_path, {storage_type, false, true}));
   EXPECT_EQ(before, SearchRows(index.get(), vectors[11], true));
   EXPECT_EQ(graph_before, SearchRows(index.get(), vectors[11], false));
+  if (!rotate && metric == MetricType::kL2sq) {
+    const auto reopen = [&, storage = storage_type] {
+      return index->open(pq_path, {storage, false, true});
+    };
+    const size_t bytes = kDimension * (1u << bits) * sizeof(float);
+    ASSERT_EQ(core::IndexError_NoMemory,
+              test_util::RefusePqAllocation(bytes, reopen));
+    EXPECT_EQ(before, SearchRows(index.get(), vectors[11], true));
+    ASSERT_EQ(0, reopen());
+    EXPECT_EQ(graph_before, SearchRows(index.get(), vectors[11], false));
+  }
   EXPECT_NE(0, index->add(VectorData{DenseVector{vectors[0].data()}}, 300));
   ASSERT_EQ(0, index->close());
   // A writable reopen must restore the SDC table before adding vectors.
