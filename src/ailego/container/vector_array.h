@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/internal/platform.h>
 
@@ -34,7 +35,9 @@ class NumericalVectorArray {
   NumericalVectorArray() = default;
 
   //! Constructor
-  explicit NumericalVectorArray(size_t dim) : dimension_(dim) {}
+  explicit NumericalVectorArray(size_t dim, bool budgeted = false)
+      : dimension_(dim),
+        buffer_(ConditionalBudgetedAllocator<char>(budgeted)) {}
 
   //! Constructor
   NumericalVectorArray(const NumericalVectorArray &rhs) = default;
@@ -187,9 +190,16 @@ class NumericalVectorArray {
     return buffer_.size();
   }
 
+  //! Release unused capacity while preserving the allocation policy.
+  void release_if_empty() noexcept {
+    if (buffer_.empty()) {
+      ConditionalBudgetedString(buffer_.get_allocator()).swap(buffer_);
+    }
+  }
+
  private:
   size_t dimension_{0u};
-  std::string buffer_{};
+  ConditionalBudgetedString buffer_{ConditionalBudgetedAllocator<char>(false)};
 };
 
 /*! Nibble Vector Array
@@ -206,10 +216,11 @@ class NibbleVectorArray {
   NibbleVectorArray() = default;
 
   //! Constructor
-  explicit NibbleVectorArray(size_t dim)
+  explicit NibbleVectorArray(size_t dim, bool budgeted = false)
       : dimension_((dim + (sizeof(ValueType) << 1) - 1) /
                        (sizeof(ValueType) << 1) * sizeof(ValueType)
-                   << 1) {}
+                   << 1),
+        buffer_(ConditionalBudgetedAllocator<char>(budgeted)) {}
 
   //! Constructor
   NibbleVectorArray(const NibbleVectorArray &rhs) = default;
@@ -361,9 +372,16 @@ class NibbleVectorArray {
     return buffer_.size();
   }
 
+  //! Release unused capacity while preserving the allocation policy.
+  void release_if_empty() noexcept {
+    if (buffer_.empty()) {
+      ConditionalBudgetedString(buffer_.get_allocator()).swap(buffer_);
+    }
+  }
+
  private:
   size_t dimension_{0u};
-  std::string buffer_{};
+  ConditionalBudgetedString buffer_{ConditionalBudgetedAllocator<char>(false)};
 };
 
 /*! Binary Vector Array
