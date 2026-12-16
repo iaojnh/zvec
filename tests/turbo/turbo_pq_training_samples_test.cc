@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <tuple>
 #include <type_traits>
@@ -624,6 +625,69 @@ TEST_F(PqTrainingBudgetTest, FailedMigrationPreservesModel) {
   verify(fast, 4096, 2048);
   verify(pq4, 4096 + 8192, 2048);  // Includes the centroid distance table.
   verify(pq8, 65536, 18 * 1024);
+}
+
+TEST_F(PqTrainingBudgetTest, SampleSlotsMatchForwardShuffleAndBoundWorkspace) {
+  constexpr size_t kLimit = 65536;
+  for (size_t count : {kLimit - 1, kLimit, kLimit + 1, 3 * kLimit - 1,
+                       3 * kLimit, 3 * kLimit + 1, 16 * kLimit}) {
+    SCOPED_TRACE(count);
+    const size_t num = std::min(count, kLimit);
+    std::vector<uint32_t> expected(count);
+    std::iota(expected.begin(), expected.end(), 0U);
+    if (count > num) {
+      std::mt19937 rng(42);
+      for (size_t i = 0; i < num; ++i) {
+        std::uniform_int_distribution<size_t> dist(i, count - 1);
+        std::swap(expected[i], expected[dist(rng)]);
+      }
+    }
+    expected.resize(num);
+    const size_t before = pool.external_used();
+    {
+      PqSampleSlots<uint32_t> slots(count, num, true);
+      const size_t charged = pool.external_used() - before;
+      if (count == num) {
+        EXPECT_EQ(0u, charged);
+      } else {
+        const size_t payload = std::min(count, 3 * num) * sizeof(uint32_t);
+        EXPECT_GE(charged, payload);
+        EXPECT_LE(charged, payload + 1024);
+      }
+      std::vector<uint32_t> actual(num, UINT32_MAX);
+      for (size_t row = 0; row < count; ++row) {
+        const size_t slot = slots.next(row);
+        if (slot < num) actual[slot] = static_cast<uint32_t>(row);
+      }
+      EXPECT_EQ(expected, actual);
+    }
+    EXPECT_EQ(before, pool.external_used());
+  }
+}
+
+TEST_F(PqTrainingBudgetTest, SamplingFailurePreservesOutputAndCanRetry) {
+  constexpr size_t kLimit = 4096;
+  for (size_t count : {kLimit + 1, 3 * kLimit + 1}) {
+    auto source = MakeSource<IndexMeta::DT_FP32>(count, 1);
+    std::vector<uint8_t> output{0x5a};
+    const size_t before = pool.external_used();
+    {
+      // The sparse case must release its first allocation if the tail fails.
+      const size_t room = count > 3 * kLimit ? 24 * 1024 : 4096;
+      ASSERT_GT(pool.available(), room);
+      ailego::MemoryReservation filler;
+      filler.add(pool.available() - room);
+      EXPECT_EQ(core::IndexError_NoMemory,
+                ReadPqTrainingSamples(source, kLimit, sizeof(float), &output,
+                                      true));
+      EXPECT_EQ(std::vector<uint8_t>{0x5a}, output);
+    }
+    EXPECT_EQ(before, pool.external_used());
+    ASSERT_EQ(0, ReadPqTrainingSamples(source, kLimit, sizeof(float), &output,
+                                       true));
+    EXPECT_EQ(kLimit * sizeof(float), output.size());
+    EXPECT_EQ(before, pool.external_used());
+  }
 }
 
 TEST_F(PqTrainingBudgetTest, SamplingRespectsSourceAndTargetBudgets) {

@@ -34,6 +34,7 @@
 #include <zvec/core/interface/index_param_builders.h>
 #include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_searcher.h"
+#include "tests/ailego/buffer/pool_payload_budget.h"
 #include "tests/test_util.h"
 
 namespace zvec::core_interface {
@@ -976,6 +977,46 @@ TEST_P(IVFPqSmallPoolTest, TrainsWhenSamplesExceedPoolBudget) {
                                 query, &result));
   ASSERT_EQ(5u, result.doc_list_.size());
   ASSERT_EQ(0, reopened->close());
+}
+
+TEST_P(IVFPqSmallPoolTest, SamplingLimitFitsTightPool) {
+  const auto [mode, storage] = GetParam();
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  constexpr uint32_t kDim = 8;
+  PqQuantizerParam pq(2, mode == 8 ? 8 : 4);
+  pq.fast_scan = mode == 0;
+  pq.enable_rotate = false;
+  auto config = IVFIndexParamBuilder()
+                    .with_dimension(kDim)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_n_list(4)
+                    .with_n_iters(2)
+                    .with_quantizer_param(pq)
+                    .build();
+  for (uint32_t count : {65535U, 65536U, 65537U}) {
+    SCOPED_TRACE(count);
+    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(10UL << 20));
+    const std::string path = "ivf_sampling_" + std::to_string(mode) + "_" +
+                             std::to_string(static_cast<int>(storage)) + "_" +
+                             std::to_string(count) + ".index";
+    auto cleanup = ailego::ScopeGuard::Make(
+        [&] { test_util::RemoveTestFiles(path); });
+    auto index = IndexFactory::CreateAndInitIndex(*config);
+    ASSERT_NE(nullptr, index);
+    ASSERT_EQ(0, index->open(path, {storage, true}));
+    std::mt19937 rng(123);
+    std::array<float, kDim> row;
+    for (uint32_t id = 0; id < count; ++id) {
+      for (auto &value : row) value = (rng() % 10000) * 0.0001f;
+      ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, index->train());
+    ASSERT_EQ(0, index->close());
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
