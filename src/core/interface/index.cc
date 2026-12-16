@@ -1195,10 +1195,11 @@ int Index::_dense_fetch(const uint32_t doc_id,
 
   if (turbo_quantizer_ != nullptr) {
     // Decode the quantizer's stored layout back to the original vector format.
-    if (turbo_quantizer_->dequantize(vector, streamer_vector_meta_,
-                                     &out_vector_buffer) != 0) {
+    ret = turbo_quantizer_->dequantize(vector, streamer_vector_meta_,
+                                       &out_vector_buffer);
+    if (ret != 0) {
       LOG_ERROR("Failed to dequantize vector");
-      return core::IndexError_Runtime;
+      return normalize_read_status(ret);
     }
   } else if (reformer_ != nullptr) {
     if (reformer_->revert(vector, streamer_vector_meta_, &out_vector_buffer) !=
@@ -1349,10 +1350,11 @@ int Index::_prepare_dense_query(const VectorData &vector_data,
   // Check if need to transform feature
   *prepared_meta = input_vector_meta_;
   if (turbo_quantizer_ != nullptr) {
-    if (turbo_quantizer_->quantize(dense_vector.data, input_vector_meta_,
-                                   query_storage, prepared_meta) != 0) {
+    const int ret = turbo_quantizer_->quantize(
+        dense_vector.data, input_vector_meta_, query_storage, prepared_meta);
+    if (ret != 0) {
       LOG_ERROR("Failed to quantize query with turbo quantizer");
-      return core::IndexError_Runtime;
+      return normalize_read_status(ret);
     }
     *prepared_query = query_storage->data();
   } else if (reformer_ != nullptr) {
@@ -1535,10 +1537,11 @@ int Index::_collect_dense_result(
           return;
         }
         std::string reverted_vector;
-        if (turbo_quantizer_->dequantize(vec, streamer_vector_meta_,
-                                         &reverted_vector) != 0) {
+        const int ret = turbo_quantizer_->dequantize(vec, streamer_vector_meta_,
+                                                     &reverted_vector);
+        if (ret != 0) {
           LOG_ERROR("Failed to dequantize vector");
-          revert_err = core::IndexError_Runtime;
+          revert_err = normalize_read_status(ret);
           return;
         }
         out->push_back(std::move(reverted_vector));

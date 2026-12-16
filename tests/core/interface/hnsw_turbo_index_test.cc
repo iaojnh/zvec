@@ -28,10 +28,14 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/fp32_quantizer/fp32_quantizer.h>
+#include <turbo/quantizer/pq_int4_quantizer/pq_int4_quantizer.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/interface/index.h>
@@ -2114,6 +2118,150 @@ TEST(HnswPqIndexTest, ReopenAndAddUsesDataCodes) {
   EXPECT_EQ(32U, rows.front().first);
   ASSERT_EQ(0, index->close());
   test_util::RemoveTestFiles(path);
+}
+
+namespace {
+template <class Pq>
+void CheckPqReadStatus(int bits) {
+  using namespace zvec;
+  struct ObservedPq : Pq {
+    using Pq::dequantize;
+    int quantize(const void *query, const core::IndexQueryMeta &meta,
+                 std::string *out, core::IndexQueryMeta *ometa) const override {
+      ++query_calls;
+      if (query_error) return query_error;
+      // Restrict pressure to the real Cosine normalization allocation so
+      // context acquisition and candidate collection cannot consume the fault.
+      ailego::MemoryReservation filler;
+      if (exhaust_budget) {
+        filler.add(ailego::MemoryLimitPool::get_instance().available());
+      }
+      last_status = Pq::quantize(query, meta, out, ometa);
+      return last_status;
+    }
+    int dequantize(const void *in, const core::IndexQueryMeta &meta,
+                   std::string *out) const override {
+      ++decode_calls;
+      if (decode_error) return decode_error;
+      return Pq::dequantize(in, meta, out);
+    }
+    mutable int query_calls{0};
+    mutable int decode_calls{0};
+    mutable int last_status{0};
+    bool exhaust_budget{false};
+    int query_error{0};
+    int decode_error{0};
+  };
+  struct TestIndex : HNSWIndex {
+    using Index::init;
+    int create_and_init_converter_reformer(
+        const QuantizerParam &param, const BaseIndexParam &config) override {
+      auto input = proxima_index_meta_;
+      int ret = HNSWIndex::create_and_init_converter_reformer(param, config);
+      if (ret != 0) return ret;
+      const auto &meta = proxima_index_meta_;
+      input.set_quantizer(meta.quantizer_name(), meta.quantizer_revision(),
+                          meta.quantizer_params());
+      ret = pq->set_budget_memory(true);
+      if (ret != 0) return ret;
+      turbo_quantizer_ = pq;
+      return pq->init(input, meta.quantizer_params());
+    }
+    std::shared_ptr<ObservedPq> pq{std::make_shared<ObservedPq>()};
+  };
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(256UL << 20));
+  const std::string raw_path = "hnsw_pq_status_raw.index";
+  const std::string pq_path = "hnsw_pq_status_target.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(pq_path);
+    test_util::RemoveTestFiles(raw_path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  constexpr auto kStorage = StorageOptions::StorageType::kMMAP;
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_dimension(kDimension)
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kCosine)
+                        .build();
+  auto raw = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, raw);
+  ASSERT_EQ(0, raw->open(raw_path, {kStorage, true}));
+  auto vectors = RandomVectors(300);
+  AddVectors(raw.get(), vectors);
+  auto param = MakeDefaultParam(MetricType::kCosine);
+  param->quantizer_param = PqQuantizerParam(4, bits, false).clone();
+  TestIndex index;
+  ASSERT_EQ(0, index.init(*param));
+  ASSERT_EQ(0, index.open(pq_path, {kStorage, true}));
+  ASSERT_EQ(0, index.merge({raw}, IndexFilter()));
+
+  auto &pq = *index.pq;
+  const VectorData query{DenseVector{vectors[11].data()}};
+  auto request =
+      HNSWQueryParamBuilder().with_topk(kTopK).with_ef_search(100).build();
+  request->refiner_param = std::make_shared<RefinerParam>();
+  request->refiner_param->reference_index = raw;
+  request->refiner_param->scale_factor_ = 2.0f;
+  SearchResult baseline;
+  ASSERT_EQ(0, index.search(query, request, &baseline));
+  ASSERT_EQ(kTopK, baseline.doc_list_.size());
+  auto check_query_error = [&](int expected) {
+    const int calls = pq.query_calls;
+    SearchResult result;
+    EXPECT_EQ(expected, index.search(query, request, &result));
+    EXPECT_EQ(calls + 1, pq.query_calls);
+  };
+  pq.exhaust_budget = true;
+  check_query_error(core::IndexError_NoMemory);
+  EXPECT_EQ(core::IndexError_NoMemory, pq.last_status);
+  pq.exhaust_budget = false;
+  pq.query_error = turbo::kErrUnsupported;
+  check_query_error(core::IndexError_Runtime);
+  pq.query_error = core::IndexError_Busy;
+  check_query_error(core::IndexError_Busy);
+  pq.query_error = 0;
+  SearchResult retry;
+  ASSERT_EQ(0, index.search(query, request, &retry));
+  ASSERT_EQ(kTopK, retry.doc_list_.size());
+  for (size_t i = 0; i < kTopK; ++i) {
+    EXPECT_EQ(baseline.doc_list_[i].key(), retry.doc_list_[i].key());
+    EXPECT_FLOAT_EQ(baseline.doc_list_[i].score(), retry.doc_list_[i].score());
+  }
+
+  VectorDataBuffer decoded;
+  const int errors[] = {core::IndexError_NoMemory, core::IndexError_Busy};
+  for (int error : errors) {
+    pq.decode_error = error;
+    const int calls = pq.decode_calls;
+    EXPECT_EQ(error, index.fetch(11, &decoded));
+    EXPECT_EQ(calls + 1, pq.decode_calls);
+  }
+  // Refinement fetches from Flat. Use HNSW directly to decode the PQ codes.
+  request->refiner_param.reset();
+  request->fetch_vector = true;
+  pq.decode_error = core::IndexError_NoMemory;
+  const int calls = pq.decode_calls;
+  SearchResult result;
+  EXPECT_EQ(core::IndexError_NoMemory, index.search(query, request, &result));
+  EXPECT_EQ(calls + 1, pq.decode_calls);
+  pq.decode_error = 0;
+  ASSERT_EQ(0, index.fetch(11, &decoded));
+  ASSERT_EQ(0, index.search(query, request, &result));
+  EXPECT_EQ(kTopK, result.reverted_vector_list_.size());
+  ASSERT_EQ(0, index.close());
+  ASSERT_EQ(0, raw->close());
+}
+}  // namespace
+
+TEST(HnswPqIndexTest, Pq4PreservesReadStatus) {
+  CheckPqReadStatus<zvec::turbo::PqInt4Quantizer>(4);
+}
+
+TEST(HnswPqIndexTest, Pq8PreservesReadStatus) {
+  CheckPqReadStatus<zvec::turbo::PqInt8Quantizer>(8);
 }
 
 class HnswPqLifecycleTest
