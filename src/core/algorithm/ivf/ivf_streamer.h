@@ -15,6 +15,7 @@
 #define __IVF_STREAMER_H__
 
 #include <zvec/core/framework/index_streamer.h>
+#include "utility/decoding_streamer.h"
 #include "ivf_centroid_index.h"
 #include "ivf_entity.h"
 #include "ivf_searcher_context.h"
@@ -24,7 +25,7 @@ namespace core {
 
 /*! IVF Searcher
  */
-class IVFStreamer : public IndexStreamer {
+class IVFStreamer : public IndexStreamer, public DecodingStreamer {
  public:
   //! Initialize Searcher
   int init(const IndexMeta & /*meta*/,
@@ -86,6 +87,15 @@ class IVFStreamer : public IndexStreamer {
 
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
+
+  const turbo::Quantizer *provider_decoder() const override {
+    return entity_ && !entity_->has_orignal_feature()
+               ? entity_->quantizer().get()
+               : nullptr;
+  }
+
+  IndexProvider::Pointer create_provider_with_workspace(
+      std::shared_ptr<Workspace> workspace) const override;
 
   //! Retrieve meta of index
   const IndexMeta &meta() const override {

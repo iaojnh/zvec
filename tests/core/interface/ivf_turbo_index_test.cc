@@ -852,6 +852,16 @@ TEST_P(IVFPqMergeStatusTest, DecodingFailureReachesHnswTrainingAndRetries) {
       return iter->status();
     });
     EXPECT_EQ(core::IndexError_NoMemory, status);
+    // A fresh iterator admits its own scratch once and retains it across rows.
+    auto fresh = provider->create_iterator();
+    ASSERT_NE(nullptr, fresh);
+    ASSERT_NE(nullptr, fresh->data());
+    fresh->next();
+    ASSERT_TRUE(fresh->is_valid());
+    ASSERT_EQ(0, test_util::RefusePqAllocation(bytes, [&] {
+                EXPECT_NE(nullptr, fresh->data());
+                return fresh->status();
+              }));
     ASSERT_EQ(core::IndexError_NoMemory,
               test_util::RefusePqAllocation(bytes, [&] {
                 return target->merge({index}, IndexFilter{});
@@ -860,6 +870,47 @@ TEST_P(IVFPqMergeStatusTest, DecodingFailureReachesHnswTrainingAndRetries) {
   ASSERT_EQ(0, target->merge({index}, IndexFilter{}));
   EXPECT_EQ(kPqCount, target->get_doc_count());
   ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, index->close());
+}
+
+TEST_P(IVFPqMergeStatusTest, PreparesPostingDecoderBeforeFirstSource) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(256UL << 20));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  auto index = IndexFactory::CreateAndInitIndex(*param());
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path_, {storage(), true}));
+  ASSERT_NO_FATAL_FAILURE(build(index));
+  auto config = FlatIndexParamBuilder()
+                    .with_dimension(kPqDimension)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .build();
+  auto first = IndexFactory::CreateAndInitIndex(*config);
+  auto target = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_NE(nullptr, first);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, first->open(path_ + ".fine", {storage(), true}));
+  ASSERT_EQ(0, target->open(path_ + ".merge", {storage(), true}));
+  ASSERT_EQ(0, first->add(VectorData{DenseVector{vectors_[0].data()}}, 0));
+  size_t visits = 0;
+  IndexFilter filter;
+  filter.set([&](uint64_t) {
+    ++visits;
+    return false;
+  });
+  const auto merge = [&] { return target->merge({first, index}, filter); };
+  ASSERT_EQ(core::IndexError_NoMemory,
+            test_util::RefusePqAllocation(kPqDimension * sizeof(float), merge));
+  EXPECT_EQ(0u, visits);
+  EXPECT_EQ(0u, target->get_doc_count());
+  ASSERT_EQ(0, merge());
+  EXPECT_EQ(kPqCount + 1, visits);
+  EXPECT_EQ(kPqCount + 1, target->get_doc_count());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, first->close());
   ASSERT_EQ(0, index->close());
 }
 

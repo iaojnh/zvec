@@ -2163,10 +2163,11 @@ void CheckPqReadStatus(int bits) {
       return last_status;
     }
     int dequantize(const void *in, const core::IndexQueryMeta &meta,
-                   std::string *out) const override {
+                   std::string *out,
+                   turbo::Quantizer::QuantizeWorkspace &ws) const override {
       ++decode_calls;
       if (decode_error) return decode_error;
-      return Pq::dequantize(in, meta, out);
+      return Pq::dequantize(in, meta, out, ws);
     }
     mutable int query_calls{0};
     mutable int decode_calls{0};
@@ -2379,7 +2380,119 @@ void CheckPqWriteStatus(int bits, StorageOptions::StorageType storage) {
   ASSERT_EQ(0, index.close());
   ASSERT_EQ(0, raw->close());
 }
+
+template <class Pq>
+void CheckMergeDecodeScratch(int bits) {
+  using namespace zvec;
+  struct Decoder : Pq {
+    using Workspace = turbo::Quantizer::QuantizeWorkspace;
+    using Pq::dequantize;
+    int prepare_decode_workspace(Workspace &ws) const override {
+      ++prepared;
+      if (fail) {
+        return test_util::RefusePqAllocation(kDimension * sizeof(float), [&] {
+          return Pq::prepare_decode_workspace(ws);
+        });
+      }
+      return Pq::prepare_decode_workspace(ws);
+    }
+    int dequantize(const void *in, const core::IndexQueryMeta &meta,
+                   std::string *out, Workspace &ws) const override {
+      if (!check) return Pq::dequantize(in, meta, out, ws);
+      ++decoded;
+      EXPECT_EQ(this->budget_memory(), ws.rotated.get_allocator().enabled());
+      EXPECT_EQ(kDimension, ws.rotated.size());
+      if (!scratch) scratch = ws.rotated.data();
+      EXPECT_EQ(scratch, ws.rotated.data());
+      // No row, including the first of a later source, may allocate again.
+      return test_util::RefusePqAllocation(kDimension * sizeof(float), [&] {
+        return Pq::dequantize(in, meta, out, ws);
+      });
+    }
+    bool fail{false};
+    bool check{false};
+    mutable size_t prepared{0};
+    mutable size_t decoded{0};
+    mutable const float *scratch{nullptr};
+  };
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(256UL << 20));
+  const std::string path = "pq_decode_merge.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    for (const auto *suffix : {".raw", ".a", ".b", ".out"})
+      test_util::RemoveTestFiles(path + suffix);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  auto config = FlatIndexParamBuilder()
+                    .with_dimension(kDimension)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .build();
+  auto raw = IndexFactory::CreateAndInitIndex(*config);
+  auto out = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_NE(nullptr, raw);
+  ASSERT_NE(nullptr, out);
+  constexpr auto storage = StorageOptions::StorageType::kMMAP;
+  ASSERT_EQ(0, raw->open(path + ".raw", {storage, true}));
+  ASSERT_EQ(0, out->open(path + ".out", {storage, true}));
+  auto vectors = RandomVectors(300);
+  ASSERT_NO_FATAL_FAILURE(AddVectors(raw.get(), vectors));
+  auto param = MakeDefaultParam(MetricType::kL2sq);
+  PqQuantizerParam pq(4, bits, true);
+  pq.opq_iter = pq.opq_pq_iter = 1;
+  param->quantizer_param = pq.clone();
+  auto a = std::make_shared<ObservedPqIndex<Decoder>>();
+  auto b = std::make_shared<ObservedPqIndex<Decoder>>();
+  a->charge = false;
+  for (auto &source : {a, b}) {
+    ASSERT_EQ(0, source->init(*param));
+    ASSERT_EQ(0, source->open(path + (source->charge ? ".b" : ".a"),
+                              {storage, true}));
+    ASSERT_EQ(0, source->merge({raw}, IndexFilter{}));
+    source->pq->check = true;
+  }
+  const std::vector<Index::Pointer> sources{a, b, a};
+  b->pq->fail = true;
+  ASSERT_EQ(core::IndexError_NoMemory, out->merge(sources, IndexFilter{}));
+  ASSERT_EQ(0u, out->get_doc_count());
+  ASSERT_EQ(0, out->add(VectorData{DenseVector{vectors[0].data()}}, 0));
+  ASSERT_EQ(core::IndexError_NoMemory, out->merge(sources, IndexFilter{}));
+  ASSERT_EQ(1u, out->get_doc_count());
+  EXPECT_EQ(0u, a->pq->decoded);
+  EXPECT_EQ(2u, b->pq->prepared);
+  b->pq->fail = false;
+  ASSERT_EQ(0, out->merge(sources, IndexFilter{}));
+  EXPECT_EQ(2 * vectors.size(), a->pq->decoded);
+  EXPECT_EQ(vectors.size(), b->pq->decoded);
+  a->pq->check = b->pq->check = false;
+  ASSERT_EQ(1 + sources.size() * vectors.size(), out->get_doc_count());
+  VectorDataBuffer expected, actual;
+  ASSERT_EQ(0, raw->fetch(0, &expected));
+  ASSERT_EQ(0, out->fetch(0, &actual));
+  EXPECT_EQ(std::get<DenseVectorBuffer>(expected.vector_buffer).data,
+            std::get<DenseVectorBuffer>(actual.vector_buffer).data);
+  uint32_t id = 1;
+  for (const auto &source : sources) {
+    for (uint32_t i = 0; i < vectors.size(); ++i) {
+      ASSERT_EQ(0, source->fetch(i, &expected));
+      ASSERT_EQ(0, out->fetch(id++, &actual));
+      ASSERT_EQ(std::get<DenseVectorBuffer>(expected.vector_buffer).data,
+                std::get<DenseVectorBuffer>(actual.vector_buffer).data);
+    }
+  }
+  for (auto &index : {a, b}) ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, out->close());
+  ASSERT_EQ(0, raw->close());
+}
 }  // namespace
+
+TEST(HnswPqIndexTest, PreparesMixedBudgetDecodersBeforeAppending) {
+  ASSERT_NO_FATAL_FAILURE(
+      CheckMergeDecodeScratch<zvec::turbo::PqInt4Quantizer>(4));
+  ASSERT_NO_FATAL_FAILURE(
+      CheckMergeDecodeScratch<zvec::turbo::PqInt8Quantizer>(8));
+}
 
 TEST(HnswPqIndexTest, PreservesWriteStatusAndRetries) {
   for (auto storage : {StorageOptions::StorageType::kMMAP,

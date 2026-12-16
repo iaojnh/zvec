@@ -1082,6 +1082,15 @@ int PqInt4Quantizer::merge_query_distance_table(
   return 0;
 }
 
+int PqInt4Quantizer::prepare_decode_workspace(
+    QuantizeWorkspace &workspace) const try {
+  workspace.set_budgeted(budget_memory_);
+  if (model_.opq.enabled()) workspace.rotated.resize(original_dim_);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+}
+
 int PqInt4Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
                                 std::string *out) const {
   QuantizeWorkspace workspace;

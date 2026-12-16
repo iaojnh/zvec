@@ -314,6 +314,12 @@ class Quantizer {
     return 0;
   }
 
+  //! Prepare caller-owned scratch before a streaming merge writes any rows.
+  virtual int prepare_decode_workspace(QuantizeWorkspace &workspace) const {
+    workspace.set_budgeted(budget_memory_);
+    return 0;
+  }
+
   //! Dequantize a result vector back to original format
   virtual int dequantize(const void * /*in*/, const IndexQueryMeta & /*qmeta*/,
                          std::string * /*out*/) const {

@@ -30,6 +30,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include "mixed_reducer/merged_provider_index_holder.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/decoding_streamer.h"
 #include "utility/read_status.h"
 #include "utility/stable_vector_holder.h"
 
@@ -381,6 +382,8 @@ int MixedStreamerReducer::dump(const IndexDumper::Pointer &dumper) {
 struct MixedStreamerReducer::Conversion {
   bool need_revert;
   bool need_encode;
+  const DecodingStreamer *decoding_streamer{nullptr};
+  std::shared_ptr<turbo::Quantizer::QuantizeWorkspace> workspace{};
 };
 
 MixedStreamerReducer::Conversion MixedStreamerReducer::conversion_for(
@@ -426,6 +429,7 @@ struct MixedStreamerReducer::DenseMerge {
     std::string encoded;
   };
   std::vector<Conversion> conversions;
+  std::string original_vector;
   std::vector<Encoder> encoders;
   ailego::MultiThreadList<VectorItem> queue;
   std::atomic<int> error{0};
@@ -444,10 +448,35 @@ struct MixedStreamerReducer::DenseMerge {
 int MixedStreamerReducer::reduce_dense(const IndexFilter &filter,
                                        uint32_t next_id) try {
   DenseMerge merge;
+  // Sources are read serially. Switching the allocator on a single workspace
+  // would discard its capacity, so retain at most one per budget policy.
+  using Workspace = turbo::Quantizer::QuantizeWorkspace;
+  std::shared_ptr<Workspace> scratch[2];
+  merge.conversions.reserve(streamers_.size());
   bool encode = false;
   for (size_t i = 0; i < streamers_.size(); ++i) {
     merge.conversions.push_back(conversion_for(i));
-    encode |= merge.conversions.back().need_encode;
+    auto &conversion = merge.conversions.back();
+    encode |= conversion.need_encode;
+    const auto *decoder = conversion.need_encode
+                              ? source_streamers_quantizers_[i].get()
+                              : nullptr;
+    if (!decoder) {
+      const auto *source =
+          dynamic_cast<const DecodingStreamer *>(streamers_[i].get());
+      if (source) decoder = source->provider_decoder();
+      if (decoder) conversion.decoding_streamer = source;
+    }
+    if (!decoder) continue;
+    auto &workspace = scratch[decoder->budget_memory()];
+    if (!workspace) workspace = std::make_shared<Workspace>();
+    const int ret = decoder->prepare_decode_workspace(*workspace);
+    if (ret != 0) return NormalizeReadStatus(ret, IndexError_Runtime);
+    conversion.workspace = workspace;
+    if (!conversion.decoding_streamer && decoder->dim() > 0) {
+      merge.original_vector.reserve(static_cast<size_t>(decoder->dim()) *
+                                    sizeof(float));
+    }
   }
   merge.encoders.resize(num_of_add_threads_);
   if (encode && target_streamer_quantizer_) {
@@ -482,7 +511,11 @@ int MixedStreamerReducer::reduce_dense(const IndexFilter &filter,
       }
       uint32_t id_offset = 0;
       for (size_t i = 0; i < streamers_.size() && !merge.error.load(); ++i) {
-        auto provider = streamers_[i]->create_provider();
+        const auto &conversion = merge.conversions[i];
+        const auto *source = conversion.decoding_streamer;
+        auto provider = source ? source->create_provider_with_workspace(
+                                     conversion.workspace)
+                               : streamers_[i]->create_provider();
         if (!provider) {
           merge.fail(IndexError_Runtime);
           break;
@@ -517,8 +550,7 @@ int MixedStreamerReducer::read_vec(DenseMerge &merge,
   const IndexQueryMeta source_streamer_query_meta{streamer->meta().data_type(),
                                                   streamer->meta().dimension()};
 
-  const auto [need_revert, need_encode] =
-      merge.conversions[source_streamer_index];
+  const auto &conversion = merge.conversions[source_streamer_index];
   if (!provider) {
     LOG_ERROR("Source provider is null, index=%zu", source_streamer_index);
     return IndexError_Runtime;
@@ -561,10 +593,12 @@ int MixedStreamerReducer::read_vec(DenseMerge &merge,
 
     std::vector<uint8_t> bytes;
     bool needs_convert = false;
-    if (quantizer != nullptr && need_encode) {
-      std::string original_vector;
+    if (quantizer != nullptr && conversion.need_encode) {
+      auto &original_vector = merge.original_vector;
+      original_vector.clear();
       const int ret = quantizer->dequantize(
-          vector_data, source_streamer_query_meta, &original_vector);
+          vector_data, source_streamer_query_meta, &original_vector,
+          *conversion.workspace);
       if (ret != 0) {
         LOG_ERROR("Failed to dequantize the vector, index=%zu key=%zu",
                   source_streamer_index, static_cast<size_t>(iterator->key()));
@@ -573,7 +607,7 @@ int MixedStreamerReducer::read_vec(DenseMerge &merge,
       bytes.resize(original_vector.size());
       memcpy(bytes.data(), original_vector.data(), bytes.size());
       needs_convert = true;
-    } else if (need_revert) {
+    } else if (conversion.need_revert) {
       std::string new_vector;
       if (reformer->revert(vector_data, source_streamer_query_meta,
                            &new_vector) != 0) {
@@ -587,7 +621,7 @@ int MixedStreamerReducer::read_vec(DenseMerge &merge,
       // TODO: eliminate the copy
       bytes.resize(provider->element_size());
       memcpy(bytes.data(), vector_data, bytes.size());
-      needs_convert = need_encode;
+      needs_convert = conversion.need_encode;
     }
 
     if (!merge.queue.produce(

@@ -21,6 +21,7 @@
 #include <numeric>
 #include <string>
 #include <vector>
+#include <turbo/quantizer/quantizer.h>
 #include <zvec/core/framework/index_searcher.h>
 #include "utility/budgeted_input_policy.h"
 #include "utility/read_status.h"
@@ -32,13 +33,17 @@ namespace core {
 /*! IVF IndexProvider
  */
 class IVFIndexProvider : public StorageBackedIndexProvider {
+  using Workspace = turbo::Quantizer::QuantizeWorkspace;
+
  public:
   IVFIndexProvider(const IndexMeta &meta, const IVFEntity::Pointer &entity,
-                   const std::string &owner, bool budget_workspace)
+                   const std::string &owner, bool budget_workspace,
+                   std::shared_ptr<Workspace> merge_workspace = nullptr)
       : StorageBackedIndexProvider(budget_workspace),
         meta_(meta),
         entity_(entity),
-        owner_class_(owner) {}
+        owner_class_(owner),
+        merge_workspace_(std::move(merge_workspace)) {}
 
   IVFIndexProvider(const IVFIndexProvider &) = delete;
   IVFIndexProvider &operator=(const IVFIndexProvider &) = delete;
@@ -47,7 +52,7 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
   //! Create a new iterator
   Iterator::Pointer create_iterator() override {
     return Iterator::Pointer(new (std::nothrow) SortedIterator(
-        entity_, read_mutex_, element_size()));
+        entity_, read_mutex_, element_size(), merge_workspace_));
   }
 
   //! Retrieve count of vectors
@@ -139,7 +144,8 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
   // Providers feed clustering/reducers, which need vectors in the original
   // input space even when postings use a different encoded layout.
   static int CopyVector(const IVFEntity::Pointer &entity, const void *data,
-                        size_t size, std::string *buffer) try {
+                        size_t size, std::string *buffer,
+                        Workspace *workspace = nullptr) try {
     if (!data) return IndexError_ReadData;
     if (!entity->quantizer() || entity->has_orignal_feature()) {
       buffer->assign(static_cast<const char *>(data), size);
@@ -150,7 +156,10 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     qmeta.set_meta(meta.data_type(), meta.dimension(),
                    static_cast<uint32_t>(entity->quantizer()->type()),
                    meta.extra_meta_size());
-    const int ret = entity->quantizer()->dequantize(data, qmeta, buffer);
+    const auto &decoder = entity->quantizer();
+    const int ret = workspace
+                        ? decoder->dequantize(data, qmeta, buffer, *workspace)
+                        : decoder->dequantize(data, qmeta, buffer);
     if (ret != 0) return NormalizeReadStatus(ret, IndexError_ReadData);
     const size_t dim = entity->quantizer()->dim();
     if (entity->quantizer()->input_data_type() == turbo::DataType::kFp16 &&
@@ -174,10 +183,11 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
    public:
     SortedIterator(const IVFEntity::Pointer &entity,
                    const std::shared_ptr<std::mutex> &read_mutex,
-                   size_t element_size)
+                   size_t element_size, std::shared_ptr<Workspace> workspace)
         : entity_(entity),
           read_mutex_(read_mutex),
-          element_size_(element_size) {
+          element_size_(element_size),
+          workspace_(std::move(workspace)) {
       std::lock_guard<std::mutex> lock(*read_mutex_);
       count_ = entity_->vector_count();
       use_mapping_ = entity_->has_key_order_mapping();
@@ -207,7 +217,16 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
         status_ = NormalizeReadStatus(entity_->get_vector(local_id, data),
                                       IndexError_ReadData);
         if (status_ != 0) return nullptr;
-        status_ = CopyVector(entity_, data.data(), element_size_, &vector_);
+        // Ordinary iterators own their scratch. A serial merge supplies a
+        // pre-admitted workspace shared across successive source providers.
+        if (!workspace_ && !prepared_ && entity_->quantizer() &&
+            !entity_->has_orignal_feature()) {
+          status_ = entity_->quantizer()->prepare_decode_workspace(local_);
+          if (status_ != 0) return nullptr;
+          prepared_ = true;
+        }
+        status_ = CopyVector(entity_, data.data(), element_size_, &vector_,
+                             workspace_ ? workspace_.get() : &local_);
         if (status_ != 0) return nullptr;
         vector_loaded_ = true;
       }
@@ -302,6 +321,9 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     IVFEntity::Pointer entity_;
     std::shared_ptr<std::mutex> read_mutex_;
     size_t element_size_;
+    std::shared_ptr<Workspace> workspace_;
+    mutable Workspace local_;
+    mutable bool prepared_{false};
     mutable std::string vector_;
     mutable bool vector_loaded_{false};
     bool use_mapping_{false};
@@ -318,6 +340,7 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
   IndexMeta meta_;
   IVFEntity::Pointer entity_;
   std::string owner_class_;
+  std::shared_ptr<Workspace> merge_workspace_;
   // All iterators share the entity's storage and column-major scratch buffer.
   std::shared_ptr<std::mutex> read_mutex_{std::make_shared<std::mutex>()};
 };

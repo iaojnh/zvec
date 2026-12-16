@@ -351,6 +351,11 @@ IndexSearcher::Context::Pointer IVFStreamer::create_context() const {
 }
 
 IndexProvider::Pointer IVFStreamer::create_provider() const {
+  return create_provider_with_workspace(nullptr);
+}
+
+IndexProvider::Pointer IVFStreamer::create_provider_with_workspace(
+    std::shared_ptr<Workspace> workspace) const {
   if (searcher_state_ != STATE_LOADED) {
     LOG_ERROR("Load the index first before create provider");
     return nullptr;
@@ -365,7 +370,7 @@ IndexProvider::Pointer IVFStreamer::create_provider() const {
   auto *provider = new (std::nothrow) IVFIndexProvider(
       (entity->has_orignal_feature() || entity->quantizer()) ? meta_
                                                              : entity->meta(),
-      entity, "IVFStreamer", entity_->uses_buffer_pool());
+      entity, "IVFStreamer", entity_->uses_buffer_pool(), std::move(workspace));
   if (!provider) {
     LOG_ERROR("Failed to alloc IVFIndexProvider");
     return Provider::Pointer();

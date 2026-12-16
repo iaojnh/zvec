@@ -105,6 +105,7 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   void quantize_data(const void *input, void *output) const override;
   int prepare_encode_workspace(QuantizeWorkspace &workspace) const override;
+  int prepare_decode_workspace(QuantizeWorkspace &workspace) const override;
   int quantize_data(const void *input, void *output,
                     QuantizeWorkspace &workspace) const override;
 
