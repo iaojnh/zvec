@@ -18,7 +18,7 @@ import zvec
 
 @pytest.fixture(scope="module", autouse=True)
 def initialize():
-    zvec.init(memory_limit_mb=512, query_threads=2, optimize_threads=2)
+    zvec.init(query_threads=2, optimize_threads=2)
 
 
 def _doc(key):

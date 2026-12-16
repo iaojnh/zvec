@@ -31,7 +31,6 @@ class IVFFilteredQueryTest
  public:
   static void SetUpTestSuite() {
     GlobalConfig::ConfigData config;
-    config.memory_limit_bytes = 512ULL * 1024 * 1024;
     config.query_thread_count = 2;
     config.optimize_thread_count = 1;
     ASSERT_TRUE(GlobalConfig::Instance().initialize(config).ok());

@@ -271,6 +271,8 @@ void test_zvec_config() {
     // Test initial values
     TEST_ASSERT(zvec_config_data_get_log_type(config_data) ==
                 ZVEC_LOG_TYPE_CONSOLE);
+    TEST_ASSERT(zvec_config_data_get_memory_limit(config_data) > 0);
+    TEST_ASSERT(zvec_config_data_get_memory_limit(config_data) != UINT64_MAX);
 
     // Test memory limit setting
     zvec_error_code_t err =
@@ -329,6 +331,8 @@ void test_zvec_config() {
     TEST_ASSERT(err == ZVEC_OK);
     TEST_ASSERT(zvec_config_data_get_memory_limit(boundary_config) ==
                 UINT64_MAX);
+    TEST_ASSERT(zvec_initialize(boundary_config) ==
+                ZVEC_ERROR_INVALID_ARGUMENT);
 
     // Test zero thread counts
     err = zvec_config_data_set_query_thread_count(boundary_config, 0);

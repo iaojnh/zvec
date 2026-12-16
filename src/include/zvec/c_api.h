@@ -445,6 +445,8 @@ typedef struct zvec_log_config_t zvec_log_config_t;
  * Use zvec_config_data_create() to create and
  * zvec_config_data_destroy() to destroy
  */
+// Keep the public C struct tag compatible with existing callers.
+// NOLINTNEXTLINE(readability-identifier-naming)
 typedef struct zvec_config_data_t zvec_config_data_t;
 
 // =============================================================================
@@ -593,6 +595,7 @@ ZVEC_EXPORT void ZVEC_CALL zvec_config_data_destroy(zvec_config_data_t *config);
 
 /**
  * @brief Set memory limit in configuration data
+ * An explicit limit requires BufferPool collections (enable_mmap=false).
  * @param config Configuration data pointer
  * @param memory_limit_bytes Memory limit in bytes
  * @return zvec_error_code_t Error code

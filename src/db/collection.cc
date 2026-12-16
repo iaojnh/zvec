@@ -320,6 +320,7 @@ class CollectionImpl : public Collection {
   CollectionSchema::Ptr schema_;
 
   CollectionOptions options_;
+  GlobalResource::CollectionLease storage_lease_;
 
   struct QueryInternalIdsField {
     // Borrowed from schema_; the owning collection is read-only.
@@ -508,6 +509,7 @@ Status CollectionImpl::close_unsafe() {
   delete_store_.reset();
 
   lock_file_.close();
+  storage_lease_.reset();
 
   return result;
 }
@@ -2425,6 +2427,8 @@ Status CollectionImpl::recovery() {
   const auto v = version_manager_->get_current_version();
   schema_ = std::make_shared<CollectionSchema>(v.schema());
   options_.enable_mmap_ = v.enable_mmap();
+  s = storage_lease_.acquire(options_.enable_mmap_);
+  CHECK_RETURN_STATUS(s);
   s = recover_idmap_and_delete_store();
   CHECK_RETURN_STATUS(s);
 
@@ -2608,6 +2612,8 @@ Status CollectionImpl::create() {
   auto s = schema_->validate();
   CHECK_RETURN_STATUS(s);
 
+  s = storage_lease_.acquire(options_.enable_mmap_);
+  CHECK_RETURN_STATUS(s);
   if (!ailego::FileHelper::MakePath(path_.c_str())) {
     return Status::InvalidArgument(
         "create collection path failed: ", path_,

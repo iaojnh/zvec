@@ -100,7 +100,8 @@ def init(
             Soft memory cap in MB. Zvec may throttle or fail operations
             approaching this limit.
             If ``None``, inferred from cgroup memory limit * 0.8 (e.g., in Docker).
-            Must be > 0 if provided.
+            Must be positive if provided. An explicit limit requires BufferPool.
+            Create collections with ``CollectionOption(enable_mmap=False)``.
 
     Raises:
         RuntimeError: If Zvec is already initialized.
@@ -108,6 +109,9 @@ def init(
         TypeError: If a value has incorrect type (e.g., string for ``query_threads``).
 
     Note:
+        - RSS monitoring runs while BufferPool collections are open. Close
+          all collections before switching between BufferPool and mmap.
+          An existing collection keeps its stored mode when reopened.
         - All ``None`` arguments are **excluded** from the configuration payload,
           allowing the core library to apply environment-aware defaults.
         - This design ensures container-friendliness: in Kubernetes/Docker,
