@@ -19,11 +19,13 @@
 #include <limits>
 #include <vector>
 #include <gtest/gtest.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "ivf_dumper.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -1568,6 +1570,70 @@ TEST(IVFTurboConfiguration, RejectsColumnOrderAndLegacyPostingQuantization) {
   }
 }
 
+TEST(IVFQuantizerDump, StreamsWithoutStringAndRejectsShortWrites) {
+  struct StreamOnlyPq8 : turbo::PqInt8Quantizer {
+    int serialize(std::string *) const override {
+      ADD_FAILURE() << "IVF requested the complete quantizer string";
+      return IndexError_Runtime;
+    }
+  };
+  struct Output : IndexDumper {
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    int create(const std::string &) override {
+      return 0;
+    }
+    int close() override {
+      return 0;
+    }
+    uint32_t magic() const override {
+      return 0;
+    }
+    size_t write(const void *data, size_t len) override {
+      ++writes;
+      EXPECT_LE(len, 64u << 10);
+      if (short_write && writes == 2 && len) --len;
+      bytes.append(static_cast<const char *>(data), len);
+      return len;
+    }
+    int append(const std::string &id, size_t size, size_t padding,
+               uint32_t crc) override {
+      EXPECT_EQ(IVF_TURBO_QUANTIZER_SEG_ID, id);
+      EXPECT_EQ(bytes.size(), size + padding);
+      EXPECT_EQ(ailego::Crc32c::Hash(bytes.data(), size), crc);
+      ++segments;
+      return 0;
+    }
+    bool short_write{false};
+    size_t writes{0}, segments{0};
+    std::string bytes;
+  };
+  IndexMeta meta(IndexMeta::DT_FP32, 512);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params qp;
+  qp.set("num_chunk", 8U);
+  auto q = std::make_shared<StreamOnlyPq8>();
+  ASSERT_EQ(0, q->init(meta, qp));
+  auto failed = std::make_shared<Output>();
+  failed->short_write = true;
+  IVFDumper first(meta, failed, 4);
+  EXPECT_EQ(IndexError_WriteData, first.dump_turbo_quantizer(q));
+  EXPECT_EQ(2u, failed->writes);
+  EXPECT_EQ(0u, failed->segments);
+  EXPECT_EQ(0u, first.dumped_size());
+
+  auto complete = std::make_shared<Output>();
+  IVFDumper retry(meta, complete, 4);
+  ASSERT_EQ(0, retry.dump_turbo_quantizer(q));
+  EXPECT_EQ(1u, complete->segments);
+  EXPECT_EQ(complete->bytes.size(), retry.dumped_size());
+  EXPECT_GT(complete->writes, 2u);
+}
+
 class IVFTurboBudgetedDumpTest
     : public testing::TestWithParam<std::tuple<std::string, std::string>> {};
 
@@ -1663,19 +1729,37 @@ TEST_P(IVFTurboBudgetedDumpTest,
   }
   EXPECT_EQ(used_before, pool.used());
 
+  std::string expected;
   {
+    // The PQ8 state fits once, but a second full copy would exceed the pool.
+    constexpr size_t kRoom = 768UL << 10;
+    ASSERT_GT(pool.available(), kRoom);
+    ailego::MemoryReservation filler;
+    filler.add(pool.available() - kRoom);
     auto dumper = IndexFactory::CreateDumper("FileDumper");
     ASSERT_NE(nullptr, dumper);
     ASSERT_EQ(0, dumper->create(ok_path));
     ASSERT_EQ(0, builder.dump(dumper));
     ASSERT_EQ(0, dumper->close());
     EXPECT_EQ(kVectorCount, builder.stats().dumped_count());
+    ASSERT_EQ(0, quantizer->serialize(&expected));
+    ASSERT_EQ(quantizer->serialized_size(), expected.size());
+    if (quantizer_name == "PqInt8Quantizer") {
+      EXPECT_LT(expected.size(), kRoom);
+      EXPECT_GT(2 * expected.size(), kRoom);
+    }
   }
 
   auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
   ASSERT_NE(nullptr, storage);
   ASSERT_EQ(0, storage->init(ailego::Params()));
   ASSERT_EQ(0, storage->open(ok_path, false));
+  auto segment = storage->get(IVF_TURBO_QUANTIZER_SEG_ID);
+  ASSERT_NE(nullptr, segment);
+  ASSERT_EQ(expected.size(), segment->data_size());
+  IndexStorage::MemoryBlock bytes;
+  ASSERT_EQ(expected.size(), segment->read(0, bytes, expected.size()));
+  EXPECT_EQ(0, std::memcmp(expected.data(), bytes.data(), expected.size()));
 
   auto searcher = IndexFactory::CreateSearcher("IVFSearcher");
   ASSERT_NE(nullptr, searcher);

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <zvec/ailego/buffer/memory_reservation.h>
@@ -42,18 +43,27 @@ inline int WriteSerialized(const SerializationSink &sink, const void *data,
   return 0;
 }
 
-// Admit the string during serialization and publish it only after emission
-// succeeds.
+// Charge the temporary string until publication. The caller owns the result.
+// Persistence should stream through serialize_to() to avoid a full copy.
 template <typename Emit>
 int SerializeString(size_t bytes, const Emit &emit, std::string *out,
                     bool budgeted = false) try {
   if (!out) return core::IndexError_InvalidArgument;
   ailego::MemoryReservation reservation;
-  if (budgeted) {
-    reservation.add_array(bytes, 2);
-    reservation.add(32);
+  std::string candidate;
+  if (bytes > candidate.max_size() ||
+      bytes > std::numeric_limits<size_t>::max() - 32)
+    return core::IndexError_Overflow;
+  if (budgeted && bytes > candidate.capacity()) {
+    reservation.add_for_allocation(bytes + 32,
+                                   [&] { candidate.resize(bytes); });
+    const size_t actual = candidate.capacity() + 1;
+    if (actual > reservation.bytes())
+      reservation.add(actual - reservation.bytes());
+    reservation.retain_at_most(actual);
+  } else {
+    candidate.resize(bytes);
   }
-  std::string candidate(bytes, '\0');
   size_t offset = 0;
   int ret = emit([&](const void *data, size_t n) -> int {
     if (n > bytes - offset) return core::IndexError_InvalidLength;

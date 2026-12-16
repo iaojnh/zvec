@@ -23,6 +23,7 @@
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include "core/utility/prefix_index_holder.h"
+#include "preprocessor/preprocessor.h"
 #include "quantizer/common/pq_training_samples.h"
 #include "quantizer/pq_fast_quantizer/pq_fast_quantizer.h"
 #include "quantizer/pq_int4_quantizer/pq_int4_quantizer.h"
@@ -778,6 +779,28 @@ TEST_F(PqTrainingBudgetTest, SamplingFailurePreservesOutputAndCanRetry) {
     EXPECT_EQ(kLimit * sizeof(float), output.size());
     EXPECT_EQ(before, pool.external_used());
   }
+}
+
+TEST_F(PqTrainingBudgetTest, SerializeStringChargesCapacityUntilPublication) {
+  const std::string input(524332, 'x');
+  std::string output = "unchanged";
+  const size_t before = pool.external_used();
+  size_t charged = 0;
+  auto emit = [&](const SerializationSink &sink) {
+    charged = pool.external_used() - before;
+    return sink(input.data(), input.size());
+  };
+  EXPECT_EQ(core::IndexError_Overflow,
+            SerializeString(SIZE_MAX, emit, &output, true));
+  EXPECT_EQ(0u, charged);
+  EXPECT_EQ(core::IndexError_InvalidLength,
+            SerializeString(input.size() - 1, emit, &output, true));
+  EXPECT_EQ("unchanged", output);
+  EXPECT_EQ(before, pool.external_used());
+  ASSERT_EQ(0, SerializeString(input.size(), emit, &output, true));
+  EXPECT_EQ(output.capacity() + 1, charged);
+  EXPECT_EQ(input, output);
+  EXPECT_EQ(before, pool.external_used());
 }
 
 TEST_F(PqTrainingBudgetTest, SamplingRespectsSourceAndTargetBudgets) {
