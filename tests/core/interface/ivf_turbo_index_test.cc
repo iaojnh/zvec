@@ -14,18 +14,23 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <new>
 #include <random>
 #include <string>
 #include <tuple>
 #include <vector>
 #include <ailego/pattern/defer.h>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/process_rss_budget.h>
+#include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
@@ -33,6 +38,39 @@
 #include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_searcher.h"
 #include "tests/test_util.h"
+
+// Restrict the single aligned allocation failure to a worker running
+// the Lloyd batch. Other test cases use the normal aligned allocator.
+namespace {
+thread_local bool driving_workers = false;
+std::atomic<size_t> refused_worker_size{0};
+
+size_t AllocationWithHeader(size_t bytes) {
+  return bytes + sizeof(size_t) +
+         sizeof(zvec::ailego::ProcessRssBudget::MaterializationStamp);
+}
+}  // namespace
+
+void *operator new(size_t size, std::align_val_t alignment) {
+  if (!driving_workers && size && refused_worker_size.load() == size) {
+    size_t expected = size;
+    if (refused_worker_size.compare_exchange_strong(expected, 0))
+      throw std::bad_alloc();
+  }
+  void *memory =
+      ailego_aligned_malloc(size ? size : 1, static_cast<size_t>(alignment));
+  if (!memory) throw std::bad_alloc();
+  return memory;
+}
+
+void operator delete(void *memory, std::align_val_t) noexcept {
+  ailego_aligned_free(memory);
+}
+
+void operator delete(void *memory, size_t,
+                     std::align_val_t alignment) noexcept {
+  ::operator delete(memory, alignment);
+}
 
 namespace zvec::core_interface {
 namespace {
@@ -775,6 +813,43 @@ INSTANTIATE_TEST_SUITE_P(
                                      MetricType::kInnerProduct,
                                      MetricType::kCosine),
                      testing::Bool()));
+
+class IVFLloydStatusTest : public IVFPqTest {};
+
+TEST_P(IVFLloydStatusTest, WorkerAllocationFailureCanRetry) {
+  auto index =
+      IndexFactory::CreateAndInitIndex(*param(std::get<0>(GetParam()) >= 0));
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path_, {storage(), true}));
+  for (uint32_t i = 0; i < kPqCount; ++i)
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{vectors_[i].data()}}, i));
+  {
+    // Only the worker's reverse transpose of a full 32-row Lloyd batch.
+    driving_workers = true;
+    refused_worker_size =
+        AllocationWithHeader(32 * kPqDimension * sizeof(float));
+    auto restore = ailego::ScopeGuard::Make([] {
+      refused_worker_size = 0;
+      driving_workers = false;
+    });
+    EXPECT_EQ(core::IndexError_NoMemory, index->train());
+    ASSERT_EQ(0u, refused_worker_size.load());
+  }
+  ASSERT_EQ(0, index->train());
+  EXPECT_EQ(kPqCount, index->get_doc_count());
+  auto query = IVFQueryParamBuilder().with_nprobe(3).with_topk(kPqTopK).build();
+  SearchResult result;
+  ASSERT_EQ(0, index->search(VectorData{DenseVector{vectors_[7].data()}}, query,
+                             &result));
+  EXPECT_EQ(kPqTopK, result.doc_list_.size());
+  ASSERT_EQ(0, index->close());
+}
+
+INSTANTIATE_TEST_SUITE_P(Turbo, IVFLloydStatusTest,
+                         testing::Combine(testing::Values(-1, 0, 4, 8),
+                                          testing::Values(false),
+                                          testing::Values(MetricType::kL2sq),
+                                          testing::Bool()));
 
 TEST(IVFPqStorage, PackedBlocksAcrossPages) {
   const std::string path = "ivf_pq_cross_page.index";
