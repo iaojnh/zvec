@@ -21,6 +21,7 @@
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <turbo/quantizer/pq_int4_quantizer/pq_int4_quantizer.h>
 #include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
@@ -1605,6 +1606,96 @@ TEST_F(IVFBuilderTest, ExplicitPagingUsesInstanceFactoryAndPropagatesFailure) {
     EXPECT_EQ(result, builder.build(threads_, holder_));
     EXPECT_GT(calls.load(), 0u);
   }
+}
+
+TEST(IVFQuantizerBuild, Pq4RetriesWithoutChargingAnSdcTable) {
+  struct CountingPq4 : turbo::PqInt4Quantizer {
+    int train_for_encoding(IndexHolder::Pointer holder, int threads) override {
+      ++calls;
+      return PqInt4Quantizer::train_for_encoding(std::move(holder), threads);
+    }
+    int calls{0};
+  };
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  constexpr uint32_t kDim = 128;
+  constexpr uint32_t kTopK = 5;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  Params qp;
+  qp.set("num_chunk", kDim);
+  qp.set("thread_count", 1U);
+  meta.set_quantizer("PqInt4Quantizer", 0, qp);
+  auto q = std::make_shared<CountingPq4>();
+  ASSERT_EQ(0, q->set_budget_memory(true));
+  ASSERT_EQ(0, q->init(meta, qp));
+
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+  std::mt19937 gen(2026);
+  for (size_t i = 0; i < 64; ++i) {
+    NumericalVector<float> row(kDim);
+    for (size_t j = 0; j < kDim; ++j) row[j] = (gen() % 1000) * 0.001f;
+    ASSERT_TRUE(holder->emplace(i, row));
+  }
+  Params params;
+  params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+  params.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
+  params.set(PARAM_IVF_BUILDER_THREAD_COUNT, 1U);
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(meta, params, q));
+  ASSERT_EQ(0, builder.train(nullptr, holder));
+
+  // init() already owns the codebook. Fail inside PQ training, then retry
+  // with room for the encoding model but not the 128 KiB centroid-pair table.
+  constexpr size_t kRoom = 96UL << 10;
+  ASSERT_GT(pool.available(), kRoom);
+  ailego::MemoryReservation filler;
+  filler.add(pool.available() - kRoom);
+  const size_t before = pool.external_used();
+  {
+    ailego::MemoryReservation extra;
+    extra.add(kRoom - (4UL << 10));
+    ASSERT_EQ(IndexError_NoMemory, builder.build(nullptr, holder));
+    EXPECT_EQ(1, q->calls);
+  }
+  ASSERT_EQ(before, pool.external_used());
+  ASSERT_EQ(0, builder.build(nullptr, holder));
+  EXPECT_EQ(2, q->calls);
+  EXPECT_LT(pool.external_used() - before, 128UL << 10);
+
+  const std::string path = "./ivf_pq4_encoding_only.idx";
+  auto cleanup =
+      ailego::ScopeGuard::Make([&] { ailego::File::RemovePath(path); });
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+  EXPECT_EQ(holder->count(), builder.stats().dumped_count());
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(path, false));
+  auto searcher = IndexFactory::CreateSearcher("IVFSearcher");
+  ASSERT_NE(nullptr, searcher);
+  Params search_params;
+  search_params.set(PARAM_IVF_SEARCHER_NPROBE, 4U);
+  search_params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
+  ASSERT_EQ(0, searcher->init(search_params));
+  ASSERT_EQ(0, searcher->load(storage, nullptr));
+  auto ctx = searcher->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ctx->set_topk(kTopK);
+  auto iter = holder->create_iterator();
+  ASSERT_TRUE(iter->is_valid());
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+  ASSERT_EQ(0, searcher->search_impl(iter->data(), qmeta, ctx));
+  ASSERT_EQ(kTopK, ctx->result().size());
+  EXPECT_EQ(0U, ctx->result().front().key());
 }
 
 TEST(IVFQuantizerDump, StreamsWithoutStringAndRejectsShortWrites) {

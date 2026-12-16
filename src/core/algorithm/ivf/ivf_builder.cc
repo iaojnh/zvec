@@ -1068,7 +1068,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
 int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
   if (turbo_quantizer_) {
     if (turbo_quantizer_->require_train()) {
-      int ret = turbo_quantizer_->train(
+      int ret = turbo_quantizer_->train_for_encoding(
           source_holder_ ? source_holder_ : holder_, thread_count_);
       ivf_check_with_msg(ret, "Failed to train Turbo IVF posting quantizer");
     }
