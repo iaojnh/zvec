@@ -40,12 +40,18 @@ using SmallInnerProductKmeans =
 using SmallInnerProductKmc2Generator =
     turbo::Kmc2CentroidsGenerator<SmallInnerProductKmeans, ailego::ThreadPool>;
 
+struct LloydPoolScope {
+  ailego::MemoryLimitPool &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ~LloydPoolScope() {
+    EXPECT_EQ(0, pool.init(previous));
+  }
+};
+
 TEST(KmeansContext, ResetsWithinSingleRoundBudget) {
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t previous_capacity = pool.capacity();
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
   ASSERT_EQ(0, pool.init(16UL << 20));
-  auto restore = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
   ailego::MemoryReservation filler;
   ASSERT_GT(pool.available(), 192UL << 10);
   filler.add(pool.available() - (192UL << 10));
@@ -103,11 +109,9 @@ class TestLloydMatrix : public ailego::LloydClusterMatrixStorage {
 };
 
 TEST(LloydMatrix, ChargesOnlyLiveBatchesAndPreservesLayout) {
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t previous = pool.capacity();
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
   ASSERT_EQ(0, pool.init(16UL << 20));
-  auto restore = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous)); });
   ailego::ThreadPool threads(1, false);
   constexpr size_t dim = 256;
   const size_t baseline = pool.external_used();
@@ -203,11 +207,9 @@ TEST(LloydMatrix, RejectsOverBudgetBatchesAndReleasesScratch) {
   using Algorithm = turbo::NumericalKmeans<float, ailego::ThreadPool>;
   constexpr size_t dim = 256;
   constexpr size_t batch = Algorithm::BatchCount * dim * sizeof(float);
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t previous = pool.capacity();
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
   ASSERT_EQ(0, pool.init(16UL << 20));
-  auto restore = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous)); });
   ailego::ThreadPool threads(1, false);
   const size_t baseline = pool.external_used();
   std::array<float, dim> row{};
@@ -257,11 +259,9 @@ TEST(LloydBudget, ChargesCentroidsTransposeAndKmc2Benches) {
   constexpr size_t kCentroidsBytes = kCentroids * kDim * sizeof(float);
   constexpr size_t kBenchesBytes = kChainLen * kDim * sizeof(float);
 
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t previous = pool.capacity();
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
   ASSERT_EQ(0, pool.init(16UL << 20));
-  auto restore = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous)); });
   ailego::ThreadPool threads(2, false);
   const size_t baseline = pool.external_used();
 
@@ -340,11 +340,9 @@ TEST(LloydBudget, PagedPqTrainingEnforcesLloydCentroidBudgetAndRetry) {
   // Reproduces PQ8 4096-dim, 1-chunk, 256-centroid budget accounting:
   // PQ centroids_ (4 MiB) + Lloyd accumulators (8 MiB) + Lloyd centroids_
   // (4 MiB) + Lloyd centroids_matrix_ (4 MiB) = >= 20 MiB live simultaneously.
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t previous = pool.capacity();
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
   ASSERT_EQ(0, pool.init(28UL << 20));
-  auto restore = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous)); });
 
   // Single-chunk large-dim test via NumericalKmeans with 256 centroids x 4096.
   using Algorithm = turbo::NumericalKmeans<float, ailego::ThreadPool>;

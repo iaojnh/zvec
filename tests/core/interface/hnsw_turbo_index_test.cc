@@ -2144,6 +2144,40 @@ struct ObservedPqIndex : HNSWIndex {
   std::shared_ptr<ObservedPq> pq{std::make_shared<ObservedPq>()};
 };
 
+struct PqStatusInputs {
+  explicit PqStatusInputs(std::string target) : path(std::move(target)) {}
+  static Index::Pointer NewFlat(MetricType metric) {
+    return IndexFactory::CreateAndInitIndex(
+        *FlatIndexParamBuilder()
+             .with_dimension(kDimension)
+             .with_data_type(DataType::DT_FP32)
+             .with_metric_type(metric)
+             .build());
+  }
+
+  void Open(Index::Pointer &raw, MetricType metric, size_t count) {
+    ASSERT_EQ(0, pool.init(256UL << 20));
+    raw = NewFlat(metric);
+    ASSERT_NE(nullptr, raw);
+    ASSERT_EQ(0, raw->open(path + ".raw",
+                           {StorageOptions::StorageType::kMMAP, true}));
+    vectors = RandomVectors(count);
+    ASSERT_NO_FATAL_FAILURE(AddVectors(raw.get(), vectors));
+  }
+
+  ~PqStatusInputs() {
+    for (const auto *suffix : {"", ".raw", ".a", ".b", ".out"})
+      zvec::test_util::RemoveTestFiles(path + suffix);
+    EXPECT_EQ(0, pool.init(previous));
+  }
+
+  const std::string path;
+  std::vector<std::vector<float>> vectors;
+  zvec::ailego::MemoryLimitPool &pool =
+      zvec::ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+};
+
 template <class Pq>
 void CheckPqReadStatus(int bits) {
   using namespace zvec;
@@ -2178,33 +2212,18 @@ void CheckPqReadStatus(int bits) {
   };
   using TestIndex = ObservedPqIndex<ObservedPq>;
 
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(256UL << 20));
-  const std::string raw_path = "hnsw_pq_status_raw.index";
-  const std::string pq_path = "hnsw_pq_status_target.index";
-  auto cleanup = ailego::ScopeGuard::Make([&] {
-    test_util::RemoveTestFiles(pq_path);
-    test_util::RemoveTestFiles(raw_path);
-    EXPECT_EQ(0, pool.init(previous));
-  });
+  PqStatusInputs inputs{"hnsw_pq_status_target.index"};
+  Index::Pointer raw;
+  ASSERT_NO_FATAL_FAILURE(inputs.Open(raw, MetricType::kCosine, 300));
+  const auto &vectors = inputs.vectors;
+  const auto &path = inputs.path;
   constexpr auto kStorage = StorageOptions::StorageType::kMMAP;
-  auto flat_param = FlatIndexParamBuilder()
-                        .with_dimension(kDimension)
-                        .with_data_type(DataType::DT_FP32)
-                        .with_metric_type(MetricType::kCosine)
-                        .build();
-  auto raw = IndexFactory::CreateAndInitIndex(*flat_param);
-  ASSERT_NE(nullptr, raw);
-  ASSERT_EQ(0, raw->open(raw_path, {kStorage, true}));
-  auto vectors = RandomVectors(300);
-  AddVectors(raw.get(), vectors);
   auto param = MakeDefaultParam(MetricType::kCosine);
   param->quantizer_param = PqQuantizerParam(4, bits, false).clone();
   auto graph = std::make_shared<TestIndex>();
   auto &index = *graph;
   ASSERT_EQ(0, index.init(*param));
-  ASSERT_EQ(0, index.open(pq_path, {kStorage, true}));
+  ASSERT_EQ(0, index.open(path, {kStorage, true}));
   ASSERT_EQ(0, index.merge({raw}, IndexFilter()));
 
   auto &pq = *index.pq;
@@ -2304,26 +2323,11 @@ void CheckPqWriteStatus(int bits, StorageOptions::StorageType storage) {
     std::function<int()> inject;
   };
 
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(256UL << 20));
-  const std::string raw_path = "pq_write_source.index";
-  const std::string path = "pq_write_target.index";
-  auto cleanup = ailego::ScopeGuard::Make([&] {
-    test_util::RemoveTestFiles(path);
-    test_util::RemoveTestFiles(raw_path);
-    EXPECT_EQ(0, pool.init(previous));
-  });
-  auto flat = FlatIndexParamBuilder()
-                  .with_dimension(kDimension)
-                  .with_data_type(DataType::DT_FP32)
-                  .with_metric_type(MetricType::kCosine)
-                  .build();
-  auto raw = IndexFactory::CreateAndInitIndex(*flat);
-  ASSERT_NE(nullptr, raw);
-  ASSERT_EQ(0, raw->open(raw_path, {StorageOptions::StorageType::kMMAP, true}));
-  auto vectors = RandomVectors(1100);
-  ASSERT_NO_FATAL_FAILURE(AddVectors(raw.get(), vectors));
+  PqStatusInputs inputs{"pq_write_target.index"};
+  Index::Pointer raw;
+  ASSERT_NO_FATAL_FAILURE(inputs.Open(raw, MetricType::kCosine, 1100));
+  const auto &vectors = inputs.vectors;
+  const auto &path = inputs.path;
   auto param = MakeDefaultParam(MetricType::kCosine);
   param->quantizer_param = PqQuantizerParam(4, bits, false).clone();
   ObservedPqIndex<ObservedPq> index;
@@ -2415,29 +2419,15 @@ void CheckMergeDecodeScratch(int bits) {
     mutable size_t decoded{0};
     mutable const float *scratch{nullptr};
   };
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(256UL << 20));
-  const std::string path = "pq_decode_merge.index";
-  auto cleanup = ailego::ScopeGuard::Make([&] {
-    for (const auto *suffix : {".raw", ".a", ".b", ".out"})
-      test_util::RemoveTestFiles(path + suffix);
-    EXPECT_EQ(0, pool.init(previous));
-  });
-  auto config = FlatIndexParamBuilder()
-                    .with_dimension(kDimension)
-                    .with_data_type(DataType::DT_FP32)
-                    .with_metric_type(MetricType::kL2sq)
-                    .build();
-  auto raw = IndexFactory::CreateAndInitIndex(*config);
-  auto out = IndexFactory::CreateAndInitIndex(*config);
-  ASSERT_NE(nullptr, raw);
-  ASSERT_NE(nullptr, out);
+  PqStatusInputs inputs{"pq_decode_merge.index"};
+  Index::Pointer raw;
+  ASSERT_NO_FATAL_FAILURE(inputs.Open(raw, MetricType::kL2sq, 300));
+  const auto &vectors = inputs.vectors;
+  const auto &path = inputs.path;
   constexpr auto storage = StorageOptions::StorageType::kMMAP;
-  ASSERT_EQ(0, raw->open(path + ".raw", {storage, true}));
+  auto out = PqStatusInputs::NewFlat(MetricType::kL2sq);
+  ASSERT_NE(nullptr, out);
   ASSERT_EQ(0, out->open(path + ".out", {storage, true}));
-  auto vectors = RandomVectors(300);
-  ASSERT_NO_FATAL_FAILURE(AddVectors(raw.get(), vectors));
   auto param = MakeDefaultParam(MetricType::kL2sq);
   PqQuantizerParam pq(4, bits, true);
   pq.opq_iter = pq.opq_pq_iter = 1;

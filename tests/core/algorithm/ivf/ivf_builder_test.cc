@@ -1573,12 +1573,73 @@ TEST(IVFTurboConfiguration, RejectsColumnOrderAndLegacyPostingQuantization) {
   }
 }
 
-TEST_F(IVFBuilderTest, ExplicitPagingUsesInstanceFactoryAndPropagatesFailure) {
-  auto &pool = ailego::MemoryLimitPool::get_instance();
+namespace {
+struct RestorePqPool {
+  ailego::MemoryLimitPool &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(32UL << 20));
-  auto restore = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  ~RestorePqPool() {
+    EXPECT_EQ(0, pool.init(previous));
+  }
+};
+
+Params PqBuilderParams() {
+  Params params;
+  params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+  params.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
+  params.set(PARAM_IVF_BUILDER_THREAD_COUNT, 1U);
+  return params;
+}
+
+void DumpPqIndex(IVFBuilder &builder, const std::string &path, size_t count) {
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+  EXPECT_EQ(count, builder.stats().dumped_count());
+}
+
+void CheckPqIndex(const std::string &path, const void *query, uint32_t dim,
+                  uint64_t key, size_t max_rank,
+                  const std::string *expected = nullptr) {
+  constexpr uint32_t kTopK = 5;
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(path, false));
+  if (expected) {
+    auto segment = storage->get(IVF_TURBO_QUANTIZER_SEG_ID);
+    ASSERT_NE(nullptr, segment);
+    ASSERT_EQ(expected->size(), segment->data_size());
+    IndexStorage::MemoryBlock bytes;
+    ASSERT_EQ(expected->size(), segment->read(0, bytes, expected->size()));
+    EXPECT_EQ(0, std::memcmp(expected->data(), bytes.data(), expected->size()));
+  }
+  auto searcher = IndexFactory::CreateSearcher("IVFSearcher");
+  ASSERT_NE(nullptr, searcher);
+  Params search_params;
+  search_params.set(PARAM_IVF_SEARCHER_NPROBE, 4U);
+  search_params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
+  ASSERT_EQ(0, searcher->init(search_params));
+  ASSERT_EQ(0, searcher->load(storage, nullptr));
+  auto ctx = searcher->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ctx->set_topk(kTopK);
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  ASSERT_EQ(0, searcher->search_impl(query, qmeta, ctx));
+  ASSERT_EQ(kTopK, ctx->result().size());
+  size_t rank = 0;
+  for (const auto &doc : ctx->result()) {
+    if (++rank > max_rank) break;
+    if (doc.key() == key) return;
+  }
+  FAIL() << "Missing key " << key << " in top " << max_rank;
+}
+}  // namespace
+
+TEST_F(IVFBuilderTest, ExplicitPagingUsesInstanceFactoryAndPropagatesFailure) {
+  RestorePqPool restore;
+  ASSERT_EQ(0, restore.pool.init(32UL << 20));
   using Storage = std::shared_ptr<ailego::LloydClusterMatrixStorage>;
   static std::atomic<size_t> calls{0};
   static int failure;
@@ -1616,13 +1677,10 @@ TEST(IVFQuantizerBuild, Pq4RetriesWithoutChargingAnSdcTable) {
     }
     int calls{0};
   };
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t previous = pool.capacity();
+  RestorePqPool restore;
+  auto &pool = restore.pool;
   ASSERT_EQ(0, pool.init(32UL << 20));
-  auto restore =
-      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   constexpr uint32_t kDim = 128;
-  constexpr uint32_t kTopK = 5;
   IndexMeta meta(IndexMeta::DT_FP32, kDim);
   meta.set_metric("SquaredEuclidean", 0, Params());
   Params qp;
@@ -1641,12 +1699,8 @@ TEST(IVFQuantizerBuild, Pq4RetriesWithoutChargingAnSdcTable) {
     for (size_t j = 0; j < kDim; ++j) row[j] = (gen() % 1000) * 0.001f;
     ASSERT_TRUE(holder->emplace(i, row));
   }
-  Params params;
-  params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
-  params.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
-  params.set(PARAM_IVF_BUILDER_THREAD_COUNT, 1U);
   IVFBuilder builder;
-  ASSERT_EQ(0, builder.init(meta, params, q));
+  ASSERT_EQ(0, builder.init(meta, PqBuilderParams(), q));
   ASSERT_EQ(0, builder.train(nullptr, holder));
 
   // init() already owns the codebook. Fail inside PQ training, then retry
@@ -1670,32 +1724,10 @@ TEST(IVFQuantizerBuild, Pq4RetriesWithoutChargingAnSdcTable) {
   const std::string path = "./ivf_pq4_encoding_only.idx";
   auto cleanup =
       ailego::ScopeGuard::Make([&] { ailego::File::RemovePath(path); });
-  auto dumper = IndexFactory::CreateDumper("FileDumper");
-  ASSERT_NE(nullptr, dumper);
-  ASSERT_EQ(0, dumper->create(path));
-  ASSERT_EQ(0, builder.dump(dumper));
-  ASSERT_EQ(0, dumper->close());
-  EXPECT_EQ(holder->count(), builder.stats().dumped_count());
-  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
-  ASSERT_NE(nullptr, storage);
-  ASSERT_EQ(0, storage->init(Params()));
-  ASSERT_EQ(0, storage->open(path, false));
-  auto searcher = IndexFactory::CreateSearcher("IVFSearcher");
-  ASSERT_NE(nullptr, searcher);
-  Params search_params;
-  search_params.set(PARAM_IVF_SEARCHER_NPROBE, 4U);
-  search_params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
-  ASSERT_EQ(0, searcher->init(search_params));
-  ASSERT_EQ(0, searcher->load(storage, nullptr));
-  auto ctx = searcher->create_context();
-  ASSERT_NE(nullptr, ctx);
-  ctx->set_topk(kTopK);
+  ASSERT_NO_FATAL_FAILURE(DumpPqIndex(builder, path, holder->count()));
   auto iter = holder->create_iterator();
   ASSERT_TRUE(iter->is_valid());
-  IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
-  ASSERT_EQ(0, searcher->search_impl(iter->data(), qmeta, ctx));
-  ASSERT_EQ(kTopK, ctx->result().size());
-  EXPECT_EQ(0U, ctx->result().front().key());
+  CheckPqIndex(path, iter->data(), kDim, 0, 1);
 }
 
 TEST(IVFQuantizerDump, StreamsWithoutStringAndRejectsShortWrites) {
@@ -1767,14 +1799,8 @@ class IVFTurboBudgetedDumpTest
 
 TEST_P(IVFTurboBudgetedDumpTest,
        BudgetedEncodeReturnsNoMemoryWithoutThrowAndRetriesCleanly) {
-  struct RestorePool {
-    ~RestorePool() {
-      EXPECT_EQ(0, ailego::MemoryLimitPool::get_instance().init(prev_cap));
-    }
-    const size_t prev_cap{ailego::MemoryLimitPool::get_instance().capacity()};
-  } restore_pool;
-
-  auto &pool = ailego::MemoryLimitPool::get_instance();
+  RestorePqPool restore;
+  auto &pool = restore.pool;
   ASSERT_EQ(0, pool.init(32UL << 20));
 
   const auto &[quantizer_name, metric_name] = GetParam();
@@ -1816,10 +1842,7 @@ TEST_P(IVFTurboBudgetedDumpTest,
     ASSERT_TRUE(holder->emplace(key, row));
   }
 
-  ailego::Params builder_params;
-  builder_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
-  builder_params.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
-  builder_params.set(PARAM_IVF_BUILDER_THREAD_COUNT, 1U);
+  auto builder_params = PqBuilderParams();
   builder_params.set(PARAM_IVF_BUILDER_BLOCK_VECTOR_COUNT, 16U);
 
   IVFBuilder builder;
@@ -1831,14 +1854,10 @@ TEST_P(IVFTurboBudgetedDumpTest,
       "./ivf_budgeted_dump_fail_" + quantizer_name + "_" + metric_name + ".idx";
   const std::string ok_path =
       "./ivf_budgeted_dump_ok_" + quantizer_name + "_" + metric_name + ".idx";
-  struct RemoveFiles {
-    std::string a;
-    std::string b;
-    ~RemoveFiles() {
-      ailego::File::RemovePath(a);
-      ailego::File::RemovePath(b);
-    }
-  } cleanup{fail_path, ok_path};
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    ailego::File::RemovePath(fail_path);
+    ailego::File::RemovePath(ok_path);
+  });
 
   const size_t used_before = pool.used();
   {
@@ -1864,12 +1883,7 @@ TEST_P(IVFTurboBudgetedDumpTest,
     ASSERT_GT(pool.available(), kRoom);
     ailego::MemoryReservation filler;
     filler.add(pool.available() - kRoom);
-    auto dumper = IndexFactory::CreateDumper("FileDumper");
-    ASSERT_NE(nullptr, dumper);
-    ASSERT_EQ(0, dumper->create(ok_path));
-    ASSERT_EQ(0, builder.dump(dumper));
-    ASSERT_EQ(0, dumper->close());
-    EXPECT_EQ(kVectorCount, builder.stats().dumped_count());
+    ASSERT_NO_FATAL_FAILURE(DumpPqIndex(builder, ok_path, kVectorCount));
     ASSERT_EQ(0, quantizer->serialize(&expected));
     ASSERT_EQ(quantizer->serialized_size(), expected.size());
     if (quantizer_name == "PqInt8Quantizer") {
@@ -1878,40 +1892,7 @@ TEST_P(IVFTurboBudgetedDumpTest,
     }
   }
 
-  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
-  ASSERT_NE(nullptr, storage);
-  ASSERT_EQ(0, storage->init(ailego::Params()));
-  ASSERT_EQ(0, storage->open(ok_path, false));
-  auto segment = storage->get(IVF_TURBO_QUANTIZER_SEG_ID);
-  ASSERT_NE(nullptr, segment);
-  ASSERT_EQ(expected.size(), segment->data_size());
-  IndexStorage::MemoryBlock bytes;
-  ASSERT_EQ(expected.size(), segment->read(0, bytes, expected.size()));
-  EXPECT_EQ(0, std::memcmp(expected.data(), bytes.data(), expected.size()));
-
-  auto searcher = IndexFactory::CreateSearcher("IVFSearcher");
-  ASSERT_NE(nullptr, searcher);
-  ailego::Params search_params;
-  search_params.set(PARAM_IVF_SEARCHER_NPROBE, 4U);
-  search_params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
-  ASSERT_EQ(0, searcher->init(search_params));
-  ASSERT_EQ(0, searcher->load(storage, IndexMetric::Pointer()));
-
-  auto ctx = searcher->create_context();
-  ASSERT_NE(nullptr, ctx);
-  ctx->set_topk(kTopK);
-  IndexQueryMeta qmeta(IndexMeta::DataType::DT_FP32, kDimension);
-  ASSERT_EQ(0, searcher->search_impl(query.data(), qmeta, ctx));
-  const auto &result = ctx->result();
-  ASSERT_EQ(kTopK, result.size());
-  bool found_self = false;
-  for (const auto &doc : result) {
-    if (doc.key() == kQueryKey) {
-      found_self = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(found_self);
+  CheckPqIndex(ok_path, query.data(), kDimension, kQueryKey, kTopK, &expected);
 }
 
 INSTANTIATE_TEST_SUITE_P(

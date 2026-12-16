@@ -1084,115 +1084,78 @@ TEST(IVFPqValidation, InvalidParameters) {
 
 using IVFPqSmallPoolCase = std::tuple<int, StorageOptions::StorageType>;
 
-class IVFPqSmallPoolTest : public testing::TestWithParam<IVFPqSmallPoolCase> {};
-
-TEST_P(IVFPqSmallPoolTest, DefaultUnpagedTrainingWithSamplesLargerThanPool) {
-  // 17,408 x 512 FP32 = 34 MiB of PQ training samples under a 32 MiB pool.
-  // Compatibility before automatic paging is connected to IVFIndex. Leave
-  // the training policy unset. IVFBuilder tests exercise explicit paging.
-  constexpr uint32_t kDim = 512;
-  constexpr uint32_t kDocs = 17408;
-  constexpr uint32_t kChunks = 16;
-  constexpr size_t kPoolBytes = 32UL << 20;
-
-  const int mode = std::get<0>(GetParam());
-  const auto storage = std::get<1>(GetParam());
-
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t previous_capacity = pool.capacity();
-  ASSERT_EQ(0, pool.init(kPoolBytes));
-  auto restore_pool = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
-
-  const std::string path =
-      "ivf_pq_small_pool_" + std::to_string(mode) + "_" +
-      std::to_string(static_cast<int>(storage)) + ".index";
-  struct Cleanup {
-    std::string path;
-    ~Cleanup() {
-      test_util::RemoveTestFiles(path);
-    }
-  } cleanup{path};
-
-  PqQuantizerParam pq(kChunks, mode == 8 ? 8 : 4);
-  pq.fast_scan = (mode == 0);
-  pq.enable_rotate = false;
-  auto config = IVFIndexParamBuilder()
-                    .with_dimension(kDim)
-                    .with_data_type(DataType::DT_FP32)
-                    .with_metric_type(MetricType::kL2sq)
-                    .with_n_list(16)
-                    .with_n_iters(2)
-                    .with_quantizer_param(pq)
-                    .build();
-
-  auto index = IndexFactory::CreateAndInitIndex(*config);
-  ASSERT_NE(nullptr, index);
-  ASSERT_EQ(0, index->open(path, {storage, true}));
-
-  std::mt19937 rng(7070);
-  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-  std::vector<float> first_row(kDim);
-  std::vector<float> row(kDim);
-  for (uint32_t id = 0; id < kDocs; ++id) {
-    const float base = static_cast<float>(id % 16) * 2.0f;
-    for (uint32_t d = 0; d < kDim; ++d) {
-      row[d] = base + dist(rng) * 0.1f;
-    }
-    if (id == 0) first_row = row;
-    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+class IVFPqSmallPoolTest : public testing::TestWithParam<IVFPqSmallPoolCase> {
+ protected:
+  void TearDown() override {
+    EXPECT_EQ(0, pool.init(previous));
   }
-  ASSERT_EQ(0, index->train());
-  ASSERT_EQ(0, index->close());
 
-  auto reopened = IndexFactory::CreateAndInitIndex(*config);
-  ASSERT_NE(nullptr, reopened);
-  ASSERT_EQ(0, reopened->open(path, {storage, false}));
-  auto query = IVFQueryParamBuilder().with_topk(5).with_nprobe(4).build();
-  SearchResult result;
-  ASSERT_EQ(0, reopened->search(VectorData{DenseVector{first_row.data()}},
-                                query, &result));
-  ASSERT_EQ(5u, result.doc_list_.size());
-  ASSERT_EQ(0, reopened->close());
-}
-
-TEST_P(IVFPqSmallPoolTest, SamplingLimitFitsTightPool) {
-  const auto [mode, storage] = GetParam();
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t previous = pool.capacity();
-  auto restore = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, pool.init(previous)); });
-  constexpr uint32_t kDim = 8;
-  PqQuantizerParam pq(2, mode == 8 ? 8 : 4);
-  pq.fast_scan = mode == 0;
-  pq.enable_rotate = false;
-  auto config = IVFIndexParamBuilder()
-                    .with_dimension(kDim)
-                    .with_data_type(DataType::DT_FP32)
-                    .with_metric_type(MetricType::kL2sq)
-                    .with_n_list(4)
-                    .with_n_iters(2)
-                    .with_quantizer_param(pq)
-                    .build();
-  for (uint32_t count : {65535U, 65536U, 65537U}) {
-    SCOPED_TRACE(count);
-    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(10UL << 20));
-    const std::string path = "ivf_sampling_" + std::to_string(mode) + "_" +
+  template <typename Generate>
+  void Build(uint32_t count, uint32_t dim, uint32_t chunks, uint32_t lists,
+             Generate generate) {
+    const auto [mode, storage] = GetParam();
+    const std::string path = "ivf_pq_small_pool_" + std::to_string(mode) + "_" +
                              std::to_string(static_cast<int>(storage)) + "_" +
                              std::to_string(count) + ".index";
-    auto cleanup = ailego::ScopeGuard::Make(
-        [&] { test_util::RemoveTestFiles(path); });
+    auto cleanup =
+        ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+
+    PqQuantizerParam pq(chunks, mode == 8 ? 8 : 4);
+    pq.fast_scan = mode == 0;
+    pq.enable_rotate = false;
+    auto config = IVFIndexParamBuilder()
+                      .with_dimension(dim)
+                      .with_data_type(DataType::DT_FP32)
+                      .with_metric_type(MetricType::kL2sq)
+                      .with_n_list(lists)
+                      .with_n_iters(2)
+                      .with_quantizer_param(pq)
+                      .build();
     auto index = IndexFactory::CreateAndInitIndex(*config);
     ASSERT_NE(nullptr, index);
     ASSERT_EQ(0, index->open(path, {storage, true}));
-    std::mt19937 rng(123);
-    std::array<float, kDim> row;
+    std::vector<float> first, row(dim);
     for (uint32_t id = 0; id < count; ++id) {
-      for (auto &value : row) value = (rng() % 10000) * 0.0001f;
+      for (auto &value : row) value = generate(id);
+      if (id == 0) first = row;
       ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
     }
     ASSERT_EQ(0, index->train());
     ASSERT_EQ(0, index->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*config);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(path, {storage, false}));
+    auto query = IVFQueryParamBuilder().with_topk(5).with_nprobe(4).build();
+    SearchResult result;
+    ASSERT_EQ(0, reopened->search(VectorData{DenseVector{first.data()}}, query,
+                                  &result));
+    ASSERT_EQ(5u, result.doc_list_.size());
+    ASSERT_EQ(0, reopened->close());
+  }
+
+  ailego::MemoryLimitPool &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+};
+
+TEST_P(IVFPqSmallPoolTest, DefaultUnpagedTrainingWithSamplesLargerThanPool) {
+  // 34 MiB of samples. Keep the default unpaged policy until IVFIndex
+  // enables automatic paging. IVFBuilder covers explicit paging separately.
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  std::mt19937 rng(7070);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  Build(17408, 512, 16, 16, [&](uint32_t id) {
+    return static_cast<float>(id % 16) * 2.0f + dist(rng) * 0.1f;
+  });
+}
+
+TEST_P(IVFPqSmallPoolTest, SamplingLimitFitsTightPool) {
+  for (uint32_t count : {65535U, 65536U, 65537U}) {
+    SCOPED_TRACE(count);
+    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(10UL << 20));
+    std::mt19937 rng(123);
+    ASSERT_NO_FATAL_FAILURE(Build(
+        count, 8, 2, 4, [&](uint32_t) { return (rng() % 10000) * 0.0001f; }));
   }
 }
 
