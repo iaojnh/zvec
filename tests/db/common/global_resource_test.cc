@@ -33,6 +33,7 @@ TEST(GlobalResource, UsesEffectiveCountsAndDisablesBindingByDefault) {
 
   const auto status = GlobalConfig::Instance().initialize(config);
   ASSERT_TRUE(status.ok()) << status.message();
+  EXPECT_EQ(0u, ailego::MemoryLimitPool::get_instance().process_rss_limit());
   EXPECT_FALSE(GlobalConfig::Instance().query_thread_binding());
   EXPECT_FALSE(GlobalConfig::Instance().optimize_thread_binding());
 
@@ -60,7 +61,7 @@ TEST(GlobalResource, RocksdbAllowanceIsChargedOnce) {
   EXPECT_GT(manager->buffer_size(), 0u);
   EXPECT_LT(manager->buffer_size(), cache->GetCapacity());
   EXPECT_EQ(GlobalConfig::Instance().memory_limit_bytes(), pool.capacity());
-  EXPECT_EQ(pool.capacity(), pool.process_rss_limit());
+  EXPECT_EQ(0u, pool.process_rss_limit());
   EXPECT_EQ(cache->GetCapacity(), pool.external_used());
 
   // A second initialization must neither allocate another cache nor make
@@ -73,9 +74,34 @@ TEST(GlobalResource, RocksdbAllowanceIsChargedOnce) {
   EXPECT_FALSE(pool.try_charge_external(pool.capacity() - pool.used() + 1));
 }
 
+TEST(GlobalResource, SwitchingModesKeepsOneRocksdbAllowance) {
+  auto &resources = GlobalResource::Instance();
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ASSERT_TRUE(resources.initialize_memory().ok());
+  const auto cache = resources.rocksdb_cache();
+  const auto charge = pool.external_used();
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    GlobalResource::CollectionLease first, second;
+    ASSERT_TRUE(first.acquire(true).ok());
+    EXPECT_EQ(0u, pool.process_rss_limit());
+    EXPECT_FALSE(second.acquire(false).ok());
+    first.reset();
+    ASSERT_TRUE(first.acquire(false).ok());
+    ASSERT_TRUE(second.acquire(false).ok());
+    EXPECT_EQ(pool.capacity(), pool.process_rss_limit());
+    first.reset();
+    EXPECT_EQ(pool.capacity(), pool.process_rss_limit());
+    second.reset();
+    EXPECT_EQ(0u, pool.process_rss_limit());
+    EXPECT_EQ(cache, resources.rocksdb_cache());
+    EXPECT_EQ(charge, pool.external_used());
+  }
+}
+
 TEST(GlobalResource, PressureReclaimsOnlyUnpinnedRocksdbEntries) {
   auto &resources = GlobalResource::Instance();
-  ASSERT_TRUE(resources.initialize_memory().ok());
+  GlobalResource::CollectionLease lease;
+  ASSERT_TRUE(lease.acquire(false).ok());
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto cache = resources.rocksdb_cache();
   static const rocksdb::Cache::CacheItemHelper helper;

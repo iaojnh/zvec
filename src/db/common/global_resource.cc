@@ -36,8 +36,18 @@ int CacheShardBits(size_t capacity) {
 
 }  // namespace
 
-Status GlobalResource::initialize_memory(uint64_t limit) {
+Status GlobalResource::initialize_memory(uint64_t limit, bool explicit_limit) {
   std::lock_guard<std::mutex> lock(memory_mutex_);
+  if (explicit_limit && open_collections_ && mmap_mode_) {
+    return Status::FailedPrecondition(
+        "Cannot set a memory limit while mmap collections are open");
+  }
+  auto status = initialize_memory_locked(limit);
+  if (status.ok() && explicit_limit) explicit_limit_ = true;
+  return status;
+}
+
+Status GlobalResource::initialize_memory_locked(uint64_t limit) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   if (rocksdb_cache_) {
     if (limit && limit != pool.capacity()) {
@@ -81,26 +91,62 @@ Status GlobalResource::initialize_memory(uint64_t limit) {
   if (pool.process_rss_limit()) {
     return Status::InvalidArgument("Process RSS budget is already configured");
   }
-  // Install the allocating callback before committing the lifetime charge.
-  pool.set_process_rss_reclaimer([weak = std::weak_ptr<rocksdb::Cache>(cache)] {
-    if (auto owner = weak.lock()) owner->EraseUnRefEntries();
-  });
   if (!pool.try_charge_external(cache_bytes)) {
-    pool.set_process_rss_reclaimer({});
     return Status(StatusCode::RESOURCE_EXHAUSTED,
                   "Cannot reserve RocksDB memory");
   }
-  // This process-lifetime allowance reduces the native budget. The actual
-  // RocksDB allocations are already visible to RSS, so exclude the allowance
-  // from projected growth. Only unpinned cache entries can be reclaimed.
-  if (!pool.configure_process_rss_limit(capacity, cache_bytes)) {
-    pool.release_external(cache_bytes);
-    pool.set_process_rss_reclaimer({});
-    return Status::InternalError("Cannot initialize the process RSS budget");
-  }
+  pending_rss_exclusion_ = cache_bytes;
   rocksdb_cache_ = std::move(cache);
   write_buffer_manager_ = std::move(manager);
   return Status::OK();
+}
+
+Status GlobalResource::CollectionLease::acquire(bool enable_mmap) {
+  auto &resources = GlobalResource::Instance();
+  std::lock_guard<std::mutex> lock(resources.memory_mutex_);
+  if (active_) return Status::FailedPrecondition("Collection already open");
+  if (enable_mmap && resources.explicit_limit_) {
+    return Status::InvalidArgument(
+        "An explicit memory limit requires BufferPool (enable_mmap=false)");
+  }
+  if (resources.open_collections_ && resources.mmap_mode_ != enable_mmap) {
+    return Status::FailedPrecondition(
+        "Cannot open mmap and BufferPool collections in the same process "
+        "at the same time");
+  }
+  if (!resources.open_collections_ && !enable_mmap) {
+    auto s = resources.initialize_memory_locked(0);
+    if (!s.ok()) return s;
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    std::weak_ptr<rocksdb::Cache> cache = resources.rocksdb_cache_;
+    pool.set_process_rss_reclaimer([cache] {
+      if (auto owner = cache.lock()) owner->EraseUnRefEntries();
+    });
+    // The RocksDB allowance is excluded once. The ledger retains that
+    // exclusion across disable/re-enable cycles, including failed opens.
+    if (!pool.configure_process_rss_limit(pool.capacity(),
+                                          resources.pending_rss_exclusion_)) {
+      pool.set_process_rss_reclaimer({});
+      return Status::InternalError("Cannot initialize the process RSS budget");
+    }
+    resources.pending_rss_exclusion_ = 0;
+  }
+  resources.mmap_mode_ = enable_mmap;
+  ++resources.open_collections_;
+  active_ = true;
+  return Status::OK();
+}
+
+void GlobalResource::CollectionLease::reset() {
+  if (!active_) return;
+  auto &resources = GlobalResource::Instance();
+  std::lock_guard<std::mutex> lock(resources.memory_mutex_);
+  active_ = false;
+  if (--resources.open_collections_ == 0 && !resources.mmap_mode_) {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    pool.configure_process_rss_limit(0);
+    pool.set_process_rss_reclaimer({});
+  }
 }
 
 void GlobalResource::initialize() {

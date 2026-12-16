@@ -24,7 +24,6 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/config.h>
-#include "db/common/constants.h"
 #include "db/common/file_helper.h"
 
 namespace zvec::test {
@@ -88,7 +87,6 @@ class ForwardFilterCollectionTest : public testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
     GlobalConfig::ConfigData config;
-    config.memory_limit_bytes = MIN_MEMORY_LIMIT_BYTES;
     config.query_thread_count = 4;
     config.invert_to_forward_scan_ratio = 0;
     ASSERT_TRUE(GlobalConfig::Instance().initialize(config).ok());

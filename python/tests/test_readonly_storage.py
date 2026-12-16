@@ -27,7 +27,7 @@ import zvec
 
 @pytest.fixture(scope="module", autouse=True)
 def initialize():
-    zvec.init(memory_limit_mb=512, query_threads=2, optimize_threads=2)
+    zvec.init(query_threads=2, optimize_threads=2)
 
 
 def _schema(kind="flat"):
@@ -228,7 +228,7 @@ def test_wal_inspection_does_not_require_write_permission(tmp_path, operation):
 
 if __name__ == "__main__":
     path, mmap, kind, operation = sys.argv[1:]
-    zvec.init(memory_limit_mb=512, query_threads=2, optimize_threads=2)
+    zvec.init(query_threads=2, optimize_threads=2)
     collection = zvec.create_and_open(
         path, _schema(kind), zvec.CollectionOption(enable_mmap=bool(int(mmap)))
     )
