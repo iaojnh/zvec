@@ -28,6 +28,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include "mixed_reducer/merged_provider_index_holder.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/read_status.h"
 #include "utility/stable_vector_holder.h"
 
 namespace zvec {
@@ -497,11 +498,12 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     bool needs_convert = false;
     if (quantizer != nullptr && need_encode) {
       std::string original_vector;
-      if (quantizer->dequantize(vector_data, source_streamer_query_meta,
-                                &original_vector) != 0) {
+      const int ret = quantizer->dequantize(
+          vector_data, source_streamer_query_meta, &original_vector);
+      if (ret != 0) {
         LOG_ERROR("Failed to dequantize the vector, index=%zu key=%zu",
                   source_streamer_index, static_cast<size_t>(iterator->key()));
-        return IndexError_Runtime;
+        return NormalizeReadStatus(ret, IndexError_Runtime);
       }
       bytes.resize(original_vector.size());
       memcpy(bytes.data(), original_vector.data(), bytes.size());

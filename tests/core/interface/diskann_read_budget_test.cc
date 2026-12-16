@@ -29,29 +29,9 @@
 #include "../../../src/core/algorithm/diskann/diskann_entity.h"
 #include "../../../src/core/algorithm/diskann/diskann_file_reader.h"
 #include "../../../src/core/algorithm/diskann/diskann_searcher_entity.h"
+#include "../../../src/core/algorithm/diskann/diskann_util.h"
+#include "aligned_allocation_fault.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
-
-namespace {
-thread_local size_t refused_aligned_size = 0;
-}  // namespace
-
-void *operator new(size_t size, std::align_val_t alignment) {
-  if (refused_aligned_size && size == refused_aligned_size)
-    throw std::bad_alloc();
-  void *memory =
-      ailego_aligned_malloc(size ? size : 1, static_cast<size_t>(alignment));
-  if (!memory) throw std::bad_alloc();
-  return memory;
-}
-
-void operator delete(void *memory, std::align_val_t) noexcept {
-  ailego_aligned_free(memory);
-}
-
-void operator delete(void *memory, size_t,
-                     std::align_val_t alignment) noexcept {
-  ::operator delete(memory, alignment);
-}
 
 namespace zvec::ailego {
 struct ProcessRssBudgetTestPeer {
@@ -711,6 +691,71 @@ TEST_P(DiskAnnReadBudgetTest, MedoidReadPreservesNoMemoryAndCanRetry) {
   ASSERT_TRUE(rss.configure_process_rss_limit(kHighRss));
   ASSERT_EQ(0, index->open(path, options));
   ASSERT_EQ(0, index->close());
+}
+
+TEST_P(DiskAnnReadBudgetTest, QuantizerRestorePreservesNoMemoryAndRetries) {
+  constexpr uint32_t dim = 72;
+  const auto path = (directory_ / "pq_restore.index").string();
+  const auto param = parameters(false, dim);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 17));
+
+  const auto options = StorageOptions{GetParam(), false, true};
+  // Fail init's codebook and deserialize's centroid pointer cache separately.
+  for (size_t bytes : {256 * dim * sizeof(float), 256 * sizeof(void *)}) {
+    SCOPED_TRACE(bytes);
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    const auto open = [&] { return index->open(path, options); };
+    EXPECT_EQ(core::IndexError_NoMemory,
+              test_util::RefusePqAllocation(bytes, open));
+    ASSERT_EQ(0, open());
+    EXPECT_EQ(kDocs, index->get_doc_count());
+    ASSERT_EQ(0, index->close());
+
+    auto searcher = core::IndexFactory::CreateSearcher("DiskAnnSearcher");
+    auto storage = core::IndexFactory::CreateStorage(
+        GetParam() == StorageType::kMMAP ? "FileReadStorage"
+                                         : "BufferReadStorage");
+    ASSERT_NE(nullptr, searcher);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, searcher->init(ailego::Params{}));
+    ASSERT_EQ(0, storage->init(ailego::Params{}));
+    ASSERT_EQ(0, storage->open(path, false));
+    const auto load = [&] { return searcher->load(storage, nullptr); };
+    EXPECT_EQ(core::IndexError_NoMemory,
+              test_util::RefusePqAllocation(bytes, load));
+    ASSERT_EQ(0, load());
+    EXPECT_EQ(kDocs, searcher->stats().loaded_count());
+    ASSERT_EQ(0, searcher->unload());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST(DiskAnnPqRestore, LegacyImportPreservesNoMemoryAndClearsOutput) {
+  constexpr uint32_t dim = 16;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  // 256 pivots, a zero mean, then the legacy chunk offsets.
+  std::string payload(257 * dim * sizeof(float), '\0');
+  const uint32_t offsets[] = {0, 4, 8, 12, 16};
+  payload.append(reinterpret_cast<const char *>(offsets), sizeof(offsets));
+  turbo::Quantizer::Pointer pq;
+  auto restore = [&] {
+    return core::DiskAnnUtil::create_quantizer_from_meta_buffer(
+        payload, meta, 4, true, &pq);
+  };
+  ASSERT_EQ(0, restore());
+  ASSERT_NE(nullptr, pq);
+  // Only import_codebook builds the centroid pointer cache for legacy input.
+  EXPECT_EQ(core::IndexError_NoMemory,
+            test_util::RefusePqAllocation(256 * sizeof(void *), restore));
+  EXPECT_EQ(nullptr, pq);
+  ASSERT_EQ(0, restore());
+  ASSERT_NE(nullptr, pq);
+  payload.pop_back();
+  EXPECT_EQ(core::IndexError_NoExist, restore());
+  EXPECT_EQ(nullptr, pq);
 }
 
 TEST_P(DiskAnnReadBudgetTest, FailedSearcherLoadReleasesOwnedReadMemory) {

@@ -34,6 +34,7 @@
 #include <zvec/core/interface/index_param_builders.h>
 #include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_searcher.h"
+#include "aligned_allocation_fault.h"
 #include "tests/ailego/buffer/pool_payload_budget.h"
 #include "tests/test_util.h"
 
@@ -778,6 +779,61 @@ INSTANTIATE_TEST_SUITE_P(
                                      MetricType::kInnerProduct,
                                      MetricType::kCosine),
                      testing::Bool()));
+
+class IVFPqMergeStatusTest : public IVFPqTest {};
+
+TEST_P(IVFPqMergeStatusTest, DecodingFailureReachesHnswTrainingAndRetries) {
+  auto index = IndexFactory::CreateAndInitIndex(*param());
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path_, {storage(), true}));
+  ASSERT_NO_FATAL_FAILURE(build(index));
+
+  auto config = HNSWIndexParamBuilder()
+                    .with_dimension(kPqDimension)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_m(16)
+                    .with_ef_construction(100)
+                    .build();
+  config->quantizer_param = PqQuantizerParam(3, 4, false).clone();
+  auto target = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, target->open(path_ + ".merge",
+                            {StorageOptions::StorageType::kMMAP, true}));
+  {
+    auto provider = index->create_index_provider();
+    ASSERT_NE(nullptr, provider);
+    auto iter = provider->create_iterator();
+    ASSERT_TRUE(iter->is_valid());
+    const auto key = iter->key();
+    core::IndexStorage::MemoryBlock block;
+    ASSERT_EQ(0, provider->get_vector(key, block));
+    // The provider must report a failed OPQ inverse rotation before the
+    // merge holder sees an empty vector and classifies it as a read error.
+    constexpr size_t bytes = kPqDimension * sizeof(float);
+    const auto read = [&] { return provider->get_vector(key, block); };
+    EXPECT_EQ(core::IndexError_NoMemory,
+              test_util::RefusePqAllocation(bytes, read));
+    const int status = test_util::RefusePqAllocation(bytes, [&] {
+      EXPECT_EQ(nullptr, iter->data());
+      return iter->status();
+    });
+    EXPECT_EQ(core::IndexError_NoMemory, status);
+    ASSERT_EQ(core::IndexError_NoMemory,
+              test_util::RefusePqAllocation(bytes, [&] {
+                return target->merge({index}, IndexFilter{});
+              }));
+  }
+  ASSERT_EQ(0, target->merge({index}, IndexFilter{}));
+  EXPECT_EQ(kPqCount, target->get_doc_count());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, index->close());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Turbo, IVFPqMergeStatusTest,
+    testing::Combine(testing::Values(4, 8), testing::Values(true),
+                     testing::Values(MetricType::kL2sq), testing::Bool()));
 
 TEST(IVFPqStorage, PackedBlocksAcrossPages) {
   const std::string path = "ivf_pq_cross_page.index";

@@ -46,6 +46,7 @@
 #include "algorithm/hnsw/hnsw_context.h"
 #include "algorithm/hnsw/hnsw_params.h"
 #include "algorithm/hnsw/hnsw_streamer.h"
+#include "aligned_allocation_fault.h"
 #include "tests/test_util.h"
 #include "utility/stable_vector_holder.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
@@ -2193,7 +2194,8 @@ void CheckPqReadStatus(int bits) {
   AddVectors(raw.get(), vectors);
   auto param = MakeDefaultParam(MetricType::kCosine);
   param->quantizer_param = PqQuantizerParam(4, bits, false).clone();
-  TestIndex index;
+  auto graph = std::make_shared<TestIndex>();
+  auto &index = *graph;
   ASSERT_EQ(0, index.init(*param));
   ASSERT_EQ(0, index.open(pq_path, {kStorage, true}));
   ASSERT_EQ(0, index.merge({raw}, IndexFilter()));
@@ -2251,6 +2253,19 @@ void CheckPqReadStatus(int bits) {
   ASSERT_EQ(0, index.fetch(11, &decoded));
   ASSERT_EQ(0, index.search(query, request, &result));
   EXPECT_EQ(kTopK, result.reverted_vector_list_.size());
+
+  // A reducer converting PQ codes back to Flat must preserve resource
+  // errors, while unsupported codecs retain the normal Runtime mapping.
+  const auto check_merge_error = [&](int injected, int expected) {
+    pq.decode_error = injected;
+    const int before = pq.decode_calls;
+    EXPECT_EQ(expected, raw->merge({graph}, IndexFilter{}));
+    EXPECT_EQ(before + 1, pq.decode_calls);
+    EXPECT_EQ(vectors.size(), raw->get_doc_count());
+  };
+  check_merge_error(core::IndexError_Busy, core::IndexError_Busy);
+  check_merge_error(turbo::kErrUnsupported, core::IndexError_Runtime);
+  pq.decode_error = 0;
   ASSERT_EQ(0, index.close());
   ASSERT_EQ(0, raw->close());
 }
@@ -2300,6 +2315,22 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
   EXPECT_NE(0, index->train());
   ASSERT_EQ(0, index->merge({raw}, IndexFilter()));
   EXPECT_EQ(vectors.size(), index->get_doc_count());
+  if (rotate && metric == MetricType::kL2sq) {
+    // Flat needs the original vectors. Fail the OPQ inverse rotation inside
+    // MixedStreamerReducer, then retry against the same empty target.
+    auto flat = IndexFactory::CreateAndInitIndex(*raw_param);
+    ASSERT_NE(nullptr, flat);
+    ASSERT_EQ(0, flat->open(merge_path, {storage_type, true}));
+    ASSERT_EQ(core::IndexError_NoMemory,
+              test_util::RefusePqAllocation(kDimension * sizeof(float), [&] {
+                return flat->merge({index}, IndexFilter{});
+              }));
+    EXPECT_EQ(0u, flat->get_doc_count());
+    ASSERT_EQ(0, flat->merge({index}, IndexFilter{}));
+    EXPECT_EQ(vectors.size(), flat->get_doc_count());
+    ASSERT_EQ(0, flat->close());
+    test_util::RemoveTestFiles(merge_path);
+  }
   auto before = SearchRows(index.get(), vectors[11], true);
   auto graph_before = SearchRows(index.get(), vectors[11], false);
   ASSERT_FALSE(before.empty());

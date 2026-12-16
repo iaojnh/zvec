@@ -227,7 +227,7 @@ int DiskAnnIndex::open(const std::string &file_path,
     ret = streamer_->open(storage);
     if (ret != 0) {
       LOG_ERROR("Failed to open streamer, path: %s", next_path.c_str());
-      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+      return normalize_read_status(ret);
     }
   } else if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
              ailego::MemoryLimitPool::get_instance().capacity() != 0) {

@@ -21,6 +21,7 @@
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/read_status.h"
 #include "diskann_entity.h"
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -323,46 +324,58 @@ class DiskAnnUtil {
   //! `index_meta` before deserialize(), so the metric policy comes from the
   //! meta instead of the default-constructed one. The layout comes from the
   //! DiskAnn header; legacy codebooks are adopted after repacking.
-  static turbo::Quantizer::Pointer create_quantizer_from_meta_buffer(
+  static int create_quantizer_from_meta_buffer(
       std::string &meta_buffer, const IndexMeta &index_meta, uint32_t chunk_num,
-      bool legacy) {
+      bool legacy, turbo::Quantizer::Pointer *out) try {
+    if (!out) return IndexError_InvalidArgument;
+    out->reset();
     const char *name = legacy ? "PqInt8Quantizer"
                               : quantizer_name_from_meta_buffer(meta_buffer);
     if (name == nullptr) {
       LOG_ERROR("Unsupported or corrupted quantizer meta buffer");
-      return turbo::Quantizer::Pointer();
+      return IndexError_NoExist;
     }
     auto quantizer = IndexFactory::CreateQuantizer(name);
     if (!quantizer) {
       LOG_ERROR("Create quantizer %s failed", name);
-      return turbo::Quantizer::Pointer();
+      return IndexError_NoExist;
     }
     IndexMeta init_meta;
-    if (quantizer_init_meta(index_meta, &init_meta) != 0) {
-      return turbo::Quantizer::Pointer();
-    }
+    int ret = quantizer_init_meta(index_meta, &init_meta);
+    if (ret != 0) return NormalizeReadStatus(ret, IndexError_NoExist);
     ailego::Params params;
     params.set("num_chunk", chunk_num);
-    if (quantizer->init(init_meta, params) != 0) {
-      LOG_ERROR("Quantizer %s init failed", name);
-      return turbo::Quantizer::Pointer();
+    ret = quantizer->init(init_meta, params);
+    if (ret != 0) {
+      LOG_ERROR("Quantizer %s init failed, ret=%d", name, ret);
+      return NormalizeReadStatus(ret, IndexError_NoExist);
     }
     if (legacy) {
       std::string centroids;
-      if (legacy_pq_codebook_to_centroids(meta_buffer, init_meta, chunk_num,
-                                          &centroids) != 0) {
-        return turbo::Quantizer::Pointer();
-      }
-      if (quantizer->import_codebook(centroids.data(), centroids.size()) != 0) {
-        LOG_ERROR("Quantizer %s legacy codebook import failed", name);
-        return turbo::Quantizer::Pointer();
-      }
-      return quantizer;
+      ret = legacy_pq_codebook_to_centroids(meta_buffer, init_meta, chunk_num,
+                                            &centroids);
+      if (ret != 0) return NormalizeReadStatus(ret, IndexError_NoExist);
+      ret = quantizer->import_codebook(centroids.data(), centroids.size());
+    } else {
+      ret = quantizer->deserialize(meta_buffer);
     }
-    if (quantizer->deserialize(meta_buffer) != 0) {
-      LOG_ERROR("Quantizer %s deserialize failed", name);
-      return turbo::Quantizer::Pointer();
+    if (ret != 0) {
+      LOG_ERROR("Quantizer %s %s failed, ret=%d", name,
+                legacy ? "legacy codebook import" : "deserialize", ret);
+      return NormalizeReadStatus(ret, IndexError_NoExist);
     }
+    *out = std::move(quantizer);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
+  static turbo::Quantizer::Pointer create_quantizer_from_meta_buffer(
+      std::string &meta_buffer, const IndexMeta &index_meta, uint32_t chunk_num,
+      bool legacy) {
+    turbo::Quantizer::Pointer quantizer;
+    create_quantizer_from_meta_buffer(meta_buffer, index_meta, chunk_num,
+                                      legacy, &quantizer);
     return quantizer;
   }
 };
