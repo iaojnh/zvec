@@ -344,6 +344,96 @@ TEST_F(PqTrainingBudgetTest, QuantizersPropagateInputMemoryFailureAndCanRetry) {
   }
 }
 
+TEST_F(PqTrainingBudgetTest, OpqModelAndWorkspacePoliciesAreIndependent) {
+  auto source = MakeSource<IndexMeta::DT_FP32>(32, 64);
+  PqTrainingConfig config(64, 4);
+  config.params.set("rotate_type", std::string("opq"));
+  config.params.set("opq_iter", 1U);
+  config.params.set("opq_pq_iter", 1U);
+  for (bool paged : {false, true}) {
+    for (bool model : {false, true}) {
+      SCOPED_TRACE(paged);
+      SCOPED_TRACE(model);
+      const size_t before = pool.external_used();
+      {
+        PqInt4Quantizer q;
+        ASSERT_EQ(0, q.set_budget_memory(model));
+        ASSERT_EQ(0, q.init(config.meta, config.params));
+        q.set_buffered_training(paged);
+        ASSERT_EQ(0, q.train(source, 1));
+        EXPECT_EQ(model, pool.external_used() > before);
+      }
+      EXPECT_EQ(before, pool.external_used());
+    }
+  }
+}
+
+TEST_F(PqTrainingBudgetTest, PagedOpqChargesQrBeforeWritingRotatedRows) {
+  using Storage = ailego::LloydClusterMatrixStorage;
+  static std::atomic<size_t> sample_writes{0}, rotated_writes{0};
+  struct CountWrites : Storage {
+    std::shared_ptr<Storage> inner;
+    size_t region;
+    int read(size_t offset, void *data, size_t bytes) const override {
+      return inner->read(offset, data, bytes);
+    }
+    int write(size_t offset, const void *data, size_t bytes) override {
+      if (offset < region) ++sample_writes;
+      if (offset >= region && offset < 2 * region) ++rotated_writes;
+      return inner->write(offset, data, bytes);
+    }
+  };
+  ASSERT_NE(nullptr, Quantizer::DefaultScratchStorageFactory());
+  auto factory = +[](const std::string &prefix, size_t bytes,
+                    std::shared_ptr<Storage> *out) -> int {
+    auto recorder = std::make_shared<CountWrites>();
+    recorder->region = bytes / 4;  // OPQ uses four equal scratch regions.
+    int ret = Quantizer::DefaultScratchStorageFactory()(prefix, bytes,
+                                                       &recorder->inner);
+    if (!ret) *out = recorder;
+    return ret;
+  };
+  ASSERT_EQ(0, pool.init(96UL << 20));
+  constexpr size_t kDim = 1280;
+  PqTrainingConfig config(kDim, 16);
+  config.params.set("rotate_type", std::string("opq"));
+  config.params.set("opq_iter", 1U);
+  config.params.set("opq_pq_iter", 1U);
+  PqInt4Quantizer q;
+  ASSERT_EQ(0, q.init(config.meta, config.params));
+  q.set_buffered_training(true, "", factory);
+  // Zero covariance keeps the successful retry's SVD inexpensive.
+  auto source =
+      std::make_shared<core::MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+  for (uint32_t i = 0; i < 32; ++i) {
+    ailego::NumericalVector<float> row(kDim);
+    std::fill_n(row.data(), kDim, 0.0f);
+    ASSERT_TRUE(source->emplace(i, std::move(row)));
+  }
+  ASSERT_EQ(0, q.train(source, 1));
+  std::string before, after;
+  ASSERT_EQ(0, q.serialize(&before));
+  const size_t used = pool.external_used();
+  sample_writes = 0;
+  rotated_writes = 0;
+  {
+    // QR alone requires 6.25 MiB. The resident matrix is on the heap.
+    constexpr size_t kRoom = 6UL << 20;
+    ASSERT_GT(pool.available(), kRoom);
+    ailego::MemoryReservation filler;
+    filler.add(pool.available() - kRoom);
+    EXPECT_EQ(core::IndexError_NoMemory, q.train(source, 1));
+    EXPECT_GT(sample_writes.load(), 0u);
+    EXPECT_EQ(0u, rotated_writes.load());
+  }
+  EXPECT_EQ(used, pool.external_used());
+  ASSERT_EQ(0, q.serialize(&after));
+  EXPECT_EQ(before, after);
+  ASSERT_EQ(0, q.train(source, 1));
+  EXPECT_GT(rotated_writes.load(), 0u);
+  EXPECT_EQ(used, pool.external_used());
+}
+
 TEST_F(PqTrainingBudgetTest, BufferedOpqCodebookReopensOnHeap) {
   constexpr size_t kDimension = 8;
   PqTrainingConfig config(kDimension, 2);

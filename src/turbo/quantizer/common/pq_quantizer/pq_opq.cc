@@ -54,10 +54,11 @@ int PqOpq::set_budget_memory(bool enabled) {
   return 0;
 }
 
-int PqOpq::prepare_training(OpqRotator::Pointer *out) const {
+int PqOpq::prepare_training(OpqRotator::Pointer *out,
+                            bool budget_workspace) const {
   // Each attempt starts from the same rotation, even after a failed fit.
   return OpqRotator::create_for_training(static_cast<int>(dim_), out, 42,
-                                         budget_memory_);
+                                         budget_memory_, budget_workspace);
 }
 
 int PqOpq::train(void *data, size_t num, const char *name,
@@ -69,11 +70,11 @@ int PqOpq::train(void *data, size_t num, const char *name,
   if (num > std::numeric_limits<size_t>::max() / sizeof(float) / dim)
     return kErrInvalidArgument;
   OpqRotator::Pointer candidate;
-  const int status = prepare_training(&candidate);
+  const bool budgeted = budget_memory_ || budget_workspace;
+  const int status = prepare_training(&candidate, budgeted);
   if (status != 0) return status;
   float *rotated = reinterpret_cast<float *>(data);
   const size_t total = num * static_cast<size_t>(candidate->in_dim());
-  const bool budgeted = budget_memory_ || budget_workspace;
   ailego::ConditionalBudgetedVector<float> x(
       rotated, rotated + total,
       ailego::ConditionalBudgetedAllocator<float>(budgeted));
@@ -121,7 +122,7 @@ int PqOpq::train_rows(size_t num, const char *name,
   if (num > std::numeric_limits<size_t>::max() / sizeof(float) / dim)
     return kErrInvalidArgument;
   OpqRotator::Pointer candidate;
-  int ret = prepare_training(&candidate);
+  int ret = prepare_training(&candidate, /*budget_workspace=*/true);
   if (ret != 0) return ret;
   const size_t row_bytes = dim * sizeof(float);
   const size_t tile =

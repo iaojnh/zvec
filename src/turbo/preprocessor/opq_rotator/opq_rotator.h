@@ -39,6 +39,8 @@ class OpqRotator : public Preprocessor {
   static Pointer create(int dim, uint64_t seed = 42);
   static int create_for_training(int dim, Pointer *out, uint64_t seed = 42,
                                  bool budgeted = false);
+  static int create_for_training(int dim, Pointer *out, uint64_t seed,
+                                 bool budget_model, bool budget_workspace);
 
   //! Restore a saved matrix without generating a random one first.
   //! Returns nullptr if the serialized rotator is invalid.

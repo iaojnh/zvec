@@ -67,16 +67,22 @@ OpqRotator::Pointer OpqRotator::create(int dim, uint64_t seed) {
 }
 
 int OpqRotator::create_for_training(int dim, Pointer *out, uint64_t seed,
-                                    bool budgeted) try {
+                                    bool budgeted) {
+  return create_for_training(dim, out, seed, budgeted, budgeted);
+}
+
+int OpqRotator::create_for_training(int dim, Pointer *out, uint64_t seed,
+                                    bool budget_model,
+                                    bool budget_workspace) try {
   if (dim <= 0 || !out) return kErrInvalidArgument;
   const size_t width = static_cast<size_t>(dim);
   if (width > std::numeric_limits<size_t>::max() / sizeof(float) / width)
     return kErrInvalidArgument;
 
-  Pointer r(new OpqRotator(budgeted));
+  Pointer r(new OpqRotator(budget_model));
   r->dim_ = dim;
   r->matrix_.resize(width * width);
-  random_orthogonal_matrix(r->matrix_.data(), dim, seed, budgeted);
+  random_orthogonal_matrix(r->matrix_.data(), dim, seed, budget_workspace);
   r->kernels_ = get_rotator_kernels(RotateType::kOpq);
   *out = std::move(r);
   return 0;

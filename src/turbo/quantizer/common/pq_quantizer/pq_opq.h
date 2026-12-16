@@ -118,7 +118,7 @@ class PqOpq {
   }
 
  private:
-  int prepare_training(OpqRotator::Pointer *out) const;
+  int prepare_training(OpqRotator::Pointer *out, bool budget_workspace) const;
   static void rotate_batch(const OpqRotator &rotator, const float *input,
                            size_t num, float *output);
 
