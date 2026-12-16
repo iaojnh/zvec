@@ -183,6 +183,7 @@ class PqFastQuantizer : public Quantizer,
   int deserialize(const void *data, size_t len) override;
 
  private:
+  friend struct PqTraining;
   template <typename T>
   using ModelVector = ailego::ConditionalBudgetedVector<T>;
   using CentroidPtrCache = ModelVector<ModelVector<const void *>>;
@@ -230,6 +231,10 @@ class PqFastQuantizer : public Quantizer,
     return model_alloc<T>(budget_memory_);
   }
 
+  size_t chunk_dim(size_t) const {
+    return sub_dim_;
+  }
+
   //! Train a single sub-quantizer (KMeans, k=16) on the sub-vectors.
   //! max_iters caps the Lloyd iterations (the OPQ loop uses a smaller cap).
   template <typename T>
@@ -240,7 +245,7 @@ class PqFastQuantizer : public Quantizer,
   //! Train every sub-quantizer of \p data in parallel.
   //! This is OPQ step 2: fix the rotation matrix, train the codebook.
   void train_all_chunks(const void *data, size_t num, size_t stride,
-                        uint32_t max_iters, int thread_count,
+                        uint32_t max_iters, uint32_t workers,
                         bool budget_workspace,
                         ModelVector<uint8_t> *centroids_out);
 

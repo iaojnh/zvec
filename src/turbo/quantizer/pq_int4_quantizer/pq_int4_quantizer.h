@@ -178,6 +178,7 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   int deserialize(const void *data, size_t len) override;
 
  private:
+  friend struct PqTraining;
   int train_impl(IndexHolder::Pointer holder, bool precompute_sdc,
                  int thread_count);
 
@@ -237,6 +238,10 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
     return model_alloc<T>(budget_memory_);
   }
 
+  size_t chunk_dim(size_t) const {
+    return sub_dim_;
+  }
+
   //! Train a single sub-quantizer (KMeans, k=16) on the sub-vectors.
   //! Templated on the data type T (float or ailego::Float16) so that
   //! NumericalKmeans<T> operates natively in the input precision.
@@ -263,7 +268,7 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   //! L2-normalize a batch of vectors in-place (train-time use).
   template <typename T>
-  void normalize(T *data, size_t num) const;
+  void normalize_batch(T *data, size_t num) const;
 
   //! Compute the per-dimension mean (accumulated in float to avoid FP16
   //! overflow) and subtract it from all training vectors in-place.

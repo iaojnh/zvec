@@ -193,6 +193,7 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   int import_codebook(const void *data, size_t len) override;
 
  private:
+  friend struct PqTraining;
   // Test access must preserve member access levels: MSVC encodes them in
   // out-of-line member symbols.
   friend class PqInt8QuantizerTestAccess;
@@ -281,20 +282,16 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
                         ModelVector<uint8_t> *centroids_out,
                         const void *const *rows = nullptr);
 
-  template <class T>
-  int train_buffered(const IndexHolder::Pointer &holder, size_t num,
-                     uint32_t workers, ScratchStorageFactory factory,
-                     ModelState *candidate);
-
   //! Encode \p rotated with the given codebook pointers and write the
   //! reconstruction back into \p x_hat (num * original_dim floats, rotated
   //! space).  Returns the mean squared reconstruction error per vector.
   float encode_reconstruct_batch(const float *rotated, size_t num, float *x_hat,
-                                 const CentroidPtrCache &centroid_ptrs) const;
+                                 const CentroidPtrCache &centroid_ptrs,
+                                 double *sum_error = nullptr) const;
 
   //! L2-normalize a batch of vectors in-place (train-time use).
   template <typename T>
-  void normalize(T *data, size_t num) const;
+  void normalize_batch(T *data, size_t num) const;
 
   //! Compute the per-dimension mean (accumulated in float to avoid FP16
   //! overflow) and subtract it from all training vectors in-place.

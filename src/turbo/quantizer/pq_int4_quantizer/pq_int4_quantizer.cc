@@ -14,13 +14,11 @@
 
 #include "quantizer/pq_int4_quantizer/pq_int4_quantizer.h"
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
-#include <ailego/pattern/defer.h>
 #include <ailego/pattern/scope_guard.h>
 #include <turbo/algorithm/kmeans.h>
 #include <turbo/norm/normalizer.h>
@@ -28,9 +26,7 @@
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_threads.h>
-#include "core/utility/budgeted_input_policy.h"
-#include "quantizer/common/pq_buffered_training.h"
-#include "quantizer/common/pq_training_samples.h"
+#include "quantizer/common/pq_training.h"
 
 namespace zvec {
 namespace turbo {
@@ -284,231 +280,27 @@ void PqInt4Quantizer::train_subquantizer(const T *data, size_t num,
 }
 
 int PqInt4Quantizer::train_impl(IndexHolder::Pointer holder,
-                                bool precompute_sdc, int thread_count) try {
-  if (!initialized_ || !holder) {
-    return kErrUnsupported;
-  }
-
-  const size_t input_count = holder->count();
-  const uint32_t elem_size = element_size();
-  const size_t vec_bytes = static_cast<size_t>(original_dim_) * elem_size;
-  if (!input_count || input_count == static_cast<size_t>(-1) ||
-      holder->dimension() != original_dim_ ||
-      holder->element_size() != vec_bytes ||
-      holder->data_type() != (input_data_type_ == DataType::kFp16
-                                  ? IndexMeta::DataType::DT_FP16
-                                  : IndexMeta::DataType::DT_FP32)) {
-    return kErrUnsupported;
-  }
-  const size_t num =
-      std::min(input_count, static_cast<size_t>(kMaxTrainVectors));
-  if (num > std::numeric_limits<size_t>::max() / vec_bytes)
-    return kErrUnsupported;
-
-  const uint32_t workers =
-      thread_count > 0 ? static_cast<uint32_t>(thread_count) : thread_count_;
-  const bool use_buffered =
-      buffered_training_ &&
-      ailego::MemoryLimitPool::get_instance().capacity() != 0;
-  ScratchStorageFactory factory = nullptr;
-  if (use_buffered) {
-    factory = resolve_scratch_storage_factory();
-    if (!factory) return core::IndexError_NotImplemented;
-  }
-
-  ModelState candidate(budget_memory_);
-  candidate.opq = model_.opq.make_training_copy();
-  const bool reuse_preallocated = !model_.has_model;
-  bool borrowed_centroids = false;
-  bool committed = false;
-  auto restore_guard = ailego::ScopeGuard::Make([&] {
-    if (!committed && borrowed_centroids) {
-      if (!candidate.centroids.empty()) {
-        std::memset(candidate.centroids.data(), 0, candidate.centroids.size());
-      }
-      model_.centroids.swap(candidate.centroids);
+                                bool precompute_sdc, int thread_count) {
+  auto finish = [&](ModelState &candidate) {
+    if (precompute_sdc) {
+      compute_dist_table(candidate.centroid_ptrs_cache, &candidate.dist_table);
     }
-  });
-  if (reuse_preallocated) {
-    candidate.centroids.swap(model_.centroids);
-    borrowed_centroids = true;
-  } else {
-    candidate.centroids.resize(model_.centroids.size(), 0);
-  }
-
-  auto refresh_candidate_cache = [&]() {
-    if (candidate.centroid_ptrs_cache.empty()) {
-      build_centroid_ptrs_cache(candidate.centroids.data(), budget_memory_,
-                                &candidate.centroid_ptrs_cache);
-    }
+    return 0;
   };
-
-  if (use_buffered) {
-    ModelVector<uint32_t> offsets(num_chunk_ + 1, 0,
-                                  model_alloc<uint32_t>(true));
-    for (size_t m = 0; m <= num_chunk_; ++m) offsets[m] = m * sub_dim_;
-    const PqBufferedTrainingOptions options{"PqInt4Quantizer",
-                                            original_dim_,
-                                            std::move(offsets),
-                                            kNumCentroids,
-                                            kMaxTrainVectors,
-                                            kMaxKmeansIters,
-                                            workers,
-                                            markov_chain_length_,
-                                            epsilon_,
-                                            meta_.metric_name() == "Cosine",
-                                            use_zero_mean_,
-                                            training_scratch_prefix_,
-                                            factory};
-    const auto reconstruct = [this, &candidate](const float *rows, size_t count,
-                                                float *out) {
-      double error = 0.0;
-      encode_reconstruct_batch(rows, count, out, candidate.centroid_ptrs_cache,
-                               &error);
-      return error;
-    };
-    const int ret =
-        input_data_type_ == DataType::kFp16
-            ? TrainPqBuffered<ailego::Float16>(
-                  holder, num, options, candidate.centroids, candidate.centroid,
-                  candidate.opq, refresh_candidate_cache, reconstruct)
-            : TrainPqBuffered<float>(holder, num, options, candidate.centroids,
-                                     candidate.centroid, candidate.opq,
-                                     refresh_candidate_cache, reconstruct);
-    if (ret != 0) return ret;
-  } else {
-    const bool budget_sample_data = budget_memory_;
-    const bool budget_sampling_workspace =
-        budget_memory_ || core::ShouldBudgetWorkspace(holder.get());
-    // Preserve the seeded partial Fisher-Yates sample order without copying
-    // the full corpus before sampling.
-    ailego::ConditionalBudgetedVector<uint8_t> all_data{
-        ailego::ConditionalBudgetedAllocator<uint8_t>(budget_sample_data)};
-    const int input_status =
-        ReadPqTrainingSamples(holder, kMaxTrainVectors, vec_bytes, &all_data,
-                              budget_sampling_workspace);
-    if (input_status != 0) return input_status;
-    holder.reset();
-
-    const size_t data_stride = vec_bytes;
-
-    // For Cosine: normalize training data so centroids are learned in
-    // normalized space (L2 minimization == maximizing cosine similarity).
-    if (meta_.metric_name() == "Cosine") {
-      switch (input_data_type_) {
-        case DataType::kFp16:
-          normalize(reinterpret_cast<ailego::Float16 *>(all_data.data()), num);
-          break;
-        case DataType::kFp32:
-          normalize(reinterpret_cast<float *>(all_data.data()), num);
-          break;
-        default:
-          break;
-      }
-    }
-
-    // Zero-mean centering: subtract the per-dimension mean; the centroid is
-    // saved for quantize_data / quantize_query / dequantize.  For Cosine this
-    // runs AFTER normalization, so all paths keep the same order
-    // (normalize -> center; dequantize: un-center -> rescale).
-    if (use_zero_mean_) {
-      switch (input_data_type_) {
-        case DataType::kFp16:
-          compute_and_subtract_center(
-              reinterpret_cast<ailego::Float16 *>(all_data.data()), num,
-              &candidate.centroid);
-          break;
-        case DataType::kFp32:
-          compute_and_subtract_center(
-              reinterpret_cast<float *>(all_data.data()), num,
-              &candidate.centroid);
-          break;
-        default:
-          break;
-      }
-    }
-
-    const int opq_status = candidate.opq.train(
-        all_data.data(), num, "PqInt4Quantizer",
-        [&](uint32_t max_iters) {
-          train_all_chunks(all_data.data(), num, data_stride, max_iters,
-                           workers, budget_memory_, &candidate.centroids);
-          refresh_candidate_cache();
-        },
-        [this, &candidate](const float *rotated, size_t count, float *x_hat) {
-          return encode_reconstruct_batch(rotated, count, x_hat,
-                                          candidate.centroid_ptrs_cache);
-        },
-        budget_memory_);
-    if (opq_status != 0) return opq_status;
-
-    train_all_chunks(all_data.data(), num, data_stride, kMaxKmeansIters,
-                     workers, budget_memory_, &candidate.centroids);
-    ailego::ConditionalBudgetedVector<uint8_t>(all_data.get_allocator())
-        .swap(all_data);
-  }
-
-  refresh_candidate_cache();
-  if (precompute_sdc) {
-    compute_dist_table(candidate.centroid_ptrs_cache, &candidate.dist_table);
-  }
-  candidate.has_model = true;
-  model_.swap(candidate);
-  committed = true;
-  return 0;
-} catch (const std::bad_alloc &) {
-  return core::IndexError_NoMemory;
+  return PqTraining::Train(*this, std::move(holder), thread_count,
+                           "PqInt4Quantizer", finish);
 }
 
 void PqInt4Quantizer::train_all_chunks(const void *data, size_t num,
                                        size_t stride, uint32_t max_iters,
                                        uint32_t workers, bool budget_workspace,
                                        ModelVector<uint8_t> *centroids_out) {
-  // Create thread pool.
-  auto threads = std::make_shared<SingleQueueIndexThreads>(workers, false);
-  auto task_group = threads->make_group();
-
-  // Distribute chunks across threads.
-  std::atomic<size_t> finished{0};
-  std::atomic<bool> no_memory{false};
-  // Join already submitted workers if a later task submission fails.
-  AILEGO_DEFER([&] { task_group->wait_finish(); });
-  size_t pool_count = threads->count();
-  uint8_t *centroids_data = centroids_out->data();
-
-  auto submit_training = [&](const auto *typed_data) {
-    using T = std::remove_const_t<std::remove_pointer_t<decltype(typed_data)>>;
-    for (size_t i = 0; i < pool_count; ++i) {
-      task_group->submit(ailego::Closure::New(
-          [this, typed_data, num, stride, i, pool_count, max_iters,
-           budget_workspace, centroids_data, &finished, &no_memory]() {
-            try {
-              for (uint32_t m = static_cast<uint32_t>(i); m < num_chunk_;
-                   m += static_cast<uint32_t>(pool_count)) {
-                if (no_memory.load(std::memory_order_relaxed)) break;
-                train_subquantizer<T>(typed_data, num, stride, m, max_iters,
-                                      budget_workspace, centroids_data);
-                finished++;
-              }
-            } catch (const std::bad_alloc &) {
-              no_memory.store(true, std::memory_order_relaxed);
-            }
-          }));
-    }
-  };
-
-  switch (input_data_type_) {
-    case DataType::kFp16:
-      submit_training(reinterpret_cast<const ailego::Float16 *>(data));
-      break;
-    case DataType::kFp32:
-      submit_training(reinterpret_cast<const float *>(data));
-      break;
-    default:
-      break;
-  }
-  task_group->wait_finish();
-  if (no_memory.load(std::memory_order_relaxed)) throw std::bad_alloc();
+  PqTraining::ForEachChunk(input_data_type_, data, num_chunk_, workers,
+                           [&](const auto *rows_data, size_t m) {
+                             train_subquantizer(rows_data, num, stride, m,
+                                                max_iters, budget_workspace,
+                                                centroids_out->data());
+                           });
 }
 
 float PqInt4Quantizer::encode_reconstruct_batch(
@@ -1427,7 +1219,7 @@ INDEX_FACTORY_REGISTER_QUANTIZER(PqInt4Quantizer);
 // ---------------------------------------------------------------------------
 
 template <typename T>
-void PqInt4Quantizer::normalize(T *data, size_t num) const {
+void PqInt4Quantizer::normalize_batch(T *data, size_t num) const {
   for (size_t i = 0; i < num; ++i) {
     float norm = 0.0f;
     turbo::Normalizer<T>::L2(data + i * original_dim_, original_dim_, &norm);
