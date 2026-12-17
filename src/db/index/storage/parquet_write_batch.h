@@ -24,6 +24,13 @@ class ParquetBatchWriter {
     auto *pool = parquet_memory_pool();
     parquet::WriterProperties::Builder properties;
     properties.memory_pool(pool);
+    // Arrow 21's dictionary memo table only DCHECKs its initial allocation.
+    // A budget refusal can leave it invalid until WriteDictionaryPage at close.
+    properties.disable_dictionary();
+    // Plain pages can be much larger for repeated values. Parquet checks
+    // the page target between write batches, so limit both for streaming reads.
+    properties.data_pagesize(64 << 10);
+    properties.write_batch_size(32);
     // Forward reads use row groups and their statistics. Skip unused page
     // indexes whose metadata would accumulate outside Arrow's pool.
     properties.disable_write_page_index();

@@ -729,6 +729,24 @@ TEST_P(ParquetReadBudgetTest, AddColumnEncodingRefusalCleansPartialFile) {
   ASSERT_TRUE(retry.ok()) << retry.message();
 }
 
+TEST_P(ParquetReadBudgetTest, AllNullColumnClosesUnderTightBudget) {
+  ASSERT_NO_FATAL_FAILURE(create_one_row());
+  ASSERT_TRUE(collection_->optimize().ok());
+  auto field = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  {
+    Pressure pressure(16 << 10);
+    ASSERT_TRUE(pressure.active());
+    auto status = collection_->add_column(field, "", {1});
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"first"});
+  ASSERT_TRUE(rows.has_value());
+  ASSERT_NE(rows->at("first"), nullptr);
+  EXPECT_EQ(rows->at("first")->get<int32_t>("value"), 42);
+  EXPECT_FALSE(rows->at("first")->get<int32_t>("extra").has_value());
+}
+
 TEST_P(ParquetReadBudgetTest, DeleteOnlyFlushAfterRejectedFirstRow) {
   ASSERT_NO_FATAL_FAILURE(create_one_row());
   ASSERT_TRUE(collection_->flush().ok());
