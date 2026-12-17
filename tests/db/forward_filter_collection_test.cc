@@ -35,6 +35,7 @@
 #include "db/index/storage/bufferpool_forward_store.h"
 #include "db/index/storage/memory_forward_store.h"
 #include "db/index/storage/parquet_memory_pool.h"
+#include "db/index/storage/wal/wal_file.h"
 
 namespace zvec::test {
 namespace {
@@ -559,6 +560,40 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     ASSERT_NO_FATAL_FAILURE(reopen());
   }
 
+  static CollectionSchema write_schema() {
+    CollectionSchema schema("write_budget");
+    schema.add_field(std::make_shared<FieldSchema>("label", DataType::STRING));
+    return schema;
+  }
+
+  static Doc write_row(int id, bool extra_capacity = false) {
+    Doc row;
+    row.set_pk("p" + std::to_string(id));
+    std::string value(32 << 10, 'a' + id % 20);
+    if (extra_capacity) value.reserve(48 << 10);
+    row.set<std::string>("label", std::move(value));
+    return row;
+  }
+
+  void verify_rows(int count) {
+    for (int start = 0; start < count; start += 32) {
+      std::vector<std::string> keys;
+      for (int i = start; i < std::min(start + 32, count); ++i)
+        keys.push_back("p" + std::to_string(i));
+      auto rows = collection_->fetch(keys);
+      ASSERT_TRUE(rows.has_value()) << rows.error().message();
+      int id = start;
+      for (const auto &key : keys) {
+        const auto &row = rows->at(key);
+        ASSERT_NE(row, nullptr);
+        ASSERT_EQ(row->doc_id(), static_cast<uint64_t>(id));
+        ASSERT_EQ(row->get_ref<std::string>("label"),
+                  std::string(32 << 10, 'a' + id % 20));
+        ++id;
+      }
+    }
+  }
+
   void create_one_row() {
     CollectionSchema schema("one_row");
     schema.add_field(
@@ -627,6 +662,147 @@ TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {
         << groups.error().message();
   }
   EXPECT_EQ(keys(collection_->query(q)), expected);
+}
+
+TEST_P(ParquetReadBudgetTest, SustainedWritesLeaveRoomForCheckpoint) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(write_schema()));
+  std::vector<Doc> docs(1);
+  for (int i = 0; i < 1847; ++i) {
+    docs.front() = write_row(i);
+    auto result = collection_->insert(docs);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_TRUE(result->front().ok()) << i << result->front().message();
+  }
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(verify_rows(1847));
+}
+
+TEST_P(ParquetReadBudgetTest, RotatesBeforeLargerThanPoolWriteBufferFills) {
+  auto created = Collection::CreateAndOpen(
+      path_, write_schema(), CollectionOptions{false, false, 128u << 20});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  collection_ = std::move(*created);
+  // The input exceeds the entire shared pool but fits in max_buffer_size.
+  for (int i = 0; i < 3200; i += 32) {
+    std::vector<Doc> docs;
+    for (int j = 0; j < 32; ++j) docs.push_back(write_row(i + j));
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  }
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(verify_rows(3200));
+}
+
+TEST_P(ParquetReadBudgetTest, UnflushableSingleValueIsRefusedBeforeWal) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(write_schema()));
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("p0");
+  docs[0].set<std::string>("label", std::string(32 << 20, 'a'));
+  auto result = collection_->insert(docs);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_EQ(result->front().code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_FALSE(FileHelper::FileExists(FileHelper::MakeWalPath(path_, 0, 0)));
+  ASSERT_NO_FATAL_FAILURE(insert_rows({write_row(0)}));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(verify_rows(1));
+}
+
+TEST_P(ParquetReadBudgetTest, LegacyWideWalSurvivesRecoveryAndCheckpoint) {
+  auto schema = write_schema();
+  schema.add_field(
+      std::make_shared<FieldSchema>("tags", DataType::ARRAY_INT32, true));
+  schema.add_field(
+      std::make_shared<FieldSchema>("rank", DataType::INT32, true));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  // Construct the existing on-disk record format directly. The current
+  // writer rejects the 32 MiB value before appending it at this budget.
+  const auto path = FileHelper::MakeWalPath(path_, 0, 0);
+  WalOptions options;
+  options.create_new = true;
+  WalFilePtr wal;
+  ASSERT_EQ(WalFile::CreateAndOpen(path, options, &wal), 0);
+  for (int i = 0; i < 4; ++i) {
+    auto row = write_row(i);
+    if (i == 1) row.set<std::string>("label", std::string(32 << 20, 'x'));
+    if (i == 0) {
+      row.set_null("rank");
+      row.set_null("tags");
+    } else {
+      row.set<int32_t>("rank", i);
+      row.set<std::vector<int32_t>>(
+          "tags",
+          i == 2 ? std::vector<int32_t>{} : std::vector<int32_t>{i, i + 1});
+    }
+    const auto bytes = row.serialize();
+    ASSERT_EQ(wal->append(std::string_view(
+                  reinterpret_cast<const char *>(bytes.data()), bytes.size())),
+              0);
+  }
+  ASSERT_EQ(wal->flush(), 0);
+  ASSERT_EQ(wal->close(), 0);
+  wal.reset();
+  auto opened = Collection::Open(path_, CollectionOptions{false, false});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  collection_ = std::move(*opened);
+  EXPECT_TRUE(FileHelper::FileExists(path));
+  auto verify = [&] {
+    auto rows = collection_->fetch({"p0", "p1", "p2", "p3"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    for (int i = 0; i < 4; ++i) {
+      const auto &row = rows->at("p" + std::to_string(i));
+      ASSERT_NE(row, nullptr);
+      EXPECT_EQ(row->doc_id(), static_cast<uint64_t>(i));
+      if (i == 1)
+        EXPECT_EQ(row->get_ref<std::string>("label"),
+                  std::string(32 << 20, 'x'));
+      if (i == 0) {
+        EXPECT_FALSE(row->has_value("tags"));
+        EXPECT_FALSE(row->has_value("rank"));
+      } else {
+        EXPECT_EQ(row->get<int32_t>("rank"), i);
+        const auto expected =
+            i == 2 ? std::vector<int32_t>{} : std::vector<int32_t>{i, i + 1};
+        EXPECT_EQ(row->get<std::vector<int32_t>>("tags"), expected);
+      }
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(verify());
+  ASSERT_TRUE(collection_->flush().ok());
+  EXPECT_FALSE(FileHelper::FileExists(path));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(verify());
+}
+
+TEST_P(ParquetReadBudgetTest, NoHeadroomKeepsSyncedWalUntilFlushRetry) {
+  ASSERT_NO_FATAL_FAILURE(create_one_row());
+  const auto wal = FileHelper::MakeWalPath(path_, 0, 0);
+  {
+    Pressure pressure(0);
+    ASSERT_TRUE(pressure.active());
+    ASSERT_TRUE(collection_->sync_wal().ok());
+    const auto size = std::filesystem::file_size(wal);
+    ASSERT_GT(size, 0u);
+    auto status = collection_->flush();
+    ASSERT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED)
+        << status.message();
+    ASSERT_TRUE(collection_->sync_wal().ok());
+    EXPECT_EQ(std::filesystem::file_size(wal), size);
+  }
+  auto rows = collection_->fetch({"first"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("first"), nullptr);
+  EXPECT_EQ(rows->at("first")->get<int32_t>("value"), 42);
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  rows = collection_->fetch({"first"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("first"), nullptr);
+  EXPECT_EQ(rows->at("first")->get<int32_t>("value"), 42);
 }
 
 TEST_P(ParquetReadBudgetTest, WriteRefusalPrecedesWalAndReplacement) {
@@ -1240,6 +1416,66 @@ TEST_P(ParquetReadBudgetTest, AutoFlushRejectsWritesBeforeUnrecoverableWal) {
 }
 
 #if GTEST_HAS_DEATH_TEST
+TEST_P(ParquetReadBudgetTest, ReplaysSyncedRowsWithDifferentStringCapacity) {
+  const auto dir = path_ + "_replay";
+  AILEGO_DEFER([&]() {
+    collection_.reset();
+    FileHelper::RemoveDirectory(dir);
+  });
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        FileHelper::RemoveDirectory(dir);
+        auto created = Collection::CreateAndOpen(
+            dir, write_schema(), CollectionOptions{false, false});
+        if (!created) std::_Exit(11);
+        std::vector<Doc> docs(1);
+        for (int i = 0; i < 1848; ++i) {
+          docs[0] = write_row(i, true);
+          auto result = (*created)->insert(docs);
+          if (!result || !result->front().ok()) std::_Exit(12);
+        }
+        std::_Exit((*created)->sync_wal().ok() ? 0 : 13);
+      },
+      ::testing::ExitedWithCode(0), "");
+  const auto wal = FileHelper::MakeWalPath(dir, 0, 0);
+  const auto original = std::filesystem::file_size(wal);
+  ASSERT_GT(original, 32u << 20);
+  {
+    // The records fit individually. A refusal while encoding the unpublished
+    // file must leave all records available for the next Open.
+    Pressure pressure(2u << 20);
+    ASSERT_TRUE(pressure.active());
+    auto failed = Collection::Open(dir, CollectionOptions{false, false});
+    ASSERT_FALSE(failed.has_value());
+    ASSERT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+        << failed.error().message();
+    EXPECT_EQ(std::filesystem::file_size(wal), original);
+  }
+  // Replay with less space than the WAL, then crash before checkpoint.
+  ASSERT_EXIT(
+      {
+        Pressure pressure(32u << 20);
+        if (!pressure.active()) std::_Exit(16);
+        auto opened = Collection::Open(dir, CollectionOptions{false, false});
+        if (!opened) std::_Exit(14);
+        std::_Exit(std::filesystem::file_size(wal) == original ? 0 : 15);
+      },
+      ::testing::ExitedWithCode(0), "");
+  auto opened = Collection::Open(dir, CollectionOptions{false, false});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  collection_ = std::move(*opened);
+  ASSERT_NO_FATAL_FAILURE(verify_rows(1848));
+  ASSERT_NO_FATAL_FAILURE(insert_rows({write_row(1848)}));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  auto ro = Collection::Open(dir, CollectionOptions{true, false});
+  ASSERT_TRUE(ro.has_value()) << ro.error().message();
+  collection_ = std::move(*ro);
+  ASSERT_NO_FATAL_FAILURE(verify_rows(1849));
+}
+
 TEST_P(ParquetReadBudgetTest, WalPayloadRefusalAllowsRecoveryRetry) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   ASSERT_EXIT(
