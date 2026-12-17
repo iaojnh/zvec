@@ -682,6 +682,53 @@ TEST_P(ParquetReadBudgetTest, WriteRefusalPrecedesWalAndReplacement) {
             docs[0].get<std::string>("label"));
 }
 
+TEST_P(ParquetReadBudgetTest, RejectedFirstRowDoesNotBlockAddColumn) {
+  ASSERT_NO_FATAL_FAILURE(create_one_row());
+  ASSERT_TRUE(collection_->flush().ok());
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("second");
+  docs[0].set<int32_t>("value", 7);
+  {
+    Pressure pressure(96);
+    ASSERT_TRUE(pressure.active());
+    auto result = collection_->insert(docs);
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->front().code(), StatusCode::RESOURCE_EXHAUSTED);
+  }
+  auto field = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  auto status = collection_->add_column(field, "", {1});
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"first"});
+  ASSERT_TRUE(rows.has_value());
+  ASSERT_NE(rows->at("first"), nullptr);
+  EXPECT_EQ(rows->at("first")->get<int32_t>("value"), 42);
+}
+
+TEST_P(ParquetReadBudgetTest, AddColumnEncodingRefusalCleansPartialFile) {
+  ASSERT_NO_FATAL_FAILURE(create_one_row());
+  ASSERT_TRUE(collection_->optimize().ok());
+  auto count_files = [&]() {
+    size_t count = 0;
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(path_)) {
+      if (entry.path().extension() == ".parquet") ++count;
+    }
+    return count;
+  };
+  const auto before = count_files();
+  ASSERT_GT(before, 0u);
+  auto field = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  {
+    Pressure pressure(0);
+    ASSERT_TRUE(pressure.active());
+    auto status = collection_->add_column(field, "", {1});
+    EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED) << status.message();
+  }
+  EXPECT_EQ(count_files(), before);
+  auto retry = collection_->add_column(field, "", {1});
+  ASSERT_TRUE(retry.ok()) << retry.message();
+}
+
 TEST_P(ParquetReadBudgetTest, DeleteOnlyFlushAfterRejectedFirstRow) {
   ASSERT_NO_FATAL_FAILURE(create_one_row());
   ASSERT_TRUE(collection_->flush().ok());

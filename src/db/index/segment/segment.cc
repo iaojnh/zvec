@@ -3134,6 +3134,16 @@ Status SegmentImpl::dump() {
   auto s = flush_unsafe();
   CHECK_RETURN_STATUS(s);
 
+  // A refused first buffered row can leave an empty writer without a WAL.
+  // Sealed segments must not retain writing components across schema changes.
+  if (!options_.enable_mmap_ && memory_store_ && !memory_store_->num_rows()) {
+    memory_store_.reset();
+    memory_vector_indexers_.clear();
+    quant_memory_vector_indexers_.clear();
+    memory_vector_block_ids_.clear();
+    quant_memory_vector_block_ids_.clear();
+  }
+
   if (invert_indexers_) {
     s = invert_indexers_->seal();
     CHECK_RETURN_STATUS(s);
@@ -5166,6 +5176,9 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     }
   }
   if (!status.ok()) {
+    if (status.IsOutOfMemory()) {
+      return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
+    }
     return Status::InternalError(status.message());
   }
 
@@ -5391,6 +5404,9 @@ Status SegmentImpl::alter_column(const std::string &column_name,
     }
   }
   if (!status.ok()) {
+    if (status.IsOutOfMemory()) {
+      return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
+    }
     return Status::InternalError(status.message());
   }
 

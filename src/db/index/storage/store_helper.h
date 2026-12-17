@@ -32,6 +32,7 @@
 #include <zvec/db/schema.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/index/common/meta.h"
 #include "chunked_file_writer.h"
 
@@ -924,6 +925,8 @@ inline arrow::Status WriteColumnInBlocks(
     ARROW_ASSIGN_OR_RAISE(BlockID block_id, allocate_block_id());
     std::string path = FileHelper::MakeForwardBlockPath(base_path, segment_id,
                                                         block_id, use_parquet);
+    UnpublishedArtifactGuard pending;
+    if (use_parquet) pending.add_file(path);
     ARROW_ASSIGN_OR_RAISE(
         auto writer, ChunkedFileWriter::OpenChecked(
                          path, physic_schema,
@@ -935,6 +938,7 @@ inline arrow::Status WriteColumnInBlocks(
                         block.max_doc_id_, block.doc_count_, {column_name});
 
     out->push_back(new_block);
+    pending.disarm();
 
     offset += block.doc_count_;
   }
