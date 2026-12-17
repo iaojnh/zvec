@@ -14,6 +14,7 @@
 
 #include "memory_forward_store.h"
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
@@ -29,8 +30,11 @@
 #include <arrow/table.h>
 #include <arrow/util/async_generator.h>
 #include <arrow/util/byte_size.h>
+#include <arrow/util/endian.h>
 #include <parquet/arrow/schema.h>
+#include <parquet/column_page.h>
 #include <parquet/column_writer.h>
+#include <parquet/encoding.h>
 #include <parquet/file_writer.h>
 #include <parquet/metadata.h>
 #include <zvec/ailego/logger/logger.h>
@@ -80,6 +84,24 @@ Status MemForwardStore::open() {
                                  status.ToString());
   }
   physic_schema_ = arrow::schema(fields);
+  if (format_ == FileFormat::PARQUET) {
+    row_width_ = variable_columns_ = group_footer_bytes_ = 0;
+    for (const auto &field : fields) {
+      // The wire size covers variable payloads, but a missing field still
+      // needs its slot/offset and validity bit in the materialized batch.
+      const auto layout = field->type()->layout();
+      for (const auto &buffer : layout.buffers) {
+        if (buffer.kind == arrow::DataTypeLayout::FIXED_WIDTH)
+          row_width_ += buffer.byte_width;
+        if (buffer.kind == arrow::DataTypeLayout::BITMAP) ++row_width_;
+      }
+      auto leaf = field->type();
+      if (leaf->num_fields()) leaf = leaf->field(0)->type();
+      if (leaf->bit_width() < 0) ++variable_columns_;
+      // Chunk metadata, fixed-width statistics and schema / column paths.
+      group_footer_bytes_ += 256 + 2 * field->name().size();
+    }
+  }
   return open_writer();
 }
 
@@ -101,11 +123,6 @@ struct MemForwardStore::ParquetEncoder {
     builder.write_batch_size(32);
     builder.data_pagesize(detail::ParquetBatchWriter::kPageBytes);
     regular = builder.build();
-    // A large indivisible value can exceed a page. Defer assembly until
-    // Close and avoid a second full-size copy in min/max statistics.
-    builder.disable_statistics();
-    builder.data_pagesize(std::numeric_limits<int32_t>::max());
-    deferred = builder.build();
     ARROW_RETURN_NOT_OK(
         parquet::arrow::ToParquetSchema(&schema, *regular, &descr));
     if (descr->num_columns() != schema.num_fields())
@@ -113,6 +130,89 @@ struct MemForwardStore::ParquetEncoder {
     PARQUET_CATCH_NOT_OK(
         metadata = parquet::FileMetaDataBuilder::Make(descr.get(), regular));
     return out->Write(parquet::kParquetMagic, sizeof(parquet::kParquetMagic));
+  }
+
+  // Prune ranges by the buffers they reference. A long run of small values
+  // still streams into regular pages, even when it spans many level windows.
+  arrow::Result<bool> has_wide_value(const arrow::Array &values) const {
+    if (!values.length()) return false;
+    ARROW_ASSIGN_OR_RAISE(auto bytes,
+                          arrow::util::ReferencedBufferSize(values));
+    if (bytes <= target) return false;
+    if (values.length() == 1) return true;
+    const auto mid = values.length() / 2;
+    ARROW_ASSIGN_OR_RAISE(auto found, has_wide_value(*values.Slice(0, mid)));
+    if (found) return true;
+    return has_wide_value(*values.Slice(mid));
+  }
+
+  // One non-null forward cell has no null elements. Its definition levels
+  // are constant and only the first repetition level is zero. Encode these
+  // runs in bounded windows, independent of where the page ends.
+  static arrow::Status append_levels(arrow::BufferBuilder &out, int16_t level,
+                                     int64_t count, bool repeated) {
+    if (!level) return arrow::Status::OK();
+    // Each non-final RLE stream must end on a complete group of 8 literals.
+    static_assert(kWindow % 8 == 0);
+    auto window = std::min<int64_t>(count, kWindow);
+    ailego::BudgetedVector<int16_t> levels(window, level);
+    if (repeated) levels[0] = 0;
+    const auto prefix = out.length();
+    ARROW_RETURN_NOT_OK(out.Advance(sizeof(uint32_t)));
+    auto capacity = parquet::LevelEncoder::MaxBufferSize(parquet::Encoding::RLE,
+                                                         level, window);
+    while (count) {
+      const int n = std::min(count, window);
+      ARROW_RETURN_NOT_OK(out.Reserve(capacity));
+      parquet::LevelEncoder encoder;
+      encoder.Init(parquet::Encoding::RLE, level, n,
+                   out.mutable_data() + out.length(), capacity);
+      if (encoder.Encode(n, levels.data()) != n)
+        return arrow::Status::Invalid("Incomplete forward level stream");
+      out.UnsafeAdvance(encoder.len());
+      levels[0] = level;
+      count -= n;
+    }
+    auto size = arrow::bit_util::ToLittleEndian(
+        static_cast<uint32_t>(out.length() - prefix - sizeof(uint32_t)));
+    std::memcpy(out.mutable_data() + prefix, &size, sizeof(size));
+    return arrow::Status::OK();
+  }
+
+  // A value larger than the group target is indivisible. Give the plain
+  // encoder the complete physical span once, so additional level windows
+  // cannot force it (or the reader) to grow an already oversized buffer.
+  static arrow::Result<int64_t> write_wide_page(
+      parquet::PageWriter &pager, const parquet::ColumnDescriptor &desc,
+      std::shared_ptr<arrow::Array> values) {
+    auto *pool = detail::parquet_memory_pool();
+    const auto count = values->length();
+    if (values->null_count() || count > std::numeric_limits<int32_t>::max())
+      return arrow::Status::Invalid("Invalid wide forward cell");
+    auto encoder = parquet::MakeEncoder(
+        desc.physical_type(), parquet::Encoding::PLAIN, false, &desc, pool);
+    encoder->Put(*values);
+    values.reset();  // Only private replay can release the backing here.
+    auto payload = encoder->FlushValues();
+    arrow::BufferBuilder levels(pool);
+    ARROW_RETURN_NOT_OK(
+        append_levels(levels, desc.max_repetition_level(), count, true));
+    ARROW_RETURN_NOT_OK(
+        append_levels(levels, desc.max_definition_level(), count, false));
+    if (payload->size() + levels.length() > std::numeric_limits<int32_t>::max())
+      return arrow::Status::CapacityError(
+          "Forward page exceeds Parquet size limit");
+    if (levels.length()) {
+      ARROW_ASSIGN_OR_RAISE(auto prefix, levels.Finish());
+      ARROW_ASSIGN_OR_RAISE(payload,
+                            arrow::ConcatenateBuffers({prefix, payload}, pool));
+    }
+    parquet::DataPageV1 page(payload, count, parquet::Encoding::PLAIN,
+                             parquet::Encoding::RLE, parquet::Encoding::RLE,
+                             payload->size());
+    auto written = pager.WriteDataPage(page);
+    pager.Close(false, false);
+    return written;
   }
 
   // Forward schema fields have one primitive leaf, optionally repeated.
@@ -169,18 +269,33 @@ struct MemForwardStore::ParquetEncoder {
     return levels ? emit() : arrow::Status::OK();
   }
 
-  arrow::Status write(RecordBatchPtr batch) {
+  // Admission and encoding must split the same physical slices. Counting
+  // one group per slice is conservative when adjacent slices coalesce.
+  template <class Visit>
+  static arrow::Status visit_slices(RecordBatchPtr batch, int64_t target,
+                                    const Visit &visit) {
     if (!batch->num_rows()) return arrow::Status::OK();
     ARROW_ASSIGN_OR_RAISE(auto size, arrow::util::ReferencedBufferSize(*batch));
     // Keep splitting until the group fits or a single row remains. Release
     // the parent before encoding the final slice of a private replay batch.
     if (size > target && batch->num_rows() > 1) {
       const auto split = batch->num_rows() / 2;
-      ARROW_RETURN_NOT_OK(write(batch->Slice(0, split)));
+      ARROW_RETURN_NOT_OK(visit_slices(batch->Slice(0, split), target, visit));
       auto tail = batch->Slice(split);
       batch.reset();
-      return write(std::move(tail));
+      return visit_slices(std::move(tail), target, visit);
     }
+    return visit(std::move(batch), size);
+  }
+
+  arrow::Status write(RecordBatchPtr batch) {
+    return visit_slices(std::move(batch), target,
+                        [this](RecordBatchPtr piece, int64_t size) {
+                          return write_slice(std::move(piece), size);
+                        });
+  }
+
+  arrow::Status write_slice(RecordBatchPtr batch, int64_t size) {
     if (rows &&
         (rows + batch->num_rows() > kMaxRows || buffered + size > target))
       ARROW_RETURN_NOT_OK(finish_group());
@@ -199,25 +314,27 @@ struct MemForwardStore::ParquetEncoder {
     int64_t bytes = 0;
     for (int i = 0; i < descr->num_columns(); ++i) {
       auto *chunk = group->NextColumnChunk();
-      // Defer only a single wide cell whose levels fit in one window.
-      // Long repeated runs must keep draining into bounded pages.
-      bool delay = false;
-      if (rows == 1 && buffered > target) {
-        const auto &cell = *chunks.front()[i];
-        const auto *list = dynamic_cast<const arrow::ListArray *>(&cell);
-        ARROW_ASSIGN_OR_RAISE(auto bytes_in_cell,
-                              arrow::util::ReferencedBufferSize(cell));
-        delay = bytes_in_cell > target &&
-                (!list || list->value_length(0) <= kWindow);
-      }
-      const auto &props = delay ? deferred : regular;
       auto pager =
           parquet::PageWriter::Open(out, parquet::Compression::UNCOMPRESSED,
-                                    chunk, -1, -1, props->memory_pool());
+                                    chunk, -1, -1, regular->memory_pool());
+      if (rows == 1 && buffered > target) {
+        auto &cell = chunks.front()[i];
+        const auto *list = dynamic_cast<const arrow::ListArray *>(cell.get());
+        auto values = list ? list->value_slice(0) : cell;
+        ARROW_ASSIGN_OR_RAISE(auto wide, has_wide_value(*values));
+        if (wide) {
+          cell.reset();
+          ARROW_ASSIGN_OR_RAISE(
+              auto written,
+              write_wide_page(*pager, *descr->Column(i), std::move(values)));
+          bytes += written;
+          continue;
+        }
+      }
       auto writer =
-          parquet::ColumnWriter::Make(chunk, std::move(pager), props.get());
+          parquet::ColumnWriter::Make(chunk, std::move(pager), regular.get());
       auto arrow_props = parquet::default_arrow_writer_properties();
-      parquet::ArrowWriteContext ctx(props->memory_pool(), arrow_props.get());
+      parquet::ArrowWriteContext ctx(regular->memory_pool(), arrow_props.get());
       for (auto &columns : chunks) {
         ARROW_RETURN_NOT_OK(write_column(*writer, *columns[i], ctx));
         columns[i].reset();
@@ -241,13 +358,30 @@ struct MemForwardStore::ParquetEncoder {
     return out->Close();
   }
 
+  // The trial discards data pages but retains the actual footer. Read it
+  // through the same managed admission path used to publish a checkpoint.
+  // Footer parsing never dereferences the column offsets.
+  arrow::Status check_close() {
+    ARROW_RETURN_NOT_OK(finish_group());
+    ARROW_ASSIGN_OR_RAISE(auto footer, arrow::io::BufferOutputStream::Create(
+                                           4096, regular->memory_pool()));
+    out = footer;
+    ARROW_RETURN_NOT_OK(
+        out->Write(parquet::kParquetMagic, sizeof(parquet::kParquetMagic)));
+    ARROW_RETURN_NOT_OK(close());
+    ARROW_ASSIGN_OR_RAISE(auto buffer, footer->Finish());
+    return detail::read_managed_parquet_footer(
+               std::make_shared<arrow::io::BufferReader>(buffer))
+        .status();
+  }
+
   int64_t rows = 0;
   int64_t buffered = 0;
   ailego::BudgetedVector<ailego::BudgetedVector<std::shared_ptr<arrow::Array>>>
       chunks;
   std::shared_ptr<arrow::io::OutputStream> out;
   std::shared_ptr<parquet::SchemaDescriptor> descr;
-  std::shared_ptr<parquet::WriterProperties> regular, deferred;
+  std::shared_ptr<parquet::WriterProperties> regular;
   std::unique_ptr<parquet::FileMetaDataBuilder> metadata;
 };
 
@@ -377,9 +511,11 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
   const size_t bytes = format_ == FileFormat::PARQUET
                            ? doc.serialized_size() + sizeof(Doc)
                            : doc.memory_usage();
-  if (bytes > std::numeric_limits<size_t>::max() - total_cache_bytes_)
+  if (bytes > std::numeric_limits<size_t>::max() - row_width_ ||
+      bytes + row_width_ >
+          std::numeric_limits<size_t>::max() - total_cache_bytes_)
     throw std::bad_alloc();
-  prepared->cache_bytes = total_cache_bytes_ + bytes;
+  prepared->cache_bytes = total_cache_bytes_ + bytes + row_width_;
   if (prepared->cache_bytes < max_cache_size_ &&
       (format_ != FileFormat::PARQUET ||
        cache_.size() + 1 < ParquetEncoder::kMaxRows)) {
@@ -421,8 +557,18 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
   if (!result.ok())
     return tl::make_unexpected(ForwardWriteFailure(result.status()));
   prepared->batch = std::move(result).ValueOrDie();
-  prepared->oversized = format_ == FileFormat::PARQUET &&
-                        bytes > detail::ParquetBatchWriter::target_bytes();
+  if (format_ == FileFormat::PARQUET) {
+    status = ParquetEncoder::visit_slices(
+        prepared->batch, detail::ParquetBatchWriter::target_bytes(),
+        [&](const RecordBatchPtr &, int64_t) {
+          ++prepared->group_bound;
+          return arrow::Status::OK();
+        });
+    if (!status.ok()) return tl::make_unexpected(ForwardWriteFailure(status));
+  }
+  prepared->oversized =
+      format_ == FileFormat::PARQUET &&
+      bytes + row_width_ > detail::ParquetBatchWriter::target_bytes();
   prepared->batch_bytes = format_ == FileFormat::PARQUET
                               ? arrow::util::TotalBufferSize(*prepared->batch)
                               : MemorySize(*prepared->batch);
@@ -440,25 +586,38 @@ Status MemForwardStore::check_flush_workspace(const PreparedInsert *row,
                                               size_t wal_bytes) const try {
   auto &budget = ailego::MemoryLimitPool::get_instance();
   if (!budget.capacity()) return Status::OK();
-  // Keep a bounded working set for normal groups. Only one column, its
-  // encoder and its page are live at once. Cache conversion and footer
-  // reads happen separately. During replay the raw and decoded row overlap.
+  // The last Arrow batch stays live through encoding and reader admission.
+  // Already materialized batches (including the staged one) are charged.
   using Writer = detail::ParquetBatchWriter;
   const uint64_t columns = physic_schema_->num_fields();
-  const uint64_t groups = batches_.size() + 1;
-  const uint64_t footer = (8 << 10) + groups * columns * (5 * 4096);
   const uint64_t tail =
       row ? (row->batch ? 0 : row->cache_bytes) : total_cache_bytes_;
-  const uint64_t bounded =
-      std::min<uint64_t>(Writer::target_bytes(),
-                         total_rb_bytes_ + tail + (row ? row->batch_bytes : 0));
-  const uint64_t conversion = 3 * tail + columns * Writer::kPageBytes;
+  const uint64_t physical =
+      total_rb_bytes_ + tail + (row ? row->batch_bytes : 0);
+  // A cached tail is bounded by both the physical slice and row limits.
+  const uint64_t groups =
+      group_bound_ + (row ? row->group_bound : 0) + (tail != 0);
+  // Budget column paths, fixed statistics, and both versions of min/max.
+  // Across groups each variable extremum is bounded by its input bytes.
+  const uint64_t stats =
+      std::min<uint64_t>(physical, groups * variable_columns_ *
+                                       parquet::DEFAULT_MAX_STATISTICS_SIZE);
+  const uint64_t metadata = groups * group_footer_bytes_ + 4 * stats;
+  // read_managed_parquet_footer holds the serialized footer plus its 4x
+  // Thrift reservation. Keep the builder growth peak separate from that.
+  const uint64_t footer = (8 << 10) + 5 * metadata;
+  const uint64_t bounded = std::min<uint64_t>(Writer::target_bytes(), physical);
+  const uint64_t retained = tail ? 2 * tail + columns * 1024 : 0;
+  const uint64_t conversion =
+      tail ? 3 * tail + columns * Writer::kPageBytes : 0;
   // This is an early rotation watermark for bounded groups only. Oversized
   // rows have their own empty block and must pass the actual encoding below.
-  const uint64_t encoding =
-      row && row->oversized ? 0 : 6 * bounded + Writer::kPageBytes;
+  const uint64_t encoding = 6 * bounded + Writer::kPageBytes;
   const uint64_t needed =
-      std::max<uint64_t>({encoding, conversion, footer, wal_bytes});
+      row && row->oversized
+          ? wal_bytes
+          : std::max<uint64_t>(
+                {retained + std::max(encoding, footer), conversion, wal_bytes});
   if (budget.available() < needed) detail::reclaim_parquet_budget(needed);
   if (budget.available() < needed || (row && row->oversized && num_rows_)) {
     return Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -468,12 +627,12 @@ Status MemForwardStore::check_flush_workspace(const PreparedInsert *row,
 
   // No size multiplier can predict an indivisible row's peak. Isolate it
   // between checkpoints and run the actual encoder before WAL append.
-  // The discard sink retains no output. The input and WAL stay charged.
+  // The batch and WAL stay charged through footer admission.
   ParquetEncoder trial;
   auto status = trial.open(std::make_shared<arrow::io::MockOutputStream>(),
                            *physic_schema_);
   if (status.ok()) status = trial.write(row->batch);
-  if (status.ok()) status = trial.close();
+  if (status.ok()) status = trial.check_close();
   return status.ok() ? Status::OK() : ForwardWriteFailure(status);
 } catch (const std::bad_alloc &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -483,6 +642,7 @@ Status MemForwardStore::check_flush_workspace(const PreparedInsert *row,
 void MemForwardStore::commit_insert(Pending prepared) {
   if (prepared->batch) {
     oversized_ |= prepared->oversized;
+    group_bound_ += prepared->group_bound;
     total_rb_bytes_ += prepared->batch_bytes;
     batches_.push_back(std::move(prepared->batch));
     cache_.clear();
@@ -640,6 +800,7 @@ Status MemForwardStore::drain_replay_batches() {
   batches_.clear();
   flushed_batches_ = 0;
   total_rb_bytes_ = 0;
+  group_bound_ = 0;
   oversized_ = false;
   return status;
 }
@@ -666,6 +827,7 @@ Status MemForwardStore::flush_locked(bool consume) try {
                     "Forward batch size exceeds address space");
     }
     batches_.push_back(std::move(cache_batch));
+    ++group_bound_;
     total_rb_bytes_ += bytes;
     cache_.clear();
     cache_memory_.retain_at_most(0);

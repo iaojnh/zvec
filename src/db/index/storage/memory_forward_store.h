@@ -140,6 +140,7 @@ class MemForwardStore : public BaseForwardStore {
     RecordBatchPtr batch;
     size_t cache_bytes{0};
     size_t batch_bytes{0};
+    size_t group_bound{0};
     bool oversized{false};
   };
 
@@ -231,6 +232,12 @@ class MemForwardStore : public BaseForwardStore {
   /// Total RecordBatch bytes in the store
   size_t total_rb_bytes_{0};
   bool oversized_{false};
+
+  // Physical Arrow slots are present even for fields omitted from the WAL.
+  size_t row_width_{0};
+  size_t variable_columns_{0};
+  size_t group_bound_{0};
+  size_t group_footer_bytes_{0};
 
   /// Total cache doc bytes
   size_t total_cache_bytes_{0};
