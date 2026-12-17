@@ -134,8 +134,11 @@ Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
 }
 
 
-void IDMap::remove(const std::string &key) {
-  rocksdb_context_.db_->Delete(rocksdb_context_.write_opts_, key);
+Status IDMap::remove(const std::string &key) {
+  auto s = rocksdb_context_.db_->Delete(rocksdb_context_.write_opts_, key);
+  if (!s.ok())
+    return Status::InternalError("ID map delete failed: ", s.ToString());
+  return Status::OK();
 }
 
 
