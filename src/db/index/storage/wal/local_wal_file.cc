@@ -379,18 +379,20 @@ int LocalWalFile::start_read() {
   return 0;
 }
 
-Result<std::optional<std::string>> LocalWalFile::next() {
+Result<std::optional<std::string>> LocalWalFile::next(
+    ailego::MemoryReservation *memory) {
   std::lock_guard<std::mutex> lock(file_mutex_);
   if (!file_.is_valid() || stopping_ || state_ != State::READING) {
     return tl::make_unexpected(
         Status::InternalError("WAL is not ready for reading"));
   }
-  auto record = read_record();
+  auto record = read_record(memory);
   if (!record) state_ = State::FAILED;
   return record;
 }
 
-Result<std::optional<std::string>> LocalWalFile::read_record() {
+Result<std::optional<std::string>> LocalWalFile::read_record(
+    ailego::MemoryReservation *memory) {
   const size_t remaining = file_size_ - read_offset_;
   RecordHeader header;
   if (remaining < sizeof(header)) return std::nullopt;
@@ -407,7 +409,12 @@ Result<std::optional<std::string>> LocalWalFile::read_record() {
 
   std::string payload;
   try {
-    payload.resize(header.length);
+    auto allocate = [&] { payload.resize(header.length); };
+    if (memory) {
+      memory->add_for_allocation<false>(header.length, allocate);
+    } else {
+      allocate();
+    }
   } catch (const std::bad_alloc &) {
     return tl::make_unexpected(
         Status(StatusCode::RESOURCE_EXHAUSTED,

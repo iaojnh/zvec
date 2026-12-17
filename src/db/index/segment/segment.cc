@@ -416,13 +416,16 @@ class SegmentImpl : public Segment,
   Status insert_scalar_indexer(Doc &doc);
   Status insert_fts_indexer(Doc &doc);
   Status insert_vector_indexer(Doc &doc);
-  Status internal_insert(Doc &doc, uint64_t previous_id = INVALID_DOC_ID);
-  Status internal_update(Doc &doc);
+  using PendingForward = MemForwardStore::Pending;
+  Status prepare_forward(const Doc &doc, PendingForward *prepared);
+  Status internal_insert(Doc &doc, uint64_t previous_id,
+                         PendingForward prepared = {});
   Status internal_delete(const Doc &doc);
 
   Status recover();
-  Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id) const;
-  Status append_wal(const Doc &doc);
+  Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id,
+                                     ailego::MemoryReservation &decoded) const;
+  Status append_wal(const Doc &doc, PendingForward *prepared = nullptr);
   Status remove_retired_wal();
   Status update_version(uint32_t delete_snapshot_path_suffix);
 
@@ -574,6 +577,7 @@ class SegmentImpl : public Segment,
   DeleteStore::Ptr delete_store_;
 
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
+  ailego::MemoryReservation doc_ids_memory_;
   std::vector<uint64_t> doc_ids_;
 
   // Only valid for a read-only collection; queries never modify this flag.
@@ -1098,7 +1102,40 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id) {
+Status SegmentImpl::prepare_forward(const Doc &doc,
+                                    PendingForward *prepared) try {
+  if (!memory_store_) {
+    auto s = init_memory_components();
+    CHECK_RETURN_STATUS(s);
+  }
+  // Reserve before appending the WAL. The old backing stays charged until
+  // reserve() succeeds, and push_back() can publish the ID without growing.
+  if (doc_ids_.size() == doc_ids_.capacity()) {
+    if (doc_ids_.size() > doc_ids_.max_size() / 2) throw std::bad_alloc();
+    const size_t count = std::max<size_t>(1, doc_ids_.size() * 2);
+    ailego::MemoryReservation next;
+    detail::reclaim_parquet_budget(count * sizeof(uint64_t));
+    next.add_for_allocation<false>(count * sizeof(uint64_t),
+                                   [&] { doc_ids_.reserve(count); });
+    doc_ids_memory_.swap(next);
+  }
+  // seg_mtx_ protects the next ID. Keep the predecessor in the UPDATE WAL.
+  auto row = memory_store_->prepare_insert(doc, doc_id_allocator_.load());
+  if (!row) return row.error();
+  *prepared = std::move(*row);
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient memory for buffered write");
+}
+
+Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
+                                    PendingForward prepared) {
+  // Replay has no append step. Admit the row before changing the ID map.
+  if (!options_.enable_mmap_ && !prepared) {
+    auto s = prepare_forward(doc, &prepared);
+    CHECK_RETURN_STATUS(s);
+  }
   uint64_t g_doc_id = doc_id_allocator_.fetch_add(1);
   doc.set_doc_id(g_doc_id);
 
@@ -1116,8 +1153,12 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id) {
   }
 
   // write forward
-  s = memory_store_->insert(doc);
-  CHECK_RETURN_STATUS(s);
+  if (prepared) {
+    memory_store_->commit_insert(std::move(prepared));
+  } else {
+    s = memory_store_->insert(doc);
+    CHECK_RETURN_STATUS(s);
+  }
 
   // write scalar index
   s = insert_scalar_indexer(doc);
@@ -1142,10 +1183,6 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id) {
   return Status::OK();
 }
 
-Status SegmentImpl::internal_update(Doc &doc) {
-  return internal_insert(doc, doc.doc_id());
-}
-
 Status SegmentImpl::internal_delete(const Doc &doc) {
   delete_store_->mark_deleted(doc.doc_id());
   id_map_->remove(doc.pk_ref());
@@ -1165,11 +1202,11 @@ Status SegmentImpl::insert(Doc &doc) {
 
   doc.set_operator(Operator::INSERT);
 
-  // append WAL
-  s = append_wal(doc);
+  PendingForward prepared;
+  s = append_wal(doc, &prepared);
   CHECK_RETURN_STATUS(s);
 
-  return internal_insert(doc);
+  return internal_insert(doc, INVALID_DOC_ID, std::move(prepared));
 }
 
 Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
@@ -1185,11 +1222,11 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
   doc.set_doc_id(previous_id);
   doc.set_operator(Operator::UPDATE);
 
-  // append WAL
-  auto s = append_wal(doc);
+  PendingForward prepared;
+  auto s = append_wal(doc, &prepared);
   CHECK_RETURN_STATUS(s);
 
-  return internal_update(doc);
+  return internal_insert(doc, previous_id, std::move(prepared));
 }
 
 Status SegmentImpl::upsert(Doc &doc) {
@@ -1206,14 +1243,15 @@ Status SegmentImpl::upsert(Doc &doc) {
     doc.set_doc_id(previous_id);
   }
   doc.set_operator(replacing ? Operator::UPDATE : Operator::INSERT);
-  s = append_wal(doc);
+  PendingForward prepared;
+  s = append_wal(doc, &prepared);
   doc.set_operator(Operator::UPSERT);
   if (!s.ok()) {
     doc.set_doc_id(input_id);
     return s;
   }
 
-  return replacing ? internal_update(doc) : internal_insert(doc);
+  return internal_insert(doc, previous_id, std::move(prepared));
 }
 
 Status SegmentImpl::Delete(const std::string &pk) {
@@ -3159,7 +3197,11 @@ Status SegmentImpl::flush_unsafe() {
 
   Status s;
 
-  if (memory_store_) {
+  // A refused first row may leave an empty buffered writer alongside a
+  // delete-only WAL. Never publish an empty block or reuse its ID on disk.
+  const bool flush_forward = memory_store_ && (options_.enable_mmap_ ||
+                                               memory_store_->num_rows() != 0);
+  if (flush_forward) {
     s = memory_store_->flush();
     CHECK_RETURN_STATUS(s);
   }
@@ -3202,7 +3244,7 @@ Status SegmentImpl::flush_unsafe() {
   // Opening a buffered reader can be refused. Do it before flushing the
   // delete bitmap, which clears its dirty flag before version publication.
   BaseForwardStore::Ptr buffered_store;
-  if (memory_store_ && !options_.enable_mmap_) {
+  if (flush_forward && !options_.enable_mmap_) {
     s = memory_store_->close(/*keep_batches=*/true);
     CHECK_RETURN_STATUS(s);
     buffered_store = std::make_shared<BufferPoolForwardStore>(
@@ -3244,7 +3286,7 @@ Status SegmentImpl::flush_unsafe() {
     }
   }
 
-  if (memory_store_) {
+  if (flush_forward) {
     // update segment meta with memory components
     s = finish_memory_components(std::move(buffered_store));
     CHECK_RETURN_STATUS(s);
@@ -6487,7 +6529,8 @@ Status SegmentImpl::recover() {
     uint64_t next_doc_id = first_replay_id;
     record_number = 0;
     while (true) {
-      auto result = read_wal_document(*wal, &next_doc_id);
+      ailego::MemoryReservation decoded;
+      auto result = read_wal_document(*wal, &next_doc_id, decoded);
       if (!result) return recovery_error(record_number + 1, result.error());
       const auto &doc = *result;
       if (!doc) break;
@@ -6513,8 +6556,9 @@ Status SegmentImpl::recover() {
         if (!first) {
           doc->set_doc_id(row->second);
         }
-        status = first && op == Operator::INSERT ? internal_insert(*doc)
-                                                 : internal_update(*doc);
+        status = internal_insert(*doc, first && op == Operator::INSERT
+                                           ? INVALID_DOC_ID
+                                           : doc->doc_id());
         row->second = doc->doc_id();
         if (op == Operator::UPDATE) {
           replacement_by_predecessor[wal_doc_id] = doc->doc_id();
@@ -6552,16 +6596,27 @@ Status SegmentImpl::recover() {
   return Status::OK();
 }
 
-Result<Doc::Ptr> SegmentImpl::read_wal_document(WalFile &wal,
-                                                uint64_t *next_doc_id) const
-    try {
-  auto record = wal.next();
+Result<Doc::Ptr> SegmentImpl::read_wal_document(
+    WalFile &wal, uint64_t *next_doc_id,
+    ailego::MemoryReservation &decoded) const try {
+  ailego::MemoryReservation payload;
+  auto record = wal.next(options_.enable_mmap_ ? nullptr : &payload);
   if (!record) return tl::make_unexpected(record.error());
   if (!*record) return Doc::Ptr{};
 
   const auto &bytes = **record;
-  auto doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(bytes.data()),
-                              bytes.size());
+  Doc::Ptr doc;
+  auto decode = [&] {
+    doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(bytes.data()),
+                           bytes.size());
+  };
+  if (options_.enable_mmap_) {
+    decode();
+  } else {
+    // Estimate decoded payload from its wire size. Its lifetime extends
+    // through validation and replay, beyond the raw WAL record.
+    decoded.add_for_allocation<false>(bytes.size(), decode);
+  }
   if (!doc) {
     return tl::make_unexpected(Status::InternalError(
         "Cannot decode the document payload (", bytes.size(), " bytes)."));
@@ -6599,7 +6654,7 @@ Result<Doc::Ptr> SegmentImpl::read_wal_document(WalFile &wal,
       Status::InternalError("Cannot decode the document. ", error.what()));
 }
 
-Status SegmentImpl::append_wal(const Doc &doc) {
+Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
   if (fts_indexer_) {
     auto s = fts_indexer_->prepare_write(doc);
     CHECK_RETURN_STATUS(s);
@@ -6616,9 +6671,20 @@ Status SegmentImpl::append_wal(const Doc &doc) {
     CHECK_RETURN_STATUS(s);
   }
 
+  ailego::MemoryReservation wal_memory;
   std::vector<uint8_t> buf;
   try {
-    buf = doc.serialize();
+    if (options_.enable_mmap_) {
+      buf = doc.serialize();
+    } else {
+      const auto bytes = doc.serialized_size();
+      if (bytes > std::numeric_limits<uint32_t>::max()) {
+        return Status::InvalidArgument("Document exceeds WAL length limit");
+      }
+      detail::reclaim_parquet_budget(bytes);
+      wal_memory.add_for_allocation<false>(
+          bytes, [&] { buf = doc.serialize_with_capacity(bytes); });
+    }
   } catch (const std::length_error &) {
     return Status::InvalidArgument("Document exceeds WAL length limit");
   } catch (const std::bad_alloc &) {
@@ -6627,6 +6693,11 @@ Status SegmentImpl::append_wal(const Doc &doc) {
   }
   if (buf.size() > std::numeric_limits<uint32_t>::max()) {
     return Status::InvalidArgument("Document exceeds WAL length limit");
+  }
+
+  if (prepared && !options_.enable_mmap_) {
+    auto s = prepare_forward(doc, prepared);
+    CHECK_RETURN_STATUS(s);
   }
 
   if (!wal_file_) {

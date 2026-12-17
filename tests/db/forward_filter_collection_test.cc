@@ -32,6 +32,8 @@
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/storage/bufferpool_forward_store.h"
+#include "db/index/storage/memory_forward_store.h"
 #include "db/index/storage/parquet_memory_pool.h"
 
 namespace zvec::test {
@@ -627,6 +629,142 @@ TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {
   EXPECT_EQ(keys(collection_->query(q)), expected);
 }
 
+TEST_P(ParquetReadBudgetTest, WriteRefusalPrecedesWalAndReplacement) {
+  CollectionSchema schema("buffered_write");
+  schema.add_field(std::make_shared<FieldSchema>("label", DataType::STRING));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  Doc seed;
+  seed.set_pk("first");
+  seed.set<std::string>("label", "original");
+  ASSERT_NO_FATAL_FAILURE(insert_rows({seed}));
+
+  auto wal_size = [&]() -> uintmax_t {
+    for (const auto &entry :
+         std::filesystem::directory_iterator(path_ + "/0")) {
+      if (entry.path().extension() == ".wal") return entry.file_size();
+    }
+    return 0;
+  };
+  const auto before = wal_size();
+  ASSERT_GT(before, 0u);
+  std::vector<Doc> docs(1);
+  docs[0].set<std::string>("label", std::string(128 << 10, 'x'));
+  for (auto operation :
+       {Operator::INSERT, Operator::UPDATE, Operator::UPSERT}) {
+    docs[0].set_pk(operation == Operator::INSERT ? "second" : "first");
+    // First refuse serialization, then allow the WAL buffer but refuse the
+    // retained forward copy. Neither path may publish an ID or a tombstone.
+    for (size_t headroom : {32u << 10, 192u << 10}) {
+      Pressure pressure(headroom);
+      ASSERT_TRUE(pressure.active());
+      auto result = operation == Operator::INSERT   ? collection_->insert(docs)
+                    : operation == Operator::UPDATE ? collection_->update(docs)
+                                                    : collection_->upsert(docs);
+      ASSERT_TRUE(result.has_value()) << result.error().message();
+      ASSERT_EQ(result->size(), 1u);
+      EXPECT_EQ(result->front().code(), StatusCode::RESOURCE_EXHAUSTED)
+          << result->front().message();
+      EXPECT_EQ(wal_size(), before);
+    }
+  }
+  auto rows = collection_->fetch({"first"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("first"), nullptr);
+  EXPECT_EQ(rows->at("first")->get<std::string>("label"), "original");
+  docs[0].set_pk("second");
+  ASSERT_NO_FATAL_FAILURE(insert_rows(docs));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  rows = collection_->fetch({"first", "second"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("second"), nullptr);
+  EXPECT_EQ(rows->at("second")->doc_id(), 1u);
+  EXPECT_EQ(rows->at("second")->get<std::string>("label"),
+            docs[0].get<std::string>("label"));
+}
+
+TEST_P(ParquetReadBudgetTest, DeleteOnlyFlushAfterRejectedFirstRow) {
+  ASSERT_NO_FATAL_FAILURE(create_one_row());
+  ASSERT_TRUE(collection_->flush().ok());
+  auto deleted = collection_->delete_({"first"});
+  ASSERT_TRUE(deleted.has_value());
+  ASSERT_TRUE(deleted->front().ok());
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("second");
+  docs[0].set<int32_t>("value", 7);
+  {
+    Pressure pressure(96);
+    ASSERT_TRUE(pressure.active());
+    auto result = collection_->insert(docs);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(result->front().code(), StatusCode::RESOURCE_EXHAUSTED);
+  }
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(insert_rows(docs));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"first", "second"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  EXPECT_TRUE(!rows->count("first") || !rows->at("first"));
+  ASSERT_NE(rows->at("second"), nullptr);
+  EXPECT_EQ(rows->at("second")->get<int32_t>("value"), 7);
+}
+
+TEST_P(ParquetReadBudgetTest, RetainedBatchesSurviveInterruptedEncoding) {
+  auto schema = std::make_shared<CollectionSchema>("batch_retry");
+  schema->add_field(std::make_shared<FieldSchema>("label", DataType::STRING));
+  const auto file = path_ + ".parquet";
+  AILEGO_DEFER([&]() { FileHelper::RemoveFile(file); });
+  auto *pool = detail::parquet_memory_pool();
+  // Drain cached reads from prior tests before measuring writer ownership.
+  for (int i = 0; i < 4; ++i)
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  const auto baseline = pool->bytes_allocated();
+  {
+    MemForwardStore store(schema, file, FileFormat::PARQUET, 1);
+    ASSERT_TRUE(store.open().ok());
+    Doc doc;
+    doc.set_pk("first");
+    doc.set_doc_id(0);
+    doc.set<std::string>("label", "first");
+    ASSERT_TRUE(store.insert(doc).ok());
+    EXPECT_GT(pool->bytes_allocated(), baseline);
+    ASSERT_TRUE(store.flush().ok());
+    doc.set_pk("second");
+    doc.set_doc_id(1);
+    doc.set<std::string>("label", std::string(512 << 10, 'x'));
+    {
+      Pressure pressure(4096);
+      ASSERT_TRUE(pressure.active());
+      EXPECT_EQ(store.insert(doc).code(), StatusCode::RESOURCE_EXHAUSTED);
+      ASSERT_EQ(store.num_rows(), 1u);
+    }
+    ASSERT_TRUE(store.insert(doc).ok());
+    {
+      Pressure pressure(4096);
+      ASSERT_TRUE(pressure.active());
+      auto status = store.flush();
+      EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED)
+          << status.message();
+    }
+    ASSERT_EQ(store.num_rows(), 2u);
+    auto pending = store.fetch({"label"}, {0, 1});
+    ASSERT_NE(pending, nullptr);
+    ASSERT_EQ(pending->num_rows(), 2);
+    ASSERT_TRUE(store.close().ok());
+  }
+  EXPECT_EQ(pool->bytes_allocated(), baseline);
+  BufferPoolForwardStore reader(file);
+  ASSERT_TRUE(reader.open().ok());
+  auto scan = reader.scan({"label"});
+  ASSERT_NE(scan, nullptr);
+  auto all = scan->ToTable();
+  ASSERT_TRUE(all.ok()) << all.status().ToString();
+  ASSERT_EQ((*all)->num_rows(), 2);
+  auto labels = (*all)->column(0);
+  EXPECT_EQ(labels->GetScalar(0).ValueOrDie()->ToString(), "first");
+  EXPECT_EQ(labels->GetScalar(1).ValueOrDie()->ToString(),
+            std::string(512 << 10, 'x'));
+}
+
 TEST_P(ParquetReadBudgetTest, FlushRetryPreservesDeleteSnapshot) {
   // The fixture deletes pk_60 and replaces pk_61 with value -1.
   ASSERT_NO_FATAL_FAILURE(create(10000));
@@ -1037,6 +1175,46 @@ TEST_P(ParquetReadBudgetTest, AutoFlushRejectsWritesBeforeUnrecoverableWal) {
 }
 
 #if GTEST_HAS_DEATH_TEST
+TEST_P(ParquetReadBudgetTest, WalPayloadRefusalAllowsRecoveryRetry) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        CollectionSchema schema("buffered_replay");
+        schema.add_field(
+            std::make_shared<FieldSchema>("label", DataType::STRING));
+        auto created = Collection::CreateAndOpen(
+            path_, schema, CollectionOptions{false, false});
+        if (!created) std::_Exit(11);
+        std::vector<Doc> docs(1);
+        docs[0].set_pk("first");
+        docs[0].set<std::string>("label", std::string(512 << 10, 'a'));
+        auto result = (*created)->insert(docs);
+        if (!result || !result->front().ok()) std::_Exit(12);
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  const CollectionOptions options{false, false};
+  for (size_t headroom : {256u << 10, 768u << 10}) {
+    Pressure pressure(headroom);
+    ASSERT_TRUE(pressure.active());
+    auto failed = Collection::Open(path_, options);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+        << failed.error().message();
+    EXPECT_NE(failed.error().message().find("WAL"), std::string::npos)
+        << failed.error().message();
+  }
+  auto opened = Collection::Open(path_, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  collection_ = std::move(*opened);
+  auto rows = collection_->fetch({"first"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("first"), nullptr);
+  EXPECT_EQ(rows->at("first")->get<std::string>("label"),
+            std::string(512 << 10, 'a'));
+}
+
 TEST_P(ParquetReadBudgetTest,
        WritingSegmentQuantizedCrashRecoveryAtBlockIdBoundary) {
   const std::string dir = path_ + "_crash_quant";

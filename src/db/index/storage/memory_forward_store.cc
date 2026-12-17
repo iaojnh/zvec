@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "memory_forward_store.h"
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,20 +29,35 @@
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
 #include "db/index/storage/base_forward_store.h"
+#include "parquet_memory_pool.h"
 
 
 namespace zvec {
+namespace {
+
+Status ForwardWriteFailure(const arrow::Status &status) {
+  return Status(status.IsOutOfMemory() ? StatusCode::RESOURCE_EXHAUSTED
+                                       : StatusCode::INTERNAL_ERROR,
+                status.ToString());
+}
+
+}  // namespace
+
 
 MemForwardStore::MemForwardStore(
     const std::shared_ptr<CollectionSchema> &collection_schema,
     const std::string &path, const FileFormat format,
     const uint32_t max_buffer_size)
-    : schema_(collection_schema),
+    : cache_(ailego::ConditionalBudgetedAllocator<Doc>(format ==
+                                                       FileFormat::PARQUET)),
+      batches_(ailego::ConditionalBudgetedAllocator<RecordBatchPtr>(
+          format == FileFormat::PARQUET)),
+      schema_(collection_schema),
       path_(path),
       format_(format),
       max_cache_size_(max_buffer_size / 100),
       max_buffer_size_(max_buffer_size) {
-  cache_.reserve(128);
+  if (format_ == FileFormat::IPC) cache_.reserve(128);
 }
 
 Status MemForwardStore::open() {
@@ -52,18 +68,21 @@ Status MemForwardStore::open() {
                                  status.ToString());
   }
   physic_schema_ = arrow::schema(fields);
-  // Initialize file writer
-  writer_ = ChunkedFileWriter::Open(path_, physic_schema_, format_);
-  if (!writer_) {
-    return Status::InternalError("failed to open forward store writer at [",
-                                 path_, "]");
-  }
+  return open_writer();
+}
+
+Status MemForwardStore::open_writer() {
+  auto result = ChunkedFileWriter::OpenChecked(path_, physic_schema_, format_);
+  if (!result.ok()) return ForwardWriteFailure(result.status());
+  writer_ = std::move(result).ValueOrDie();
   return Status::OK();
 }
 
-RecordBatchBuilderPtr MemForwardStore::create_builder() {
-  auto result = arrow::RecordBatchBuilder::Make(physic_schema_,
-                                                arrow::default_memory_pool());
+RecordBatchBuilderPtr MemForwardStore::create_builder(bool writing) {
+  auto *pool = writing && format_ == FileFormat::PARQUET
+                   ? detail::parquet_memory_pool()
+                   : arrow::default_memory_pool();
+  auto result = arrow::RecordBatchBuilder::Make(physic_schema_, pool);
   if (!result.ok()) {
     LOG_ERROR("failed to create RecordBatchBuilder: %s",
               result.status().ToString().c_str());
@@ -94,13 +113,14 @@ bool MemForwardStore::validate(const std::vector<std::string> &columns) const {
 // Notice: This function just convert the docs to arrow::ArrayBuilder, not clean
 // the cache_.
 arrow::Status MemForwardStore::append_doc_to_builder(
-    const Doc &doc, RecordBatchBuilderPtr &rb_builder) {
+    const Doc &doc, RecordBatchBuilderPtr &rb_builder,
+    std::optional<uint64_t> doc_id) {
   auto &fields = physic_schema_->fields();
 
   // global doc_id
   auto gid_builder =
       dynamic_cast<arrow::UInt64Builder *>(rb_builder->GetField(0));
-  ARROW_RETURN_NOT_OK(gid_builder->Append(doc.doc_id()));
+  ARROW_RETURN_NOT_OK(gid_builder->Append(doc_id.value_or(doc.doc_id())));
 
   // user id(pk)
   auto uid_builder =
@@ -111,13 +131,17 @@ arrow::Status MemForwardStore::append_doc_to_builder(
   for (size_t idx = 2; idx < fields.size(); ++idx) {
     auto field = fields[idx];
     auto builder = rb_builder->GetField(idx);
-    ARROW_RETURN_NOT_OK(AppendFieldValueToBuilder(doc, field, builder));
+    const auto it = doc.fields_.find(field->name());
+    const auto *value = it == doc.fields_.end() ? nullptr : &it->second;
+    ARROW_RETURN_NOT_OK(AppendFieldValueToBuilder(value, field, builder));
   }
   return arrow::Status::OK();
 }
 
 arrow::Status MemForwardStore::convert_to_builder(
     RecordBatchBuilderPtr &rb_builder) {
+  if (!rb_builder)
+    return arrow::Status::OutOfMemory("Cannot allocate forward builder");
   for (const auto &doc : cache_) {
     ARROW_RETURN_NOT_OK(append_doc_to_builder(doc, rb_builder));
   }
@@ -125,37 +149,88 @@ arrow::Status MemForwardStore::convert_to_builder(
 }
 
 Status MemForwardStore::insert(const Doc &doc) {
-  std::lock_guard lock(cache_mtx_);
-  cache_.emplace_back(doc);
-  num_rows_++;
-  auto doc_bytes = doc.memory_usage();
-  total_cache_bytes_ = total_cache_bytes_ + (uint32_t)doc_bytes;
-  if (total_cache_bytes_ < max_cache_size_) {
-    return Status::OK();
-  }
-  // Flush cache when it reaches max size
-  auto rb_builder = create_builder();
-  auto status = convert_to_builder(rb_builder);
-  if (!status.ok()) {
-    return Status::InternalError("convertToBuilder error: ", status.ToString());
-  }
-  auto result = rb_builder->Flush(false);
-  if (!result.ok()) {
-    return Status::InternalError("flush error: ", result.status().ToString());
-  }
-  auto batch = result.ValueOrDie();
-  int64_t rb_size = MemorySize(*batch);
-  batches_.push_back(batch);
-
-  total_rb_bytes_ = total_rb_bytes_ + (uint32_t)rb_size;
-  cache_.clear();
-  total_cache_bytes_ = 0;
-
+  auto prepared = prepare_insert(doc, doc.doc_id());
+  if (!prepared) return prepared.error();
+  commit_insert(std::move(*prepared));
   return Status::OK();
 }
 
-arrow::Result<RecordBatchPtr> MemForwardStore::convert_to_record_batch() {
-  auto rb_builder = create_builder();
+Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
+    const Doc &doc, uint64_t doc_id) try {
+  auto prepared = std::make_unique<PreparedInsert>(cache_mtx_);
+  if (finalized_)
+    return tl::make_unexpected(
+        Status::FailedPrecondition("Forward file has been finalized"));
+  const size_t bytes = doc.memory_usage();
+  if (bytes > std::numeric_limits<size_t>::max() - total_cache_bytes_)
+    throw std::bad_alloc();
+  prepared->cache_bytes = total_cache_bytes_ + bytes;
+  if (prepared->cache_bytes < max_cache_size_) {
+    if (format_ == FileFormat::PARQUET) {
+      // Project by field name: scalar arrays and vectors can share a Value
+      // type. Keep the input estimate for batch sizing. The allocator already
+      // charges the Doc slots, but memory_usage() excludes field map nodes.
+      const auto &fields = physic_schema_->fields();
+      const size_t payload =
+          bytes - sizeof(Doc) +
+          doc.fields_.size() * sizeof(decltype(doc.fields_)::value_type);
+      detail::reclaim_parquet_budget(payload);
+      prepared->memory.add_for_allocation<false>(payload, [&] {
+        prepared->doc.set_pk(doc.pk_ref());
+        prepared->doc.set_score(doc.score());
+        prepared->doc.set_operator(doc.get_operator());
+        for (size_t i = 2; i < fields.size(); ++i) {
+          const auto it = doc.fields_.find(fields[i]->name());
+          if (it != doc.fields_.end()) prepared->doc.fields_.insert(*it);
+        }
+      });
+    } else {
+      prepared->doc = doc;
+    }
+    prepared->doc.set_doc_id(doc_id);
+    if (cache_.size() == cache_.capacity())
+      cache_.reserve(std::max(cache_.size() + 1, cache_.capacity() * 2));
+    return prepared;
+  }
+  if (batches_.size() == batches_.capacity())
+    batches_.reserve(std::max(batches_.size() + 1, batches_.capacity() * 2));
+  auto rb_builder = create_builder(/*writing=*/true);
+  auto status = convert_to_builder(rb_builder);
+  if (status.ok()) status = append_doc_to_builder(doc, rb_builder, doc_id);
+  if (!status.ok()) return tl::make_unexpected(ForwardWriteFailure(status));
+  auto result = rb_builder->Flush(false);
+  if (!result.ok())
+    return tl::make_unexpected(ForwardWriteFailure(result.status()));
+  prepared->batch = std::move(result).ValueOrDie();
+  prepared->batch_bytes = static_cast<size_t>(MemorySize(*prepared->batch));
+  if (prepared->batch_bytes >
+      std::numeric_limits<size_t>::max() - total_rb_bytes_)
+    throw std::bad_alloc();
+  return prepared;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED,
+             "Insufficient forward write buffer budget"));
+}
+
+void MemForwardStore::commit_insert(Pending prepared) {
+  if (prepared->batch) {
+    total_rb_bytes_ += prepared->batch_bytes;
+    batches_.push_back(std::move(prepared->batch));
+    cache_.clear();
+    cache_memory_.retain_at_most(0);
+    total_cache_bytes_ = 0;
+  } else {
+    cache_.emplace_back(std::move(prepared->doc));
+    cache_memory_.absorb(std::move(prepared->memory));
+    total_cache_bytes_ = prepared->cache_bytes;
+  }
+  ++num_rows_;
+}
+
+arrow::Result<RecordBatchPtr> MemForwardStore::convert_to_record_batch(
+    bool writing) {
+  auto rb_builder = create_builder(writing);
   ARROW_RETURN_NOT_OK(convert_to_builder(rb_builder));
   ARROW_ASSIGN_OR_RAISE(auto batch, rb_builder->Flush(false));
   return batch;
@@ -267,7 +342,7 @@ arrow::Result<TablePtr> MemForwardStore::convert_to_table(
 
   std::shared_ptr<arrow::RecordBatch> batch;
   ARROW_ASSIGN_OR_RAISE(batch, convert_to_record_batch());
-  std::vector<std::shared_ptr<arrow::RecordBatch>> all_batches = batches_;
+  std::vector<RecordBatchPtr> all_batches(batches_.begin(), batches_.end());
   if (batch->num_rows() > 0) {
     all_batches.push_back(batch);
   }
@@ -289,27 +364,44 @@ Status MemForwardStore::flush() {
   return flush_locked();
 }
 
-Status MemForwardStore::flush_locked() {
-  if (cache_.empty() &&
-      (batches_.empty() || flushed_batches_ == batches_.size())) {
+Status MemForwardStore::flush_locked() try {
+  if (finalized_ || (cache_.empty() && flushed_batches_ == batches_.size())) {
     return Status::OK();
   }
 
   if (!writer_) {
-    return Status::InternalError(
-        "forward store writer not open, cannot flush [", path_, "]");
+    auto opened = open_writer();
+    if (!opened.ok()) return opened;
   }
 
-  auto result = convert_to_record_batch();
-  if (!result.ok()) {
-    return Status::InternalError("failed to convert cache to RecordBatch: ",
-                                 result.status().ToString());
-  }
-
-  auto cache_batch = result.ValueOrDie();
-  if (cache_batch->num_rows() > 0) {
-    batches_.push_back(cache_batch);
+  if (!cache_.empty()) {
+    auto result = convert_to_record_batch(/*writing=*/true);
+    if (!result.ok()) return ForwardWriteFailure(result.status());
+    auto cache_batch = std::move(result).ValueOrDie();
+    const size_t bytes = static_cast<size_t>(MemorySize(*cache_batch));
+    if (bytes > std::numeric_limits<size_t>::max() - total_rb_bytes_) {
+      return Status(StatusCode::RESOURCE_EXHAUSTED,
+                    "Forward batch size exceeds address space");
+    }
+    batches_.push_back(std::move(cache_batch));
+    total_rb_bytes_ += bytes;
     cache_.clear();
+    cache_memory_.retain_at_most(0);
+    total_cache_bytes_ = 0;
+  }
+
+  if (format_ == FileFormat::PARQUET) {
+    // The writer coalesces small batches into byte-bounded row groups.
+    // Avoid a full CombineChunks copy alongside the retained input.
+    while (flushed_batches_ < batches_.size()) {
+      auto status = writer_->write(*batches_[flushed_batches_]);
+      if (!status.ok()) {
+        reset_writer();
+        return ForwardWriteFailure(status);
+      }
+      ++flushed_batches_;
+    }
+    return Status::OK();
   }
 
   bool has_incr = false;
@@ -356,7 +448,7 @@ Status MemForwardStore::flush_locked() {
                                        status.ToString());
         }
 
-        result = table->CombineChunksToBatch();
+        auto result = table->CombineChunksToBatch();
         if (!result.ok()) {
           return Status::InternalError("failed to combine chunks: ",
                                        result.status().ToString());
@@ -384,38 +476,52 @@ Status MemForwardStore::flush_locked() {
              path_.c_str());
   }
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  reset_writer();
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient memory to flush forward store");
+}
+
+void MemForwardStore::reset_writer() {
+  if (format_ != FileFormat::PARQUET) return;
+  // A failed encoding or write may have consumed part of an input batch.
+  // The file is still unpublished. Replay all retained batches on retry.
+  writer_.reset();
+  flushed_batches_ = 0;
 }
 
 Status MemForwardStore::close(bool keep_batches) {
-  // Exclusive: flush_locked() and the clears below rewrite cache_/batches_.
   std::lock_guard lock(cache_mtx_);
-  if (!cache_.empty() || !batches_.empty()) {
-    auto status = flush_locked();
-    if (!status.ok()) {
-      return status;
+  try {
+    auto s = flush_locked();
+    if (!s.ok()) return s;
+    if (writer_) {
+      auto status = writer_->close();
+      if (!status.ok()) {
+        reset_writer();
+        return ForwardWriteFailure(status);
+      }
+      writer_.reset();
+      finalized_ = true;
     }
-  }
-  if (writer_) {
-    auto status = writer_->close();
-    if (!status.ok()) {
-      LOG_WARN("failed to close writer: %s", status.ToString().c_str());
-      return Status::InternalError("failed to close forward writer: ",
-                                   status.ToString());
+    if (!keep_batches) {
+      batches_.clear();
+      cache_.clear();
+      cache_memory_.retain_at_most(0);
     }
-    writer_.reset();
+    return Status::OK();
+  } catch (const std::bad_alloc &) {
+    reset_writer();
+    return Status(StatusCode::RESOURCE_EXHAUSTED,
+                  "Insufficient memory to close forward store");
   }
-  if (!keep_batches) {
-    batches_.clear();
-    cache_.clear();
-  }
-  return Status::OK();
 }
 
 TablePtr MemForwardStore::get_table() {
   std::shared_lock<std::shared_mutex> lock(cache_mtx_);
   std::shared_ptr<arrow::RecordBatch> batch =
       convert_to_record_batch().ValueOrDie();
-  std::vector<std::shared_ptr<arrow::RecordBatch>> all_batches = batches_;
+  std::vector<RecordBatchPtr> all_batches(batches_.begin(), batches_.end());
   if (batch->num_rows() > 0) {
     all_batches.push_back(batch);
   }
