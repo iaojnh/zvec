@@ -6711,46 +6711,65 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
     auto s = fts_indexer_->prepare_write(doc);
     CHECK_RETURN_STATUS(s);
   }
+  ailego::MemoryReservation wal_memory;
+  std::vector<uint8_t> buf;
+  auto stage = [&]() -> Status {
+    // Recheck block IDs after every rotation, before creating the WAL.
+    if (doc.get_operator() != Operator::DELETE) {
+      auto s = ensure_writing_block_id_headroom();
+      CHECK_RETURN_STATUS(s);
+    }
+    try {
+      if (options_.enable_mmap_) {
+        buf = doc.serialize();
+      } else {
+        const auto bytes = doc.serialized_size();
+        if (bytes > std::numeric_limits<uint32_t>::max()) {
+          return Status::InvalidArgument("Document exceeds WAL length limit");
+        }
+        detail::reclaim_parquet_budget(bytes);
+        wal_memory.add_for_allocation<false>(
+            bytes, [&] { buf = doc.serialize_with_capacity(bytes); });
+      }
+    } catch (const std::length_error &) {
+      return Status::InvalidArgument("Document exceeds WAL length limit");
+    } catch (const std::bad_alloc &) {
+      return Status(StatusCode::RESOURCE_EXHAUSTED,
+                    "Unable to serialize WAL document");
+    }
+    if (buf.size() > std::numeric_limits<uint32_t>::max()) {
+      return Status::InvalidArgument("Document exceeds WAL length limit");
+    }
+    if (prepared && !options_.enable_mmap_) {
+      auto s = prepare_forward(doc, prepared);
+      CHECK_RETURN_STATUS(s);
+      if (!memory_store_->has_flush_workspace(prepared->get(), buf.size())) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "Insufficient workspace to flush buffered write");
+      }
+    }
+    return Status::OK();
+  };
+
   if (doc.get_operator() != Operator::DELETE && ready_for_dump_block()) {
     auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
   }
-  // Check writing lifecycle block ID headroom after any auto-flush rotation
-  // and before creating/appending the WAL record so block ID exhaustion cannot
-  // leave an unreplayable WAL on disk.
-  if (doc.get_operator() != Operator::DELETE) {
-    auto s = ensure_writing_block_id_headroom();
+  auto status = stage();
+  if (status.code() == StatusCode::RESOURCE_EXHAUSTED && prepared &&
+      !options_.enable_mmap_ && memory_store_ && memory_store_->num_rows()) {
+    // Release the staged row (including its exclusive store lock) and WAL
+    // buffer before checkpointing the accepted prefix. Try only once and
+    // never rotate a WAL when external pressure also blocks that checkpoint.
+    prepared->reset();
+    std::vector<uint8_t>().swap(buf);
+    wal_memory.retain_at_most(0);
+    if (!memory_store_->has_flush_workspace()) return status;
+    auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
+    status = stage();
   }
-
-  ailego::MemoryReservation wal_memory;
-  std::vector<uint8_t> buf;
-  try {
-    if (options_.enable_mmap_) {
-      buf = doc.serialize();
-    } else {
-      const auto bytes = doc.serialized_size();
-      if (bytes > std::numeric_limits<uint32_t>::max()) {
-        return Status::InvalidArgument("Document exceeds WAL length limit");
-      }
-      detail::reclaim_parquet_budget(bytes);
-      wal_memory.add_for_allocation<false>(
-          bytes, [&] { buf = doc.serialize_with_capacity(bytes); });
-    }
-  } catch (const std::length_error &) {
-    return Status::InvalidArgument("Document exceeds WAL length limit");
-  } catch (const std::bad_alloc &) {
-    return Status(StatusCode::RESOURCE_EXHAUSTED,
-                  "Unable to serialize WAL document");
-  }
-  if (buf.size() > std::numeric_limits<uint32_t>::max()) {
-    return Status::InvalidArgument("Document exceeds WAL length limit");
-  }
-
-  if (prepared && !options_.enable_mmap_) {
-    auto s = prepare_forward(doc, prepared);
-    CHECK_RETURN_STATUS(s);
-  }
+  CHECK_RETURN_STATUS(status);
 
   if (!wal_file_) {
     if (retired_wal_) {

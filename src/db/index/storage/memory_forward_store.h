@@ -143,6 +143,8 @@ class MemForwardStore : public BaseForwardStore {
   using Pending = std::unique_ptr<PreparedInsert>;
 
   Result<Pending> prepare_insert(const Doc &doc, uint64_t doc_id);
+  bool has_flush_workspace(const PreparedInsert *row = nullptr,
+                           size_t wal_bytes = 0) const;
   void commit_insert(Pending prepared);
   Status open_writer();
   void reset_writer();

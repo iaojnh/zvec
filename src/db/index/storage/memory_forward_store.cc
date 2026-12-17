@@ -252,6 +252,43 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
              "Insufficient forward write buffer budget"));
 }
 
+bool MemForwardStore::has_flush_workspace(const PreparedInsert *row,
+                                          size_t wal_bytes) const {
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  if (!budget.capacity()) return true;
+
+  // Measure *after* staging. The pool already accounts for the actual
+  // backing of the live batches, the cache and the proposed row. Logical
+  // sizes here estimate only the additional working set of a checkpoint.
+  using Writer = detail::ParquetBatchWriter;
+  const uint64_t batch = row ? row->batch_bytes : 0;
+  const uint64_t tail =
+      row ? (row->batch ? 0 : row->cache_bytes) : total_cache_bytes_;
+  const uint64_t input = total_rb_bytes_ + batch + tail;
+  const uint64_t target = Writer::target_bytes();
+  // One oversized value cannot be split. Its enclosing batch is an upper
+  // bound even for lists whose values live in child buffers.
+  const uint64_t group = std::max<uint64_t>(
+      std::min(target, input), std::max<uint64_t>(largest_batch_bytes_, batch));
+  const uint64_t columns = physic_schema_->num_fields();
+  // Plain encoding can overlap the values, assembled page, statistics and
+  // the old/new buffered output during growth. The tail builder can hold
+  // both old and new buffers before the Doc cache is released.
+  const uint64_t encoding = 6 * group + columns * Writer::kPageBytes;
+  const uint64_t conversion = 3 * tail + columns * Writer::kPageBytes;
+  // The writer closes before the reader parses the footer. Allow for the
+  // footer read and the reader's expanded metadata reservation per chunk.
+  const uint64_t groups = 1 + 2 * input / target + num_rows_ / 8192;
+  const uint64_t footer = (8 << 10) + groups * columns * (5 * 4096);
+  // Replay holds both the wire payload and decoded Doc during decode.
+  // One wire buffer is already live during normal admission.
+  const uint64_t needed =
+      std::max<uint64_t>({encoding, conversion, footer, wal_bytes});
+  if (needed > budget.capacity()) return false;
+  if (budget.available() < needed) detail::reclaim_parquet_budget(needed);
+  return budget.available() >= needed;
+}
+
 void MemForwardStore::commit_insert(Pending prepared) {
   if (prepared->batch) {
     largest_batch_bytes_ =
