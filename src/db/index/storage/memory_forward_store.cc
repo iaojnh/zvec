@@ -26,10 +26,15 @@
 #include <arrow/record_batch.h>
 #include <arrow/table.h>
 #include <arrow/util/async_generator.h>
+#include <arrow/util/byte_size.h>
+#include <parquet/arrow/schema.h>
+#include <parquet/column_writer.h>
+#include <parquet/file_writer.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
 #include "db/index/storage/base_forward_store.h"
 #include "parquet_memory_pool.h"
+#include "parquet_write_batch.h"
 
 
 namespace zvec {
@@ -55,7 +60,11 @@ MemForwardStore::MemForwardStore(
       schema_(collection_schema),
       path_(path),
       format_(format),
-      max_cache_size_(max_buffer_size / 100),
+      max_cache_size_(
+          format == FileFormat::PARQUET
+              ? std::min<size_t>(max_buffer_size / 100,
+                                 detail::ParquetBatchWriter::target_bytes())
+              : max_buffer_size / 100),
       max_buffer_size_(max_buffer_size) {
   if (format_ == FileFormat::IPC) cache_.reserve(128);
 }
@@ -139,9 +148,31 @@ arrow::Status MemForwardStore::append_doc_to_builder(
 }
 
 arrow::Status MemForwardStore::convert_to_builder(
-    RecordBatchBuilderPtr &rb_builder) {
+    RecordBatchBuilderPtr &rb_builder, const Doc *incoming, bool writing) {
   if (!rb_builder)
     return arrow::Status::OutOfMemory("Cannot allocate forward builder");
+  // A logical shrink by Arrow keeps the original allocation charged in the
+  // Parquet pool. Size variable-width buffers once, before appending values.
+  if (writing && format_ == FileFormat::PARQUET) {
+    for (int i = 1; i < physic_schema_->num_fields(); ++i) {
+      const auto &field = physic_schema_->field(i);
+      if (field->type()->id() != arrow::Type::STRING &&
+          field->type()->id() != arrow::Type::BINARY)
+        continue;
+      auto length = [&](const Doc &doc) -> size_t {
+        if (i == 1) return doc.pk_ref().size();
+        auto it = doc.fields_.find(field->name());
+        if (it == doc.fields_.end()) return 0;
+        const auto *value = std::get_if<std::string>(&it->second);
+        return value ? value->size() : 0;
+      };
+      int64_t bytes = incoming ? length(*incoming) : 0;
+      for (const auto &doc : cache_) bytes += length(doc);
+      auto *builder =
+          static_cast<arrow::BinaryBuilder *>(rb_builder->GetField(i));
+      ARROW_RETURN_NOT_OK(builder->ReserveData(bytes));
+    }
+  }
   for (const auto &doc : cache_) {
     ARROW_RETURN_NOT_OK(append_doc_to_builder(doc, rb_builder));
   }
@@ -161,19 +192,24 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
   if (finalized_)
     return tl::make_unexpected(
         Status::FailedPrecondition("Forward file has been finalized"));
-  const size_t bytes = doc.memory_usage();
+  // A replayed Doc has different container capacities. Only WAL-stable
+  // quantities may determine which rows are grouped into an Arrow batch.
+  const size_t bytes = format_ == FileFormat::PARQUET
+                           ? doc.serialized_size() + sizeof(Doc)
+                           : doc.memory_usage();
   if (bytes > std::numeric_limits<size_t>::max() - total_cache_bytes_)
     throw std::bad_alloc();
   prepared->cache_bytes = total_cache_bytes_ + bytes;
   if (prepared->cache_bytes < max_cache_size_) {
     if (format_ == FileFormat::PARQUET) {
-      // Project by field name: scalar arrays and vectors can share a Value
-      // type. Keep the input estimate for batch sizing. The allocator already
-      // charges the Doc slots, but memory_usage() excludes field map nodes.
+      // The vector allocator charges the Doc slots. Charge the projected
+      // fields separately, including nodes omitted by memory_usage().
       const auto &fields = physic_schema_->fields();
-      const size_t payload =
-          bytes - sizeof(Doc) +
-          doc.fields_.size() * sizeof(decltype(doc.fields_)::value_type);
+      auto payload_bytes = [](const Doc &row) {
+        return row.memory_usage() - sizeof(Doc) +
+               row.fields_.size() * sizeof(decltype(row.fields_)::value_type);
+      };
+      const size_t payload = payload_bytes(doc);
       detail::reclaim_parquet_budget(payload);
       prepared->memory.add_for_allocation<false>(payload, [&] {
         prepared->doc.set_pk(doc.pk_ref());
@@ -184,6 +220,7 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
           if (it != doc.fields_.end()) prepared->doc.fields_.insert(*it);
         }
       });
+      prepared->memory.retain_at_most(payload_bytes(prepared->doc));
     } else {
       prepared->doc = doc;
     }
@@ -195,14 +232,16 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
   if (batches_.size() == batches_.capacity())
     batches_.reserve(std::max(batches_.size() + 1, batches_.capacity() * 2));
   auto rb_builder = create_builder(/*writing=*/true);
-  auto status = convert_to_builder(rb_builder);
+  auto status = convert_to_builder(rb_builder, &doc, /*writing=*/true);
   if (status.ok()) status = append_doc_to_builder(doc, rb_builder, doc_id);
   if (!status.ok()) return tl::make_unexpected(ForwardWriteFailure(status));
   auto result = rb_builder->Flush(false);
   if (!result.ok())
     return tl::make_unexpected(ForwardWriteFailure(result.status()));
   prepared->batch = std::move(result).ValueOrDie();
-  prepared->batch_bytes = static_cast<size_t>(MemorySize(*prepared->batch));
+  prepared->batch_bytes = format_ == FileFormat::PARQUET
+                              ? arrow::util::TotalBufferSize(*prepared->batch)
+                              : MemorySize(*prepared->batch);
   if (prepared->batch_bytes >
       std::numeric_limits<size_t>::max() - total_rb_bytes_)
     throw std::bad_alloc();
@@ -215,6 +254,8 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
 
 void MemForwardStore::commit_insert(Pending prepared) {
   if (prepared->batch) {
+    largest_batch_bytes_ =
+        std::max(largest_batch_bytes_, prepared->batch_bytes);
     total_rb_bytes_ += prepared->batch_bytes;
     batches_.push_back(std::move(prepared->batch));
     cache_.clear();
@@ -231,7 +272,7 @@ void MemForwardStore::commit_insert(Pending prepared) {
 arrow::Result<RecordBatchPtr> MemForwardStore::convert_to_record_batch(
     bool writing) {
   auto rb_builder = create_builder(writing);
-  ARROW_RETURN_NOT_OK(convert_to_builder(rb_builder));
+  ARROW_RETURN_NOT_OK(convert_to_builder(rb_builder, nullptr, writing));
   ARROW_ASSIGN_OR_RAISE(auto batch, rb_builder->Flush(false));
   return batch;
 }
@@ -364,6 +405,137 @@ Status MemForwardStore::flush() {
   return flush_locked();
 }
 
+// Older WALs may contain individual values too large to coexist with a
+// buffered Parquet row group and page statistics. During private replay we
+// can consume the Arrow columns: put the values into a plain encoder, drop
+// the input column, then assemble its page directly into the file on Close.
+// Nothing outside recovery can discard the input before a successful flush.
+struct MemForwardStore::WideReplayWriter {
+  arrow::Status open(const std::string &path, const arrow::Schema &schema) {
+    parquet::WriterProperties::Builder builder;
+    builder.memory_pool(detail::parquet_memory_pool());
+    builder.disable_dictionary();
+    builder.disable_statistics();
+    builder.disable_write_page_index();
+    // A forward batch holds at most one oversized row. Defer assembling its
+    // page until the source array has been released.
+    builder.data_pagesize(std::numeric_limits<int32_t>::max());
+    auto properties = builder.build();
+    std::shared_ptr<parquet::SchemaDescriptor> descr;
+    ARROW_RETURN_NOT_OK(
+        parquet::arrow::ToParquetSchema(&schema, *properties, &descr));
+    ARROW_ASSIGN_OR_RAISE(out, arrow::io::FileOutputStream::Open(path));
+    PARQUET_CATCH_NOT_OK(
+        file = parquet::ParquetFileWriter::Open(
+            out,
+            std::static_pointer_cast<parquet::schema::GroupNode>(
+                descr->schema_root()),
+            properties));
+    return arrow::Status::OK();
+  }
+
+  arrow::Status write(RecordBatchPtr batch) {
+    auto schema = batch->schema();
+    auto columns = batch->columns();
+    batch.reset();
+    BEGIN_PARQUET_CATCH_EXCEPTIONS
+    auto props = parquet::default_arrow_writer_properties();
+    parquet::ArrowWriteContext ctx(detail::parquet_memory_pool(), props.get());
+    auto *group = file->AppendRowGroup();
+    for (int i = 0; i < schema->num_fields(); ++i) {
+      auto *writer = group->NextColumn();
+      auto &values = columns[i];
+      const bool nullable = schema->field(i)->nullable();
+      ailego::BudgetedVector<int16_t> def, rep;
+      int64_t count = values->length();
+      bool leaf_nullable = nullable;
+      if (values->type_id() == arrow::Type::LIST) {
+        // Forward lists have a single nullable primitive leaf. Null and
+        // empty lists each emit one level pair and no leaf value.
+        const auto &list = static_cast<const arrow::ListArray &>(*values);
+        leaf_nullable = true;
+        for (int64_t row = 0; row < count; ++row) {
+          const auto n = list.value_length(row);
+          if (!n) {
+            def.push_back(list.IsNull(row) ? 0 : nullable);
+            rep.push_back(0);
+          } else {
+            def.insert(def.end(), n, nullable + 2);
+            rep.push_back(0);
+            rep.insert(rep.end(), n - 1, 1);
+          }
+        }
+        count = def.size();
+        values = list.values();
+      } else if (nullable) {
+        def.reserve(count);
+        for (int64_t row = 0; row < count; ++row)
+          def.push_back(values->IsValid(row));
+      }
+      ARROW_RETURN_NOT_OK(writer->WriteArrow(def.empty() ? nullptr : def.data(),
+                                             rep.empty() ? nullptr : rep.data(),
+                                             count, *values, &ctx,
+                                             leaf_nullable));
+      values.reset();
+      writer->Close();
+    }
+    group->Close();
+    END_PARQUET_CATCH_EXCEPTIONS
+    return arrow::Status::OK();
+  }
+
+  arrow::Status close() {
+    PARQUET_CATCH_NOT_OK(file->Close());
+    return out->Close();
+  }
+
+  std::shared_ptr<arrow::io::FileOutputStream> out;
+  std::unique_ptr<parquet::ParquetFileWriter> file;
+};
+
+Status MemForwardStore::drain_replay_batches(bool wide, bool finish) try {
+  // Only called during the private replay pass. No readers can see this
+  // store yet and the original WAL owns the complete retryable input.
+  std::lock_guard lock(cache_mtx_);
+  if (wide) {
+    if (!wide_writer_) {
+      writer_.reset();
+      wide_writer_ = std::make_shared<WideReplayWriter>();
+      auto status = wide_writer_->open(path_, *physic_schema_);
+      if (!status.ok()) return ForwardWriteFailure(status);
+    }
+    if (!cache_.empty()) {
+      auto tail = convert_to_record_batch(true);
+      if (!tail.ok()) return ForwardWriteFailure(tail.status());
+      batches_.push_back(std::move(tail).ValueOrDie());
+      cache_.clear();
+      cache_memory_.retain_at_most(0);
+      total_cache_bytes_ = 0;
+    }
+    for (auto &batch : batches_) {
+      auto status = wide_writer_->write(std::move(batch));
+      if (!status.ok()) return ForwardWriteFailure(status);
+    }
+    if (finish) {
+      auto status = wide_writer_->close();
+      if (!status.ok()) return ForwardWriteFailure(status);
+      wide_writer_.reset();
+      finalized_ = true;
+    }
+  } else {
+    auto status = flush_locked();
+    if (!status.ok()) return status;
+  }
+  batches_.clear();
+  flushed_batches_ = 0;
+  total_rb_bytes_ = 0;
+  largest_batch_bytes_ = 0;
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient WAL replay workspace");
+}
+
 Status MemForwardStore::flush_locked() try {
   if (finalized_ || (cache_.empty() && flushed_batches_ == batches_.size())) {
     return Status::OK();
@@ -378,12 +550,15 @@ Status MemForwardStore::flush_locked() try {
     auto result = convert_to_record_batch(/*writing=*/true);
     if (!result.ok()) return ForwardWriteFailure(result.status());
     auto cache_batch = std::move(result).ValueOrDie();
-    const size_t bytes = static_cast<size_t>(MemorySize(*cache_batch));
+    const size_t bytes = format_ == FileFormat::PARQUET
+                             ? arrow::util::TotalBufferSize(*cache_batch)
+                             : MemorySize(*cache_batch);
     if (bytes > std::numeric_limits<size_t>::max() - total_rb_bytes_) {
       return Status(StatusCode::RESOURCE_EXHAUSTED,
                     "Forward batch size exceeds address space");
     }
     batches_.push_back(std::move(cache_batch));
+    largest_batch_bytes_ = std::max(largest_batch_bytes_, bytes);
     total_rb_bytes_ += bytes;
     cache_.clear();
     cache_memory_.retain_at_most(0);
@@ -492,6 +667,14 @@ void MemForwardStore::reset_writer() {
 
 Status MemForwardStore::close(bool keep_batches) {
   std::lock_guard lock(cache_mtx_);
+  if (wide_writer_) {
+    // An incomplete private replay is discarded. It has no readers.
+    wide_writer_.reset();
+    batches_.clear();
+    cache_.clear();
+    finalized_ = true;
+    return Status::OK();
+  }
   try {
     auto s = flush_locked();
     if (!s.ok()) return s;

@@ -18,6 +18,14 @@ namespace zvec::detail {
 // retained; all encoding buffers still use the writer's budgeted memory pool.
 class ParquetBatchWriter {
  public:
+  static constexpr size_t kPageBytes = 64 << 10;
+  static size_t target_bytes() {
+    constexpr size_t kMaxGroupBytes = 4 << 20;
+    const auto capacity = ailego::MemoryLimitPool::get_instance().capacity();
+    if (!capacity) return kMaxGroupBytes;
+    return std::max(kPageBytes, std::min(kMaxGroupBytes, capacity / 16));
+  }
+
   static arrow::Result<std::unique_ptr<parquet::arrow::FileWriter>> Open(
       const arrow::Schema &schema,
       const std::shared_ptr<arrow::io::OutputStream> &out) {
@@ -29,7 +37,7 @@ class ParquetBatchWriter {
     properties.disable_dictionary();
     // Plain pages can be much larger for repeated values. Parquet checks
     // the page target between write batches, so limit both for streaming reads.
-    properties.data_pagesize(64 << 10);
+    properties.data_pagesize(kPageBytes);
     properties.write_batch_size(32);
     // Forward reads use row groups and their statistics. Skip unused page
     // indexes whose metadata would accumulate outside Arrow's pool.
@@ -39,15 +47,8 @@ class ParquetBatchWriter {
   }
 
   explicit ParquetBatchWriter(int64_t max_rows = 0)
-      : max_rows_(max_rows > 0 ? std::min<int64_t>(8192, max_rows) : 8192) {
-    const auto capacity = ailego::MemoryLimitPool::get_instance().capacity();
-    if (capacity != 0) {
-      // Leave room for dictionaries, encoding scratch, readers and other
-      // writers. This is a batching hint, not a replacement for admission.
-      target_bytes_ = std::max<size_t>(
-          64 * 1024, std::min<size_t>(target_bytes_, capacity / 16));
-    }
-  }
+      : max_rows_(max_rows > 0 ? std::min<int64_t>(8192, max_rows) : 8192),
+        target_bytes_(target_bytes()) {}
 
   arrow::Status write(parquet::arrow::FileWriter *writer,
                       const arrow::RecordBatch &batch) {
@@ -120,7 +121,7 @@ class ParquetBatchWriter {
   }
 
   int64_t max_rows_;
-  int64_t target_bytes_ = 4 * 1024 * 1024;
+  int64_t target_bytes_;
   int64_t rows_ = 0;
   int64_t bytes_ = 0;
   arrow::Status status_;

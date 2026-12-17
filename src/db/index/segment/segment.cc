@@ -64,6 +64,7 @@
 #include "db/index/storage/memory_forward_store.h"
 #include "db/index/storage/mmap_forward_store.h"
 #include "db/index/storage/parquet_memory_pool.h"
+#include "db/index/storage/parquet_write_batch.h"
 #include "db/index/storage/store_helper.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "zvec/core/framework/index_provider.h"
@@ -536,6 +537,13 @@ class SegmentImpl : public Segment,
  private:
   // scalar forward (uses segment-local doc ID)
   MemForwardStore::Ptr memory_store_;
+  // A large replay can finish encoding its unpublished block before Open
+  // returns. Until the next checkpoint the WAL is still authoritative.
+  BaseForwardStore::Ptr replay_store_;
+  BaseForwardStore *writing_store() const {
+    if (replay_store_) return replay_store_.get();
+    return memory_store_.get();
+  }
   std::vector<BaseForwardStore::Ptr> persist_stores_;
 
   // scalar index (uses segment-local doc ID)
@@ -814,6 +822,7 @@ Status SegmentImpl::close() {
   // dropped before cleanup() removes the segment directory (on Windows
   // open/mapped files cannot be deleted).
   persist_stores_.clear();
+  replay_store_.reset();
   memory_store_.reset();
   if (wal_file_) {
     wal_file_->close();
@@ -2004,7 +2013,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
       memory_store_) {
     const auto &writing_block = segment_meta_->writing_forward_block().value();
     if (block_has_all_columns(writing_block)) {
-      writing_direct_store = memory_store_.get();
+      writing_direct_store = writing_store();
       writing_row_end =
           primary_row_end + static_cast<int>(writing_block.doc_count_);
     }
@@ -3253,8 +3262,8 @@ Status SegmentImpl::flush_unsafe() {
 
   // Opening a buffered reader can be refused. Do it before flushing the
   // delete bitmap, which clears its dirty flag before version publication.
-  BaseForwardStore::Ptr buffered_store;
-  if (flush_forward && !options_.enable_mmap_) {
+  BaseForwardStore::Ptr buffered_store = replay_store_;
+  if (flush_forward && !options_.enable_mmap_ && !buffered_store) {
     s = memory_store_->close(/*keep_batches=*/true);
     CHECK_RETURN_STATUS(s);
     buffered_store = std::make_shared<BufferPoolForwardStore>(
@@ -3546,7 +3555,7 @@ arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
     }
     begin = persisted_rows;
     end = begin + block.doc_count_;
-    store = memory_store_.get();
+    store = writing_store();
   }
   if (!store) return TablePtr(nullptr);
 
@@ -3657,7 +3666,7 @@ arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
     }
     auto &group = groups[index];
     if (group.rows.empty()) {
-      group.store = index == blocks.size() ? memory_store_.get()
+      group.store = index == blocks.size() ? writing_store()
                                            : persist_stores_[index].get();
       if (!group.store) return TablePtr(nullptr);
     }
@@ -3867,7 +3876,7 @@ arrow::Result<TablePtr> SegmentImpl::fetch_normal(
           fetch_store_result(persist_stores_[block_index].get(), fetch_columns,
                              fetch_block_rows, allow_copy_oom_stream_retry));
     } else if (block_index == -1 && memory_store_) {
-      ARROW_ASSIGN_OR_RAISE(block_table, memory_store_->fetch_result(
+      ARROW_ASSIGN_OR_RAISE(block_table, writing_store()->fetch_result(
                                              fetch_columns, fetch_block_rows));
     }
 
@@ -4368,7 +4377,7 @@ arrow::Result<ExecBatchPtr> SegmentImpl::fetch_exec_unsafe(
           segment_doc_id <
               mem_offset + static_cast<int>(mem_block.doc_count_)) {
         int block_row = segment_doc_id - mem_offset;
-        return memory_store_->fetch_result(columns, block_row);
+        return writing_store()->fetch_result(columns, block_row);
       }
     }
   } else {
@@ -4449,7 +4458,7 @@ RecordBatchReaderPtr SegmentImpl::scan(
     if (memory_scan_columns.empty()) {
       memory_scan_columns.push_back(GLOBAL_DOC_ID);
     }
-    auto reader = memory_store_->scan(memory_scan_columns);
+    auto reader = writing_store()->scan(memory_scan_columns);
     if (reader) {
       auto &mem_block = segment_meta_->writing_forward_block().value();
       auto key = std::make_pair(mem_block.min_doc_id(), mem_block.max_doc_id());
@@ -6525,6 +6534,8 @@ Status SegmentImpl::recover() {
   // The first pass must be read-only because earlier updates could persist even
   // if a later record is corrupt and opening the collection fails.
   bool wal_has_write = false;
+  bool streamed = false;
+  bool wide = false;
   for (bool replay : {false, true}) {
     if (replay) {
       if (wal_has_write && !memory_store_ &&
@@ -6545,6 +6556,15 @@ Status SegmentImpl::recover() {
     uint64_t next_doc_id = first_replay_id;
     record_number = 0;
     while (true) {
+      // Drop the previous decoded document before encoding. Drain completed
+      // batches only on pass two, without advancing the manifest or removing
+      // the WAL. A failed Open will reconstruct the whole file on retry.
+      if (replay && !options_.enable_mmap_ && memory_store_ &&
+          !memory_store_->batches_.empty()) {
+        auto status = memory_store_->drain_replay_batches(wide);
+        if (!status.ok()) return recovery_error(record_number, status);
+        streamed = true;
+      }
       ailego::MemoryReservation decoded;
       auto result = read_wal_document(*wal, &next_doc_id, decoded);
       if (!result) return recovery_error(record_number + 1, result.error());
@@ -6554,6 +6574,8 @@ Status SegmentImpl::recover() {
       if (!replay) {
         if (doc->get_operator() != Operator::DELETE) {
           wal_has_write = true;
+          if (decoded.bytes() > detail::ParquetBatchWriter::target_bytes())
+            wide = true;
         }
         if (fts_indexer_) {
           auto s = fts_indexer_->prepare_write(*doc);
@@ -6601,6 +6623,20 @@ Status SegmentImpl::recover() {
         return recovery_error(record_number, status);
       }
     }
+  }
+
+  if (streamed) {
+    if (wide) {
+      auto s = memory_store_->drain_replay_batches(wide, true);
+      if (!s.ok()) return recovery_error(record_number, s);
+    }
+    auto status = memory_store_->close();
+    if (!status.ok()) return recovery_error(record_number, status);
+    auto reader =
+        std::make_shared<BufferPoolForwardStore>(memory_store_->path());
+    status = reader->open();
+    if (!status.ok()) return recovery_error(record_number, status);
+    replay_store_ = std::move(reader);
   }
 
   LOG_INFO(
@@ -6754,6 +6790,7 @@ Status SegmentImpl::finish_memory_components(
     s = persist_store->open();
     CHECK_RETURN_STATUS(s);
   } else {
+    replay_store_.reset();
     memory_store_.reset();
   }
   persist_stores_.push_back(std::move(persist_store));

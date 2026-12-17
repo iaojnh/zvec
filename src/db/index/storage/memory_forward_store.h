@@ -58,7 +58,8 @@ class MemForwardStore : public BaseForwardStore {
   /// \return true if the store has reached its maximum capacity
   bool is_full() {
     // A completed file awaiting reader admission cannot accept more rows.
-    return (!writer_ && !batches_.empty()) || total_bytes() >= max_buffer_size_;
+    return finalized_ || (!writer_ && !batches_.empty()) ||
+           total_bytes() >= max_buffer_size_;
   }
 
   /// Open the store
@@ -145,6 +146,8 @@ class MemForwardStore : public BaseForwardStore {
   void commit_insert(Pending prepared);
   Status open_writer();
   void reset_writer();
+  struct WideReplayWriter;
+  Status drain_replay_batches(bool wide, bool finish = false);
 
   /// Create a RecordBatchBuilder for this store
   /// \return A new RecordBatchBuilder
@@ -164,7 +167,9 @@ class MemForwardStore : public BaseForwardStore {
   /// Convert internal data to a RecordBatchBuilder
   /// \param builder The builder to populate
   /// \return arrow::Status indicating success or failure
-  arrow::Status convert_to_builder(RecordBatchBuilderPtr &builder);
+  arrow::Status convert_to_builder(RecordBatchBuilderPtr &builder,
+                                   const Doc *incoming = nullptr,
+                                   bool writing = false);
 
   /// Append a single document to a builder
   /// \param doc The document to append
@@ -220,6 +225,7 @@ class MemForwardStore : public BaseForwardStore {
 
   /// Total RecordBatch bytes in the store
   size_t total_rb_bytes_{0};
+  size_t largest_batch_bytes_{0};
 
   /// Total cache doc bytes
   size_t total_cache_bytes_{0};
@@ -238,6 +244,7 @@ class MemForwardStore : public BaseForwardStore {
 
   /// Writer for chunked files
   ChunkedFileWriter::Ptr writer_;
+  std::shared_ptr<WideReplayWriter> wide_writer_;
   bool finalized_{false};
 
 
