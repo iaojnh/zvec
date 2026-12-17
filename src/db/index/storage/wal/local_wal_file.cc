@@ -25,6 +25,7 @@
 #include <zvec/ailego/hash/crc32c.h>
 #include "db/common/file_helper.h"
 #include "db/common/typedef.h"
+#include "db/index/storage/parquet_memory_pool.h"
 
 namespace zvec {
 
@@ -411,6 +412,9 @@ Result<std::optional<std::string>> LocalWalFile::read_record(
   try {
     auto allocate = [&] { payload.resize(header.length); };
     if (memory) {
+      // A previous scan can leave the shared pool full of idle columns.
+      // Reclaim without waiting under the WAL lock, as on the append path.
+      detail::reclaim_parquet_budget(header.length);
       memory->add_for_allocation<false>(header.length, allocate);
     } else {
       allocate();

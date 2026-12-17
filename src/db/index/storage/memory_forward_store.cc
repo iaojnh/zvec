@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "memory_forward_store.h"
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <string>
@@ -22,6 +23,7 @@
 #include <arrow/builder.h>
 #include <arrow/compute/api.h>
 #include <arrow/io/file.h>
+#include <arrow/io/memory.h>
 #include <arrow/ipc/writer.h>
 #include <arrow/record_batch.h>
 #include <arrow/table.h>
@@ -30,6 +32,7 @@
 #include <parquet/arrow/schema.h>
 #include <parquet/column_writer.h>
 #include <parquet/file_writer.h>
+#include <parquet/metadata.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
 #include "db/index/storage/base_forward_store.h"
@@ -80,7 +83,184 @@ Status MemForwardStore::open() {
   return open_writer();
 }
 
+// Normal checkpoints and private WAL replay use the same column encoder.
+// Live writes retain their input for reads and retry. Recovery can transfer
+// ownership and release each source column before assembling its last page.
+struct MemForwardStore::ParquetEncoder {
+  static constexpr int64_t kWindow = 4096;
+  static constexpr int64_t kMaxRows = 8192;
+  const int64_t target = detail::ParquetBatchWriter::target_bytes();
+
+  arrow::Status open(std::shared_ptr<arrow::io::OutputStream> sink,
+                     const arrow::Schema &schema) {
+    out = std::move(sink);
+    parquet::WriterProperties::Builder builder;
+    builder.memory_pool(detail::parquet_memory_pool());
+    builder.disable_dictionary();
+    builder.disable_write_page_index();
+    builder.write_batch_size(32);
+    builder.data_pagesize(detail::ParquetBatchWriter::kPageBytes);
+    regular = builder.build();
+    // A large indivisible value can exceed a page. Defer assembly until
+    // Close and avoid a second full-size copy in min/max statistics.
+    builder.disable_statistics();
+    builder.data_pagesize(std::numeric_limits<int32_t>::max());
+    deferred = builder.build();
+    ARROW_RETURN_NOT_OK(
+        parquet::arrow::ToParquetSchema(&schema, *regular, &descr));
+    if (descr->num_columns() != schema.num_fields())
+      return arrow::Status::Invalid("Expected one leaf per forward field");
+    PARQUET_CATCH_NOT_OK(
+        metadata = parquet::FileMetaDataBuilder::Make(descr.get(), regular));
+    return out->Write(parquet::kParquetMagic, sizeof(parquet::kParquetMagic));
+  }
+
+  // Forward schema fields have one primitive leaf, optionally repeated.
+  // Limit the level window even within one row. A continuing list starts
+  // with repetition level one, regardless of page or window boundaries.
+  static arrow::Status write_column(parquet::ColumnWriter &writer,
+                                    const arrow::Array &column,
+                                    parquet::ArrowWriteContext &ctx) {
+    const auto *desc = writer.descr();
+    const int16_t present = desc->max_definition_level();
+    if (!present)
+      return writer.WriteArrow(nullptr, nullptr, column.length(), column, &ctx,
+                               false);
+    const auto *list = dynamic_cast<const arrow::ListArray *>(&column);
+    if (desc->max_repetition_level() != (list ? 1 : 0))
+      return arrow::Status::Invalid("Unsupported forward nesting");
+    const auto &values = list ? *list->values() : column;
+    const auto capacity = std::min<int64_t>(
+        kWindow, list ? column.length() + values.length() : column.length());
+    ailego::BudgetedVector<int16_t> def(capacity), rep(list ? capacity : 0);
+    int64_t levels = 0, count = 0;
+    int64_t offset = list ? list->value_offset(0) : 0;
+    auto emit = [&]() -> arrow::Status {
+      auto slice = values.Slice(offset, count);
+      ARROW_RETURN_NOT_OK(writer.WriteArrow(
+          def.data(), list ? rep.data() : nullptr, levels, *slice, &ctx, true));
+      offset += count;
+      levels = count = 0;
+      return arrow::Status::OK();
+    };
+    for (int64_t row = 0; row < column.length(); ++row) {
+      int64_t left = list ? list->value_length(row) : 1;
+      if (!left) {
+        def[levels] = column.IsNull(row) ? 0 : present - 2;
+        rep[levels++] = 0;
+        if (levels == capacity) ARROW_RETURN_NOT_OK(emit());
+        continue;
+      }
+      bool first = true;
+      while (left) {
+        const auto n = std::min(left, capacity - levels);
+        std::fill_n(def.data() + levels, n, column.IsNull(row) ? 0 : present);
+        if (list) {
+          std::fill_n(rep.data() + levels, n, 1);
+          if (first) rep[levels] = 0;
+        }
+        first = false;
+        count += n;
+        levels += n;
+        left -= n;
+        if (levels == capacity) ARROW_RETURN_NOT_OK(emit());
+      }
+    }
+    return levels ? emit() : arrow::Status::OK();
+  }
+
+  arrow::Status write(RecordBatchPtr batch) {
+    if (!batch->num_rows()) return arrow::Status::OK();
+    ARROW_ASSIGN_OR_RAISE(auto size, arrow::util::ReferencedBufferSize(*batch));
+    // Keep splitting until the group fits or a single row remains. Release
+    // the parent before encoding the final slice of a private replay batch.
+    if (size > target && batch->num_rows() > 1) {
+      const auto split = batch->num_rows() / 2;
+      ARROW_RETURN_NOT_OK(write(batch->Slice(0, split)));
+      auto tail = batch->Slice(split);
+      batch.reset();
+      return write(std::move(tail));
+    }
+    if (rows &&
+        (rows + batch->num_rows() > kMaxRows || buffered + size > target))
+      ARROW_RETURN_NOT_OK(finish_group());
+    chunks.emplace_back(batch->columns().begin(), batch->columns().end());
+    rows += batch->num_rows();
+    buffered += size;
+    batch.reset();
+    if (buffered >= target || rows >= kMaxRows) return finish_group();
+    return arrow::Status::OK();
+  }
+
+  arrow::Status finish_group() {
+    if (!rows) return arrow::Status::OK();
+    BEGIN_PARQUET_CATCH_EXCEPTIONS
+    auto *group = metadata->AppendRowGroup();
+    int64_t bytes = 0;
+    for (int i = 0; i < descr->num_columns(); ++i) {
+      auto *chunk = group->NextColumnChunk();
+      // Defer only a single wide cell whose levels fit in one window.
+      // Long repeated runs must keep draining into bounded pages.
+      bool delay = false;
+      if (rows == 1 && buffered > target) {
+        const auto &cell = *chunks.front()[i];
+        const auto *list = dynamic_cast<const arrow::ListArray *>(&cell);
+        ARROW_ASSIGN_OR_RAISE(auto bytes_in_cell,
+                              arrow::util::ReferencedBufferSize(cell));
+        delay = bytes_in_cell > target &&
+                (!list || list->value_length(0) <= kWindow);
+      }
+      const auto &props = delay ? deferred : regular;
+      auto pager =
+          parquet::PageWriter::Open(out, parquet::Compression::UNCOMPRESSED,
+                                    chunk, -1, -1, props->memory_pool());
+      auto writer =
+          parquet::ColumnWriter::Make(chunk, std::move(pager), props.get());
+      auto arrow_props = parquet::default_arrow_writer_properties();
+      parquet::ArrowWriteContext ctx(props->memory_pool(), arrow_props.get());
+      for (auto &columns : chunks) {
+        ARROW_RETURN_NOT_OK(write_column(*writer, *columns[i], ctx));
+        columns[i].reset();
+      }
+      if (writer->rows_written() != rows)
+        return arrow::Status::Invalid("Forward column row count mismatch");
+      bytes += writer->Close();
+    }
+    group->set_num_rows(rows);
+    group->Finish(bytes);
+    chunks.clear();
+    rows = buffered = 0;
+    END_PARQUET_CATCH_EXCEPTIONS
+    return arrow::Status::OK();
+  }
+
+  arrow::Status close() {
+    ARROW_RETURN_NOT_OK(finish_group());
+    PARQUET_CATCH_NOT_OK(
+        parquet::WriteFileMetaData(*metadata->Finish(), out.get()));
+    return out->Close();
+  }
+
+  int64_t rows = 0;
+  int64_t buffered = 0;
+  ailego::BudgetedVector<ailego::BudgetedVector<std::shared_ptr<arrow::Array>>>
+      chunks;
+  std::shared_ptr<arrow::io::OutputStream> out;
+  std::shared_ptr<parquet::SchemaDescriptor> descr;
+  std::shared_ptr<parquet::WriterProperties> regular, deferred;
+  std::unique_ptr<parquet::FileMetaDataBuilder> metadata;
+};
+
 Status MemForwardStore::open_writer() {
+  if (format_ == FileFormat::PARQUET) {
+    auto out = arrow::io::FileOutputStream::Open(path_);
+    if (!out.ok()) return ForwardWriteFailure(out.status());
+    auto encoder = std::make_shared<ParquetEncoder>();
+    auto status = encoder->open(*out, *physic_schema_);
+    if (!status.ok()) return ForwardWriteFailure(status);
+    encoder_ = std::move(encoder);
+    return Status::OK();
+  }
   auto result = ChunkedFileWriter::OpenChecked(path_, physic_schema_, format_);
   if (!result.ok()) return ForwardWriteFailure(result.status());
   writer_ = std::move(result).ValueOrDie();
@@ -200,7 +380,9 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
   if (bytes > std::numeric_limits<size_t>::max() - total_cache_bytes_)
     throw std::bad_alloc();
   prepared->cache_bytes = total_cache_bytes_ + bytes;
-  if (prepared->cache_bytes < max_cache_size_) {
+  if (prepared->cache_bytes < max_cache_size_ &&
+      (format_ != FileFormat::PARQUET ||
+       cache_.size() + 1 < ParquetEncoder::kMaxRows)) {
     if (format_ == FileFormat::PARQUET) {
       // The vector allocator charges the Doc slots. Charge the projected
       // fields separately, including nodes omitted by memory_usage().
@@ -239,6 +421,8 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
   if (!result.ok())
     return tl::make_unexpected(ForwardWriteFailure(result.status()));
   prepared->batch = std::move(result).ValueOrDie();
+  prepared->oversized = format_ == FileFormat::PARQUET &&
+                        bytes > detail::ParquetBatchWriter::target_bytes();
   prepared->batch_bytes = format_ == FileFormat::PARQUET
                               ? arrow::util::TotalBufferSize(*prepared->batch)
                               : MemorySize(*prepared->batch);
@@ -252,47 +436,53 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
              "Insufficient forward write buffer budget"));
 }
 
-bool MemForwardStore::has_flush_workspace(const PreparedInsert *row,
-                                          size_t wal_bytes) const {
+Status MemForwardStore::check_flush_workspace(const PreparedInsert *row,
+                                              size_t wal_bytes) const try {
   auto &budget = ailego::MemoryLimitPool::get_instance();
-  if (!budget.capacity()) return true;
-
-  // Measure *after* staging. The pool already accounts for the actual
-  // backing of the live batches, the cache and the proposed row. Logical
-  // sizes here estimate only the additional working set of a checkpoint.
+  if (!budget.capacity()) return Status::OK();
+  // Keep a bounded working set for normal groups. Only one column, its
+  // encoder and its page are live at once. Cache conversion and footer
+  // reads happen separately. During replay the raw and decoded row overlap.
   using Writer = detail::ParquetBatchWriter;
-  const uint64_t batch = row ? row->batch_bytes : 0;
+  const uint64_t columns = physic_schema_->num_fields();
+  const uint64_t groups = batches_.size() + 1;
+  const uint64_t footer = (8 << 10) + groups * columns * (5 * 4096);
   const uint64_t tail =
       row ? (row->batch ? 0 : row->cache_bytes) : total_cache_bytes_;
-  const uint64_t input = total_rb_bytes_ + batch + tail;
-  const uint64_t target = Writer::target_bytes();
-  // One oversized value cannot be split. Its enclosing batch is an upper
-  // bound even for lists whose values live in child buffers.
-  const uint64_t group = std::max<uint64_t>(
-      std::min(target, input), std::max<uint64_t>(largest_batch_bytes_, batch));
-  const uint64_t columns = physic_schema_->num_fields();
-  // Plain encoding can overlap the values, assembled page, statistics and
-  // the old/new buffered output during growth. The tail builder can hold
-  // both old and new buffers before the Doc cache is released.
-  const uint64_t encoding = 6 * group + columns * Writer::kPageBytes;
+  const uint64_t bounded =
+      std::min<uint64_t>(Writer::target_bytes(),
+                         total_rb_bytes_ + tail + (row ? row->batch_bytes : 0));
   const uint64_t conversion = 3 * tail + columns * Writer::kPageBytes;
-  // The writer closes before the reader parses the footer. Allow for the
-  // footer read and the reader's expanded metadata reservation per chunk.
-  const uint64_t groups = 1 + 2 * input / target + num_rows_ / 8192;
-  const uint64_t footer = (8 << 10) + groups * columns * (5 * 4096);
-  // Replay holds both the wire payload and decoded Doc during decode.
-  // One wire buffer is already live during normal admission.
+  // This is an early rotation watermark for bounded groups only. Oversized
+  // rows have their own empty block and must pass the actual encoding below.
+  const uint64_t encoding =
+      row && row->oversized ? 0 : 6 * bounded + Writer::kPageBytes;
   const uint64_t needed =
       std::max<uint64_t>({encoding, conversion, footer, wal_bytes});
-  if (needed > budget.capacity()) return false;
   if (budget.available() < needed) detail::reclaim_parquet_budget(needed);
-  return budget.available() >= needed;
+  if (budget.available() < needed || (row && row->oversized && num_rows_)) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED,
+                  "Insufficient workspace to flush buffered write");
+  }
+  if (!row || !row->oversized) return Status::OK();
+
+  // No size multiplier can predict an indivisible row's peak. Isolate it
+  // between checkpoints and run the actual encoder before WAL append.
+  // The discard sink retains no output. The input and WAL stay charged.
+  ParquetEncoder trial;
+  auto status = trial.open(std::make_shared<arrow::io::MockOutputStream>(),
+                           *physic_schema_);
+  if (status.ok()) status = trial.write(row->batch);
+  if (status.ok()) status = trial.close();
+  return status.ok() ? Status::OK() : ForwardWriteFailure(status);
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient memory for forward encoding");
 }
 
 void MemForwardStore::commit_insert(Pending prepared) {
   if (prepared->batch) {
-    largest_batch_bytes_ =
-        std::max(largest_batch_bytes_, prepared->batch_bytes);
+    oversized_ |= prepared->oversized;
     total_rb_bytes_ += prepared->batch_bytes;
     batches_.push_back(std::move(prepared->batch));
     cache_.clear();
@@ -442,143 +632,24 @@ Status MemForwardStore::flush() {
   return flush_locked();
 }
 
-// Older WALs may contain individual values too large to coexist with a
-// buffered Parquet row group and page statistics. During private replay we
-// can consume the Arrow columns: put the values into a plain encoder, drop
-// the input column, then assemble its page directly into the file on Close.
-// Nothing outside recovery can discard the input before a successful flush.
-struct MemForwardStore::WideReplayWriter {
-  arrow::Status open(const std::string &path, const arrow::Schema &schema) {
-    parquet::WriterProperties::Builder builder;
-    builder.memory_pool(detail::parquet_memory_pool());
-    builder.disable_dictionary();
-    builder.disable_statistics();
-    builder.disable_write_page_index();
-    // A forward batch holds at most one oversized row. Defer assembling its
-    // page until the source array has been released.
-    builder.data_pagesize(std::numeric_limits<int32_t>::max());
-    auto properties = builder.build();
-    std::shared_ptr<parquet::SchemaDescriptor> descr;
-    ARROW_RETURN_NOT_OK(
-        parquet::arrow::ToParquetSchema(&schema, *properties, &descr));
-    ARROW_ASSIGN_OR_RAISE(out, arrow::io::FileOutputStream::Open(path));
-    PARQUET_CATCH_NOT_OK(
-        file = parquet::ParquetFileWriter::Open(
-            out,
-            std::static_pointer_cast<parquet::schema::GroupNode>(
-                descr->schema_root()),
-            properties));
-    return arrow::Status::OK();
-  }
-
-  arrow::Status write(RecordBatchPtr batch) {
-    auto schema = batch->schema();
-    auto columns = batch->columns();
-    batch.reset();
-    BEGIN_PARQUET_CATCH_EXCEPTIONS
-    auto props = parquet::default_arrow_writer_properties();
-    parquet::ArrowWriteContext ctx(detail::parquet_memory_pool(), props.get());
-    auto *group = file->AppendRowGroup();
-    for (int i = 0; i < schema->num_fields(); ++i) {
-      auto *writer = group->NextColumn();
-      auto &values = columns[i];
-      const bool nullable = schema->field(i)->nullable();
-      ailego::BudgetedVector<int16_t> def, rep;
-      int64_t count = values->length();
-      bool leaf_nullable = nullable;
-      if (values->type_id() == arrow::Type::LIST) {
-        // Forward lists have a single nullable primitive leaf. Null and
-        // empty lists each emit one level pair and no leaf value.
-        const auto &list = static_cast<const arrow::ListArray &>(*values);
-        leaf_nullable = true;
-        for (int64_t row = 0; row < count; ++row) {
-          const auto n = list.value_length(row);
-          if (!n) {
-            def.push_back(list.IsNull(row) ? 0 : nullable);
-            rep.push_back(0);
-          } else {
-            def.insert(def.end(), n, nullable + 2);
-            rep.push_back(0);
-            rep.insert(rep.end(), n - 1, 1);
-          }
-        }
-        count = def.size();
-        values = list.values();
-      } else if (nullable) {
-        def.reserve(count);
-        for (int64_t row = 0; row < count; ++row)
-          def.push_back(values->IsValid(row));
-      }
-      ARROW_RETURN_NOT_OK(writer->WriteArrow(def.empty() ? nullptr : def.data(),
-                                             rep.empty() ? nullptr : rep.data(),
-                                             count, *values, &ctx,
-                                             leaf_nullable));
-      values.reset();
-      writer->Close();
-    }
-    group->Close();
-    END_PARQUET_CATCH_EXCEPTIONS
-    return arrow::Status::OK();
-  }
-
-  arrow::Status close() {
-    PARQUET_CATCH_NOT_OK(file->Close());
-    return out->Close();
-  }
-
-  std::shared_ptr<arrow::io::FileOutputStream> out;
-  std::unique_ptr<parquet::ParquetFileWriter> file;
-};
-
-Status MemForwardStore::drain_replay_batches(bool wide, bool finish) try {
-  // Only called during the private replay pass. No readers can see this
-  // store yet and the original WAL owns the complete retryable input.
+Status MemForwardStore::drain_replay_batches() {
+  // Only private replay can release input before a checkpoint. A failed
+  // Open abandons the file and retries from the original WAL.
   std::lock_guard lock(cache_mtx_);
-  if (wide) {
-    if (!wide_writer_) {
-      writer_.reset();
-      wide_writer_ = std::make_shared<WideReplayWriter>();
-      auto status = wide_writer_->open(path_, *physic_schema_);
-      if (!status.ok()) return ForwardWriteFailure(status);
-    }
-    if (!cache_.empty()) {
-      auto tail = convert_to_record_batch(true);
-      if (!tail.ok()) return ForwardWriteFailure(tail.status());
-      batches_.push_back(std::move(tail).ValueOrDie());
-      cache_.clear();
-      cache_memory_.retain_at_most(0);
-      total_cache_bytes_ = 0;
-    }
-    for (auto &batch : batches_) {
-      auto status = wide_writer_->write(std::move(batch));
-      if (!status.ok()) return ForwardWriteFailure(status);
-    }
-    if (finish) {
-      auto status = wide_writer_->close();
-      if (!status.ok()) return ForwardWriteFailure(status);
-      wide_writer_.reset();
-      finalized_ = true;
-    }
-  } else {
-    auto status = flush_locked();
-    if (!status.ok()) return status;
-  }
+  auto status = flush_locked(/*consume=*/true);
   batches_.clear();
   flushed_batches_ = 0;
   total_rb_bytes_ = 0;
-  largest_batch_bytes_ = 0;
-  return Status::OK();
-} catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED,
-                "Insufficient WAL replay workspace");
+  oversized_ = false;
+  return status;
 }
 
-Status MemForwardStore::flush_locked() try {
+Status MemForwardStore::flush_locked(bool consume) try {
   if (finalized_ || (cache_.empty() && flushed_batches_ == batches_.size())) {
     return Status::OK();
   }
 
-  if (!writer_) {
+  if (!writer_ && !encoder_) {
     auto opened = open_writer();
     if (!opened.ok()) return opened;
   }
@@ -595,7 +666,6 @@ Status MemForwardStore::flush_locked() try {
                     "Forward batch size exceeds address space");
     }
     batches_.push_back(std::move(cache_batch));
-    largest_batch_bytes_ = std::max(largest_batch_bytes_, bytes);
     total_rb_bytes_ += bytes;
     cache_.clear();
     cache_memory_.retain_at_most(0);
@@ -603,15 +673,21 @@ Status MemForwardStore::flush_locked() try {
   }
 
   if (format_ == FileFormat::PARQUET) {
-    // The writer coalesces small batches into byte-bounded row groups.
-    // Avoid a full CombineChunks copy alongside the retained input.
     while (flushed_batches_ < batches_.size()) {
-      auto status = writer_->write(*batches_[flushed_batches_]);
+      auto &batch = batches_[flushed_batches_];
+      auto status = encoder_->write(consume ? std::move(batch) : batch);
       if (!status.ok()) {
         reset_writer();
         return ForwardWriteFailure(status);
       }
       ++flushed_batches_;
+    }
+    if (!consume) {
+      auto status = encoder_->finish_group();
+      if (!status.ok()) {
+        reset_writer();
+        return ForwardWriteFailure(status);
+      }
     }
     return Status::OK();
   }
@@ -698,29 +774,22 @@ void MemForwardStore::reset_writer() {
   if (format_ != FileFormat::PARQUET) return;
   // A failed encoding or write may have consumed part of an input batch.
   // The file is still unpublished. Replay all retained batches on retry.
-  writer_.reset();
+  encoder_.reset();
   flushed_batches_ = 0;
 }
 
 Status MemForwardStore::close(bool keep_batches) {
   std::lock_guard lock(cache_mtx_);
-  if (wide_writer_) {
-    // An incomplete private replay is discarded. It has no readers.
-    wide_writer_.reset();
-    batches_.clear();
-    cache_.clear();
-    finalized_ = true;
-    return Status::OK();
-  }
   try {
     auto s = flush_locked();
     if (!s.ok()) return s;
-    if (writer_) {
-      auto status = writer_->close();
+    if (encoder_ || writer_) {
+      auto status = encoder_ ? encoder_->close() : writer_->close();
       if (!status.ok()) {
         reset_writer();
         return ForwardWriteFailure(status);
       }
+      encoder_.reset();
       writer_.reset();
       finalized_ = true;
     }

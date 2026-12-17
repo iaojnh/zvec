@@ -64,7 +64,6 @@
 #include "db/index/storage/memory_forward_store.h"
 #include "db/index/storage/mmap_forward_store.h"
 #include "db/index/storage/parquet_memory_pool.h"
-#include "db/index/storage/parquet_write_batch.h"
 #include "db/index/storage/store_helper.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "zvec/core/framework/index_provider.h"
@@ -6590,7 +6589,6 @@ Status SegmentImpl::recover() {
   // if a later record is corrupt and opening the collection fails.
   bool wal_has_write = false;
   bool streamed = false;
-  bool wide = false;
   for (bool replay : {false, true}) {
     if (replay) {
       if (wal_has_write && !memory_store_ &&
@@ -6616,7 +6614,7 @@ Status SegmentImpl::recover() {
       // the WAL. A failed Open will reconstruct the whole file on retry.
       if (replay && !options_.enable_mmap_ && memory_store_ &&
           !memory_store_->batches_.empty()) {
-        auto status = memory_store_->drain_replay_batches(wide);
+        auto status = memory_store_->drain_replay_batches();
         if (!status.ok()) return recovery_error(record_number, status);
         streamed = true;
       }
@@ -6629,8 +6627,6 @@ Status SegmentImpl::recover() {
       if (!replay) {
         if (doc->get_operator() != Operator::DELETE) {
           wal_has_write = true;
-          if (decoded.bytes() > detail::ParquetBatchWriter::target_bytes())
-            wide = true;
         }
         if (fts_indexer_) {
           auto s = fts_indexer_->prepare_write(*doc);
@@ -6681,10 +6677,6 @@ Status SegmentImpl::recover() {
   }
 
   if (streamed) {
-    if (wide) {
-      auto s = memory_store_->drain_replay_batches(wide, true);
-      if (!s.ok()) return recovery_error(record_number, s);
-    }
     auto status = memory_store_->close();
     if (!status.ok()) return recovery_error(record_number, status);
     auto reader =
@@ -6722,6 +6714,7 @@ Result<Doc::Ptr> SegmentImpl::read_wal_document(
   } else {
     // Estimate decoded payload from its wire size. Its lifetime extends
     // through validation and replay, beyond the raw WAL record.
+    detail::reclaim_parquet_budget(bytes.size());
     decoded.add_for_allocation<false>(bytes.size(), decode);
   }
   if (!doc) {
@@ -6800,10 +6793,7 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
     if (prepared && !options_.enable_mmap_) {
       auto s = prepare_forward(doc, prepared);
       CHECK_RETURN_STATUS(s);
-      if (!memory_store_->has_flush_workspace(prepared->get(), buf.size())) {
-        return Status(StatusCode::RESOURCE_EXHAUSTED,
-                      "Insufficient workspace to flush buffered write");
-      }
+      return memory_store_->check_flush_workspace(prepared->get(), buf.size());
     }
     return Status::OK();
   };
@@ -6821,7 +6811,7 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
     prepared->reset();
     std::vector<uint8_t>().swap(buf);
     wal_memory.retain_at_most(0);
-    if (!memory_store_->has_flush_workspace()) return status;
+    if (!memory_store_->check_flush_workspace().ok()) return status;
     auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
     status = stage();

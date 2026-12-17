@@ -57,8 +57,10 @@ class MemForwardStore : public BaseForwardStore {
   /// Check if the store is full
   /// \return true if the store has reached its maximum capacity
   bool is_full() {
-    // A completed file awaiting reader admission cannot accept more rows.
-    return finalized_ || (!writer_ && !batches_.empty()) ||
+    // Never spend a preflighted row's workspace on subsequent inserts, or
+    // append to a completed file awaiting reader admission.
+    return finalized_ || oversized_ ||
+           (!writer_ && !encoder_ && !batches_.empty()) ||
            total_bytes() >= max_buffer_size_;
   }
 
@@ -138,18 +140,19 @@ class MemForwardStore : public BaseForwardStore {
     RecordBatchPtr batch;
     size_t cache_bytes{0};
     size_t batch_bytes{0};
+    bool oversized{false};
   };
 
   using Pending = std::unique_ptr<PreparedInsert>;
 
   Result<Pending> prepare_insert(const Doc &doc, uint64_t doc_id);
-  bool has_flush_workspace(const PreparedInsert *row = nullptr,
-                           size_t wal_bytes = 0) const;
+  Status check_flush_workspace(const PreparedInsert *row = nullptr,
+                               size_t wal_bytes = 0) const;
   void commit_insert(Pending prepared);
   Status open_writer();
   void reset_writer();
-  struct WideReplayWriter;
-  Status drain_replay_batches(bool wide, bool finish = false);
+  struct ParquetEncoder;
+  Status drain_replay_batches();
 
   /// Create a RecordBatchBuilder for this store
   /// \return A new RecordBatchBuilder
@@ -205,7 +208,7 @@ class MemForwardStore : public BaseForwardStore {
   bool validate(const std::vector<std::string> &columns) const;
 
   /// flush() without locking; callers must hold cache_mtx_ exclusively
-  Status flush_locked();
+  Status flush_locked(bool consume = false);
 
  private:
   /// Guards cache_, batches_ and num_rows_, which insert(), flush() and close()
@@ -227,7 +230,7 @@ class MemForwardStore : public BaseForwardStore {
 
   /// Total RecordBatch bytes in the store
   size_t total_rb_bytes_{0};
-  size_t largest_batch_bytes_{0};
+  bool oversized_{false};
 
   /// Total cache doc bytes
   size_t total_cache_bytes_{0};
@@ -246,7 +249,7 @@ class MemForwardStore : public BaseForwardStore {
 
   /// Writer for chunked files
   ChunkedFileWriter::Ptr writer_;
-  std::shared_ptr<WideReplayWriter> wide_writer_;
+  std::shared_ptr<ParquetEncoder> encoder_;
   bool finalized_{false};
 
 
