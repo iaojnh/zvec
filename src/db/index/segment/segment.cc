@@ -281,6 +281,13 @@ class SegmentImpl : public Segment,
 
   Status flush() override;
   Status sync_wal() override;
+  Status check_wal_applied() const override {
+    if (wal_apply_pending_) {
+      return Status::FailedPrecondition(
+          "WAL record only partially applied. Close and reopen for recovery.");
+    }
+    return Status::OK();
+  }
 
   Status destroy() override;
 
@@ -427,6 +434,8 @@ class SegmentImpl : public Segment,
   Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id,
                                      ailego::MemoryReservation &decoded) const;
   Status append_wal(const Doc &doc, PendingForward *prepared = nullptr);
+  Status apply_wal(Doc &doc, uint64_t previous_id = INVALID_DOC_ID,
+                   PendingForward prepared = {});
   Status remove_retired_wal();
   Status update_version(uint32_t delete_snapshot_path_suffix);
 
@@ -602,6 +611,10 @@ class SegmentImpl : public Segment,
 
   // WAL
   WalFilePtr wal_file_{nullptr};
+  // Set under seg_mtx_ immediately after a successful buffered append.
+  // Only a complete apply can clear this. A failed apply leaves the WAL
+  // authoritative until a fresh writable Open reconstructs the segment.
+  bool wal_apply_pending_{false};
   // Once the checkpoint is published, only removal may be retried.
   WalFilePtr retired_wal_{nullptr};
 
@@ -1171,7 +1184,10 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
 
   // write scalar index
   s = insert_scalar_indexer(doc);
-  if (!s.ok() && s.code() != StatusCode::ALREADY_EXISTS) {
+  // A replay can encounter a previously applied index entry. On a live
+  // buffered write, even a duplicate can leave later fields unapplied.
+  if (!s.ok() &&
+      (wal_apply_pending_ || s.code() != StatusCode::ALREADY_EXISTS)) {
     return s;
   }
   // write FTS index
@@ -1179,7 +1195,7 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
   CHECK_RETURN_STATUS(s);
   // write vector index
   s = insert_vector_indexer(doc);
-  if (!s.ok() && s != Status::AlreadyExists()) {
+  if (!s.ok() && (wal_apply_pending_ || s != Status::AlreadyExists())) {
     return s;
   }
 
@@ -1194,8 +1210,35 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
 
 Status SegmentImpl::internal_delete(const Doc &doc) {
   delete_store_->mark_deleted(doc.doc_id());
-  id_map_->remove(doc.pk_ref());
-  return Status::OK();
+  auto s = id_map_->remove(doc.pk_ref());
+  return options_.enable_mmap_ ? Status::OK() : s;
+}
+
+// Live writes only. Recovery already applies the original WAL privately and
+// does not install the WAL handle until the entire replay succeeds.
+Status SegmentImpl::apply_wal(Doc &doc, uint64_t previous_id,
+                              PendingForward prepared) try {
+  auto status = doc.get_operator() == Operator::DELETE
+                    ? internal_delete(doc)
+                    : internal_insert(doc, previous_id, std::move(prepared));
+  if (status.ok()) wal_apply_pending_ = false;
+  if (!wal_apply_pending_) return status;
+  return Status(status.code(),
+                ailego::StringHelper::Concat(
+                    "Write failed after WAL append and may take effect on "
+                    "recovery. Close and reopen the collection. ",
+                    status.message()));
+} catch (const std::bad_alloc &) {
+  if (!wal_apply_pending_) throw;
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Out of memory after WAL append. The write may take effect "
+                "on recovery. Close and reopen the collection.");
+} catch (const std::exception &error) {
+  if (!wal_apply_pending_) throw;
+  return Status::InternalError(
+      "Write failed after WAL append and may take effect on recovery. "
+      "Close and reopen the collection. ",
+      error.what());
 }
 
 Status SegmentImpl::insert(Doc &doc) {
@@ -1215,7 +1258,7 @@ Status SegmentImpl::insert(Doc &doc) {
   s = append_wal(doc, &prepared);
   CHECK_RETURN_STATUS(s);
 
-  return internal_insert(doc, INVALID_DOC_ID, std::move(prepared));
+  return apply_wal(doc, INVALID_DOC_ID, std::move(prepared));
 }
 
 Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
@@ -1235,7 +1278,7 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
   auto s = append_wal(doc, &prepared);
   CHECK_RETURN_STATUS(s);
 
-  return internal_insert(doc, previous_id, std::move(prepared));
+  return apply_wal(doc, previous_id, std::move(prepared));
 }
 
 Status SegmentImpl::upsert(Doc &doc) {
@@ -1260,7 +1303,7 @@ Status SegmentImpl::upsert(Doc &doc) {
     return s;
   }
 
-  return internal_insert(doc, previous_id, std::move(prepared));
+  return apply_wal(doc, previous_id, std::move(prepared));
 }
 
 Status SegmentImpl::Delete(const std::string &pk) {
@@ -1286,7 +1329,7 @@ Status SegmentImpl::Delete(const std::string &pk) {
   s = append_wal(mutable_doc);
   CHECK_RETURN_STATUS(s);
 
-  return internal_delete(mutable_doc);
+  return apply_wal(mutable_doc);
 }
 
 // Note: Here we have no way to determine if g_doc_id is valid
@@ -1303,7 +1346,7 @@ Status SegmentImpl::Delete(uint64_t g_doc_id) {
   // append WAL
   auto s = append_wal(mutable_doc);
   CHECK_RETURN_STATUS(s);
-  return internal_delete(mutable_doc);
+  return apply_wal(mutable_doc);
 }
 
 
@@ -3214,7 +3257,10 @@ Status SegmentImpl::flush_unsafe() {
     }
   }
 
-  Status s;
+  // Sync is safe even on close. Never checkpoint a partially applied
+  // record or retire the WAL needed to reconstruct it.
+  auto s = check_wal_applied();
+  CHECK_RETURN_STATUS(s);
 
   // A refused first row may leave an empty buffered writer alongside a
   // delete-only WAL. Never publish an empty block or reuse its ID on disk.
@@ -6707,6 +6753,8 @@ Result<Doc::Ptr> SegmentImpl::read_wal_document(
 }
 
 Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
+  auto applied = check_wal_applied();
+  CHECK_RETURN_STATUS(applied);
   if (fts_indexer_) {
     auto s = fts_indexer_->prepare_write(doc);
     CHECK_RETURN_STATUS(s);
@@ -6793,6 +6841,7 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
                                  "], pk[", doc.pk_ref(), "], operator[",
                                  static_cast<int>(doc.get_operator()), "]");
   }
+  wal_apply_pending_ = !options_.enable_mmap_;
   return Status::OK();
 }
 
