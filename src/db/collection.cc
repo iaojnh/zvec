@@ -45,6 +45,7 @@
 #include "db/common/global_resource.h"
 #include "db/common/profiler.h"
 #include "db/common/typedef.h"
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/common/utils.h"
 #include "db/doc_iterator_internal.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
@@ -215,7 +216,8 @@ class CollectionImpl : public Collection {
   Status commit_schema_change_with_new_writing_segment(
       const CollectionSchema::Ptr &new_schema,
       const Segment::Ptr &old_writing_segment, const Version &old_version,
-      Version *new_version, uint64_t writing_min_doc_id);
+      Version *new_version, uint64_t writing_min_doc_id,
+      const std::function<void()> &on_committed = nullptr);
 
   Result<WriteResults> write_impl(std::vector<Doc> &docs, WriteMode mode);
 
@@ -748,7 +750,11 @@ Status CollectionImpl::create_index(const std::string &column_name,
 
   s = commit_schema_change_with_new_writing_segment(
       new_schema, old_writing_segment, old_version, &new_version,
-      writing_min_doc_id);
+      writing_min_doc_id, [&]() {
+        for (auto &task : tasks) {
+          task->disarm_unpublished_artifacts();
+        }
+      });
   CHECK_RETURN_STATUS(s);
 
   // 4. remove old segments or block
@@ -920,7 +926,11 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
 
   s = commit_schema_change_with_new_writing_segment(
       new_schema, old_writing_segment, old_version, &new_version,
-      writing_min_doc_id);
+      writing_min_doc_id, [&]() {
+        for (auto &task : tasks) {
+          task->disarm_unpublished_artifacts();
+        }
+      });
   CHECK_RETURN_STATUS(s);
 
   // 4. remove old segments or block
@@ -1014,13 +1024,10 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   // End of phase 2 (still lock-free): move built tmp segments to their
   // final paths and open them before the manifest is persisted, so a
   // failure aborts cleanly without a version/disk mismatch.
+  // Declare moved_artifacts before opened_segments so open handles close
+  // before any cleanup removes the moved directories.
+  UnpublishedArtifactGuard moved_artifacts;
   std::vector<Segment::Ptr> opened_segments;
-  std::vector<std::string> moved_dirs;
-  auto cleanup_moved_dirs = [&]() {
-    for (auto &dir : moved_dirs) {
-      FileHelper::RemoveDirectory(dir);
-    }
-  };
   for (auto &task : tasks) {
     auto task_info = task->task_info();
     if (!std::holds_alternative<CompactTask>(task_info)) {
@@ -1037,10 +1044,10 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     auto new_segment_path = FileHelper::MakeSegmentPath(path_, new_segment_id);
 
     if (!FileHelper::MoveDirectory(tmp_segment_path, new_segment_path)) {
-      cleanup_moved_dirs();
       return Status::InternalError("move segment directory failed");
     }
-    moved_dirs.push_back(new_segment_path);
+    task->disarm_unpublished_artifacts();
+    moved_artifacts.add_directory(new_segment_path);
     compact_task.output_segment_meta_->set_id(new_segment_id);
 
     auto new_segment =
@@ -1048,9 +1055,6 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
                       id_map_, delete_store_, version_manager_,
                       SegmentOptions{true, options_.enable_mmap_});
     if (!new_segment.has_value()) {
-      // best-effort cleanup: these directories are not referenced by any
-      // manifest yet, so remove them rather than leaking them on disk
-      cleanup_moved_dirs();
       return new_segment.error();
     }
     opened_segments.push_back(new_segment.value());
@@ -1066,7 +1070,8 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     std::unique_lock schema_lock(schema_handle_mtx_);
     std::lock_guard write_lock(write_mtx_);
 
-    Version new_version = version_manager_->get_current_version();
+    const Version old_version = version_manager_->get_current_version();
+    Version new_version = old_version;
 
     for (auto &task : tasks) {
       auto task_info = task->task_info();
@@ -1097,7 +1102,20 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     CHECK_RETURN_STATUS(s);
 
     s = version_manager_->flush();
-    CHECK_RETURN_STATUS(s);
+    if (!s.ok()) {
+      auto rollback_status = version_manager_->apply(old_version);
+      if (!rollback_status.ok()) {
+        LOG_ERROR("Failed to rollback version after optimize flush error: %s",
+                  rollback_status.message().c_str());
+      }
+      return s;
+    }
+
+    // Disarm all new artifacts immediately after manifest persistence succeeds.
+    moved_artifacts.disarm();
+    for (auto &task : tasks) {
+      task->disarm_unpublished_artifacts();
+    }
 
     // publish new segments, retire compacted inputs and reload rebuilt
     // vector indexes
@@ -1403,9 +1421,10 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   Version old_version = version_manager_->get_current_version();
   Version new_version = old_version;
 
-  // add column on segment manager
-  s = segment_manager_->add_column(field_copy, expression,
-                                   options.concurrency_);
+  // Prepare column across all persisted segments without mutating live state.
+  SegmentManager::PreparedColumnBatch prepared_batch;
+  s = segment_manager_->prepare_add_column(
+      field_copy, expression, options.concurrency_, &prepared_batch);
   CHECK_RETURN_STATUS(s);
 
   auto min_doc_id = writing_segment_->meta()->min_doc_id();
@@ -1413,16 +1432,18 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   // update new version
   new_version.set_schema(*new_schema);
 
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
+  auto new_segment_metas = prepared_batch.segment_metas();
+  for (auto &meta : new_segment_metas) {
     s = new_version.update_persisted_segment_meta(meta);
     CHECK_RETURN_STATUS(s);
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
+      new_schema, old_writing_segment, old_version, &new_version, min_doc_id,
+      [&]() { prepared_batch.disarm_all(); });
   CHECK_RETURN_STATUS(s);
 
+  prepared_batch.publish_and_retire();
   return Status::OK();
 }
 
@@ -1521,9 +1542,10 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   Version old_version = version_manager_->get_current_version();
   Version new_version = old_version;
 
-  // alter column on segment manager
-  s = segment_manager_->alter_column(column_name, field_copy,
-                                     options.concurrency_);
+  // Prepare column across all persisted segments without mutating live state.
+  SegmentManager::PreparedColumnBatch prepared_batch;
+  s = segment_manager_->prepare_alter_column(
+      column_name, field_copy, options.concurrency_, &prepared_batch);
   CHECK_RETURN_STATUS(s);
 
   auto min_doc_id = writing_segment_->meta()->min_doc_id();
@@ -1531,16 +1553,18 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   // update new version
   new_version.set_schema(*new_schema);
 
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
+  auto new_segment_metas = prepared_batch.segment_metas();
+  for (auto &meta : new_segment_metas) {
     s = new_version.update_persisted_segment_meta(meta);
     CHECK_RETURN_STATUS(s);
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
+      new_schema, old_writing_segment, old_version, &new_version, min_doc_id,
+      [&]() { prepared_batch.disarm_all(); });
   CHECK_RETURN_STATUS(s);
 
+  prepared_batch.publish_and_retire();
   return Status::OK();
 }
 
@@ -1578,12 +1602,21 @@ Status CollectionImpl::handle_update(Doc &doc) {
     return Status::InternalError("Segment not found");
   }
 
-  auto old_doc = segment->fetch(doc_id, std::nullopt, true);
-  if (!old_doc) {
-    LOG_WARN("doc_id: %zu fetch doc failed", (size_t)doc_id);
-    return Status::InternalError("Fetch doc failed");
+  Doc::Ptr old_doc;
+  try {
+    auto old_doc_res = segment->fetch_doc_result(doc_id, std::nullopt, true);
+    if (!old_doc_res.has_value()) {
+      return old_doc_res.error();
+    }
+    old_doc = std::move(old_doc_res.value());
+    if (!old_doc) {
+      LOG_WARN("doc_id: %zu fetch doc failed", (size_t)doc_id);
+      return Status::InternalError("Fetch doc failed");
+    }
+    old_doc->merge(doc);
+  } catch (const std::bad_alloc &) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot read row for update");
   }
-  old_doc->merge(doc);
   return writing_segment_->update(*old_doc, doc_id);
 }
 
@@ -1651,7 +1684,8 @@ bool CollectionImpl::need_switch_to_new_segment() const {
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     const CollectionSchema::Ptr &new_schema,
     const Segment::Ptr &old_writing_segment, const Version &old_version,
-    Version *new_version, uint64_t writing_min_doc_id) {
+    Version *new_version, uint64_t writing_min_doc_id,
+    const std::function<void()> &on_committed) {
   if (new_version == nullptr) {
     return Status::InvalidArgument("new_version is null");
   }
@@ -1680,6 +1714,10 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     auto rollback_status = version_manager_->apply(old_version);
     CHECK_RETURN_STATUS(rollback_status);
     return s;
+  }
+
+  if (on_committed) {
+    on_committed();
   }
 
   schema_ = new_schema;
@@ -1988,7 +2026,8 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
 }
 
 Result<std::vector<std::optional<std::string>>>
-CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
+CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const
+    try {
   std::shared_lock lock(schema_handle_mtx_);
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
@@ -2020,7 +2059,11 @@ CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
       resolved.emplace_back(std::nullopt);
       continue;
     }
-    const auto doc = segment->fetch(doc_id, no_fields, false);
+    auto doc_res = segment->fetch_doc_result(doc_id, no_fields, false);
+    if (!doc_res.has_value()) {
+      return tl::make_unexpected(doc_res.error());
+    }
+    const auto &doc = doc_res.value();
     if (!doc) {
       resolved.emplace_back(std::nullopt);
       continue;
@@ -2028,6 +2071,9 @@ CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
     resolved.emplace_back(doc->pk());
   }
   return resolved;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot read document keys"));
 }
 
 Result<DocPtrList> CollectionImpl::query(const MultiQuery &query) const {
@@ -2107,13 +2153,18 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
       DocPtrList docs;
       if (rows.empty()) return docs;
       auto table = read_only_segments_[0]->fetch({USER_ID}, rows);
-      if (!table || table->num_rows() != static_cast<int64_t>(rows.size())) {
+      if (table.status().IsOutOfMemory()) {
+        return tl::make_unexpected(
+            Status(StatusCode::RESOURCE_EXHAUSTED, table.status().message()));
+      }
+      if (!table.ok() ||
+          (*table)->num_rows() != static_cast<int64_t>(rows.size())) {
         return tl::make_unexpected(
             Status::InternalError("Failed to fetch dense query primary keys"));
       }
       docs.reserve(rows.size());
       size_t offset = 0;
-      for (const auto &chunk : table->column(0)->chunks()) {
+      for (const auto &chunk : (*table)->column(0)->chunks()) {
         const auto &keys = static_cast<const arrow::StringArray &>(*chunk);
         for (int64_t i = 0; i < keys.length(); ++i, ++offset) {
           auto doc = std::make_shared<Doc>();
@@ -2278,7 +2329,7 @@ Result<GroupResults> CollectionImpl::group_by_query(
 Result<DocPtrMap> CollectionImpl::fetch(
     const std::vector<std::string> &pks,
     const std::optional<std::vector<std::string>> &output_fields,
-    bool include_vector) const {
+    bool include_vector) const try {
   std::shared_lock lock(schema_handle_mtx_);
 
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
@@ -2287,7 +2338,7 @@ Result<DocPtrMap> CollectionImpl::fetch(
   auto segments = get_all_segments();
 
   DocPtrMap results;
-  if (!include_vector && pks.size() > 1) {
+  if (pks.size() > 1) {
     struct Batch {
       Segment::Ptr segment;
       std::vector<uint64_t> ids;
@@ -2333,7 +2384,12 @@ Result<DocPtrMap> CollectionImpl::fetch(
       batch.output.push_back(&entries[i]->second);
     }
     for (auto &batch : batches) {
-      auto docs = batch.segment->fetch_batch(batch.ids, output_fields, false);
+      auto docs_res = batch.segment->fetch_batch_result(
+          batch.ids, output_fields, include_vector);
+      if (!docs_res.has_value()) {
+        return tl::make_unexpected(docs_res.error());
+      }
+      auto &docs = docs_res.value();
       for (size_t row = 0; row < batch.ids.size(); ++row) {
         *batch.output[row] = std::move(docs[row]);
       }
@@ -2355,10 +2411,18 @@ Result<DocPtrMap> CollectionImpl::fetch(
       results.insert({pk, nullptr});
       continue;
     }
-    results.insert({pk, segment->fetch(doc_id, output_fields, include_vector)});
+    auto doc_res =
+        segment->fetch_doc_result(doc_id, output_fields, include_vector);
+    if (!doc_res.has_value()) {
+      return tl::make_unexpected(doc_res.error());
+    }
+    results.insert({pk, std::move(doc_res.value())});
   }
 
   return results;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient memory to fetch documents"));
 }
 
 Result<std::string> CollectionImpl::debug_get_hnsw_storage_mode(
