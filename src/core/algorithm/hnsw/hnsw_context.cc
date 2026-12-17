@@ -237,6 +237,28 @@ int HnswContext::update(const ailego::Params &params) {
   }
 }
 
+bool HnswContext::reset_for_reuse(uint32_t filter_mode,
+                                  float negative_probability) {
+  if (type_ != kStreamerContext || filter_mode_ != filter_mode ||
+      (filter_mode == VisitFilter::BloomFilter &&
+       negative_probability_ != negative_probability)) {
+    return false;
+  }
+  reset();
+  // Resizing a visit filter does not clear it when its capacity suffices.
+  visit_filter_.clear();
+  candidates_.clear();
+  update_heap_.clear();
+  prune_blocks_.clear();
+  prune_ids_.clear();
+  prune_selected_indices_.clear();
+  insertion_slot_.clear();
+  neighbor_write_slot_ = {};
+  dc_.reset_query(nullptr);
+  debug_mode_ = false;
+  return true;
+}
+
 int HnswContext::update_context(ContextType type, const IndexMeta &meta,
                                 const IndexMetric::Pointer &metric,
                                 const HnswEntity::Pointer &entity,
@@ -275,7 +297,7 @@ int HnswContext::update_context(ContextType type, const IndexMeta &meta,
       reserve_max_doc_cnt_ = doc_cnt + compute_reserve_cnt(doc_cnt);
       if (!visit_filter_.reset(reserve_max_doc_cnt_, max_scan_num_)) {
         LOG_ERROR("Reset filter failed, mode %d", visit_filter_.get_mode());
-        return IndexError_Runtime;
+        return IndexError_NoMemory;
       }
 
       update_heap_.limit(entity->l0_neighbor_cnt() + 1);

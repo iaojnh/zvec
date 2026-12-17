@@ -16,10 +16,14 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <tuple>
 #include <type_traits>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include "core/utility/prefix_index_holder.h"
 #include "quantizer/common/pq_training_samples.h"
+#include "quantizer/pq_fast_quantizer/pq_fast_quantizer.h"
+#include "quantizer/pq_int4_quantizer/pq_int4_quantizer.h"
 #include "quantizer/pq_int8_quantizer/pq_int8_quantizer.h"
 
 namespace zvec::turbo {
@@ -218,17 +222,22 @@ TEST(PqTrainingSamples, ReusedIteratorBuffersRequireCopying) {
 class FailingHolder : public StableHolder {
  public:
   using StableHolder::StableHolder;
+  size_t count() const override {
+    return reported_count ? reported_count : source_->count();
+  }
   Iterator::Pointer create_iterator() override {
     struct FailingIterator : Iterator {
-      FailingIterator(Iterator::Pointer input, bool on_data)
-          : input_(std::move(input)), on_data_(on_data) {}
+      FailingIterator(Iterator::Pointer input, const FailingHolder &owner)
+          : input_(std::move(input)), owner_(owner) {}
       const void *data() const override {
-        if (on_data_) error_ = core::IndexError_ReadData;
+        if (owner_.fail_on_data && position_ == 3) {
+          error_ = owner_.injected_error;
+        }
         return input_->data();
       }
       bool is_valid() const override {
         bool valid = input_->is_valid();
-        if (!valid) error_ = core::IndexError_ReadData;
+        if (!valid) error_ = owner_.injected_error;
         return valid;
       }
       int status() const override {
@@ -239,14 +248,17 @@ class FailingHolder : public StableHolder {
       }
       void next() override {
         input_->next();
+        ++position_;
       }
       Iterator::Pointer input_;
-      bool on_data_;
+      const FailingHolder &owner_;
+      size_t position_ = 0;
       mutable int error_ = 0;
     };
-    return std::make_unique<FailingIterator>(source_->create_iterator(),
-                                             fail_on_data);
+    return std::make_unique<FailingIterator>(source_->create_iterator(), *this);
   }
+  size_t reported_count = 0;
+  int injected_error = core::IndexError_ReadData;
   bool fail_on_data = false;
 };
 
@@ -271,9 +283,136 @@ TEST(PqTrainingSamples, ReadErrorsLeaveBothOutputsUnchanged) {
     EXPECT_EQ(&sentinel, rows[0]);
     EXPECT_EQ(owner, lifetime);
     std::vector<uint8_t> copied{0x5a};
-    EXPECT_FALSE(
-        CollectPqTrainingSamples(input, 65536, 4 * sizeof(float), &copied));
+    EXPECT_EQ(core::IndexError_ReadData,
+              ReadPqTrainingSamples(input, 65536, 4 * sizeof(float), &copied));
     EXPECT_EQ(std::vector<uint8_t>{0x5a}, copied);
+  }
+}
+
+struct PqTrainingConfig {
+  PqTrainingConfig(size_t dim, uint32_t chunks,
+                   const char *metric = "SquaredEuclidean")
+      : meta(IndexMeta::DT_FP32, dim) {
+    meta.set_metric(metric, 0, ailego::Params());
+    params.set("num_chunk", chunks);
+    params.set("thread_count", uint32_t{1});
+  }
+
+  IndexMeta meta;
+  ailego::Params params;
+};
+
+class PqTrainingBudgetTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_EQ(0, pool.init(64UL << 20));
+  }
+  void TearDown() override {
+    EXPECT_EQ(0, pool.init(previous));
+  }
+
+  ailego::MemoryLimitPool &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+};
+
+TEST_F(PqTrainingBudgetTest, QuantizersPropagateInputMemoryFailureAndCanRetry) {
+  constexpr size_t kDim = 16;
+  // Fewer rows than centroids also exercises the short random sample path.
+  auto source = MakeSource<IndexMeta::DT_FP32>(8, kDim);
+  auto failing = std::make_shared<FailingHolder>(source);
+  failing->injected_error = core::IndexError_NoMemory;
+  PqTrainingConfig config(kDim, 4, "Cosine");
+  config.params.set("markov_chain_length", uint32_t{0});
+  for (bool buffered : {false, true}) {
+    SCOPED_TRACE(buffered);
+    config.params.set("buffered_training", buffered);
+    PqInt8Quantizer pq8;
+    PqInt4Quantizer pq4;
+    PqFastQuantizer fast_pq4;
+    const std::array<Quantizer *, 3> quantizers{&pq8, &pq4, &fast_pq4};
+    for (auto *quantizer : quantizers) {
+      SCOPED_TRACE(static_cast<int>(quantizer->type()));
+      ASSERT_EQ(0, quantizer->init(config.meta, config.params));
+      for (bool on_data : {false, true}) {
+        failing->fail_on_data = on_data;
+        EXPECT_EQ(core::IndexError_NoMemory, quantizer->train(failing));
+      }
+      EXPECT_EQ(0, quantizer->train(source));
+    }
+  }
+}
+
+TEST_F(PqTrainingBudgetTest, BufferedOpqCodebookReopensOnHeap) {
+  constexpr size_t kDimension = 8;
+  PqTrainingConfig config(kDimension, 2);
+  config.params.set("rotate_type", std::string("opq"));
+  config.params.set("opq_iter", uint32_t{2});
+  PqInt8Quantizer quantizer;
+  std::string model;
+  std::array<float, kDimension> vector{1, 3, 5, 7, 9, 11, 13, 15};
+  std::array<uint8_t, 2> before{}, after{}, other{};
+  float direct_distance = 0.0f;
+  {
+    PqInt8Quantizer buffered;
+    ASSERT_EQ(0, buffered.init(config.meta, config.params));
+    buffered.set_buffered_training(true);
+    ASSERT_EQ(0,
+              buffered.train(MakeSource<IndexMeta::DT_FP32>(512, kDimension)));
+    buffered.quantize_data(vector.data(), before.data());
+    auto second = vector;
+    for (auto &value : second) value = -value;
+    buffered.quantize_data(second.data(), other.data());
+    ASSERT_EQ(0, buffered.prepare_build());
+    direct_distance = buffered.calc_distance_dp_dp(before.data(), other.data());
+    ASSERT_EQ(0, buffered.serialize(&model));
+  }
+
+  ASSERT_EQ(0, pool.init(0));
+  // Replace an existing layout and its cached centroid pointers.
+  ailego::Params old_params;
+  old_params.set("num_chunk", uint32_t{4});
+  old_params.set("use_zero_mean", true);
+  ASSERT_EQ(0, quantizer.init(config.meta, old_params));
+  ASSERT_EQ(0, quantizer.train_for_encoding(
+                   MakeSource<IndexMeta::DT_FP32>(64, kDimension), 1));
+  ASSERT_EQ(0, quantizer.deserialize(model));
+  quantizer.quantize_data(vector.data(), after.data());
+  EXPECT_EQ(before, after);
+  ASSERT_EQ(0, quantizer.prepare_build());
+  EXPECT_FLOAT_EQ(direct_distance,
+                  quantizer.calc_distance_dp_dp(after.data(), other.data()));
+}
+
+TEST(PqTrainingSamples, FourBitTrainingRejectsIncompleteInputBeforePublishing) {
+  PqInt4Quantizer ordinary;
+  PqFastQuantizer fast;
+  Quantizer *variants[] = {&ordinary, &fast};
+  PqTrainingConfig config(8, 4);
+  auto good = MakeSource<IndexMeta::DT_FP32>(64, 8);
+
+  for (Quantizer *quantizer : variants) {
+    SCOPED_TRACE(static_cast<int>(quantizer->type()));
+    ASSERT_EQ(0, quantizer->init(config.meta, config.params));
+    ASSERT_EQ(0, quantizer->train(good));
+    std::string before;
+    ASSERT_EQ(0, quantizer->serialize(&before));
+    auto broken = std::make_shared<FailingHolder>(good);
+    auto reject = [&](int error) {
+      EXPECT_EQ(error, quantizer->train(broken));
+      std::string after;
+      ASSERT_EQ(0, quantizer->serialize(&after));
+      EXPECT_EQ(before, after);
+    };
+
+    broken->fail_on_data = true;
+    broken->injected_error = core::IndexError_Canceled;
+    reject(core::IndexError_Canceled);
+    broken->fail_on_data = false;
+    broken->injected_error = 0;
+    for (size_t declared : {good->count() - 1, good->count() + 1}) {
+      broken->reported_count = declared;
+      reject(core::IndexError_Mismatch);
+    }
   }
 }
 
@@ -393,6 +532,289 @@ TEST(PqTrainingSamples, TrainingReleasesBorrowedSourceAfterWorkersFinish) {
   ASSERT_EQ(0, quantizer.init(meta, params));
   ASSERT_EQ(0, quantizer.train(std::move(stable)));
   EXPECT_TRUE(weak.expired());
+}
+
+TEST_F(PqTrainingBudgetTest, Pq8L2RestoresWithoutCosineTables) {
+  constexpr uint32_t kChunks = 128;
+  constexpr size_t kEntries = kChunks * 256;
+  IndexMeta meta(IndexMeta::DT_FP32, kChunks);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", kChunks);
+  std::vector<float> book(kEntries, 1.0f);
+  PqInt8Quantizer source;
+  ASSERT_EQ(0, source.init(meta, params));
+  const size_t bytes = book.size() * sizeof(float);
+  ASSERT_EQ(0, source.import_codebook(book.data(), bytes));
+  std::string model;
+  ASSERT_EQ(0, source.serialize(&model));
+
+  // Fit the codebook, pointers and chunk metadata, but not another float
+  // per centroid. Cover both current and legacy codebooks and heap migration.
+  constexpr size_t kHeadroom =
+      kEntries * (sizeof(float) + sizeof(void *)) + 64 * 1024;
+  ailego::MemoryReservation filler;
+  ASSERT_GT(pool.capacity(), pool.used() + kHeadroom);
+  filler.add(pool.capacity() - pool.used() - kHeadroom);
+  for (bool legacy : {false, true}) {
+    PqInt8Quantizer q;
+    ASSERT_EQ(0, q.set_budget_memory(true));
+    ASSERT_EQ(0, q.init(meta, params));
+    ASSERT_EQ(0, legacy ? q.import_codebook(book.data(), bytes)
+                        : q.deserialize(model));
+    // Replacing values in place must not allocate a second pointer table.
+    ASSERT_EQ(0, q.import_codebook(book.data(), bytes));
+    ASSERT_EQ(0, q.prepare_build());
+    std::array<uint8_t, kChunks> code{};
+    EXPECT_FLOAT_EQ(0.0f, q.calc_distance_dp_dp(code.data(), code.data()));
+  }
+  ASSERT_EQ(0, source.set_budget_memory(true));
+}
+
+TEST_F(PqTrainingBudgetTest, FailedMigrationPreservesModel) {
+  constexpr size_t kDim = 64;
+  constexpr uint32_t kChunks = 8;
+  PqTrainingConfig config(kDim, kChunks);
+  config.params.set("rotate_type", std::string("opq"));
+  config.params.set("opq_iter", uint32_t{1});
+  config.params.set("opq_pq_iter", uint32_t{1});
+  config.params.set("precompute_sdc", false);
+
+  auto source = MakeSource<IndexMeta::DT_FP32>(128, kDim);
+  const auto input = source->create_iterator();
+  ASSERT_TRUE(input && input->is_valid());
+  auto verify = [&](Quantizer &quantizer, size_t codebook_and_tables_bytes,
+                    size_t cache_bytes) {
+    SCOPED_TRACE(static_cast<int>(quantizer.type()));
+    ASSERT_EQ(0, quantizer.init(config.meta, config.params));
+    ASSERT_EQ(0, quantizer.train(source));
+    auto snapshot = [&] {
+      std::string blob;
+      EXPECT_EQ(0, quantizer.serialize(&blob));
+      std::vector<uint8_t> code(quantizer.quantized_datapoint_vector_length());
+      std::vector<uint8_t> lut(quantizer.quantized_query_vector_length());
+      quantizer.quantize_data(input->data(), code.data());
+      quantizer.quantize_query(input->data(), lut.data());
+      return std::make_tuple(std::move(blob), std::move(code), std::move(lut));
+    };
+    const auto original = snapshot();
+
+    // Deny the centroid pointer cache first, then the OPQ matrix.
+    for (size_t headroom : {codebook_and_tables_bytes + 128,
+                            codebook_and_tables_bytes + cache_bytes + 4096}) {
+      SCOPED_TRACE(headroom);
+      {
+        ailego::MemoryReservation filler;
+        ASSERT_GT(pool.available(), headroom);
+        filler.add(pool.available() - headroom);
+        EXPECT_EQ(core::IndexError_NoMemory, quantizer.set_budget_memory(true));
+      }
+      EXPECT_FALSE(quantizer.budget_memory());
+      EXPECT_EQ(original, snapshot());
+    }
+    ASSERT_EQ(0, quantizer.set_budget_memory(true));
+    EXPECT_TRUE(quantizer.budget_memory());
+    EXPECT_EQ(original, snapshot());
+  };
+
+  PqFastQuantizer fast;
+  PqInt4Quantizer pq4;
+  PqInt8Quantizer pq8;
+  verify(fast, 4096, 2048);
+  verify(pq4, 4096 + 8192, 2048);  // Includes the centroid distance table.
+  verify(pq8, 65536, 18 * 1024);
+}
+
+TEST_F(PqTrainingBudgetTest, SamplingRespectsSourceAndTargetBudgets) {
+  struct BudgetedSource : StableHolder {
+    using StableHolder::StableHolder;
+    bool budget_workspace() const override {
+      return true;
+    }
+    bool budget_borrowed_tables() const override {
+      return false;
+    }
+  };
+
+  constexpr size_t kDim = 8;
+  constexpr size_t kLimit = 4096;
+  auto source = MakeSource<IndexMeta::DT_FP32>(2 * kLimit, kDim);
+  ailego::MemoryReservation filler;
+  ASSERT_GT(pool.available(), 4096u);
+  filler.add(pool.available() - 4096);
+
+  // The same MMAP input only charges sampling tables for a paged target.
+  size_t seen = 0;
+  auto collect = [&](bool paged) {
+    return CollectPqTrainingSamplesTo(
+        source, kLimit, kDim * sizeof(float),
+        [&](size_t, const void *) {
+          ++seen;
+          return 0;
+        },
+        paged);
+  };
+  ASSERT_EQ(0, collect(false));
+  EXPECT_EQ(kLimit, seen);
+  EXPECT_THROW(collect(true), std::bad_alloc);
+
+  // A budgeted source still charges borrowed pointers for a heap target.
+  PqTrainingConfig config(kDim, 2);
+  config.params.set("precompute_sdc", false);
+  PqInt8Quantizer pq8;
+  ASSERT_EQ(0, pq8.set_budget_memory(false));
+  ASSERT_EQ(0, pq8.init(config.meta, config.params));
+  EXPECT_EQ(core::IndexError_NoMemory,
+            pq8.train(std::make_shared<BudgetedSource>(source)));
+}
+
+TEST_F(PqTrainingBudgetTest, ScratchStorageFactoryPriorityAndPreservation) {
+  static std::atomic<int> custom_calls{0};
+  static std::atomic<int> default_calls{0};
+  static Quantizer::ScratchStorageFactory original_default = nullptr;
+  original_default = Quantizer::DefaultScratchStorageFactory();
+  ASSERT_NE(nullptr, original_default);
+  auto restore_default = ailego::ScopeGuard::Make([&] {
+    Quantizer::RegisterDefaultScratchStorageFactory(original_default);
+  });
+
+  auto custom_factory =
+      +[](const std::string &prefix, size_t bytes,
+          std::shared_ptr<ailego::LloydClusterMatrixStorage> *out) -> int {
+    custom_calls.fetch_add(1, std::memory_order_relaxed);
+    return original_default(prefix, bytes, out);
+  };
+  auto counting_default =
+      +[](const std::string &prefix, size_t bytes,
+          std::shared_ptr<ailego::LloydClusterMatrixStorage> *out) -> int {
+    default_calls.fetch_add(1, std::memory_order_relaxed);
+    return original_default(prefix, bytes, out);
+  };
+
+  constexpr size_t kDim = 16;
+  auto source = MakeSource<IndexMeta::DT_FP32>(64, kDim);
+  PqTrainingConfig config(kDim, 4);
+  config.params.set("buffered_training", true);
+  config.params.set("markov_chain_length", uint32_t{0});
+
+  // 1. Instance factory takes priority over default factory AND is preserved
+  //    across init_buffered_training() inside init().
+  Quantizer::RegisterDefaultScratchStorageFactory(counting_default);
+  {
+    custom_calls.store(0);
+    default_calls.store(0);
+    PqInt8Quantizer pq8;
+    PqInt4Quantizer pq4;
+    PqFastQuantizer fast;
+    for (Quantizer *q : std::array<Quantizer *, 3>{&pq8, &pq4, &fast}) {
+      q->set_scratch_storage_factory(custom_factory);
+      ASSERT_EQ(0, q->init(config.meta, config.params));
+      ASSERT_EQ(0, q->train_for_encoding(source, 2));
+    }
+    EXPECT_EQ(3, custom_calls.load());
+    EXPECT_EQ(0, default_calls.load());
+  }
+
+  // 2. Without an instance factory, default registered factory is used.
+  {
+    custom_calls.store(0);
+    default_calls.store(0);
+    PqInt8Quantizer pq8;
+    ASSERT_EQ(0, pq8.init(config.meta, config.params));
+    ASSERT_EQ(0, pq8.train(source, 2));
+    EXPECT_EQ(0, custom_calls.load());
+    EXPECT_EQ(1, default_calls.load());
+  }
+
+  // 3. Without either factory, buffered training fails with NotImplemented.
+  Quantizer::RegisterDefaultScratchStorageFactory(nullptr);
+  {
+    PqInt8Quantizer pq8;
+    PqInt4Quantizer pq4;
+    PqFastQuantizer fast;
+    for (Quantizer *q : std::array<Quantizer *, 3>{&pq8, &pq4, &fast}) {
+      ASSERT_EQ(0, q->init(config.meta, config.params));
+      EXPECT_EQ(core::IndexError_NotImplemented, q->train(source));
+      EXPECT_EQ(core::IndexError_NotImplemented,
+                q->train_for_encoding(source, 1));
+    }
+  }
+}
+
+TEST_F(PqTrainingBudgetTest, FailedFactoryPreservesModelDistTableAndBudget) {
+  static std::atomic<int> injected_factory_error{0};
+  auto failing_factory =
+      +[](const std::string &, size_t,
+          std::shared_ptr<ailego::LloydClusterMatrixStorage> *) -> int {
+    return injected_factory_error.load(std::memory_order_relaxed);
+  };
+  const auto original_default = Quantizer::DefaultScratchStorageFactory();
+  ASSERT_NE(nullptr, original_default);
+  auto restore_default = ailego::ScopeGuard::Make([&] {
+    Quantizer::RegisterDefaultScratchStorageFactory(original_default);
+  });
+
+  constexpr size_t kDim = 16;
+  auto source = MakeSource<IndexMeta::DT_FP32>(64, kDim);
+  PqTrainingConfig config(kDim, 4);
+  config.params.set("markov_chain_length", uint32_t{0});
+
+  auto verify = [&](Quantizer &quantizer, bool check_sdc) {
+    ASSERT_EQ(0, quantizer.set_budget_memory(true));
+    ASSERT_EQ(0, quantizer.init(config.meta, config.params));
+    ASSERT_EQ(0, quantizer.train(source, 2));
+    ASSERT_EQ(0, quantizer.prepare_build());
+
+    std::string before_blob;
+    ASSERT_EQ(0, quantizer.serialize(&before_blob));
+    std::vector<uint8_t> code_a(quantizer.quantized_datapoint_vector_length());
+    std::vector<uint8_t> code_b(quantizer.quantized_datapoint_vector_length());
+    auto iter = source->create_iterator();
+    ASSERT_TRUE(iter && iter->is_valid());
+    quantizer.quantize_data(iter->data(), code_a.data());
+    iter->next();
+    ASSERT_TRUE(iter->is_valid());
+    quantizer.quantize_data(iter->data(), code_b.data());
+    const float sdc_before =
+        check_sdc ? quantizer.calc_distance_dp_dp(code_a.data(), code_b.data())
+                  : 0.0f;
+    const size_t used_before = pool.external_used();
+
+    // Missing factory before any state mutation leaves old model & dist_table_.
+    Quantizer::RegisterDefaultScratchStorageFactory(nullptr);
+    quantizer.set_scratch_storage_factory(nullptr);
+    quantizer.set_buffered_training(true);
+    EXPECT_EQ(core::IndexError_NotImplemented,
+              quantizer.train_for_encoding(source, 1));
+    EXPECT_EQ(used_before, pool.external_used());
+
+    // Factory returning NoMemory or OpenFile preserves model & dist_table_.
+    for (int err : {core::IndexError_NoMemory, core::IndexError_OpenFile}) {
+      injected_factory_error.store(err, std::memory_order_relaxed);
+      quantizer.set_scratch_storage_factory(failing_factory);
+      EXPECT_EQ(err, quantizer.train_for_encoding(source, 1));
+      EXPECT_EQ(used_before, pool.external_used());
+      std::string after_blob;
+      ASSERT_EQ(0, quantizer.serialize(&after_blob));
+      EXPECT_EQ(before_blob, after_blob);
+      if (check_sdc) {
+        EXPECT_FLOAT_EQ(sdc_before, quantizer.calc_distance_dp_dp(
+                                        code_a.data(), code_b.data()));
+      }
+    }
+
+    // Retry with working factory succeeds cleanly.
+    Quantizer::RegisterDefaultScratchStorageFactory(original_default);
+    quantizer.set_scratch_storage_factory(original_default);
+    ASSERT_EQ(0, quantizer.train_for_encoding(source, 2));
+  };
+
+  PqInt4Quantizer pq4;
+  PqInt8Quantizer pq8;
+  PqFastQuantizer fast;
+  verify(pq4, true);
+  verify(pq8, true);
+  verify(fast, false);
 }
 
 }  // namespace

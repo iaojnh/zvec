@@ -121,6 +121,9 @@ class HnswContext : public IndexContext {
   //! Init context
   int init(ContextType type);
 
+  // Only a compatible streamer can reuse the allocated visit filter.
+  bool reset_for_reuse(uint32_t filter_mode, float negative_probability);
+
   //! Update context, the context may be shared by different searcher/streamer
   int update_context(ContextType type, const IndexMeta &meta,
                      const IndexMetric::Pointer &metric,

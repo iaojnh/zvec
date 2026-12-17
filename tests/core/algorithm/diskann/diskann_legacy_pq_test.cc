@@ -301,6 +301,14 @@ TEST(DiskAnnLegacyPqTest, CosineNavigationAndMetricOverride) {
   EXPECT_NEAR(1 - 2 / std::sqrt(5.0f), distances[0], 1e-6f);
   EXPECT_NEAR(1 - 1 / std::sqrt(2.0f), distances[1], 1e-6f);
   EXPECT_LT(distances[0], distances[1]);
+  const auto norms = pq->cosine_centroid_norms();
+  ASSERT_EQ(256U, norms.size());
+  dc.bind_quantizer(pq.get(), codes, 1, nullptr, nullptr, nullptr,
+                    norms.data());
+  ASSERT_EQ(0, dc.quantize_query(query));
+  ASSERT_EQ(0, dc.quantized_dist(ids, 2, distances));
+  EXPECT_NEAR(1 - 2 / std::sqrt(5.0f), distances[0], 1e-6f);
+  EXPECT_NEAR(1 - 1 / std::sqrt(2.0f), distances[1], 1e-6f);
   float inverse_norms[2];
   ASSERT_TRUE(pq->cosine_inverse_norms(codes, 2, 1, inverse_norms));
   dc.bind_quantizer(pq.get(), codes, 1, nullptr, nullptr, inverse_norms);

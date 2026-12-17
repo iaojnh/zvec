@@ -37,6 +37,8 @@ class IndexStreamer : public IndexRunner {
   ~IndexStreamer() override = default;
 
   //! Report a failed query context admission with its original status.
+  //! Implementations may reuse an idle input context after resetting it
+  //! and binding it to this streamer. Failure leaves the output empty.
   virtual int create_context_with_status(Context::Pointer &context) const {
     context = create_context();
     return context ? 0 : IndexError_Runtime;

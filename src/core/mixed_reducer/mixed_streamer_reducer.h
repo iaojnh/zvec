@@ -67,15 +67,20 @@ class MixedStreamerReducer : public IndexStreamerReducer,
       const std::shared_ptr<const std::atomic<bool>> &session_active) override;
 
  private:
+  struct AddWorkerBuffers;
+
+  bool source_needs_encode(size_t source_streamer_index) const;
   int reduce_with_builder(const IndexFilter &filter);
   int read_vec(size_t source_streamer_index,
                const IndexProvider::Pointer &provider,
                const IndexFilter &filter, const uint32_t id_offset,
-               uint32_t *next_id);
-  void add_vec(int *result);
+               uint32_t *next_id,
+               const std::function<int()> &ensure_writers_ready);
+  void add_vec(int *result, AddWorkerBuffers *buffers);
   int read_sparse_vec(size_t source_streamer_index, const IndexFilter &filter,
-                      const uint32_t id_offset, uint32_t *next_id);
-  void add_sparse_vec(int *result);
+                      const uint32_t id_offset, uint32_t *next_id,
+                      const std::function<int()> &ensure_writers_ready);
+  void add_sparse_vec(int *result, AddWorkerBuffers *buffers);
 
   int index_build(IndexHolder::Pointer target_holder);
 

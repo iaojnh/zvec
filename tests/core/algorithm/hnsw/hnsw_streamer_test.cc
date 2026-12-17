@@ -30,8 +30,10 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/vector.h>
 #include "tests/test_util.h"
 
@@ -5119,6 +5121,85 @@ TEST_F(HnswStreamerTest, TestTurboInt8QuantizerDistance) {
   EXPECT_EQ(query_index, ann_ctx->result()[0].key());
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
+}
+
+TEST_F(HnswStreamerTest, PqCodebookStorageBudget) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  // A 2 MiB FP32 codebook spans many 64 KiB serialization chunks.
+  constexpr size_t kDim = 2048;
+  constexpr size_t kHeadroom = 3UL << 20;
+  IndexMeta raw(IndexMeta::DT_FP32, kDim);
+  raw.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", 16U);
+  auto pq = IndexFactory::CreateQuantizer("PqInt8Quantizer");
+  ASSERT_NE(nullptr, pq);
+  ASSERT_EQ(0, pq->set_budget_memory(true));
+  ASSERT_EQ(0, pq->init(raw, params));
+  std::vector<float> book(kDim * 256);
+  for (size_t i = 0; i < book.size(); ++i) book[i] = static_cast<float>(i);
+  ASSERT_EQ(0, pq->import_codebook(book.data(), book.size() * sizeof(float)));
+  auto meta = pq->meta();
+  meta.set_quantizer("PqInt8Quantizer", 0, params);
+
+  const auto path = dir_ + "pq-budget";
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_EQ(0, storage->init(ailego::Params()));
+  ASSERT_EQ(0, storage->open(path, true));
+  IndexStreamer::Pointer streamer = std::make_shared<HnswStreamer>();
+  ASSERT_EQ(0, streamer->init(meta, ailego::Params(), pq));
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path + ".dump"));
+  {
+    // Writing the model directly fits. Reserving twice its size does not.
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), kHeadroom);
+    filler.add(pool.available() - kHeadroom);
+    ASSERT_EQ(0, streamer->open(storage));
+    ASSERT_EQ(0, streamer->dump(dumper));
+  }
+  ASSERT_EQ(0, dumper->close());
+  meta = streamer->meta();
+  std::string expected;
+  ASSERT_EQ(0, pq->serialize(&expected));
+  auto check = [&](const IndexStorage::Pointer &source) {
+    auto segment = source->get("hnsw.turbo_quantizer");
+    ASSERT_NE(nullptr, segment);
+    ASSERT_EQ(expected.size(), segment->data_size());
+    EXPECT_EQ(0U, (segment->data_size() + segment->padding_size()) % 32);
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(expected.size(), segment->read(0, block, expected.size()));
+    EXPECT_EQ(0, std::memcmp(expected.data(), block.data(), expected.size()));
+    EXPECT_EQ(ailego::Crc32c::Hash(expected.data(), expected.size(), 0),
+              segment->data_crc());
+  };
+  check(storage);
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+
+  auto dumped = IndexFactory::CreateStorage("BufferReadStorage");
+  ASSERT_EQ(0, dumped->init(ailego::Params()));
+  ASSERT_EQ(0, dumped->open(path + ".dump", false));
+  std::shared_ptr<turbo::Quantizer> restored;
+  {
+    // Even after reclaiming cached pages, only the model fits. The extra
+    // cross-page read buffer must fail with the storage's allocation error.
+    const size_t fixed = pool.metadata_used() + pool.external_used();
+    ASSERT_GT(pool.capacity(), fixed + kHeadroom);
+    ailego::MemoryReservation filler;
+    filler.add(pool.capacity() - fixed - kHeadroom);
+    EXPECT_EQ(IndexError_NoMemory,
+              HnswStreamer::RestoreQuantizer(dumped, meta, &restored));
+    EXPECT_EQ(nullptr, restored);
+  }
+  ASSERT_EQ(0, HnswStreamer::RestoreQuantizer(dumped, meta, &restored));
+  check(dumped);
+  ASSERT_EQ(0, dumped->close());
 }
 
 TEST_F(HnswStreamerTest, PqPersistenceAndIncrementalBuild) {

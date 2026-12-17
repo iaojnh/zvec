@@ -160,14 +160,17 @@ int FlatIndex::add_with_source(const VectorData &vector, uint32_t doc_id,
   if (is_read_only_) return core::IndexError_Runtime;
   const auto *dense = std::get_if<DenseVector>(&vector.vector);
   if (!dense || !dense->data) return core::IndexError_InvalidArgument;
-  auto &context = acquire_context();
-  if (!context) return core::IndexError_Runtime;
+  QueryContext acquired(*this);
+  if (acquired.status() != 0) return acquired.status();
+  auto &context = acquired.get();
   FlatSourceScope scope{context};
   int ret = bind_vector_source(source, context);
   if (ret != 0) return ret;
   // External Flat stores only IDs. Its raw FP32 layout needs no conversion.
-  return streamer_->add_with_id_impl(doc_id, dense->data, input_vector_meta_,
-                                     context);
+  ret = streamer_->add_with_id_impl(doc_id, dense->data, input_vector_meta_,
+                                    context);
+  acquired.keep_on_success(ret);
+  return ret;
 }
 
 int FlatIndex::search_with_source(
@@ -176,11 +179,17 @@ int FlatIndex::search_with_source(
   if (!is_open_) return core::IndexError_NoReady;
   if (!search_param || !result) return core::IndexError_InvalidArgument;
   *result = SearchResult{};
-  auto &context = acquire_context();
-  if (!context) return core::IndexError_Runtime;
+  if (!param_.use_external_vector) return core::IndexError_Unsupported;
+  if (const int ret = prepare_search_preconditions(search_param); ret != 0) {
+    return ret;
+  }
+  QueryContext acquired(*this);
+  if (acquired.status() != 0) return acquired.status();
+  auto &context = acquired.get();
   FlatSourceScope scope{context};
   int ret = bind_vector_source(source, context);
-  return ret == 0 ? Index::search(query, search_param, result) : ret;
+  if (ret != 0) return ret;
+  return search_with_context(query, search_param, result, acquired);
 }
 
 int FlatIndex::open(const std::string &file_path,
@@ -202,6 +211,12 @@ int FlatIndex::open(const std::string &file_path,
   if (const int session_ret = allocate_open_session(&next_session);
       session_ret != 0) {
     return session_ret;
+  }
+
+  if (!is_open_) {
+    if (const int ret = restore_build_pipeline(param_); ret != 0) {
+      return ret;
+    }
   }
 
   // Copy all allocating metadata before moving storage_ or any live handle so

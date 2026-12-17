@@ -67,7 +67,7 @@ class DiskAnnBuilder : public IndexBuilder {
   int generate_quantized_data(IndexThreads::Pointer threads);
 
   void encode_pq_batch(const uint8_t *block_data, uint64_t block_start_id,
-                       uint64_t begin, uint64_t end);
+                       uint64_t begin, uint64_t end, int *status);
   int build_internal(IndexThreads::Pointer threads);
   int prune_internal(IndexThreads::Pointer threads);
 
@@ -101,6 +101,8 @@ class DiskAnnBuilder : public IndexBuilder {
   constexpr static double kDefaultTrainSampleRatio = 1.0;
 
   std::string data_file_;
+  bool budget_workspace_{false};
+  std::string pq_training_storage_path_;
 
   uint32_t max_degree_{kDefaultMaxDegree};
   uint32_t list_size_{kDefaultListSize};

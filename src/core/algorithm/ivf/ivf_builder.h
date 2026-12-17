@@ -16,6 +16,7 @@
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_meta.h>
+#include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "ivf_centroid_index.h"
@@ -81,7 +82,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
  public:
   /*! Random Access Index Holder
    */
-  class RandomAccessIndexHolder : public IndexHolder {
+  class RandomAccessIndexHolder : public IndexHolder,
+                                  public BudgetedInputPolicy {
    public:
     //! Index Holder Iterator Pointer
     typedef std::shared_ptr<RandomAccessIndexHolder> Pointer;
@@ -128,13 +130,19 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
     //! Constructor
     RandomAccessIndexHolder(const IndexMeta &meta,
                             std::shared_ptr<const void> lifetime = {},
-                            bool budget_borrowed = false)
+                            bool budget_borrowed = false,
+                            bool budget_source_samples = false)
         : features_(std::make_shared<CompactIndexFeatures>(meta)),
           borrowed_keys_(
               ailego::ConditionalBudgetedAllocator<uint64_t>(budget_borrowed)),
           vectors_(ailego::ConditionalBudgetedAllocator<const void *>(
               budget_borrowed)),
-          lifetime_(std::move(lifetime)) {}
+          lifetime_(std::move(lifetime)),
+          budget_source_samples_(budget_source_samples) {}
+
+    bool budget_workspace() const override {
+      return budget_source_samples_;
+    }
 
     //! Retrieve count of elements in holder (-1 indicates unknown)
     size_t count() const override {
@@ -246,6 +254,9 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
     // Keep borrowed addresses valid through quantizer training and repeat
     // dumps.
     std::shared_ptr<const void> lifetime_{};
+    // Preserve the original source sampling policy across materialization
+    // independently of target borrowed-table budgeting.
+    bool budget_source_samples_{false};
   };
 
  private:
@@ -388,6 +399,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   uint32_t thread_count_{0};
   uint32_t sample_count_{0};
   float sample_ratio_{0.0};
+  bool budget_workspace_{false};
+  std::string training_storage_path_;
   uint32_t block_vector_count_{kDefaultBlockCount};
   bool cluster_auto_tuning_{false};
   bool store_original_features_{false};

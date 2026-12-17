@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_searcher.h"
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_segment_storage.h>
 #include "ivf_centroid_index.h"
@@ -202,6 +203,7 @@ int IVFSearcher::search_bf(
     if (ret != 0 || handled) return ret;
   }
 
+  AILEGO_DEFER([&]() { entity->unbind_query(); });
   for (size_t q = 0; q < count; ++q) {
     ret = entity->bind_query(query, iv_qmeta);
     ivf_check_error_code(ret);
@@ -225,7 +227,8 @@ int IVFSearcher::search_bf(
       ivf_check_error_code(ret);
     }
     entity->normalize(q, &heap);
-    ctx->topk_to_result(q);
+    ret = ctx->topk_to_result(q);
+    ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
@@ -282,6 +285,7 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
     if (ret != 0 || handled) return ret;
   }
 
+  AILEGO_DEFER([&]() { entity->unbind_query(); });
   for (size_t q = 0; q < count; ++q) {
     ret = entity->bind_query(query, iv_qmeta);
     ivf_check_error_code(ret);
@@ -312,7 +316,8 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
       ivf_check_error_code(ret);
     }
     entity->normalize(q, &heap);
-    ctx->topk_to_result(q);
+    ret = ctx->topk_to_result(q);
+    ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
@@ -328,6 +333,7 @@ int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,
       quantizer->type() != turbo::QuantizeType::kFp32) {
     return 0;
   }
+  AILEGO_DEFER([&]() { entity->unbind_query(); });
   int ret = entity->bind_query(query, qmeta);
   ivf_check_error_code(ret);
   const bool column_major = entity->column_many_supported();
@@ -406,7 +412,7 @@ int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,
       uint32_t scan_count = 0;
       if (column_major && group.size() == 1) {
         // No shared scan is possible; retain the original single-query path.
-        ret = entity->search(cid, group[0]->query_storage().data(), &scan_count,
+        ret = entity->search(cid, group[0]->query_data(), &scan_count,
                              group_heaps[0], group_stats[0]);
       } else {
         ret = entity->search_many(cid, group, distance, group_heaps,
@@ -423,7 +429,8 @@ int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,
       ret = entity->retrieve_keys(&heaps[q]);
       ivf_check_error_code(ret);
       entity->normalize(base + q, &heaps[q]);
-      ctx->topk_to_result(base + q, heaps[q]);
+      ret = ctx->topk_to_result(base + q, heaps[q]);
+      ivf_check_error_code(ret);
     }
   }
   return 0;

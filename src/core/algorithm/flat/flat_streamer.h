@@ -51,6 +51,10 @@ class FlatStreamer : public IndexStreamer {
   //! Create a context
   IndexStreamer::Context::UPointer create_context() const override;
 
+  //! Create a context and report exact failure status.
+  int create_context_with_status(
+      IndexStreamer::Context::Pointer &context) const override;
+
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
 

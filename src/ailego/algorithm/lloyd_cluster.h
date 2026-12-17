@@ -13,16 +13,30 @@
 // limitations under the License.
 
 #pragma once
-
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <memory>
 #include <random>
+#include <vector>
 #include <ailego/parallel/lock.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/type_helper.h>
+#include "ailego/pattern/defer.h"
 
 namespace zvec {
 namespace ailego {
+
+// Optional backing for the transposed training matrix. The clustering kernel
+// owns only batch-sized scratch; implementations preserve their own error
+// codes.
+class LloydClusterMatrixStorage {
+ public:
+  virtual ~LloydClusterMatrixStorage() = default;
+  virtual int read(size_t offset, void *out, size_t bytes) const = 0;
+  virtual int write(size_t offset, const void *data, size_t bytes) = 0;
+};
 
 /*! Random Centroids Generator
  */
@@ -39,17 +53,16 @@ struct RandomCentroidsGenerator {
 
   //! Generate centroids
   void operator()(OwnerType *owner, ThreadPoolType &) const {
-    const auto &matrix = owner->feature_matrix();
     const auto &cache = owner->feature_cache();
     auto *centroids = owner->mutable_centroids();
 
-    ContainerType rows(cache.dimension());
-    size_t m = matrix.count();
+    auto rows = owner->matrix_buffer();
+    auto scratch = owner->matrix_buffer();
+    size_t m = owner->feature_matrix_count();
     size_t n = m + cache.count();
     size_t k = owner->k_value();
     std::mt19937 mt((std::random_device())());
 
-    rows.resize(BatchCount);
     centroids->reset(cache.dimension());
     centroids->reserve(k);
 
@@ -59,9 +72,12 @@ struct RandomCentroidsGenerator {
       }
       // Selected a feature
       if (i < m) {
-        ContextType::MatrixReverseTranspose(matrix[i / BatchCount * BatchCount],
-                                            matrix.dimension(), rows.data());
-        centroids->append(rows[i & (BatchCount - 1u)], matrix.dimension());
+        const auto *block =
+            owner->read_feature_matrix(i / BatchCount * BatchCount, &scratch);
+        if (!block) return;
+        owner->reverse_transpose(block, &rows);
+        centroids->append(owner->matrix_row(rows, i % BatchCount),
+                          cache.dimension());
       } else {
         centroids->append(cache[i - m], cache.dimension());
       }
@@ -110,13 +126,34 @@ class LloydCluster {
 
   //! Append a feature
   void append(const StoreType *arr, size_t dim) {
+    if (matrix_status() != 0) return;
     feature_cache_.append(arr, dim);
 
     if (feature_cache_.count() == BatchCount) {
-      size_t pos = feature_matrix_.count();
-      feature_matrix_.resize(pos + BatchCount);
-      ContextType::MatrixTranspose(feature_cache_.data(), dim,
-                                   feature_matrix_[pos]);
+      // Use the packed layout's byte size, including for nibble vectors.
+      matrix_batch_bytes_ = feature_cache_.bytes();
+      if (matrix_storage_) {
+        if (matrix_write_buffer_.empty()) {
+          matrix_write_buffer_ = matrix_buffer();
+          matrix_write_buffer_.resize(matrix_batch_bytes_ / sizeof(StoreType));
+        }
+        ContextType::MatrixTranspose(feature_cache_.data(), dim,
+                                     matrix_write_buffer_.data());
+        const size_t offset =
+            stored_matrix_count_ / BatchCount * matrix_batch_bytes_;
+        const int ret = matrix_storage_->write(
+            offset, matrix_write_buffer_.data(), matrix_batch_bytes_);
+        if (ret != 0) {
+          record_matrix_error(ret);
+          return;
+        }
+        stored_matrix_count_ += BatchCount;
+      } else {
+        size_t pos = feature_matrix_.count();
+        feature_matrix_.resize(pos + BatchCount);
+        ContextType::MatrixTranspose(feature_cache_.data(), dim,
+                                     feature_matrix_[pos]);
+      }
       feature_cache_.clear();
     }
   }
@@ -126,6 +163,7 @@ class LloydCluster {
     k_value_ = k;
     feature_cache_.reset(dim);
     feature_matrix_.reset(dim);
+    reset_matrix_storage();
     centroids_.reset(dim);
     centroids_matrix_.reset(dim);
     context_.clear();
@@ -136,6 +174,7 @@ class LloydCluster {
     k_value_ = k;
     feature_cache_.reset(dim);
     feature_matrix_.reset(dim);
+    reset_matrix_storage();
     centroids_.reset(dim);
     centroids_matrix_.reset(dim);
     context_.clear();
@@ -145,20 +184,25 @@ class LloydCluster {
   //! Initialize centroids
   template <typename G = RandomCentroidsGenerator<LloydCluster, ThreadPoolType>>
   void init_centroids(ThreadPoolType &pool, const G &g = G()) {
+    release_matrix_writer();
+    if (matrix_status() != 0) return;
     g(this, pool);
   }
 
   //! Cluster one time
   template <typename ThreadPoolType>
   bool cluster_once(ThreadPoolType &pool, double *cost) {
+    // Callers supplying their own centroids skip init_centroids().
+    release_matrix_writer();
+    if (matrix_status() != 0) return false;
     if (centroids_.empty()) {
       RandomCentroidsGenerator<LloydCluster, ThreadPoolType> g;
       this->init_centroids(pool, g);
     }
-    if (centroids_.count() != k_value_) {
+    if (matrix_status() != 0 || centroids_.count() != k_value_) {
       return false;
     }
-    context_.reset(centroids_.count(), centroids_.dimension());
+    context_.reset(centroids_.count(), centroids_.dimension(), budgeted_);
 
     size_t count = centroids_.count() / BatchCount * BatchCount;
     centroids_matrix_.resize(count);
@@ -174,8 +218,9 @@ class LloydCluster {
 
     // Using thread pool
     auto group = pool.make_group();
-    if (!feature_matrix_.empty()) {
-      size_t n = feature_matrix_.count() / BatchCount;
+    AILEGO_DEFER([&] { group->wait_finish(); });
+    if (feature_matrix_count() != 0) {
+      size_t n = feature_matrix_count() / BatchCount;
       size_t c = std::max<size_t>(n / pool.count() / 2u, 1u);
       size_t m = n / c * c;
 
@@ -192,6 +237,7 @@ class LloydCluster {
       group->submit(Closure::New(this, &LloydCluster::cluster_cache_features));
     }
     group->wait_finish();
+    if (matrix_status() != 0) return false;
 
     *cost = 0.0;
     for (size_t i = 0, n = centroids_.count(); i != n; ++i) {
@@ -247,7 +293,72 @@ class LloydCluster {
 
   //! Reserve the feature matrix
   void feature_matrix_reserve(size_t count) {
-    feature_matrix_.reserve(count);
+    if (!matrix_storage_) feature_matrix_.reserve(count);
+  }
+
+  // Set before appending any rows. The in-memory path remains the default.
+  void set_feature_matrix_storage(
+      std::shared_ptr<LloydClusterMatrixStorage> storage) {
+    ailego_assert_with(feature_matrix_count() == 0 && feature_cache_.empty(),
+                       "Cannot replace a populated training matrix");
+    reset_matrix_storage();
+    matrix_storage_ = std::move(storage);
+  }
+
+  void set_budgeted(bool budgeted) noexcept {
+    budgeted_ = budgeted;
+  }
+
+  bool budgeted() const noexcept {
+    return budgeted_;
+  }
+
+  size_t feature_matrix_count() const {
+    return matrix_storage_ ? stored_matrix_count_ : feature_matrix_.count();
+  }
+
+  static constexpr int kWorkspaceNoMemory = -1000001;
+
+  void workspace_no_memory() const {
+    record_matrix_error(kWorkspaceNoMemory);
+  }
+
+  int matrix_status() const {
+    return matrix_error_.load(std::memory_order_relaxed);
+  }
+
+  using MatrixBuffer = ConditionalBudgetedVector<StoreType>;
+
+  MatrixBuffer matrix_buffer() const {
+    // Reverse-transpose rows are workspace even with an in-memory matrix.
+    return MatrixBuffer(ConditionalBudgetedAllocator<StoreType>(budgeted_));
+  }
+
+  void reverse_transpose(const StoreType *block, MatrixBuffer *rows) const {
+    rows->resize(matrix_batch_bytes_ / sizeof(StoreType));
+    ContextType::MatrixReverseTranspose(block, feature_cache_.dimension(),
+                                        rows->data());
+  }
+
+  static const StoreType *matrix_row(const MatrixBuffer &rows, size_t index) {
+    return rows.data() + index * (rows.size() / BatchCount);
+  }
+
+  // A returned external block belongs to the caller's scratch and survives
+  // concurrent reads/eviction. No pointer to reclaimable storage escapes.
+  const StoreType *read_feature_matrix(size_t index,
+                                       MatrixBuffer *scratch) const {
+    if (!matrix_storage_) return feature_matrix_[index];
+    if (matrix_status() != 0) return nullptr;
+    const size_t bytes = matrix_batch_bytes_;
+    scratch->resize(bytes / sizeof(StoreType));
+    const int ret = matrix_storage_->read(index / BatchCount * bytes,
+                                          scratch->data(), bytes);
+    if (ret != 0) {
+      record_matrix_error(ret);
+      return nullptr;
+    }
+    return scratch->data();
   }
 
  protected:
@@ -290,25 +401,19 @@ class LloydCluster {
   }
 
   //! Cluster the matrix features
-  void cluster_matrix_features(size_t first, size_t last) {
+  void cluster_matrix_features(size_t first, size_t last) try {
     std::array<float, BatchCount * BatchCount> scores;
-    ContainerType rows(centroids_matrix_.dimension());
-
-    auto comp = [](float i, float j) {
-      if (std::isnan(i)) return false;
-      if (std::isnan(j)) return true;
-
-      return i < j;
-    };
+    auto rows = matrix_buffer();
+    auto scratch = matrix_buffer();
 
     std::array<float, BatchCount> nearest_scores;
     std::array<size_t, BatchCount> nearest_indexes;
 
-    rows.resize(BatchCount);
     for (size_t i = first * BatchCount; i != last * BatchCount;
          i += BatchCount) {
-      size_t count = centroids_matrix_.count() / BatchCount * BatchCount;
-      const StoreType *block = feature_matrix_[i];
+      size_t count = centroids_.count() / BatchCount * BatchCount;
+      const StoreType *block = read_feature_matrix(i, &scratch);
+      if (!block) return;
 
       std::fill(nearest_indexes.data(), nearest_indexes.data() + BatchCount, 0);
       std::fill(nearest_scores.data(), nearest_scores.data() + BatchCount,
@@ -316,25 +421,24 @@ class LloydCluster {
 
       for (size_t j = 0; j != count; j += BatchCount) {
         ContextType::template BatchDistance<BatchCount>(
-            centroids_matrix_[j], block, centroids_matrix_.dimension(),
-            scores.data());
+            centroids_matrix_[j], block, centroids_.dimension(), scores.data());
 
         for (size_t k = 0; k < BatchCount; ++k) {
           const float *start = &scores[k * BatchCount];
-          const float *result =
-              std::min_element(start, start + BatchCount, comp);
-          if (*result < nearest_scores[k]) {
-            nearest_scores[k] = *result;
-            nearest_indexes[k] = j + (result - start);
+          for (size_t c = 0; c < BatchCount; ++c) {
+            // Strict improvement skips NaN scores and preserves the first
+            // centroid on ties, including across preceding centroid blocks.
+            if (start[c] < nearest_scores[k]) {
+              nearest_scores[k] = start[c];
+              nearest_indexes[k] = j + c;
+            }
           }
         }
       }  // end of for
 
-      for (size_t j = count, total = centroids_matrix_.count(); j != total;
-           ++j) {
-        ContextType::template BatchDistance<1>(block, centroids_matrix_[j],
-                                               centroids_matrix_.dimension(),
-                                               scores.data());
+      for (size_t j = count, total = centroids_.count(); j != total; ++j) {
+        ContextType::template BatchDistance<1>(
+            block, centroids_[j], centroids_.dimension(), scores.data());
 
         for (size_t k = 0; k < BatchCount; ++k) {
           float score = scores[k];
@@ -345,24 +449,51 @@ class LloydCluster {
         }
       }  // end of for
 
-      ContextType::MatrixReverseTranspose(block, feature_matrix_.dimension(),
-                                          rows.data());
+      reverse_transpose(block, &rows);
       for (size_t k = 0; k < BatchCount; ++k) {
         context_[nearest_indexes[k]].append(
-            rows[k], feature_matrix_.dimension(), nearest_scores[k]);
+            matrix_row(rows, k), feature_cache_.dimension(), nearest_scores[k]);
       }
     }  // end of for
+  } catch (const std::bad_alloc &) {
+    workspace_no_memory();
   }
 
  private:
+  void record_matrix_error(int error) const {
+    int expected = 0;
+    matrix_error_.compare_exchange_strong(expected, error,
+                                          std::memory_order_relaxed);
+  }
+
+  void release_matrix_writer() {
+    if (!matrix_write_buffer_.empty()) {
+      MatrixBuffer().swap(matrix_write_buffer_);
+    }
+  }
+
+  void reset_matrix_storage() {
+    matrix_storage_.reset();
+    stored_matrix_count_ = 0;
+    matrix_error_.store(0, std::memory_order_relaxed);
+    matrix_batch_bytes_ = 0;
+    release_matrix_writer();
+  }
+
   //! Members
   size_t k_value_{0u};
   ContainerType feature_cache_{};
   ContainerType feature_matrix_{};
+  MatrixBuffer matrix_write_buffer_{};
+  size_t matrix_batch_bytes_{0};
+  std::shared_ptr<LloydClusterMatrixStorage> matrix_storage_{};
+  size_t stored_matrix_count_{0};
+  mutable std::atomic<int> matrix_error_{0};
   ContainerType centroids_matrix_{};
   ContainerType centroids_{};
   ContextType context_{};
   bool spherical_{false};
+  bool budgeted_{false};
 };
 
 }  // namespace ailego

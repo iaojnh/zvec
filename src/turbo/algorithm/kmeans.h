@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #pragma once
-
 #include <algorithm>
 #include <cmath>
 #include <random>
@@ -23,10 +22,12 @@
 #include <turbo/distance/matrix.h>
 #include <turbo/norm/norm2_matrix.h>
 #include <turbo/norm/normalizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/ailego/utility/type_helper.h>
+#include "ailego/pattern/defer.h"
 
 namespace zvec {
 namespace turbo {
@@ -83,13 +84,11 @@ class Kmc2CentroidsGenerator {
  protected:
   //! Initialize centroids randomly
   void init_centroids_random(OwnerType *owner) const {
-    RandomSelectBenches(owner->feature_cache(), owner->feature_matrix(),
-                        owner->k_value(), owner->mutable_centroids());
+    RandomSelectBenches(owner, owner->k_value(), owner->mutable_centroids());
   }
 
   //! Initialize centroids with K-MC2
   void init_centroids_kmc2(OwnerType *owner, ThreadPoolType &pool) const {
-    const auto &matrix = owner->feature_matrix();
     const auto &cache = owner->feature_cache();
     auto *centroids = owner->mutable_centroids();
 
@@ -98,17 +97,21 @@ class Kmc2CentroidsGenerator {
     std::uniform_real_distribution<float> dist(0.0, 1.0);
 
     ContainerType benches(cache.dimension());
-    std::vector<float> scores;
-    std::vector<float> centroid_norms;
+    const ailego::ConditionalBudgetedAllocator<float> alloc(owner->budgeted());
+    ailego::ConditionalBudgetedVector<float> scores(alloc);
+    ailego::ConditionalBudgetedVector<float> centroid_norms(alloc);
 
     // Sample first center uniformly
-    RandomSelectBenches(cache, matrix, 1, centroids);
+    if (!RandomSelectBenches(owner, 1, centroids) || centroids->empty()) return;
 
     // Make a thread group
     auto group = pool.make_group();
+    AILEGO_DEFER([&] { group->wait_finish(); });
 
     for (size_t i = 1, k = owner->k_value(); i < k; ++i) {
-      RandomSelectBenches(cache, matrix, chain_length_, &benches);
+      if (!RandomSelectBenches(owner, chain_length_, &benches) ||
+          benches.empty())
+        return;
       UpdateCentroidNorms(owner, &centroid_norms);
 
       // Update bench scores
@@ -137,19 +140,27 @@ class Kmc2CentroidsGenerator {
 
   //! Initialize centroids with K-MC2
   void init_centroids_afkmc2(OwnerType *owner, ThreadPoolType &pool) const {
-    const auto &matrix = owner->feature_matrix();
     const auto &cache = owner->feature_cache();
+    const size_t matrix_count = owner->feature_matrix_count();
 
     // Probability
-    std::vector<float> probs(matrix.count() + cache.count());
+    if (matrix_count > std::numeric_limits<size_t>::max() - cache.count())
+      throw std::bad_alloc();
+    if (matrix_count + cache.count() == 0) return;
+    const ailego::ConditionalBudgetedAllocator<float> alloc(owner->budgeted());
+    ailego::ConditionalBudgetedVector<float> probs(matrix_count + cache.count(),
+                                                   0.0f, alloc);
 
     // Sample first center uniformly
-    RandomSelectBenches(cache, matrix, 1, owner->mutable_centroids());
+    if (!RandomSelectBenches(owner, 1, owner->mutable_centroids()) ||
+        owner->centroids().empty())
+      return;
 
     // Make a thread group
     auto group = pool.make_group();
-    if (!matrix.empty()) {
-      size_t n = matrix.count() / BatchCount;
+    AILEGO_DEFER([&] { group->wait_finish(); });
+    if (matrix_count != 0) {
+      size_t n = matrix_count / BatchCount;
       size_t c = std::max<size_t>(n / pool.count() / 2u, 1u);
       size_t m = n / c * c;
 
@@ -167,9 +178,10 @@ class Kmc2CentroidsGenerator {
     if (!cache.empty()) {
       group->submit(
           ailego::Closure::New(&Kmc2CentroidsGenerator::UpdateCacheScores,
-                               owner, &probs[matrix.count()]));
+                               owner, &probs[matrix_count]));
     }
     group->wait_finish();
+    if (owner->matrix_status() != 0) return;
 
     // Update probabilities
     NormalizeProbabilities(&probs);
@@ -177,13 +189,16 @@ class Kmc2CentroidsGenerator {
     std::mt19937 mt((std::random_device())());
     std::uniform_real_distribution<float> dist(0.0, 1.0);
     ContainerType benches(cache.dimension());
-    std::vector<float> scores;
-    std::vector<float> bench_probs;
-    std::vector<float> centroid_norms;
+    ailego::ConditionalBudgetedVector<float> scores(alloc);
+    ailego::ConditionalBudgetedVector<float> bench_probs(alloc);
+    ailego::ConditionalBudgetedVector<float> centroid_norms(alloc);
+    AILEGO_DEFER([&] { group->wait_finish(); });
 
     for (size_t i = 1; i < owner->k_value(); ++i) {
-      RandomSelectBenches(cache, matrix, chain_length_, probs, &benches,
-                          &bench_probs);
+      if (!RandomSelectBenches(owner, chain_length_, probs, &benches,
+                               &bench_probs) ||
+          benches.empty())
+        return;
       UpdateCentroidNorms(owner, &centroid_norms);
 
       // Update bench scores
@@ -217,36 +232,38 @@ class Kmc2CentroidsGenerator {
 
   //! Update matrix score
   static void UpdateMatrixScores(const OwnerType *owner, size_t first,
-                                 size_t last, float *out) {
-    const auto &matrix = owner->feature_matrix();
+                                 size_t last, float *out) try {
+    const size_t dimension = owner->feature_cache().dimension();
     const auto *bench = owner->centroids().data();
-    ContainerType rows(matrix.dimension());
+    auto rows = owner->matrix_buffer();
+    auto scratch = owner->matrix_buffer();
     float bench_norm = 0.0f;
 
     if constexpr (NeedsSphericalWeight) {
       if (owner->spherical()) {
-        rows.resize(BatchCount);
-        bench_norm = ContextType::Kmc2Norm(bench, matrix.dimension());
+        bench_norm = ContextType::Kmc2Norm(bench, dimension);
       }
     }
 
     for (size_t i = first * BatchCount; i != last * BatchCount;
          i += BatchCount) {
-      ContextType::template BatchDistance<1>(matrix[i], bench,
-                                             matrix.dimension(), &out[i]);
+      const auto *block = owner->read_feature_matrix(i, &scratch);
+      if (!block) return;
+      ContextType::template BatchDistance<1>(block, bench, dimension, &out[i]);
       if constexpr (NeedsSphericalWeight) {
         if (owner->spherical()) {
-          ContextType::MatrixReverseTranspose(matrix[i], matrix.dimension(),
-                                              rows.data());
+          owner->reverse_transpose(block, &rows);
           for (size_t j = 0; j < BatchCount; ++j) {
             float feature_norm =
-                ContextType::Kmc2Norm(rows[j], matrix.dimension());
+                ContextType::Kmc2Norm(owner->matrix_row(rows, j), dimension);
             out[i + j] =
                 ContextType::Kmc2Weight(out[i + j], bench_norm, feature_norm);
           }
         }
       }
     }
+  } catch (const std::bad_alloc &) {
+    owner->workspace_no_memory();
   }
 
   //! Update cache score
@@ -274,8 +291,8 @@ class Kmc2CentroidsGenerator {
   }
 
   //! Update centroid norms for spherical K-MC2 weights
-  static void UpdateCentroidNorms(const OwnerType *owner,
-                                  std::vector<float> *out) {
+  static void UpdateCentroidNorms(
+      const OwnerType *owner, ailego::ConditionalBudgetedVector<float> *out) {
     out->clear();
     if constexpr (NeedsSphericalWeight) {
       if (owner->spherical()) {
@@ -321,7 +338,8 @@ class Kmc2CentroidsGenerator {
   }
 
   //! Normalize AFK-MC2 sampling probabilities
-  static void NormalizeProbabilities(std::vector<float> *probs) {
+  static void NormalizeProbabilities(
+      ailego::ConditionalBudgetedVector<float> *probs) {
     double p_sum = 0.0;
     bool valid = true;
     for (float prob : *probs) {
@@ -340,15 +358,15 @@ class Kmc2CentroidsGenerator {
   }
 
   //! Select k benches randomly
-  static void RandomSelectBenches(const ContainerType &cache,
-                                  const ContainerType &matrix, size_t k,
+  static bool RandomSelectBenches(const OwnerType *owner, size_t k,
                                   ContainerType *benches) {
-    ContainerType rows(cache.dimension());
-    size_t m = matrix.count();
+    const auto &cache = owner->feature_cache();
+    auto rows = owner->matrix_buffer();
+    auto scratch = owner->matrix_buffer();
+    size_t m = owner->feature_matrix_count();
     size_t n = m + cache.count();
     std::mt19937 mt((std::random_device())());
 
-    rows.resize(BatchCount);
     benches->reset(cache.dimension());
     benches->reserve(k);
 
@@ -358,22 +376,26 @@ class Kmc2CentroidsGenerator {
       }
       // Selected a feature
       if (i < m) {
-        ContextType::MatrixReverseTranspose(matrix[i / BatchCount * BatchCount],
-                                            matrix.dimension(), rows.data());
-        benches->append(rows[i & (BatchCount - 1u)], matrix.dimension());
+        const auto *block =
+            owner->read_feature_matrix(i / BatchCount * BatchCount, &scratch);
+        if (!block) return false;
+        owner->reverse_transpose(block, &rows);
+        benches->append(owner->matrix_row(rows, i % BatchCount),
+                        cache.dimension());
       } else {
         benches->append(cache[i - m], cache.dimension());
       }
       --k;
     }  // end of for
+    return true;
   }
 
   //! Select k benches randomly
-  static void RandomSelectBenches(const ContainerType &cache,
-                                  const ContainerType &matrix, size_t k,
-                                  const std::vector<float> &probs,
-                                  ContainerType *benches,
-                                  std::vector<float> *bench_probs) {
+  static bool RandomSelectBenches(
+      const OwnerType *owner, size_t k,
+      const ailego::ConditionalBudgetedVector<float> &probs,
+      ContainerType *benches,
+      ailego::ConditionalBudgetedVector<float> *bench_probs) {
     std::mt19937 mt((std::random_device())());
     std::uniform_real_distribution<float> dist(0.0, 1.0);
 
@@ -383,10 +405,11 @@ class Kmc2CentroidsGenerator {
       samples.emplace(i, std::pow(dist(mt), 1.0 / probs[i]));
     }
 
-    ContainerType rows(cache.dimension());
-    size_t matrix_count = matrix.count();
+    const auto &cache = owner->feature_cache();
+    auto rows = owner->matrix_buffer();
+    auto scratch = owner->matrix_buffer();
+    size_t matrix_count = owner->feature_matrix_count();
 
-    rows.resize(BatchCount);
     benches->reset(cache.dimension());
     benches->reserve(k);
     bench_probs->clear();
@@ -395,21 +418,39 @@ class Kmc2CentroidsGenerator {
     for (const auto &it : samples) {
       // Selected a feature
       if (it.first < matrix_count) {
-        ContextType::MatrixReverseTranspose(
-            matrix[it.first / BatchCount * BatchCount], matrix.dimension(),
-            rows.data());
-        benches->append(rows[it.first & (BatchCount - 1u)], matrix.dimension());
+        const auto *block = owner->read_feature_matrix(
+            it.first / BatchCount * BatchCount, &scratch);
+        if (!block) return false;
+        owner->reverse_transpose(block, &rows);
+        benches->append(owner->matrix_row(rows, it.first % BatchCount),
+                        cache.dimension());
       } else {
         benches->append(cache[it.first - matrix_count], cache.dimension());
       }
       bench_probs->push_back(probs[it.first]);
     }
+    return true;
   }
 
  private:
   size_t chain_length_{32};
   bool assumption_free_{false};
 };
+
+// Release the previous round's sums before charging for the next round.
+template <typename Cluster>
+void ResetKmeansClusters(ailego::ConditionalBudgetedVector<Cluster> &clusters,
+                         size_t k_value, size_t dim, bool budgeted) {
+  clusters.clear();
+  if (clusters.get_allocator().enabled() != budgeted) {
+    clusters = ailego::ConditionalBudgetedVector<Cluster>(
+        ailego::ConditionalBudgetedAllocator<Cluster>(budgeted));
+  }
+  clusters.reserve(k_value);
+  for (size_t i = 0; i < k_value; ++i) {
+    clusters.emplace_back(dim, budgeted);
+  }
+}
 
 /*! Numerical K-Means Context
  */
@@ -433,7 +474,9 @@ class NumericalKmeansContext {
   class Cluster {
    public:
     //! Constructor
-    Cluster(size_t dim) : accum_(dim, 0.0) {}
+    Cluster(size_t dim, bool budgeted = false)
+        : accum_(dim, 0.0,
+                 ailego::ConditionalBudgetedAllocator<double>(budgeted)) {}
 
     //! Constructor
     Cluster(const Cluster &rhs)
@@ -512,7 +555,8 @@ class NumericalKmeansContext {
     ailego::SpinMutex mutex_{};
     double cost_{0.0};
     size_t count_{0u};
-    std::vector<double> accum_{};
+    ailego::ConditionalBudgetedVector<double> accum_{
+        ailego::ConditionalBudgetedAllocator<double>(false)};
   };
 
   //! operator []
@@ -531,13 +575,12 @@ class NumericalKmeansContext {
   }
 
   //! Reset the context
-  void reset(size_t k_value, size_t dim) {
-    clusters_.clear();
-    clusters_.resize(k_value, dim);
+  void reset(size_t k_value, size_t dim, bool budgeted = false) {
+    ResetKmeansClusters(clusters_, k_value, dim, budgeted);
   }
 
   //! Retrieve context of clusters
-  const std::vector<Cluster> &clusters() const {
+  const ailego::ConditionalBudgetedVector<Cluster> &clusters() const {
     return clusters_;
   }
 
@@ -598,7 +641,8 @@ class NumericalKmeansContext {
 
  private:
   //! Members
-  std::vector<Cluster> clusters_{};
+  ailego::ConditionalBudgetedVector<Cluster> clusters_{
+      ailego::ConditionalBudgetedAllocator<Cluster>(false)};
 };
 
 /*! Nibble K-Means Context (INT4)
@@ -624,7 +668,9 @@ class NibbleKmeansContext {
   class Cluster {
    public:
     //! Constructor
-    Cluster(size_t dim) : accum_(dim, 0.0) {}
+    Cluster(size_t dim, bool budgeted = false)
+        : accum_(dim, 0.0,
+                 ailego::ConditionalBudgetedAllocator<double>(budgeted)) {}
 
     //! Constructor
     Cluster(const Cluster &rhs)
@@ -698,7 +744,8 @@ class NibbleKmeansContext {
     ailego::SpinMutex mutex_{};
     double cost_{0.0};
     size_t count_{0u};
-    std::vector<double> accum_{};
+    ailego::ConditionalBudgetedVector<double> accum_{
+        ailego::ConditionalBudgetedAllocator<double>(false)};
   };
 
   //! operator []
@@ -717,13 +764,12 @@ class NibbleKmeansContext {
   }
 
   //! Reset the context
-  void reset(size_t k_value, size_t dim) {
-    clusters_.clear();
-    clusters_.resize(k_value, dim);
+  void reset(size_t k_value, size_t dim, bool budgeted = false) {
+    ResetKmeansClusters(clusters_, k_value, dim, budgeted);
   }
 
   //! Retrieve context of clusters
-  const std::vector<Cluster> &clusters() const {
+  const ailego::ConditionalBudgetedVector<Cluster> &clusters() const {
     return clusters_;
   }
 
@@ -764,7 +810,8 @@ class NibbleKmeansContext {
 
  private:
   //! Members
-  std::vector<Cluster> clusters_{};
+  ailego::ConditionalBudgetedVector<Cluster> clusters_{
+      ailego::ConditionalBudgetedAllocator<Cluster>(false)};
 };
 
 /*! Numerical InnerProduct K-Means Context
@@ -790,7 +837,9 @@ class NumericalInnerProductKmeansContext {
   class Cluster {
    public:
     //! Constructor
-    Cluster(size_t dim) : accum_(dim, 0.0) {}
+    Cluster(size_t dim, bool budgeted = false)
+        : accum_(dim, 0.0,
+                 ailego::ConditionalBudgetedAllocator<double>(budgeted)) {}
 
     //! Constructor
     Cluster(const Cluster &rhs)
@@ -869,7 +918,8 @@ class NumericalInnerProductKmeansContext {
     ailego::SpinMutex mutex_{};
     double cost_{0.0};
     size_t count_{0u};
-    std::vector<double> accum_{};
+    ailego::ConditionalBudgetedVector<double> accum_{
+        ailego::ConditionalBudgetedAllocator<double>(false)};
   };
 
   //! operator []
@@ -888,13 +938,12 @@ class NumericalInnerProductKmeansContext {
   }
 
   //! Reset the context
-  void reset(size_t k_value, size_t dim) {
-    clusters_.clear();
-    clusters_.resize(k_value, dim);
+  void reset(size_t k_value, size_t dim, bool budgeted = false) {
+    ResetKmeansClusters(clusters_, k_value, dim, budgeted);
   }
 
   //! Retrieve context of clusters
-  const std::vector<Cluster> &clusters() const {
+  const ailego::ConditionalBudgetedVector<Cluster> &clusters() const {
     return clusters_;
   }
 
@@ -974,7 +1023,8 @@ class NumericalInnerProductKmeansContext {
 
  private:
   //! Members
-  std::vector<Cluster> clusters_{};
+  ailego::ConditionalBudgetedVector<Cluster> clusters_{
+      ailego::ConditionalBudgetedAllocator<Cluster>(false)};
 };
 
 /*! Nibble InnerProduct K-Means Context (INT4)
@@ -1000,7 +1050,9 @@ class NibbleInnerProductKmeansContext {
   class Cluster {
    public:
     //! Constructor
-    Cluster(size_t dim) : accum_(dim, 0.0) {}
+    Cluster(size_t dim, bool budgeted = false)
+        : accum_(dim, 0.0,
+                 ailego::ConditionalBudgetedAllocator<double>(budgeted)) {}
 
     //! Constructor
     Cluster(const Cluster &rhs)
@@ -1074,7 +1126,8 @@ class NibbleInnerProductKmeansContext {
     ailego::SpinMutex mutex_{};
     double cost_{0.0};
     size_t count_{0u};
-    std::vector<double> accum_{};
+    ailego::ConditionalBudgetedVector<double> accum_{
+        ailego::ConditionalBudgetedAllocator<double>(false)};
   };
 
   //! operator []
@@ -1093,13 +1146,12 @@ class NibbleInnerProductKmeansContext {
   }
 
   //! Reset the context
-  void reset(size_t k_value, size_t dim) {
-    clusters_.clear();
-    clusters_.resize(k_value, dim);
+  void reset(size_t k_value, size_t dim, bool budgeted = false) {
+    ResetKmeansClusters(clusters_, k_value, dim, budgeted);
   }
 
   //! Retrieve context of clusters
-  const std::vector<Cluster> &clusters() const {
+  const ailego::ConditionalBudgetedVector<Cluster> &clusters() const {
     return clusters_;
   }
 
@@ -1140,7 +1192,8 @@ class NibbleInnerProductKmeansContext {
 
  private:
   //! Members
-  std::vector<Cluster> clusters_{};
+  ailego::ConditionalBudgetedVector<Cluster> clusters_{
+      ailego::ConditionalBudgetedAllocator<Cluster>(false)};
 };
 
 /*! Numerical K-Means cluster algorithm

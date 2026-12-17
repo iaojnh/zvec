@@ -102,7 +102,11 @@ class HnswStreamer : public IndexStreamer {
     return quantizer_ != nullptr;
   }
 
-  //! Reconstruct the persisted quantizer, sharing it with the interface layer.
+  const std::shared_ptr<zvec::turbo::Quantizer> &quantizer() const {
+    return quantizer_;
+  }
+
+  //! Reconstruct and validate the persisted quantizer.
   static int RestoreQuantizer(
       const IndexStorage::Pointer &storage, const IndexMeta &meta,
       std::shared_ptr<zvec::turbo::Quantizer> *quantizer);
@@ -127,6 +131,9 @@ class HnswStreamer : public IndexStreamer {
 
   //! Create a context
   Context::Pointer create_context() const override;
+
+  //! Create a context and report exact failure status (e.g. NoMemory).
+  int create_context_with_status(Context::Pointer &context) const override;
 
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;

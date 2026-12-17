@@ -468,3 +468,94 @@ TEST_F(DiskAnnBuilderTest, MemoryLimitCapsPqChunkCountTurbo) {
   std::memcpy(&pq_meta, data.data(), sizeof(pq_meta));
   EXPECT_EQ(2U, pq_meta.chunk_num);
 }
+
+TEST_F(DiskAnnBuilderTest,
+       PartialSubmitFailureWaitsSubmittedWorkersAcrossAllStagesAndRebuilds) {
+  constexpr size_t kDim = 16;
+  constexpr size_t kDocCnt = 32;
+  IndexMeta meta(IndexMeta::DataType::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+
+  auto holder =
+      make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(kDim);
+  for (size_t i = 0; i < kDocCnt; ++i) {
+    NumericalVector<float> vec(kDim);
+    for (size_t d = 0; d < kDim; ++d) {
+      vec[d] = static_cast<float>(i + 1) * 0.25f + static_cast<float>(d) * 0.1f;
+    }
+    ASSERT_TRUE(holder->emplace(i, vec));
+  }
+
+  // Use the real thread pool for all stages. In the selected stage fail
+  // the second submission and record whether the builder waited for the first.
+  class PartialSubmitThreads : public SingleQueueIndexThreads {
+   public:
+    explicit PartialSubmitThreads(size_t stage)
+        : SingleQueueIndexThreads(2, false), stage_(stage) {}
+
+    class Group : public TaskGroup {
+     public:
+      Group(TaskGroup::Pointer inner, bool &waited)
+          : inner_(std::move(inner)), waited_(waited) {}
+      ~Group() override {
+        if (!waited_) inner_->wait_finish();
+      }
+      void submit(zvec::ailego::ClosureHandler &&task) override {
+        if (submitted_) throw std::bad_alloc();
+        inner_->submit(std::move(task));
+        submitted_ = true;
+      }
+      bool is_finished() const override {
+        return inner_->is_finished();
+      }
+      void wait_finish() override {
+        inner_->wait_finish();
+        waited_ = submitted_;
+      }
+
+     private:
+      TaskGroup::Pointer inner_;
+      bool &waited_;
+      bool submitted_{false};
+    };
+
+    TaskGroup::Pointer make_group() override {
+      auto group = SingleQueueIndexThreads::make_group();
+      if (next_++ != stage_) return group;
+      return std::make_shared<Group>(std::move(group), waited);
+    }
+
+    bool waited{false};
+
+   private:
+    size_t stage_;
+    size_t next_{0};
+  };
+
+  Params params;
+  params.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 16);
+  params.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 24);
+  params.set(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, 4);
+  params.set(PARAM_DISKANN_BUILDER_THREAD_COUNT, 2);
+
+  // Groups 0, 1, 2 correspond to build_internal, prune_internal, and
+  // generate_quantized_data respectively.
+  for (size_t stage = 0; stage < 3; ++stage) {
+    SCOPED_TRACE(stage);
+    auto builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
+    ASSERT_NE(builder, nullptr);
+    ASSERT_EQ(0, builder->init(meta, params, make_turbo_quantizer(meta)));
+    ASSERT_EQ(0, builder->train(holder));
+
+    auto threads = std::make_shared<PartialSubmitThreads>(stage);
+    EXPECT_EQ(IndexError_NoMemory, builder->build(threads, holder));
+    EXPECT_TRUE(threads->waited);
+  }
+
+  // Subsequent normal build completes cleanly.
+  auto rebuilt = IndexFactory::CreateBuilder("DiskAnnBuilder");
+  ASSERT_NE(rebuilt, nullptr);
+  ASSERT_EQ(0, rebuilt->init(meta, params, make_turbo_quantizer(meta)));
+  ASSERT_EQ(0, rebuilt->train(holder));
+  ASSERT_EQ(0, rebuilt->build(holder));
+}
