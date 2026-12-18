@@ -17,9 +17,13 @@
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/cluster/stratified_cluster_trainer.h"
 #include "algorithm/cluster/workspace_cluster.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
+#include "turbo/quantizer/common/pq_training.h"
 #include "turbo/quantizer/quantizer.h"
+#include "utility/budgeted_input_policy.h"
+#include "utility/pq_scratch.h"
 #include "ivf_dumper.h"
 
 namespace zvec {
@@ -291,7 +295,7 @@ int IVFBuilder::cleanup() {
 }
 
 int IVFBuilder::train(IndexThreads::Pointer threads,
-                      IndexHolder::Pointer holder) {
+                      IndexHolder::Pointer holder) try {
   LOG_INFO("Begin IVFBuilder::train with holder");
   if (state_ != INITED) {
     LOG_ERROR("IVFBuilder train failed, wrong state=%d", state_);
@@ -314,6 +318,10 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
     return IndexError_Mismatch;
   }
 
+  // Capture the input policy before conversion can replace the holder. Keep
+  // it local to this attempt so retries can use a different input backend.
+  const bool budgeted = ShouldBudgetWorkspace(holder.get()) &&
+                        ailego::MemoryLimitPool::get_instance().capacity() != 0;
   IndexConverter::Pointer candidate_converter;
   IndexMeta candidate_meta = converted_meta_;
   if (converter_) {
@@ -336,7 +344,7 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
   }
 
   ailego::Params train_params;
-  int ret = prepare_trainer_params(train_params);
+  int ret = prepare_trainer_params(train_params, budgeted);
   ivf_check_with_msg(ret, "Failed to prepare trainer params, ret=%d", ret);
 
   IndexTrainer::Pointer trainer =
@@ -371,9 +379,11 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
 
   state_ = TRAINED;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
+int IVFBuilder::train(const IndexTrainer::Pointer &trainer) try {
   LOG_DEBUG("Begin IVFBuilder::train by trainer");
   ailego::ElapsedTime timer;
 
@@ -387,10 +397,20 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
     return IndexError_InvalidArgument;
   }
 
-  IndexCluster::CentroidList centroid_list;
-  IndexBundle::Pointer boundle = trainer->indexes();
-  int ret = IndexCluster::Deserialize(trainer->meta(), boundle, &centroid_list);
-  ivf_check_with_msg(ret, "Failed to deserialize index");
+  // The trainer stays alive throughout both synchronous builds. Borrow its
+  // charged tree directly instead of round-tripping through a second bundle.
+  auto *trained = dynamic_cast<const StratifiedClusterTrainer *>(trainer.get());
+  const bool budgeted = trained && trained->budgeted();
+  IndexCluster::CentroidList decoded;
+  if (!budgeted) {
+    int status = IndexCluster::Deserialize(trainer->meta(), trainer->indexes(),
+                                           &decoded);
+    ivf_check_with_msg(status, "Failed to deserialize index");
+  }
+  const auto &centroids = budgeted ? trained->centroids() : decoded;
+  if (centroids.empty()) return IndexError_InvalidArgument;
+  for (const auto &item : centroids)
+    if (!item.is_matched(trainer->meta())) return IndexError_Mismatch;
 
   IndexConverter::Pointer previous_converter = converter_;
   IndexMeta previous_meta = converted_meta_;
@@ -422,41 +442,46 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
   if (turbo_quantizer_) {
     converted_meta_.set_quantizer(std::string(), 0, ailego::Params());
   }
-  centroid_index_ = std::make_shared<IVFCentroidIndex>();
-  if (!centroid_index_) {
+  auto centroid_index = std::make_shared<IVFCentroidIndex>();
+  if (!centroid_index) {
     return IndexError_NoMemory;
   }
   const IndexMeta centroid_meta = StripTrainingWorkspace(converted_meta_);
-  ret = centroid_index_->init(centroid_meta, params_);
+  int ret = centroid_index->init(centroid_meta, params_);
   ivf_check_error_code(ret);
 
-  ret = centroid_index_->build(centroid_list);
+  ret = centroid_index->build(centroids, budgeted);
   ivf_check_with_msg(ret, "Failed to build centroid index");
 
+  IVFCentroidIndex::Pointer searcher_centroid_index;
   if (params_.has(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS)) {
     //! Quantize the centroids for searcher
-    searcher_centroid_index_ = std::make_shared<IVFCentroidIndex>();
-    if (!searcher_centroid_index_) {
+    searcher_centroid_index = std::make_shared<IVFCentroidIndex>();
+    if (!searcher_centroid_index) {
       return IndexError_NoMemory;
     }
     ailego::Params params;
     params_.get(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_PARAMS, &params);
-    searcher_centroid_index_->set_quantizer(
+    searcher_centroid_index->set_quantizer(
         params_.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS),
         params);
-    ret = searcher_centroid_index_->init(centroid_meta, params_);
+    ret = searcher_centroid_index->init(centroid_meta, params_);
     ivf_check_error_code(ret);
 
-    ret = searcher_centroid_index_->build(centroid_list);
+    ret = searcher_centroid_index->build(centroids, budgeted);
     ivf_check_with_msg(ret, "Failed to build centroid index");
   }
 
+  centroid_index_ = std::move(centroid_index);
+  searcher_centroid_index_ = std::move(searcher_centroid_index);
   stats_.set_trained_costtime(timer.milli_seconds());
 
   LOG_DEBUG("End IVFBuilder::train by trainer");
 
   state_ = TRAINED;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFBuilder::build(IndexThreads::Pointer threads,
@@ -504,6 +529,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       stable_source_holder_.reset();
     }
   });
+
+  // Adapting the input for ordinal access can lose its storage policy.
+  const bool budgeted = ShouldBudgetWorkspace(holder.get());
 
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
@@ -608,7 +636,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
-  ret = this->prepare_quantizer(threads.get());
+  ret = this->prepare_quantizer(threads.get(), budgeted);
   ivf_check_error_code(ret);
 
   stats_.set_built_costtime(timer.milli_seconds());
@@ -816,7 +844,7 @@ int IVFBuilder::parse_general_params(const ailego::Params &params) {
   return 0;
 }
 
-int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
+int IVFBuilder::prepare_trainer_params(ailego::Params &params, bool budgeted) {
   params.set(STRATIFIED_TRAINER_SAMPLE_COUNT, sample_count_);
   params.set(STRATIFIED_TRAINER_SAMPLE_RATIO, sample_ratio_);
   params.set(STRATIFIED_TRAINER_THREAD_COUNT, thread_count_);
@@ -835,7 +863,10 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
   for (size_t i = 1; i <= cluster_params_.size(); ++i) {
     std::string level_params_key =
         STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i);
-    params.set(level_params_key, cluster_params_[i - 1]);
+    auto level = cluster_params_[i - 1];
+    if (budgeted && !level.has(CLUSTER_BUDGET_WORKSPACE))
+      level.set(CLUSTER_BUDGET_WORKSPACE, true);
+    params.set(level_params_key, std::move(level));
   }
   params.set(STRATIFIED_TRAINER_CLASS_NAME, cluster_class_);
 
@@ -943,7 +974,7 @@ int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data) {
   return 0;
 }
 
-int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
+int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
   AILEGO_DEFER([&]() {
     if (source_reader_) {
       source_reader_->reset();
@@ -996,8 +1027,10 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     record_dumped_id = [&](uint32_t id) { dumped_ids.emplace_back(id); };
   }
   if (turbo_quantizer_) {
-    std::string code(turbo_quantizer_->quantized_datapoint_vector_length(),
-                     '\0');
+    ailego::ConditionalBudgetedString code(
+        turbo_quantizer_->quantized_datapoint_vector_length(), '\0',
+        ailego::ConditionalBudgetedAllocator<char>(
+            turbo_quantizer_->memory_policy()));
     for (size_t i = 0; i < labels_.size(); ++i) {
       for (auto id : labels_[i]) {
         uint64_t key = 0;
@@ -1096,13 +1129,25 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
   stats_.set_dumped_count(ivf_dumper->dumped_count());
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
+int IVFBuilder::prepare_quantizer(IndexThreads *threads, bool budgeted) {
   if (turbo_quantizer_) {
     if (turbo_quantizer_->require_train()) {
-      int ret = turbo_quantizer_->train(
-          source_holder_ ? source_holder_ : holder_, thread_count_);
+      auto input = source_holder_ ? source_holder_ : holder_;
+      int ret;
+      if (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
+          turbo_quantizer_->type() == turbo::QuantizeType::kPQFast) {
+        ret = turbo::PqTraining::TrainForBuild(
+            *turbo_quantizer_, std::move(input), thread_count_,
+            budgeted ? ailego::AllocationBudget::kWorkspace
+                     : ailego::AllocationBudget::kHeap,
+            CreatePqScratch);
+      } else {
+        ret = turbo_quantizer_->train(std::move(input), thread_count_);
+      }
       ivf_check_with_msg(ret, "Failed to train Turbo IVF posting quantizer");
     }
     quantized_meta_ = turbo_quantizer_->meta();

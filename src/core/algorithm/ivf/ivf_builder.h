@@ -286,7 +286,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   int parse_general_params(const ailego::Params &params);
 
   //! Prepare params for trainer
-  int prepare_trainer_params(ailego::Params &params);
+  int prepare_trainer_params(ailego::Params &params, bool budgeted);
 
   //! Build the index
   int build_label_index(IndexThreads *threads,
@@ -300,7 +300,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   int validate_borrowed_source(bool check_layout = true) const;
 
   //! Prepare the quantizer for inverted index
-  int prepare_quantizer(IndexThreads *threads);
+  int prepare_quantizer(IndexThreads *threads, bool budgeted);
 
   //! Quantize the centrods list
   int quantize_centroids();
