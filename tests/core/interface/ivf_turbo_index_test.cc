@@ -2096,6 +2096,7 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     using Index::init;
     using Index::storage_;
     std::weak_ptr<core::IVFEntity> last_entity;
+    AllocationProbe *collect_fault{nullptr};
 
     int _collect_dense_result(const VectorData &query,
                               const core::IndexQueryMeta &meta,
@@ -2103,8 +2104,11 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
                               SearchResult *result,
                               core::IndexContext::Pointer &context) override {
       last_entity = static_cast<core::IVFSearcherContext &>(*context).entity();
-      return IVFIndex::_collect_dense_result(query, meta, params, result,
-                                             context);
+      auto collect = [&] {
+        return IVFIndex::_collect_dense_result(query, meta, params, result,
+                                               context);
+      };
+      return collect_fault ? collect_fault->run(collect) : collect();
     }
   };
   auto &pool = ailego::PoolPayloadBudget::get_instance();
@@ -2140,7 +2144,7 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   ASSERT_EQ(0, index->train());
   const auto loaded = pool.external_used();
   // A second search must borrow and return the same entity.
-  std::thread repeat([&] {
+  auto repeat = [&] {
     auto query =
         IVFQueryParamBuilder().with_nprobe(3).with_topk(kPqTopK).build();
     SearchResult result;
@@ -2152,10 +2156,15 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     ASSERT_EQ(0, index->search(input, query, &result));
     ASSERT_FALSE(first.expired());
     EXPECT_EQ(first.lock(), observed->last_entity.lock());
-  });
-  repeat.join();
+  };
+  // The first search populates the reader's shared chunks and read slots.
+  // Once warm, another worker must release all its own query memory on exit.
+  std::thread(repeat).join();
   EXPECT_TRUE(observed->last_entity.expired());
-  EXPECT_EQ(loaded, pool.external_used());
+  const auto warmed = pool.external_used();
+  std::thread(repeat).join();
+  EXPECT_TRUE(observed->last_entity.expired());
+  EXPECT_EQ(warmed, pool.external_used());
 
   // Direct search, successful refinement, and an error after acquisition.
   for (float scale : {0.0f, 2.0f, -1.0f}) {
@@ -2197,15 +2206,15 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     EXPECT_EQ(loaded, pool.external_used());
   }
 
-  // Measure the budgeted scratch token allocated by each provider segment
-  // clone. Warm the query context first so its own clones are out of scope.
+  // Chunk readers share scratch space. Inject failure into the segment
+  // clone itself, only during result collection by the provider.
   auto segment = observed->storage_->get(core::IVF_INVERTED_BODY_SEG_ID);
   ASSERT_TRUE(segment);
-  const auto before = pool.external_used();
+  last_request_bytes = 0;
   auto clone = segment->clone();
+  const size_t clone_bytes = last_request_bytes;
   ASSERT_TRUE(clone);
-  const auto scratch = pool.external_used() - before;
-  ASSERT_GT(scratch, 0u);
+  ASSERT_GT(clone_bytes, 0u);
   clone.reset();
   segment.reset();
 
@@ -2222,15 +2231,18 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   ASSERT_EQ(1u, result.reverted_vector_list_.size());
   query->filter = std::make_shared<IndexFilter>();
   query->filter->set([](uint64_t) { return true; });
-  AllocationProbe fault{scratch, false, 1};
-  fault.aligned = true;
-  ASSERT_EQ(0, fault.run(search));
+  AllocationProbe fault{clone_bytes, false, 1};
+  observed->collect_fault = &fault;
+  ASSERT_EQ(0, search());
   EXPECT_EQ(0, fault.hits.load());
   EXPECT_TRUE(result.doc_list_.empty());
   EXPECT_TRUE(result.reverted_vector_list_.empty());
 
   query->filter.reset();
-  EXPECT_EQ(core::IndexError_NoMemory, fault.run(search));
+  EXPECT_EQ(core::IndexError_NoMemory, search());
+  observed->collect_fault = nullptr;
+  EXPECT_TRUE(result.doc_list_.empty());
+  EXPECT_TRUE(result.reverted_vector_list_.empty());
   EXPECT_EQ(1, fault.hits.load());
   EXPECT_TRUE(observed->last_entity.expired());
   ASSERT_EQ(0, search());
