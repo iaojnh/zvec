@@ -24,6 +24,7 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
+#include "utility/chunk_read_storage.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
@@ -184,12 +185,15 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
     ret = loaded.reformer_->load(storage);
     if (ret != 0) return ret;
   }
-  // Keep buffered PQ contexts with the reader so close can release the
-  // codebook even when query threads outlive the index.
+  // Idle contexts retain cloned posting segments and any PQ codebook.
+  // Keep them with the reader so close() can release them across threads.
   const auto &quantizer =
       std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
-  reset_query_contexts(quantizer && quantizer->memory_policy() ==
-                                        ailego::AllocationBudget::kWorkspace);
+  const bool budgeted_quantizer =
+      quantizer &&
+      quantizer->memory_policy() == ailego::AllocationBudget::kWorkspace;
+  reset_query_contexts(storage->name() == "ChunkReadStorage" ||
+                       budgeted_quantizer);
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
   streamer_vector_meta_ = loaded.streamer_vector_meta_;
@@ -213,12 +217,36 @@ int IVFIndex::open(const std::string &file_path,
     case StorageOptions::StorageType::kMMAP:
       name = "MMapFileReadStorage";
       break;
-    case StorageOptions::StorageType::kBufferPool:
-      // Populate the bounded page cache on demand after dump/reopen.
-      name = "BufferReadStorage";
-      storage_params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
-                         core::BUFFER_READ_STORAGE_WARMUP_NONE);
+    case StorageOptions::StorageType::kBufferPool: {
+      if (!ailego::MemoryLimitPool::get_instance().capacity()) {
+        // Without a configured pool keep the existing bypass-only reader.
+        name = "BufferReadStorage";
+        storage_params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
+                           core::BUFFER_READ_STORAGE_WARMUP_NONE);
+        break;
+      }
+      name = "ChunkReadStorage";
+      // Train/dump and reopen share this reader for immutable IVF postings.
+      // Size its cache and execution slots at open against the shared budget.
+      storage_params.set(core::CHUNK_READ_STORAGE_ADAPTIVE, true);
+      storage_params.set(core::CHUNK_READ_STORAGE_MAX_READ_BYTES,
+                         size_t{1UL << 20});
+      storage_params.set(core::CHUNK_READ_STORAGE_WORKSPACE_COUNT, size_t{64});
+      const size_t shared_budget =
+          ailego::MemoryLimitPool::get_instance().capacity();
+      size_t prefetch_depth = 12;
+      size_t prefetch_bytes =
+          std::min<size_t>(768UL << 20, shared_budget / 4 * 3);
+      proxima_index_params_.get(core::CHUNK_READ_STORAGE_PREFETCH_DEPTH,
+                                &prefetch_depth);
+      proxima_index_params_.get(core::CHUNK_READ_STORAGE_PREFETCH_BYTES,
+                                &prefetch_bytes);
+      storage_params.set(core::CHUNK_READ_STORAGE_PREFETCH_DEPTH,
+                         prefetch_depth);
+      storage_params.set(core::CHUNK_READ_STORAGE_PREFETCH_BYTES,
+                         prefetch_bytes);
       break;
+    }
     default:
       return core::IndexError_Unsupported;
   }
@@ -239,19 +267,21 @@ int IVFIndex::open(const std::string &file_path,
   ret = restore_build_pipeline(param_);
   if (ret != 0) return ret;
   std::shared_ptr<BufferedInput> input;
+  const bool target_uses_buffer_pool =
+      storage_options.type == StorageOptions::StorageType::kBufferPool;
   bool budget_doc_cache = false;
   if (!storage_options.create_new) {
     ret = storage->open(next_path, false);
     if (ret != 0) {
       LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path.c_str(),
                 core::IndexError::What(ret));
-      return core::IndexError_Runtime;
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     ret = load_streamer(storage);
     if (ret != 0) return ret;
     is_trained_ = true;
   } else {
-    if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
+    if (target_uses_buffer_pool &&
         ailego::MemoryLimitPool::get_instance().capacity() != 0) {
       if (!TargetPathExistsForOverwrite(next_path)) {
         input = std::make_shared<BufferedInput>(input_vector_meta_,
@@ -343,7 +373,7 @@ int IVFIndex::train() try {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (buffered_input_) buffered_input_->reset_status();
   if (build_stage_ == BuildStage::kCollecting) {
-    if (!builder_) {
+    if (!builder_ || (storage_ && storage_->name() == "ChunkReadStorage")) {
       const int ret = reset_builder();
       if (ret != 0) return ret;
     }
@@ -394,7 +424,14 @@ int IVFIndex::reset_builder() {
     int ret = quantizer->configure(meta, meta.quantizer_params());
     if (ret != 0) return ret;
   }
-  int ret = next_builder->init(meta, proxima_index_params_, quantizer);
+  ailego::Params params = proxima_index_params_;
+  if (storage_ && storage_->name() == "ChunkReadStorage") {
+    params.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+    if (buffered_input_) {
+      params.set(core::CLUSTER_TRAINING_STORAGE_PATH, file_path_ + ".train");
+    }
+  }
+  int ret = next_builder->init(meta, params, quantizer);
   if (ret != 0) {
     return ret;
   }
@@ -452,7 +489,7 @@ int IVFIndex::dump_and_open() {
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
               core::IndexError::What(ret));
-    return core::IndexError_Runtime;
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
   ret = load_streamer(storage_);
   if (ret != 0) return ret;
@@ -528,24 +565,33 @@ int IVFIndex::_collect_dense_result(
     const VectorData &query, const core::IndexQueryMeta &query_meta,
     const BaseIndexQueryParam::Pointer &search_param, SearchResult *result,
     core::IndexContext::Pointer &context) {
-  int ret = Index::_collect_dense_result(query, query_meta, search_param,
-                                         result, context);
   // Legacy indexes may have a quantizer descriptor but no Turbo codes.
   const auto &streamer = static_cast<const core::IVFStreamer &>(*streamer_);
-  if (ret != 0 || !context->fetch_vector() || !streamer.quantizer()) return ret;
-  result->reverted_vector_list_.clear();
-  if (result->doc_list_.empty()) return 0;
+  if (!streamer.quantizer() || !context->fetch_vector()) {
+    return Index::_collect_dense_result(query, query_meta, search_param, result,
+                                        context);
+  }
+  // Keep the charged hit payload local until every vector has been decoded.
+  SearchResult pending;
+  int ret = Index::_collect_dense_result(query, query_meta, search_param,
+                                         &pending, context);
+  if (ret != 0) return ret;
+  if (pending.doc_list_.empty()) {
+    *result = std::move(pending);
+    return 0;
+  }
   auto provider = streamer.create_provider();
   if (!provider) return core::IndexError_NoReady;
-  result->reverted_vector_list_.reserve(result->doc_list_.size());
-  for (const auto &doc : result->doc_list_) {
+  pending.reverted_vector_list_.reserve(pending.doc_list_.size());
+  for (const auto &doc : pending.doc_list_) {
     core::IndexStorage::MemoryBlock vector;
     ret = provider->get_vector(doc.key(), vector);
     if (ret != 0) return ret;
-    result->reverted_vector_list_.emplace_back(
+    pending.reverted_vector_list_.emplace_back(
         static_cast<const char *>(vector.data()),
         input_vector_meta_.element_size());
   }
+  *result = std::move(pending);
   return 0;
 }
 
