@@ -18,14 +18,14 @@
 #include <cstdint>
 #include <limits>
 #include <new>
-#include "utility/visit_filter.h"
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include "diskann_read_memory.h"
 
 namespace zvec::core {
 
 // Exact visitation with one bit per vector and one generation byte per word.
-// Query workspace is charged to RSS independently of the page cache.
-class DiskAnnSearchVisitFilter {
+template <template <typename> class Vector>
+class DiskAnnVisitFilter {
  public:
   void init(uint64_t vectors) {
     const uint64_t words =
@@ -34,8 +34,8 @@ class DiskAnnSearchVisitFilter {
 
     // Hold the partial allocation locally so a rejected second allocation
     // releases the first before the caller retries context creation.
-    DiskAnnReadVector<uint64_t> bits(static_cast<size_t>(words));
-    DiskAnnReadVector<uint8_t> generations(static_cast<size_t>(words));
+    Vector<uint64_t> bits(static_cast<size_t>(words));
+    Vector<uint8_t> generations(static_cast<size_t>(words));
     bits_.swap(bits);
     generations_.swap(generations);
     generation_ = 1;
@@ -66,9 +66,13 @@ class DiskAnnSearchVisitFilter {
 
  private:
   static constexpr uint32_t kBitsPerWord = 64;
-  DiskAnnReadVector<uint64_t> bits_;
-  DiskAnnReadVector<uint8_t> generations_;
+  Vector<uint64_t> bits_;
+  Vector<uint8_t> generations_;
   uint8_t generation_{1};
 };
+
+// Keep search workspace charged to RSS independently of the page cache.
+using DiskAnnSearchVisitFilter = DiskAnnVisitFilter<DiskAnnReadVector>;
+using DiskAnnBuildVisitFilter = DiskAnnVisitFilter<ailego::BudgetedVector>;
 
 }  // namespace zvec::core

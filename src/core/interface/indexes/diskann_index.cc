@@ -19,6 +19,7 @@
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/interface/index.h>
 #if DISKANN_SUPPORTED
+#include "algorithm/diskann/diskann_builder.h"
 #include "algorithm/diskann/diskann_params.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
@@ -238,6 +239,10 @@ int DiskAnnIndex::open(const std::string &file_path,
       budget_doc_cache = true;
     }
   }
+  proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_BUFFERED_BUILD,
+                            input != nullptr || budget_doc_cache);
+  proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_BUILD_STORAGE_PATH,
+                            next_path + ".build");
   storage_ = std::move(storage);
   file_path_ = std::move(next_path);
   is_read_only_ = storage_options.read_only;
@@ -485,6 +490,11 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
   int ret = reset_builder();
   if (ret != 0) return ret;
   build_stage_ = BuildStage::kCollecting;
+  // A source may be closed or updated before a failed publication is retried.
+  // Reuse the rows already staged for graph construction during merge dump.
+  if (auto *diskann = dynamic_cast<core::DiskAnnBuilder *>(builder_.get())) {
+    diskann->retain_merge_graph_input();
+  }
   ret = Index::merge(indexes, filter, options);
   if (ret != 0) return ret;
   committed = true;
