@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "diskann_builder_entity.h"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -54,6 +55,61 @@ struct DiskAnnBuilderEntity::BufferedBuildState {
   IndexStorage::Segment::Pointer keys;
   mutable ailego::File codes;
   bool vectors_sealed{false};
+  ailego::VecBufferPoolHandle::Pointer vector_pages;
+  ailego::block_id_t first_vector_page{0};
+
+  bool try_read_vector_pages(const diskann_id_t *ids,
+                             IndexStorage::MemoryBlock *blocks,
+                             size_t count) const {
+    static_assert(kVectorReadBatchSize <=
+                  ailego::VecBufferPoolHandle::kMaxImmutableBatch);
+    std::array<ailego::block_id_t, kVectorReadBatchSize> pages{};
+    std::array<char *, kVectorReadBatchSize> pins;
+    for (size_t i = 0; i < count; ++i) pages[i] = first_vector_page + ids[i];
+    if (vector_pages->try_acquire_resident_pages(pages.data(), count,
+                                                 pins.data())) {
+      for (size_t i = 0; i < count; ++i)
+        blocks[i].reset(vector_pages, pages[i], pins[i]);
+      return true;
+    }
+
+    // Reserve the final output before taking any pins. A repeated id shares
+    // one slot or gets an additional reference to the same pinned page.
+    std::sort(pages.begin(), pages.begin() + count);
+    const auto end = std::unique(pages.begin(), pages.begin() + count);
+    const size_t unique = end - pages.begin();
+    const size_t page = ailego::kVectorPageSize;
+    using Arena = ailego::BudgetedAlignedBuffer;
+    std::shared_ptr<Arena> arena;
+    try {
+      arena = std::allocate_shared<Arena>(
+          ailego::OptionalBudgetedAllocator<Arena>{});
+      arena->resize_optional(unique * page, page);
+    } catch (const std::bad_alloc &) {
+      // The segment reader can retry with smaller or scalar reads.
+      return false;
+    }
+    auto *data = static_cast<char *>(arena->data());
+    if (!vector_pages->read_immutable_pages(pages.data(), unique, pins.data(),
+                                             data, arena->size()))
+      return false;
+
+    std::array<bool, kVectorReadBatchSize> transferred{};
+    for (size_t i = 0; i < count; ++i) {
+      const auto id = first_vector_page + ids[i];
+      const size_t slot =
+          std::lower_bound(pages.begin(), end, id) - pages.begin();
+      if (pins[slot]) {
+        if (transferred[slot]) vector_pages->acquire_one(id);
+        transferred[slot] = true;
+        blocks[i].reset(vector_pages, id, pins[slot]);
+      } else {
+        blocks[i] = IndexStorage::MemoryBlock::MakeSharedView(
+            data + slot * page, arena);
+      }
+    }
+    return true;
+  }
 
   int ensure_directory() {
     if (!directory.empty()) return 0;
@@ -109,6 +165,7 @@ struct DiskAnnBuilderEntity::BufferedBuildState {
   }
 
   void release_vectors() {
+    vector_pages.reset();
     vectors.reset();
     if (vector_storage) vector_storage->close();
     vector_storage.reset();
@@ -259,6 +316,27 @@ int DiskAnnBuilderEntity::prepare_vectors_for_graph() try {
   if (ret != 0) return ret;
   auto vectors = storage->get("data");
   if (!vectors) return IndexError_ReadData;
+#if defined(__linux__) && !defined(__ANDROID__)
+  // Only the sealed, padded one-row-per-page layout supports direct
+  // delivery. Other layouts and backends retain the segment reader.
+  const size_t page = ailego::kVectorPageSize;
+  const size_t offset = vectors->data_offset() + state.vector_prefix;
+  auto pool = storage->vec_buffer_pool();
+  if (state.vector_stride == page && offset % page == 0 && pool &&
+      pool->cache_enabled() && !pool->writable() &&
+      pool->io_backend_type() == ailego::IOBackendType::kIoUring &&
+      offset <= pool->readable_file_end() &&
+      doc_cnt() <= (pool->readable_file_end() - offset) / page) {
+    using Handle = ailego::VecBufferPoolHandle;
+    try {
+      state.vector_pages = std::allocate_shared<Handle>(
+          ailego::OptionalBudgetedAllocator<Handle>{}, pool);
+      state.first_vector_page = offset / page;
+    } catch (const std::bad_alloc &) {
+      // The optional handle must not prevent a budgeted build.
+    }
+  }
+#endif
   state.vector_storage = std::move(storage);
   state.vectors = std::move(vectors);
   state.vectors_sealed = true;
@@ -439,6 +517,9 @@ int DiskAnnBuilderEntity::read_vectors(const diskann_id_t *ids,
   if (!buffered_state_) return DiskAnnEntity::read_vectors(ids, blocks, count);
   const auto &segment = buffered_state_->vectors;
   if (!segment) return IndexError_ReadData;
+  if (buffered_state_->vector_pages &&
+      buffered_state_->try_read_vector_pages(ids, blocks, count))
+    return 0;
   std::array<IndexStorage::Segment::BorrowedRead, kVectorReadBatchSize> reads;
   const size_t size = meta_.element_size();
   for (size_t i = 0; i < count; ++i) {

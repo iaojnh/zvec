@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -84,6 +85,39 @@ TEST_F(DiskAnnBuilderEntityBufferTest,
   IndexStorage::MemoryBlock block;
   ASSERT_EQ(0, entity.read_vector(0, block));
   EXPECT_FLOAT_EQ(4.0F, static_cast<const float *>(block.data())[3]);
+}
+
+TEST_F(DiskAnnBuilderEntityBufferTest, SealedBatchKeepsDuplicateRowsAlive) {
+  const size_t dim = 3 * ailego::kVectorPageSize / (4 * sizeof(float));
+  DiskAnnBuilderEntity entity;
+  IndexMeta meta(IndexMeta::DataType::DT_FP32, dim);
+  ASSERT_EQ(0, entity.init(meta, 8, 16, 0, 1));
+  ASSERT_EQ(0, entity.enable_buffered_build(directory_ + "/batch"));
+  constexpr size_t kRows = 40;
+  ASSERT_EQ(0, entity.reserve_space(kRows));
+  std::vector<float> row(dim);
+  for (size_t i = 0; i < kRows; ++i) {
+    std::iota(row.begin(), row.end(), static_cast<float>(i * dim));
+    ASSERT_EQ(0, entity.add_vector(i, row.data()));
+  }
+  ASSERT_EQ(0, entity.prepare_vectors_for_graph());
+
+  std::array<diskann_id_t, DiskAnnEntity::kVectorReadBatchSize> ids;
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = kRows - 1 - i;
+  ids.back() = ids.front();
+  std::array<IndexStorage::MemoryBlock, ids.size()> first, second;
+  ASSERT_EQ(0, entity.read_vectors(ids.data(), first.data(), ids.size()));
+  first.front().reset();
+  ASSERT_EQ(0, entity.read_vectors(ids.data(), second.data(), ids.size()));
+  for (auto &block : second) block.reset();
+  entity.release_vectors();
+  for (size_t i = 1; i < ids.size(); ++i) {
+    const auto *v = static_cast<const float *>(first[i].data());
+    ASSERT_NE(nullptr, v);
+    for (size_t j = 0; j < dim; ++j) {
+      ASSERT_FLOAT_EQ(static_cast<float>(ids[i] * dim + j), v[j]);
+    }
+  }
 }
 
 TEST_F(DiskAnnBuilderEntityBufferTest, PagedKeyMappingSortsAcrossTileBoundary) {

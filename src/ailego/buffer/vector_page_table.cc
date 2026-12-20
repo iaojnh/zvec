@@ -2417,7 +2417,8 @@ void VecBufferPool::complete_read_page(block_id_t id, char *buffer,
 
 bool VecBufferPool::acquire_pages_impl(const block_id_t *page_ids, size_t count,
                                        char **pages, int retry,
-                                       bool *allocation_failed) {
+                                       bool *allocation_failed,
+                                       PendingBypass *bypass) {
   if (count == 0) return true;
   if (!page_ids || !pages) return false;
 
@@ -2440,13 +2441,14 @@ bool VecBufferPool::acquire_pages_impl(const block_id_t *page_ids, size_t count,
     if (!pages[i]) {
       miss_batch[miss_count++] = page_ids[i];
       if (miss_count == miss_batch.size()) {
-        (void)load_pages_aio(miss_batch.data(), miss_count, kLowPriority);
+        (void)load_pages_aio(miss_batch.data(), miss_count, kLowPriority,
+                             bypass);
         miss_count = 0;
       }
     }
   }
   if (miss_count != 0) {
-    (void)load_pages_aio(miss_batch.data(), miss_count, kLowPriority);
+    (void)load_pages_aio(miss_batch.data(), miss_count, kLowPriority, bypass);
   }
 
   // Resolve and pin every output, including duplicates, after population.
@@ -3244,6 +3246,71 @@ bool VecBufferPoolHandle::acquire_pages(const block_id_t *page_ids,
   // unchanged.
   return pool_.acquire_pages_impl(page_ids, count, pages,
                                   /*retry=*/pool_.writable_ ? 0 : 1);
+}
+
+bool VecBufferPoolHandle::read_immutable_pages(const block_id_t *ids,
+                                               size_t count, char **pins,
+                                               char *results, size_t bytes) {
+  if (!count) return true;
+  if (!ids || !pins || !results || count > kMaxImmutableBatch ||
+      count > bytes / kVectorPageSize ||
+      reinterpret_cast<uintptr_t>(results) % kVectorPageSize ||
+      pool_.writable() || !pool_.cache_enabled())
+    return false;
+
+  const size_t end = pool_.readable_file_end() / kVectorPageSize;
+  for (size_t i = 0; i < count; ++i) {
+    if (ids[i] >= end || ids[i] >= pool_.page_table_.entry_num() ||
+        (i && ids[i] <= ids[i - 1]))
+      return false;
+  }
+
+  std::fill_n(pins, count, nullptr);
+  bool success = false;
+  const auto rollback = ScopeGuard::Make([&] {
+    if (!success) {
+      for (size_t i = 0; i < count; ++i) {
+        if (std::exchange(pins[i], nullptr)) release_one(ids[i]);
+      }
+    }
+  });
+  std::array<block_id_t, kMaxImmutableBatch> admitted;
+  std::array<size_t, kMaxImmutableBatch> indices;
+  std::array<VecBufferPool::ReadRange, kMaxImmutableBatch> ranges;
+  VecBufferPool::PendingBypass bypass{ranges.data(), 0};
+  const auto append_bypass = [&](size_t i) {
+    ranges[bypass.count++] = {ids[i] * kVectorPageSize, kVectorPageSize,
+                              results + i * kVectorPageSize};
+  };
+  size_t n = 0;
+  for (size_t i = 0; i < count; ++i) {
+    pins[i] = pool_.try_acquire_buffer(ids[i]);
+    if (pins[i]) continue;
+    if (pool_.should_admit_page(ids[i])) {
+      indices[n] = i;
+      admitted[n++] = ids[i];
+    } else {
+      // A concurrent load may have finished during admission.
+      pins[i] = pool_.try_acquire_buffer(ids[i]);
+      if (!pins[i]) append_bypass(i);
+    }
+  }
+
+  if (n) {
+    std::array<char *, kMaxImmutableBatch> pages;
+    const bool acquired = pool_.acquire_pages_impl(
+        admitted.data(), n, pages.data(), /*retry=*/1, nullptr, &bypass);
+    // On capacity failure acquire_pages_impl rolls back its pins. Recover
+    // any installed pages and bypass only the misses that remain.
+    for (size_t j = 0; j < n; ++j) {
+      const size_t i = indices[j];
+      pins[i] = acquired ? pages[j] : pool_.try_acquire_buffer(ids[i]);
+      if (!pins[i]) append_bypass(i);
+    }
+  }
+  success = !bypass.count ||
+            pool_.read_ranges_bypass(bypass.ranges, bypass.count);
+  return success;
 }
 
 bool VecBufferPoolHandle::try_acquire_resident_pages(const block_id_t *page_ids,
@@ -4155,7 +4222,8 @@ void VecBufferPool::prefetch_pages_aio(block_id_t first_page, size_t page_count,
 }
 
 bool VecBufferPool::load_pages_aio(const block_id_t *page_ids, size_t count,
-                                   uint8_t priority) {
+                                   uint8_t priority,
+                                   [[maybe_unused]] PendingBypass *bypass) {
   if (count == 0) return true;
   if (page_ids == nullptr || priority > kHighPriority) return false;
 
@@ -4383,8 +4451,25 @@ bool VecBufferPool::load_pages_aio(const block_id_t *page_ids, size_t count,
             IoUringRead(offset, kVectorPageSize, buffers[i], expected);
       }
       aio_pages_submitted_.fetch_add(allocated, std::memory_order_relaxed);
-      if (tl_blocking_io_uring.ring.execute(fd_, requests.data(), allocated) ==
-          0) {
+      // Both sets have disjoint destinations. Only admitted pages take
+      // load claims. Never publish or retry a partial bypass result.
+      const size_t extra =
+          bypass && bypass->count <= requests.size() - allocated
+              ? bypass->count
+              : 0;
+      for (size_t i = 0; i < extra; ++i) {
+        const auto &range = bypass->ranges[i];
+        requests[allocated + i] =
+            IoUringRead(range.offset, range.length, range.buffer);
+      }
+      if (tl_blocking_io_uring.ring.execute(fd_, requests.data(),
+                                            allocated + extra) == 0) {
+        if (extra) {
+          aio_pages_submitted_.fetch_add(extra, std::memory_order_relaxed);
+          for (size_t i = 0; i < extra; ++i)
+            record_bypass_read(kVectorPageSize);
+          bypass->count = 0;
+        }
         for (size_t i = 0; i < allocated; ++i) {
           const size_t offset = load_pages[i] * kVectorPageSize;
           const size_t expected =
