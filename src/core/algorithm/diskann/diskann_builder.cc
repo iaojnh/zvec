@@ -533,7 +533,8 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
     return IndexError_NoReady;
   }
 
-  size_t num_vecs = holder_->count();
+  const size_t num_vecs =
+      entity_.buffered_build() ? entity_.doc_cnt() : holder_->count();
   if (pq_chunk_num_ == 0 ||
       num_vecs > std::numeric_limits<size_t>::max() / pq_chunk_num_) {
     return IndexError_InvalidArgument;
@@ -542,14 +543,14 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
   if (ret != 0) return ret;
 
   IndexHolder::Iterator::Pointer iter;
-  if (const int iter_ret = CreateHolderIterator(holder_.get(), &iter);
-      iter_ret != 0) {
-    LOG_ERROR("Create iterator for holder failed, ret=%d", iter_ret);
-    return iter_ret;
+  if (!entity_.buffered_build()) {
+    ret = CreateHolderIterator(holder_.get(), &iter);
+    if (ret != 0) return ret;
   }
 
   const size_t elem_size = build_meta_.element_size();
-  if (elem_size == 0) return IndexError_InvalidArgument;
+  if (!elem_size || elem_size > raw_meta_.element_size())
+    return IndexError_InvalidArgument;
   const size_t thread_count =
       threads ? std::max<size_t>(1, threads->count()) : 1;
   DiskAnnEncodeBuffer buffer;
@@ -559,22 +560,26 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
 
   size_t id = 0;
   while (id < num_vecs) {
-    size_t cur = 0;
-    for (; cur < batch_size && id + cur < num_vecs && iter->is_valid();
-         iter->next(), ++cur) {
-      // The quantizer widens FP16 input internally — pass raw data directly.
-      const uint64_t key = iter->key();
-      const void *data = iter->data();
-      if (iter->status() != 0) return iter->status();
-      if (!data || !iter->is_valid()) return IndexError_ReadData;
-      diskann_key_t expected_key = 0;
-      ret = entity_.read_key(id + cur, &expected_key);
+    size_t cur = std::min(batch_size, num_vecs - id);
+    if (entity_.buffered_build()) {
+      ret = entity_.read_staged_vectors(id, cur, elem_size, buffer.input());
       if (ret != 0) return ret;
-      if (key != expected_key) return IndexError_Mismatch;
-      std::memcpy(buffer.input() + cur * elem_size, data, elem_size);
-    }
-    if (cur == 0) {
-      break;
+    } else {
+      size_t copied = 0;
+      for (; copied < cur && iter->is_valid(); iter->next(), ++copied) {
+        // The quantizer widens FP16 input internally.
+        const uint64_t key = iter->key();
+        const void *data = iter->data();
+        if (iter->status() != 0) return iter->status();
+        if (!data || !iter->is_valid()) return IndexError_ReadData;
+        diskann_key_t expected_key = 0;
+        ret = entity_.read_key(id + copied, &expected_key);
+        if (ret != 0) return ret;
+        if (key != expected_key) return IndexError_Mismatch;
+        std::memcpy(buffer.input() + copied * elem_size, data, elem_size);
+      }
+      cur = copied;
+      if (!cur) break;
     }
 
     if (thread_count > 1) {
@@ -612,8 +617,10 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
     id += cur;
   }
 
-  const bool has_more = id == num_vecs && iter->is_valid();
-  if (int status = iter->status(); status != 0) return status;
+  const bool has_more = iter && id == num_vecs && iter->is_valid();
+  if (iter) {
+    if (const int status = iter->status(); status != 0) return status;
+  }
   if (id != num_vecs || has_more) {
     LOG_ERROR("PQ generate: iterated %zu vectors, expected %zu", id, num_vecs);
     return IndexError_Runtime;
@@ -860,8 +867,7 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   }
 
   // The graph may need an owned snapshot of temporary iterator buffers.
-  // Keep holder_ as the original source for PQ encoding and deferred dump
-  // reads.
+  // Keep holder_ for deferred dump reads and in-memory PQ encoding.
   IndexHolder::Pointer graph_holder = holder;
   std::shared_ptr<const void> lifetime;
   int ret = 0;
@@ -942,12 +948,17 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   ret = entity_.compact_neighbors();
   if (ret != 0) return ret;
 
-  // Release graph vectors before allocating PQ buffers unless a mutable
-  // merge needs those same staged bytes to retry its final dump.
+  // Buffered PQ must encode the exact snapshot used to build the graph.
   algo_.reset();
-  if (!retain_merge_graph_input_) entity_.release_vectors();
+  if (!entity_.buffered_build()) entity_.release_vectors();
   LOG_INFO("Start to generate quantized data");
-  ret = generate_quantized_data(threads);
+  {
+    AILEGO_DEFER([&] {
+      if (entity_.buffered_build() && !retain_merge_graph_input_)
+        entity_.release_vectors();
+    });
+    ret = generate_quantized_data(threads);
+  }
   if (ailego_unlikely(ret != 0)) {
     return ret;
   }

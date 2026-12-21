@@ -480,6 +480,46 @@ int DiskAnnBuilderEntity::read_vector(diskann_id_t id,
   return IndexError_Runtime;
 }
 
+int DiskAnnBuilderEntity::read_staged_vectors(size_t first, size_t count,
+                                              size_t row_bytes,
+                                              uint8_t *output) const {
+  if (!buffered_state_ || !buffered_state_->vectors_sealed)
+    return IndexError_NoReady;
+  if (!output || !row_bytes || row_bytes > meta_.element_size() ||
+      first > doc_cnt() || count > doc_cnt() - first)
+    return IndexError_InvalidArgument;
+
+  // Pack only the PQ input prefix. Storage rows may include a cosine norm
+  // and padding. Release borrowed rows before the next read or encoding.
+  while (count) {
+    const size_t n = std::min(count, kVectorReadBatchSize);
+    if (n > 1) {
+      std::array<diskann_id_t, kVectorReadBatchSize> ids;
+      std::iota(ids.begin(), ids.begin() + n, first);
+      std::array<IndexStorage::MemoryBlock, kVectorReadBatchSize> blocks;
+      const int ret = read_vectors(ids.data(), blocks.data(), n);
+      if (ret == 0) {
+        for (size_t i = 0; i < n; ++i)
+          std::memcpy(output + i * row_bytes, blocks[i].data(), row_bytes);
+        first += n;
+        count -= n;
+        output += n * row_bytes;
+        continue;
+      }
+      if (ret != IndexError_NoMemory) return ret;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      IndexStorage::MemoryBlock row;
+      const int ret = read_vector(static_cast<diskann_id_t>(first++), row);
+      if (ret != 0) return ret;
+      std::memcpy(output, row.data(), row_bytes);
+      output += row_bytes;
+    }
+    count -= n;
+  }
+  return 0;
+}
+
 int DiskAnnBuilderEntity::read_vectors(const diskann_id_t *ids,
                                        IndexStorage::MemoryBlock *blocks,
                                        size_t count) const try {

@@ -39,6 +39,23 @@ struct DiskAnnBuilderTestPeer {
   static const DiskAnnBuilderEntity &entity(const DiskAnnBuilder &builder) {
     return builder.entity_;
   }
+
+  static void encode_holder(const DiskAnnBuilder &builder, std::string *bytes) {
+    auto rows = builder.holder_->create_iterator();
+    ASSERT_TRUE(rows);
+    const auto chunks = builder.pq_chunk_num_;
+    bytes->resize(builder.entity_.doc_cnt() * chunks);
+    for (size_t id = 0; id < builder.entity_.doc_cnt(); ++id) {
+      ASSERT_TRUE(rows->is_valid());
+      const auto *data = rows->data();
+      ASSERT_NE(nullptr, data);
+      builder.quantizer_->quantize_data(
+          data, reinterpret_cast<uint8_t *>(bytes->data()) + id * chunks);
+      rows->next();
+    }
+    EXPECT_FALSE(rows->is_valid());
+    EXPECT_EQ(0, rows->status());
+  }
 };
 }  // namespace zvec::core
 
@@ -477,6 +494,36 @@ TEST_F(DiskAnnBufferedBuildTest, InputAdmissionFailureCanRetry) {
   EXPECT_EQ(index->close(), 0);
 }
 
+TEST_F(DiskAnnBufferedBuildTest,
+       StagedCosineCodesMatchHolderIncludingTailBatch) {
+  for (bool fp16 : {false, true}) {
+    SCOPED_TRACE(fp16);
+    // The stored norm and the row's page padding are not PQ input.
+    const auto dim =
+        static_cast<uint32_t>(3 * ailego::kVectorPageSize / 4 / (fp16 ? 2 : 4));
+    auto param = BuildParam(fp16, dim);
+    param->metric_type = MetricType::kCosine;
+    auto inspected = std::make_shared<InspectableBufferedDiskAnn>();
+    ASSERT_EQ(0, inspected->initialize(*param));
+    Index::Pointer target = inspected;
+    const auto output = directory_ / (fp16 ? "cosine16" : "cosine32");
+    ASSERT_TRUE(std::filesystem::create_directory(output));
+    ASSERT_EQ(0,
+              target->open(output.string(),
+                           {StorageOptions::StorageType::kBufferPool, true}));
+    ASSERT_NO_FATAL_FAILURE(add_all(target, BuildValues(65, dim), dim));
+    // Force publication to fail so the built codes remain inspectable.
+    ASSERT_NE(0, target->train());
+    const auto builder = inspected->builder();
+    ASSERT_TRUE(builder);
+    ASSERT_EQ(65u, builder->stats().built_count());
+    std::string reference;
+    ASSERT_NO_FATAL_FAILURE(
+        core::DiskAnnBuilderTestPeer::encode_holder(*builder, &reference));
+    EXPECT_EQ(reference, ReadCodes(*builder));
+  }
+}
+
 TEST_F(DiskAnnBufferedBuildTest, FailedDumpRetainsScratchAndRetryCleansIt) {
   for (bool fp16 : {false, true}) {
     SCOPED_TRACE(fp16);
@@ -503,6 +550,10 @@ TEST_F(DiskAnnBufferedBuildTest, FailedDumpRetainsScratchAndRetryCleansIt) {
     check_pending_scratch(*builder, false);
     const auto codes = ReadCodes(*builder);
     ASSERT_FALSE(codes.empty());
+    std::string reference;
+    ASSERT_NO_FATAL_FAILURE(
+        core::DiskAnnBuilderTestPeer::encode_holder(*builder, &reference));
+    EXPECT_EQ(reference, codes);
     EXPECT_EQ(ReadBytes(marker), "unrelated output-directory content");
 
     EXPECT_NE(target->train(), 0);

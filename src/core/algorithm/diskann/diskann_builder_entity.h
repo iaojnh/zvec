@@ -96,12 +96,13 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   int prepare_codes(size_t bytes);
   int append_codes(const void *data, size_t bytes);
 
-  // After graph construction, only mutable-merge dump retries may need the
-  // staged vectors. PQ encoding reads the source holder during the build.
+  // After PQ encoding, only mutable merge dumps still need the staged rows.
   void release_vectors();
 
   // After staging, vector bytes are immutable throughout graph construction.
   int prepare_vectors_for_graph();
+  int read_staged_vectors(size_t first, size_t count, size_t row_bytes,
+                          uint8_t *output) const;
 
   ailego::ConditionalBudgetedString &pq_quantizer_meta_buffer() {
     return pq_quantizer_meta_buffer_;
