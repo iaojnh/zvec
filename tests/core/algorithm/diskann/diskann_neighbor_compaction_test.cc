@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <thread>
 #include <tuple>
 #include <ailego/pattern/scope_guard.h>
@@ -328,6 +329,122 @@ TEST(DiskAnnContextTest, DistanceUsesCopiedQuery) {
 
   ctx.reset_query(input.data());
   EXPECT_FLOAT_EQ(0.0f, ctx.dist_calculator().dist(input.data()));
+}
+
+TEST(DiskAnnPruneCandidates, StreamsBatchesWhenRetentionExceedsBudget) {
+  struct LimitedEntity : DiskAnnBuilderEntity {
+    bool prefer_vector_batch() const override {
+      return true;
+    }
+    int read_vector(diskann_id_t id,
+                    IndexStorage::MemoryBlock &block) const override {
+      ++single_reads;
+      return DiskAnnBuilderEntity::read_vector(id, block);
+    }
+    int read_vectors(const diskann_id_t *ids, IndexStorage::MemoryBlock *blocks,
+                     size_t count) const override {
+      if (read_error) return read_error;
+      if ((!allow_retention && !previous.expired()) || !allow_batch) {
+        ++refusals;
+        return IndexError_NoMemory;
+      }
+      auto owner = std::make_shared<int>(0);
+      previous = owner;
+      for (size_t i = 0; i < count; ++i)
+        blocks[i] = IndexStorage::MemoryBlock::MakeSharedView(
+            const_cast<void *>(get_vector(ids[i])), owner);
+      return 0;
+    }
+    bool allow_batch{true};
+    bool allow_retention{false};
+    int read_error{0};
+    mutable std::weak_ptr<int> previous;
+    mutable size_t single_reads{0}, refusals{0};
+  };
+
+  constexpr size_t degree = 64, dimension = 80, count = 73;
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(meta, ailego::Params()));
+  auto entity = std::make_shared<LimitedEntity>();
+  ASSERT_EQ(0, entity->init(meta, degree, count, 0, 1));
+  auto data = std::make_shared<std::vector<float>>(count * dimension);
+  ASSERT_EQ(0, entity->reserve_space(count, data));
+  for (size_t i = 0; i < count; ++i) {
+    auto *row = data->data() + i * dimension;
+    // Duplicate the first candidate at nonzero offsets in two batches.
+    // Later rounds must skip these entries without shifting the update index.
+    if (i) row[i == 9 || i == 37 ? 1 : i] = 1.0f;
+    ASSERT_EQ(0, entity->add_vector(i, row));
+  }
+  DiskAnnContext ctx(meta, metric, entity);
+  ASSERT_EQ(0, ctx.init(DiskAnnContext::kBuilderContext, degree, 4,
+                        meta.element_size()));
+  auto &dc = ctx.dist_calculator();
+  ailego::BudgetedVector<diskann_id_t> ids(count - 1);
+  std::iota(ids.begin(), ids.end(), 1);
+  size_t visited = 0;
+  ASSERT_EQ(0, dc.visit_vector_batches(
+                   ids.data(), ids.size(),
+                   [&](const diskann_id_t *batch,
+                       IndexStorage::MemoryBlock *rows, size_t n) {
+                     for (size_t i = 0; i < n; ++i) {
+                       EXPECT_EQ(ids[visited++], batch[i]);
+                       EXPECT_EQ(entity->get_vector(batch[i]), rows[i].data());
+                     }
+                     return 0;
+                   }));
+  EXPECT_EQ(ids.size(), visited);
+  EXPECT_EQ(0u, entity->refusals);
+
+  DiskAnnAlgorithm algorithm(*entity, degree);
+  // Verify the operand order as well as results even for a symmetric metric.
+  std::vector<std::pair<const void *, const void *>> trace;
+  const auto distance = metric->distance();
+  dc.update_distance(
+      [&](const void *lhs, const void *rhs, size_t dim, float *out) {
+        trace.emplace_back(lhs, rhs);
+        distance(lhs, rhs, dim, out);
+      });
+  entity->allow_retention = true;
+  ASSERT_EQ(0, entity->set_neighbors(0, ids));
+  ASSERT_EQ(0, algorithm.prune_node(0, &ctx));
+  EXPECT_EQ(0u, entity->refusals);
+  const auto comparisons = dc.compare_cnt();
+  const auto reference = std::move(trace);
+  trace.clear();
+  ailego::BudgetedVector<diskann_id_t> expected, actual;
+  ASSERT_EQ(0, entity->read_neighbors(0, &expected));
+  ASSERT_EQ(degree, expected.size());
+  EXPECT_EQ(expected.end(), std::find(expected.begin(), expected.end(), 9));
+  EXPECT_EQ(expected.end(), std::find(expected.begin(), expected.end(), 37));
+
+  entity->allow_retention = false;
+  entity->single_reads = 0;
+  ASSERT_EQ(0, entity->set_neighbors(0, ids));
+  ASSERT_EQ(0, algorithm.prune_node(0, &ctx));
+  EXPECT_GT(entity->refusals, 0u);
+  EXPECT_EQ(comparisons, dc.compare_cnt());
+  EXPECT_EQ(degree + 1, entity->single_reads);
+  EXPECT_EQ(reference, trace);
+  trace.clear();
+  ASSERT_EQ(0, entity->read_neighbors(0, &actual));
+  EXPECT_EQ(expected, actual);
+
+  entity->allow_batch = false;
+  entity->single_reads = 0;
+  ASSERT_EQ(0, entity->set_neighbors(0, ids));
+  ASSERT_EQ(0, algorithm.prune_node(0, &ctx));
+  EXPECT_EQ(comparisons, dc.compare_cnt());
+  EXPECT_EQ(comparisons + degree + 1, entity->single_reads);
+  EXPECT_EQ(reference, trace);
+  ASSERT_EQ(0, entity->read_neighbors(0, &actual));
+  EXPECT_EQ(expected, actual);
+  entity->read_error = IndexError_ReadData;
+  ASSERT_EQ(0, entity->set_neighbors(0, ids));
+  EXPECT_EQ(IndexError_ReadData, algorithm.prune_node(0, &ctx));
 }
 
 TEST(DiskAnnNeighborPoolErrors, AlgorithmPropagatesAllocationFailures) {

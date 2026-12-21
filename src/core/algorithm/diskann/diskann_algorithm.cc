@@ -415,9 +415,9 @@ int DiskAnnAlgorithm::occlude_list(diskann_id_t id, PruneCandidates &pool,
   // Robust pruning compares the same candidate vectors repeatedly. Retain
   // just this bounded candidate set while pruning, instead of re-reading
   // pageable vectors for every pair. Both descriptors and borrowed/owned
-  // blocks remain charged to the pool. Under pressure the scalar path needs
-  // only two vectors, so this optional working set must not reject a build.
-  ailego::BudgetedVector<IndexStorage::MemoryBlock> vectors;
+  // blocks remain charged to the pool. Under pressure retain one center
+  // and stream only candidates that still need a comparison.
+  ailego::OptionalBudgetedVector<IndexStorage::MemoryBlock> vectors;
   if (!retained && entity_.prefer_vector_batch()) {
     try {
       vectors.resize(pool.size());
@@ -440,6 +440,13 @@ int DiskAnnAlgorithm::occlude_list(diskann_id_t id, PruneCandidates &pool,
     }
   }
 
+  const bool stream =
+      !retained && vectors.empty() && entity_.prefer_vector_batch();
+  auto update_factor = [&](size_t t, float djk) {
+    occlude_factor[t] =
+        (djk == 0) ? std::numeric_limits<float>::max()
+                   : std::max(occlude_factor[t], pool[t].distance / djk);
+  };
   float cur_alpha = 1;
   while (cur_alpha <= alpha_ && result.size() < max_degree_) {
     for (auto iter = pool.begin();
@@ -452,6 +459,40 @@ int DiskAnnAlgorithm::occlude_list(diskann_id_t id, PruneCandidates &pool,
 
       if (iter->id != id) {
         result.push_back(iter->id);
+      }
+
+      if (stream) {
+        IndexStorage::MemoryBlock center;
+        std::array<diskann_id_t, DiskAnnEntity::kVectorReadBatchSize> ids;
+        std::array<size_t, DiskAnnEntity::kVectorReadBatchSize> indices;
+        for (size_t t = iter - pool.begin() + 1; t < pool.size();) {
+          size_t count = 0;
+          for (; t < pool.size() && count < ids.size(); ++t) {
+            if (occlude_factor[t] > alpha_) continue;
+            indices[count] = t;
+            ids[count++] = pool[t].id;
+          }
+          if (!count) break;
+          if (!center.data()) {
+            const int ret = entity_.read_vector(iter->id, center);
+            if (ret != 0) return ret;
+          }
+          const int ret = dc.visit_vector_batches(
+              ids.data(), count,
+              [&](const diskann_id_t *batch_ids,
+                  IndexStorage::MemoryBlock *blocks, size_t n) {
+                // Single-row fallback calls us with a slice of this batch.
+                const auto offset = static_cast<size_t>(batch_ids - ids.data());
+                for (size_t i = 0; i < n; ++i) {
+                  const float djk = dc.dist(blocks[i], center);
+                  if (dc.error()) return dc.error_code();
+                  update_factor(indices[offset + i], djk);
+                }
+                return 0;
+              });
+          if (ret != 0) return ret;
+        }
+        continue;
       }
 
       for (auto iter2 = iter + 1; iter2 != pool.end(); iter2++) {
@@ -471,9 +512,7 @@ int DiskAnnAlgorithm::occlude_list(diskann_id_t id, PruneCandidates &pool,
           return dc.error_code();
         }
 
-        occlude_factor[t] =
-            (djk == 0) ? std::numeric_limits<float>::max()
-                       : std::max(occlude_factor[t], iter2->distance / djk);
+        update_factor(t, djk);
       }
     }
     cur_alpha *= 1.2f;

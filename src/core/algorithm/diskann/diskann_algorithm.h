@@ -39,8 +39,8 @@ class DiskAnnAlgorithm {
 
  private:
   struct PruneVectorCache {
-    ailego::BudgetedVector<diskann_id_t> ids;
-    ailego::BudgetedVector<IndexStorage::MemoryBlock> blocks;
+    ailego::OptionalBudgetedVector<diskann_id_t> ids;
+    ailego::OptionalBudgetedVector<IndexStorage::MemoryBlock> blocks;
     bool complete{false};
     void clear() {
       decltype(blocks)().swap(blocks);
