@@ -916,7 +916,7 @@ TEST(DiskAnnLinuxAioTest, FailedRingCompletionRetriesUndeliveredReads) {
                           [](uint8_t value) { return value == 0; }));
 }
 
-TEST(DiskAnnLinuxAioTest, BufferPlanRetriesOnlyUnreportedRingReads) {
+static void check_buffer_ring_retry(bool cache_enabled) {
   const size_t page = ailego::kVectorPageSize;
   TemporaryFile file;
   ASSERT_GE(file.fd(), 0);
@@ -931,7 +931,10 @@ TEST(DiskAnnLinuxAioTest, BufferPlanRetriesOnlyUnreportedRingReads) {
   const auto restore = ailego::ScopeGuard::Make(
       [&] { EXPECT_EQ(0, budget.init(old_capacity)); });
   auto pool = std::make_shared<ailego::VecBufferPool>(file.path(), false);
-  ASSERT_EQ(0, pool->init());
+  if (cache_enabled) {
+    ASSERT_EQ(0, pool->init());
+  }
+  ASSERT_EQ(cache_enabled, pool->cache_enabled());
   BufferPoolAlignedFileReader reader(pool);
   ASSERT_EQ(0, reader.open_from_pool(file.path()));
   IoBackend backend;
@@ -953,12 +956,90 @@ TEST(DiskAnnLinuxAioTest, BufferPlanRetriesOnlyUnreportedRingReads) {
   std::vector<uint32_t> completed;
   ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
   EXPECT_EQ((std::vector<uint32_t>{1}), completed);
+  EXPECT_TRUE(batch.has_async_requests());
+  if (!cache_enabled) {
+    EXPECT_EQ(page, pool->stats().bypass_bytes);
+    EXPECT_EQ(0, out[0]);
+    EXPECT_EQ(0, out[2 * page]);
+  }
   ASSERT_EQ(2, reader.get_completed(batch, ctx, 1, completed));
   EXPECT_EQ((std::vector<uint32_t>{0, 2}), completed);
+  if (!cache_enabled) {
+    EXPECT_EQ(3u, pool->stats().bypass_reads);
+    EXPECT_EQ(3 * page, pool->stats().bypass_bytes);
+    EXPECT_EQ(3u, pool->stats().bypass_io_requests);
+  }
   EXPECT_EQ(0, std::memcmp(out, source.data(), page));
   EXPECT_TRUE(std::all_of(out + page, out + 2 * page,
                           [](uint8_t value) { return value == 0x37; }));
   EXPECT_EQ(0, std::memcmp(out + 2 * page, source.data() + 4 * page, page));
+}
+
+TEST(DiskAnnLinuxAioTest, BufferPlanRetriesOnlyUnreportedRingReads) {
+  check_buffer_ring_retry(true);
+}
+
+TEST(DiskAnnLinuxAioTest, BypassOnlyDeliversRingReadsBeforeBatchFinishes) {
+  check_buffer_ring_retry(false);
+}
+
+TEST(DiskAnnLinuxAioTest, BypassOnlySubmitsAndReapsLibAioIncrementally) {
+  constexpr size_t sector = DiskAnnUtil::kSectorSize;
+  TemporaryFile file;
+  ASSERT_GE(file.fd(), 0);
+  ASSERT_EQ(0, ::ftruncate(file.fd(), 3 * sector));
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = budget.capacity();
+  ASSERT_EQ(0, budget.init(4UL << 20));
+  const auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous)); });
+  auto pool = std::make_shared<ailego::VecBufferPool>(file.path(), false);
+  ASSERT_FALSE(pool->cache_enabled());
+  BufferPoolAlignedFileReader reader(pool);
+  ASSERT_EQ(0, reader.open_from_pool(file.path()));
+  std::unique_ptr<void, decltype(&std::free)> storage(
+      allocate_aligned(3 * sector), &std::free);
+  ASSERT_NE(nullptr, storage);
+  auto *out = static_cast<uint8_t *>(storage.get());
+  FakeAioState state;
+  state.submit_results = {2, 2};
+  state.completion_results = {1, 1};
+  state.destroy_result = 0;
+  FakeAioGuard guard(&state);
+  IOContext ctx = new IoBackend;
+  ctx->type = ailego::IOBackendType::kLibAio;
+  ctx->aio_ctx = reinterpret_cast<io_context_t>(uintptr_t{1});
+  PendingBatch batch;
+  const auto release = ailego::ScopeGuard::Make([&] { destroy_io_ctx(ctx); });
+  {
+    std::vector<AlignedRead> requests{{0, sector, out},
+                                      {sector, 2 * sector, out + sector}};
+    ASSERT_EQ(0, reader.submit(batch, requests, ctx));
+  }
+  ASSERT_EQ(0u, state.completed);
+  ASSERT_TRUE(batch.has_async_requests());
+  std::vector<uint32_t> completed;
+  ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
+  EXPECT_EQ((std::vector<uint32_t>{0}), completed);
+  EXPECT_EQ(0xa5, out[0]);
+  EXPECT_EQ(0, out[sector]);
+  EXPECT_EQ(sector, pool->stats().bypass_bytes);
+  ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
+  EXPECT_EQ((std::vector<uint32_t>{1}), completed);
+  EXPECT_EQ(0xa5, out[3 * sector - 1]);
+  EXPECT_EQ(3 * sector, pool->stats().bypass_bytes);
+  EXPECT_EQ(2u, pool->stats().bypass_reads);
+  EXPECT_EQ(0, reader.get_completed(batch, ctx, 1, completed));
+
+  // A search can stop before draining the next frontier.
+  std::vector<AlignedRead> next{{0, sector, out},
+                                {sector, 2 * sector, out + sector}};
+  ASSERT_EQ(0, reader.submit(batch, next, ctx));
+  ASSERT_TRUE(batch.has_async_requests());
+  reader.release_io_ctx(ctx);
+  EXPECT_EQ(1u, state.destroy_calls);
+  EXPECT_FALSE(ctx->aio_active);
+  EXPECT_EQ(2u, pool->stats().bypass_reads);
 }
 
 TEST(DiskAnnLinuxAioTest, DrainsPartialSubmissionBeforePreadFallback) {

@@ -1782,39 +1782,44 @@ int BufferPoolAlignedFileReader::submit_for_search(
   if (requests.empty()) return 0;
   if (requests.size() > std::numeric_limits<uint32_t>::max())
     return IndexError_InvalidArgument;
-  // Mutable and sub-page reads retain the synchronized storage path. DiskANN
-  // frontier reads normally consist of complete native pages.
+  // With no cache, Linux can submit disjoint DiskANN sector reads directly.
+  // Cached reads still require complete native pages for publication.
   const size_t page_size = ailego::kVectorPageSize;
+#if defined(__linux__) && !defined(__ANDROID__)
+  const size_t unit =
+      pool_->cache_enabled() ? page_size : DiskAnnUtil::kSectorSize;
+#else
+  const size_t unit = page_size;
+#endif
 #if defined(_WIN32) || defined(_WIN64)
   constexpr size_t alignment = 4096;
 #else
   constexpr size_t alignment = 512;
 #endif
   size_t occurrences = 0;
-  bool full_pages = !pool_->writable();
+  bool can_submit = !pool_->writable();
   for (const auto &request : requests) {
     if (!request.buf || !request.len || request.offset > pool_->file_size() ||
         request.len > pool_->file_size() - request.offset)
       return IndexError_InvalidArgument;
-    if (request.offset % page_size || request.len % page_size ||
+    if (request.offset % unit || request.len % unit ||
         reinterpret_cast<uintptr_t>(request.buf) % alignment)
-      full_pages = false;
-    if (request.len / page_size >
+      can_submit = false;
+    if (request.len / unit >
         MAX_IO_DEPTH - std::min<size_t>(MAX_IO_DEPTH, occurrences))
-      full_pages = false;
+      can_submit = false;
     occurrences = std::min<size_t>(
         MAX_IO_DEPTH + 1,
-        occurrences +
-            std::min<uint64_t>(request.len / page_size, MAX_IO_DEPTH + 1));
+        occurrences + std::min<uint64_t>(request.len / unit, MAX_IO_DEPTH + 1));
   }
-  for (size_t i = 0; i < requests.size() && full_pages; ++i) {
+  for (size_t i = 0; i < requests.size() && can_submit; ++i) {
     const auto begin = reinterpret_cast<uintptr_t>(requests[i].buf);
     if (requests[i].len > UINTPTR_MAX - begin)
       return IndexError_InvalidArgument;
     for (size_t j = 0; j < i; ++j) {
       const auto other = reinterpret_cast<uintptr_t>(requests[j].buf);
       if (begin < other + requests[j].len && other < begin + requests[i].len)
-        full_pages = false;
+        can_submit = false;
     }
   }
   const auto complete_synchronously = [&](int ret) {
@@ -1828,9 +1833,47 @@ int BufferPoolAlignedFileReader::submit_for_search(
     return complete_synchronously(
         read_for_search(requests, ctx, workspace_bytes));
   };
-  if (!pool_->cache_enabled() || !full_pages || occurrences > MAX_IO_DEPTH)
+  if (!can_submit || occurrences > MAX_IO_DEPTH) return synchronous();
+  if (!pool_->cache_enabled()) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    const int status = prepare_bypass_read_context(ctx);
+    if (status != 0) return status;
+    if (!ctx || ctx->type == ailego::IOBackendType::kPread ||
+        (workspace_bytes && !ctx->ring.has_read_workspace() &&
+         !can_retain_search_workspace(workspace_bytes)))
+      return synchronous();
+
+    // Keep request lengths for accounting and retry after the caller drops
+    // its request vector. No page plan or additional data buffers are needed.
+    std::shared_ptr<BufferReadBatch> plan;
+    try {
+      plan = std::allocate_shared<BufferReadBatch>(
+          ailego::OptionalBudgetedAllocator<BufferReadBatch>{});
+      plan->pool = pool_;
+      plan->owner = this;
+      plan->io_memory.add_for_allocation<false>(
+          requests.size() * sizeof(AlignedRead),
+          [&] { plan->reads.assign(requests.begin(), requests.end()); });
+    } catch (const std::bad_alloc &) {
+      plan.reset();
+      return synchronous();
+    }
+    set_search_workspace(ctx, workspace_bytes);
+    const int ret = bypass_reader_.submit_impl(plan->native, plan->reads, ctx,
+                                               /*plan_owns_requests=*/true);
+    if (ret != 0) return ret;
+    if (plan->native.used_pread) {
+      for (const auto &req : requests) pool_->record_bypass_read(req.len);
+      return complete_synchronously(0);
+    }
+    batch.n_submitted = plan->native.n_submitted;
+    batch.buffer = std::move(plan);
+    return 0;
+#else
     return synchronous();
-  if (pool_->cache_enabled()) {
+#endif
+  }
+  {
     // The all-resident path needs neither a heap plan nor I/O staging. Pin
     // the bounded set before copying, including duplicate page requests.
     std::array<ailego::block_id_t, MAX_IO_DEPTH> ids;
@@ -2050,6 +2093,20 @@ int BufferPoolAlignedFileReader::get_completed(
     return completed_indices.size();
   }
   if (plan->owner != this) return IndexError_InvalidArgument;
+#if defined(__linux__) && !defined(__ANDROID__)
+  if (plan->pages.empty()) {
+    // Bypass-only requests have a one-to-one native completion mapping.
+    const int count = bypass_reader_.get_completed(plan->native, ctx, minimum,
+                                                   completed_indices);
+    batch.n_reaped = plan->native.n_reaped;
+    if (count > 0) {
+      for (uint32_t index : completed_indices)
+        plan->pool->record_bypass_read(plan->reads[index].len);
+    }
+    if (batch.n_reaped == batch.n_submitted) batch.buffer.reset();
+    return count;
+  }
+#endif
   try {
     completed_indices.reserve(batch.n_submitted - batch.n_reaped);
   } catch (const std::bad_alloc &) {
