@@ -52,7 +52,6 @@ class DistCalculator {
   void update(const DiskAnnEntity *entity, const IndexMeta &meta,
               const IndexMetric::Pointer &measure,
               const turbo::Quantizer::Pointer &data_quantizer = nullptr) {
-    vector_reader_.reset();
     entity_ = entity;
     bind_distance(meta, measure, data_quantizer);
     dim_ = meta.dimension();
@@ -196,41 +195,24 @@ class DistCalculator {
     }
   }
 
-  // Prefetch only the next known batch while the consumer calculates the
-  // current one. Preserve visit/comparison order and a bounded working set.
+  // Use the same immutable page admission and borrowing policy for every
+  // batch. Release the current pins before requesting the next batch.
   template <class Consume>
   int visit_vector_batches(const diskann_id_t *ids, size_t total,
                            Consume consume) {
     if (!total) return 0;
     if (!ids) return error_code_ = IndexError_InvalidArgument;
-    if (!vector_reader_ && total > DiskAnnEntity::kVectorReadBatchSize) {
-      try {
-        vector_reader_ = entity_->create_vector_reader();
-      } catch (const std::bad_alloc &) {
-        vector_reader_.reset();
-      }
-    }
-    bool pending = false;
-    const auto cancel = ailego::ScopeGuard::Make([&] {
-      if (pending) vector_reader_.reset();
-    });
     std::array<IndexStorage::MemoryBlock, DiskAnnEntity::kVectorReadBatchSize>
         blocks;
     for (size_t begin = 0; begin < total;) {
       const size_t count = std::min(blocks.size(), total - begin);
       int ret;
-      if (pending) {
-        ret = vector_reader_->finish(blocks.data(), count);
-        pending = false;
-      } else {
-        try {
-          ret = entity_->read_vectors(ids + begin, blocks.data(), count);
-        } catch (const std::bad_alloc &) {
-          ret = IndexError_NoMemory;
-        }
+      try {
+        ret = entity_->read_vectors(ids + begin, blocks.data(), count);
+      } catch (const std::bad_alloc &) {
+        ret = IndexError_NoMemory;
       }
       if (ret == IndexError_NoMemory) {
-        vector_reader_.reset();
         for (auto &block : blocks) block.reset();
         // Optional buffering must yield to the original one-vector read.
         for (size_t i = 0; i < count; ++i) {
@@ -244,22 +226,10 @@ class DistCalculator {
         continue;
       }
       if (ret) return error_code_ = ret;
-      const size_t next = begin + count;
-      if (vector_reader_ && next < total) {
-        const size_t size = std::min(blocks.size(), total - next);
-        ret = vector_reader_->submit(ids + next, size);
-        if (ret == IndexError_NoMemory)
-          vector_reader_.reset();
-        else if (ret == IndexError_NotImplemented) {
-        } else if (ret)
-          return error_code_ = ret;
-        else
-          pending = true;
-      }
       ret = consume(ids + begin, blocks.data(), count);
       if (ret) return error_code_ = ret;
       for (auto &block : blocks) block.reset();
-      begin = next;
+      begin += count;
     }
     return 0;
   }
@@ -459,7 +429,6 @@ class DistCalculator {
 
  private:
   const DiskAnnEntity *entity_;
-  std::unique_ptr<DiskAnnEntity::VectorReader> vector_reader_;
 
   turbo::Quantizer::Pointer data_quantizer_{};
 
