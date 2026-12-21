@@ -298,10 +298,13 @@ int DiskAnnBuilder::calculate_entry_point() {
   // the ordinary entry-point selection and query path unchanged.
   if (medoid_id == kInvalidId) {
     double best = std::numeric_limits<double>::infinity();
-    auto select = [&](const auto &centroid) {
+    auto select = [&](const auto &centroid) -> int {
       using Value = typename std::decay_t<decltype(centroid)>::value_type;
       for (size_t id = 0; id < entity_.doc_cnt(); ++id) {
-        const auto *vector = static_cast<const Value *>(entity_.get_vector(id));
+        IndexStorage::MemoryBlock block;
+        const int ret = entity_.read_vector(id, block);
+        if (ret != 0) return ret;
+        const auto *vector = static_cast<const Value *>(block.data());
         double distance = 0;
         for (size_t d = 0; d < dimension; ++d) {
           const double delta =
@@ -313,12 +316,12 @@ int DiskAnnBuilder::calculate_entry_point() {
           medoid_id = id;
         }
       }
+      return 0;
     };
-    if (build_meta_.data_type() == IndexMeta::DataType::DT_FP16) {
-      select(centroid_fp16);
-    } else {
-      select(centroid_fp32);
-    }
+    const int ret = build_meta_.data_type() == IndexMeta::DataType::DT_FP16
+                        ? select(centroid_fp16)
+                        : select(centroid_fp32);
+    if (ret != 0) return ret;
     if (medoid_id == kInvalidId) {
       LOG_ERROR("Cannot choose a finite DiskAnn entry point");
       return IndexError_InvalidArgument;

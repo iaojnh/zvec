@@ -300,6 +300,26 @@ class DiskAnnBufferedBuildTest : public ::testing::Test {
   }
 };
 
+TEST_F(DiskAnnBufferedBuildTest, EntryPointSurvivesDistanceOverflow) {
+  constexpr uint32_t dimension = 16;
+  for (bool fp16 : {false, true}) {
+    SCOPED_TRACE(fp16);
+    auto index = IndexFactory::CreateAndInitIndex(*BuildParam(fp16, dimension));
+    ASSERT_NE(nullptr, index);
+    const auto path = directory_ / (fp16 ? "fp16.index" : "fp32.index");
+    ASSERT_EQ(0, index->open(path.string(),
+                             {StorageOptions::StorageType::kBufferPool, true}));
+    // The FP32 case forces the fallback even on CPUs that widen FP16.
+    const float value = fp16 ? 60000.0f : 1.0e19f;
+    std::vector<float> values(2 * dimension, value);
+    std::fill_n(values.begin(), dimension, -value);
+    ASSERT_NO_FATAL_FAILURE(add_all(index, values, dimension));
+    ASSERT_EQ(0, index->train());
+    ASSERT_NO_FATAL_FAILURE(fetch_all(index, values, dimension, fp16));
+    EXPECT_EQ(0, index->close());
+  }
+}
+
 TEST_F(DiskAnnBufferedBuildTest, DirectAndMergedFp16AndFp32RoundTrip) {
   for (bool fp16 : {false, true}) {
     for (bool merge : {false, true}) {
