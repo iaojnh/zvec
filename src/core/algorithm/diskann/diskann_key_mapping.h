@@ -26,8 +26,8 @@
 
 namespace zvec::core {
 
-// Fixed-size build payload. With a configured pool its sole owned copy is
-// pageable, except for explicitly requested small, charged inline buffers.
+// Fixed-size build payload. Keep small mappings in charged memory when a
+// writable scratch pool would cost more than the payload itself.
 // Callers only keep bounded row/batch scratch. A failed pool-backed allocation
 // never silently falls back to an uncharged heap allocation.
 class DiskAnnKeyMapping {
@@ -38,15 +38,12 @@ class DiskAnnKeyMapping {
   DiskAnnKeyMapping(const DiskAnnKeyMapping &) = delete;
   DiskAnnKeyMapping &operator=(const DiskAnnKeyMapping &) = delete;
 
-  int init(size_t bytes, size_t inline_limit = 0) {
-    // Optional, bounded small records avoid a full writable page table per
-    // tiny workspace. These bytes are still charged before allocation.
-    if (inline_limit > 64 * 1024) return IndexError_InvalidArgument;
+  int init(size_t bytes, const std::string &scratch_prefix) {
     DiskAnnKeyMapping candidate;
-    if (bytes > inline_limit &&
-        ailego::MemoryLimitPool::get_instance().capacity()) {
+    if (ailego::MemoryLimitPool::get_instance().capacity() &&
+        bytes > TemporaryBufferStorage::EstimatedOverheadBytes(bytes)) {
       int ret = TemporaryBufferStorage::CreateWithDefault(
-          "", "zvec-diskann-keys", bytes, &candidate.file_);
+          scratch_prefix, "zvec-diskann-keys", bytes, &candidate.file_);
       if (ret != 0) return ret;
     } else {
       candidate.memory_.resize(bytes);
@@ -217,15 +214,16 @@ inline int SortDiskAnnKeys(DiskAnnKeyMapping *records, size_t count) {
 
 template <typename ReadKey>
 int BuildDiskAnnKeyMapping(size_t count, ReadKey &&read_key,
-                                  DiskAnnKeyMapping *mapping) try {
+                           DiskAnnKeyMapping *mapping,
+                           const std::string &scratch_prefix) try {
   if (!mapping || count > std::numeric_limits<uint32_t>::max() ||
       count >
           std::numeric_limits<size_t>::max() / 2 / sizeof(DiskAnnKeyOrderRecord))
     return IndexError_InvalidArgument;
   DiskAnnKeyMapping records;
   const size_t copies = count > 4096 ? 2 : 1;
-  int ret =
-      records.init(copies * count * sizeof(DiskAnnKeyOrderRecord), 64 * 1024);
+  int ret = records.init(copies * count * sizeof(DiskAnnKeyOrderRecord),
+                         scratch_prefix);
   if (ret != 0) return ret;
   const size_t tile = 4096;
   ailego::BudgetedVector<DiskAnnKeyOrderRecord> batch(std::min(tile, count));

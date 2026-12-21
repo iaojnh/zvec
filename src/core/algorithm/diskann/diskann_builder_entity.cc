@@ -26,14 +26,20 @@
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/utility/file_helper.h>
-#include <zvec/core/framework/index_factory.h>
 #include "utility/ordinal_access_holder.h"
-#include "diskann_key_mapping.h"
+#include "utility/temporary_buffer_storage.h"
 #include "diskann_algorithm.h"
+#include "diskann_key_mapping.h"
 #include "diskann_util.h"
 
-#if !defined(_WIN32)
-#include <sys/stat.h>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace zvec {
@@ -41,12 +47,11 @@ namespace core {
 
 struct DiskAnnBuilderEntity::BufferedBuildState {
   std::string prefix;
-  std::filesystem::path directory;
-  std::string vector_path;
-  std::string graph_path;
+#if defined(_WIN32)
   std::string code_path;
-  IndexStorage::Pointer vector_storage;
-  IndexStorage::Pointer graph_storage;
+#endif
+  TemporaryBufferStorage::Pointer vector_storage;
+  TemporaryBufferStorage::Pointer graph_storage;
   IndexStorage::Segment::Pointer vectors;
   size_t vector_stride{0};
   size_t vector_prefix{0};
@@ -110,88 +115,75 @@ struct DiskAnnBuilderEntity::BufferedBuildState {
     return true;
   }
 
-  int ensure_directory() {
-    if (!directory.empty()) return 0;
-    const int ret = create_directory(prefix);
-    if (ret != IndexError_OpenFile) return ret;
+  // Codes are streamed sequentially. Keep just a file handle for dump retry.
+  int create_codes(std::filesystem::path parent) {
+    if (parent.empty()) parent = ".";
+#if defined(_WIN32)
     std::error_code error;
-    auto root = std::filesystem::temp_directory_path(error);
-    if (error) return ret;
-    return create_directory(
-        ailego::FileHelper::PathToUtf8(root / "zvec-diskann"));
-  }
-
-  int create_directory(const std::string &scratch_prefix) {
-    const auto parent =
-        ailego::FileHelper::PathFromUtf8(scratch_prefix).parent_path();
-    if (!parent.empty() &&
-        !ailego::File::MakePath(ailego::FileHelper::PathToUtf8(parent))) {
-      LOG_ERROR("Create DiskANN build parent failed: %s",
-                ailego::FileHelper::GetLastErrorString().c_str());
-      return IndexError_OpenFile;
-    }
+    parent = std::filesystem::absolute(parent, error);
+    if (error) return IndexError_OpenFile;
+#else
+#if defined(O_SEARCH)
+    constexpr int access = O_SEARCH;
+#elif defined(O_PATH)
+    constexpr int access = O_PATH;
+#else
+    constexpr int access = O_RDONLY;
+#endif
+    const int dir = ::open(parent.c_str(), access | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return IndexError_OpenFile;
+    AILEGO_DEFER([&] { ::close(dir); });
+#endif
     static std::atomic<uint64_t> sequence{0};
     const auto stamp =
         std::chrono::steady_clock::now().time_since_epoch().count();
     for (size_t attempt = 0; attempt < 64; ++attempt) {
-      auto candidate = ailego::FileHelper::PathFromUtf8(
-          scratch_prefix + ".diskann-build-" + std::to_string(stamp) + "-" +
-          std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
-      // Prepare all potentially allocating paths before owning a directory.
-      auto vectors_candidate =
-          ailego::FileHelper::PathToUtf8(candidate / "vectors");
-      auto graph_candidate =
-          ailego::FileHelper::PathToUtf8(candidate / "graph");
-      auto codes_candidate =
-          ailego::FileHelper::PathToUtf8(candidate / "codes");
-      std::error_code error;
+      const auto name = ".zvec-diskann-codes-" + std::to_string(stamp) + "-" +
+                        std::to_string(sequence.fetch_add(1));
 #if defined(_WIN32)
-      const bool created = std::filesystem::create_directory(candidate, error);
-#else
-      const bool created = ::mkdir(candidate.c_str(), S_IRWXU) == 0;
-      if (!created) error.assign(errno, std::generic_category());
-#endif
-      if (created) {
-        directory = std::move(candidate);
-        vector_path = std::move(vectors_candidate);
-        graph_path = std::move(graph_candidate);
-        code_path = std::move(codes_candidate);
+      auto path = ailego::FileHelper::PathToUtf8(parent / name);
+      if (codes.create_exclusive(path.c_str())) {
+        code_path = std::move(path);
         return 0;
       }
-      if (error && error != std::errc::file_exists) return IndexError_OpenFile;
+      if (::GetLastError() != ERROR_FILE_EXISTS) return IndexError_OpenFile;
+#else
+      if (codes.create_exclusive_at(dir, name.c_str())) {
+        if (::unlinkat(dir, name.c_str(), 0) == 0) return 0;
+        codes.close();
+        return IndexError_OpenFile;
+      }
+      if (errno != EEXIST) return IndexError_OpenFile;
+#endif
     }
     return IndexError_OpenFile;
+  }
+
+  void close_codes() {
+#if defined(_WIN32)
+    if (!code_path.empty()) {
+      ailego::File::DeleteIfSame(code_path, codes.identity());
+      code_path.clear();
+    }
+#endif
+    codes.close();
   }
 
   void release_vectors() {
     vector_pages.reset();
     vectors.reset();
-    if (vector_storage) vector_storage->close();
     vector_storage.reset();
     vectors_sealed = false;
     vector_stride = 0;
     vector_prefix = 0;
-    if (!vector_path.empty()) ailego::File::Delete(vector_path);
   }
 
   void clear_files() {
     release_vectors();
     graph.reset();
     keys.reset();
-    if (graph_storage) graph_storage->close();
     graph_storage.reset();
-    codes.close();
-    if (!graph_path.empty()) ailego::File::Delete(graph_path);
-    if (!code_path.empty()) ailego::File::Delete(code_path);
-    // Never recursively remove a caller-supplied directory or unknown files.
-    if (!directory.empty()) {
-      std::error_code error;
-      std::filesystem::remove(directory, error);
-    }
-    directory.clear();
-    vector_path.clear();
-    graph_path.clear();
-    code_path.clear();
+    close_codes();
   }
 
   ~BufferedBuildState() {
@@ -300,19 +292,11 @@ int DiskAnnBuilderEntity::prepare_vectors_for_graph() try {
       !state.vector_storage) {
     return IndexError_NoReady;
   }
-  // Graph workers have not started. Flush errors must propagate before
-  // releasing the writable pool and its staging/metadata reservations.
-  int ret = state.vector_storage->flush();
-  if (ret != 0) return ret;
+  // No graph worker or borrowed row is live across the transition.
   state.vectors.reset();
-  state.vector_storage->close();
-  state.vector_storage.reset();
-  auto storage = IndexFactory::CreateStorage("BufferStorage");
-  if (!storage) return IndexError_NoExist;
-  ret = storage->init(ailego::Params{});
+  const int ret = state.vector_storage->seal();
   if (ret != 0) return ret;
-  ret = storage->open(state.vector_path, false);
-  if (ret != 0) return ret;
+  const auto &storage = state.vector_storage->storage();
   auto vectors = storage->get("data");
   if (!vectors) return IndexError_ReadData;
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -336,7 +320,6 @@ int DiskAnnBuilderEntity::prepare_vectors_for_graph() try {
     }
   }
 #endif
-  state.vector_storage = std::move(storage);
   state.vectors = std::move(vectors);
   state.vectors_sealed = true;
   return 0;
@@ -357,18 +340,16 @@ int DiskAnnBuilderEntity::reserve_space(uint32_t docs,
   }
   try {
     if (buffered_state_) {
-      auto open = [](const std::string &path, size_t bytes,
-                     IndexStorage::Pointer *storage,
-                     IndexStorage::Segment::Pointer *segment) -> int {
-        *storage = IndexFactory::CreateStorage("BufferStorage");
-        if (!*storage) return IndexError_NoExist;
-        int ret = (*storage)->init(ailego::Params{});
+      auto open = [&](size_t bytes, TemporaryBufferStorage::Pointer *scratch,
+                      IndexStorage::Segment::Pointer *segment) -> int {
+        int ret = TemporaryBufferStorage::CreateEmptyWithDefault(
+            buffered_state_->prefix, "zvec-diskann", scratch,
+            /*allow_current_dir=*/true);
         if (ret != 0) return ret;
-        ret = (*storage)->open(path, true);
+        const auto &storage = (*scratch)->storage();
+        ret = storage->append("data", bytes);
         if (ret != 0) return ret;
-        ret = (*storage)->append("data", bytes);
-        if (ret != 0) return ret;
-        *segment = (*storage)->get("data");
+        *segment = storage->get("data");
         return *segment ? 0 : IndexError_Runtime;
       };
       auto &state = *buffered_state_;
@@ -386,25 +367,21 @@ int DiskAnnBuilderEntity::reserve_space(uint32_t docs,
       }
       state.vector_stride = stride;
       state.vector_prefix = 0;
-      int ret = state.ensure_directory();
-      if (ret == 0) {
-        ret = open(state.vector_path, stride * count + prefix_room,
-                   &state.vector_storage, &state.vectors);
-        if (ret == 0 && aligned) {
-          state.vector_prefix =
-              (page - state.vectors->data_offset() % page) % page;
-        }
+      int ret = open(stride * count + prefix_room, &state.vector_storage,
+                     &state.vectors);
+      if (ret == 0 && aligned) {
+        state.vector_prefix =
+            (page - state.vectors->data_offset() % page) % page;
       }
       if (ret == 0) {
-        ret =
-            open(state.graph_path, static_cast<size_t>(neighbor_size_) * count,
-                 &state.graph_storage, &state.graph);
+        ret = open(static_cast<size_t>(neighbor_size_) * count,
+                   &state.graph_storage, &state.graph);
       }
       if (ret == 0) {
-        ret =
-            state.graph_storage->append("keys", sizeof(diskann_key_t) * count);
+        const auto &storage = state.graph_storage->storage();
+        ret = storage->append("keys", sizeof(diskann_key_t) * count);
         if (ret == 0) {
-          state.keys = state.graph_storage->get("keys");
+          state.keys = storage->get("keys");
           if (!state.keys) ret = IndexError_Runtime;
         }
       }
@@ -696,10 +673,16 @@ int DiskAnnBuilderEntity::prepare_codes(size_t bytes) {
   try {
     if (buffered_state_) {
       auto &state = *buffered_state_;
-      const int ret = state.ensure_directory();
+      state.close_codes();
+      const auto parent =
+          ailego::FileHelper::PathFromUtf8(state.prefix).parent_path();
+      int ret = state.create_codes(parent);
+      if (ret == IndexError_OpenFile) {
+        std::error_code error;
+        auto temp = std::filesystem::temp_directory_path(error);
+        if (!error) ret = state.create_codes(temp);
+      }
       if (ret != 0) return ret;
-      state.codes.close();
-      if (!state.codes.create(state.code_path, 0)) return IndexError_OpenFile;
       std::vector<uint8_t>().swap(block_compressed_data_);
     } else {
       block_compressed_data_.resize(bytes);
@@ -943,7 +926,7 @@ int DiskAnnBuilderEntity::dump_key_mapping_segment(
         [this](size_t id, uint64_t *key) {
           return read_key(static_cast<diskann_id_t>(id), key);
         },
-        &mapping);
+        &mapping, buffered_state_->prefix);
     if (ret != 0) return ret;
     return mapping.dump(dumper, kDiskAnnKeyMappingSegmentId, 4096);
   }

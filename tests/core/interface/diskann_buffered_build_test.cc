@@ -34,8 +34,55 @@
 #include "algorithm/diskann/diskann_builder.h"
 #include "algorithm/diskann/diskann_params.h"
 
+namespace zvec::core {
+struct DiskAnnBuilderTestPeer {
+  static const DiskAnnBuilderEntity &entity(const DiskAnnBuilder &builder) {
+    return builder.entity_;
+  }
+};
+}  // namespace zvec::core
+
 namespace zvec::core_interface {
 namespace {
+
+// Inspect the actual bytes retained for retry, including when the backing
+// file has no directory entry.
+class CodeDumper : public core::IndexDumper {
+ public:
+  int init(const ailego::Params &) override {
+    return 0;
+  }
+  int cleanup() override {
+    return 0;
+  }
+  int create(const std::string &) override {
+    return 0;
+  }
+  int close() override {
+    return 0;
+  }
+  uint32_t magic() const override {
+    return 0;
+  }
+  int append(const std::string &, size_t size, size_t padding,
+             uint32_t) override {
+    if (bytes.size() != size + padding) return core::IndexError_Mismatch;
+    bytes.resize(size);
+    return 0;
+  }
+  size_t write(const void *data, size_t size) override {
+    bytes.append(static_cast<const char *>(data), size);
+    return size;
+  }
+  std::string bytes;
+};
+
+std::string ReadCodes(const core::DiskAnnBuilder &builder) {
+  auto dumper = std::make_shared<CodeDumper>();
+  const auto &entity = core::DiskAnnBuilderTestPeer::entity(builder);
+  EXPECT_EQ(0, entity.dump_pq_data_segment(dumper));
+  return std::move(dumper->bytes);
+}
 
 class InspectableBufferedDiskAnn : public DiskAnnIndex {
  public:
@@ -98,13 +145,12 @@ class DiskAnnBufferedBuildTest : public ::testing::Test {
   void SetUp() override {
     auto &pool = ailego::MemoryLimitPool::get_instance();
     previous_capacity_ = pool.capacity();
-    // A writable store owns 128 writeback pages in addition to its page
-    // table and mutexes. In particular, 16 KiB host pages require 2 MiB of
-    // staging per store, so a fixed 8 MiB total is not portable.
+    // At Stage the input, vectors and graph may all be writable.
     writable_metadata_ =
-        ailego::VecBufferPool::metadata_bytes_for_page_count(4096, true);
-    pool_budget_ = std::max<size_t>(
-        64UL * 1024UL * 1024UL, 3 * writable_metadata_ + 16UL * 1024UL * 1024UL);
+        ailego::VecBufferPool::metadata_bytes_for_page_count(4096, true, true);
+    pool_budget_ =
+        std::max<size_t>(32UL * 1024UL * 1024UL,
+                         3 * writable_metadata_ + 16UL * 1024UL * 1024UL);
     ASSERT_EQ(pool.used(), 0u);
     ASSERT_EQ(pool.init(pool_budget_), 0);
     std::error_code error;
@@ -127,12 +173,30 @@ class DiskAnnBufferedBuildTest : public ::testing::Test {
     std::vector<std::filesystem::path> result;
     for (const auto &entry :
          std::filesystem::recursive_directory_iterator(directory_)) {
-      if (entry.path().filename().string().find(".diskann-build-") !=
-          std::string::npos) {
+      const auto name = entry.path().filename().string();
+      if (name.find(".zvec-buffer-build-") == 0 ||
+          name.find(".zvec-diskann-codes-") == 0 ||
+          name.find(".diskann-build-") != std::string::npos) {
         result.push_back(entry.path());
       }
     }
     return result;
+  }
+
+  void check_pending_scratch(const core::DiskAnnBuilder &builder,
+                             bool merge) const {
+    const auto &entity = core::DiskAnnBuilderTestPeer::entity(builder);
+    ailego::BudgetedVector<core::diskann_id_t> neighbors;
+    ASSERT_EQ(0, entity.read_neighbors(0, &neighbors));
+    EXPECT_FALSE(neighbors.empty());
+    core::IndexStorage::MemoryBlock row;
+    EXPECT_EQ(merge, entity.read_vector(0, row) == 0);
+#if defined(_WIN32)
+    EXPECT_FALSE(scratch_directories().empty());
+#else
+    // The builder keeps the open files for retry without leaving names.
+    EXPECT_TRUE(scratch_directories().empty());
+#endif
   }
 
   void add_all(const Index::Pointer &index, const std::vector<float> &values,
@@ -335,9 +399,10 @@ TEST_F(DiskAnnBufferedBuildTest, MergeCreatesMissingTargetParents) {
                 /*diskann_source=*/false, /*nested_target=*/true);
 }
 
-TEST_F(DiskAnnBufferedBuildTest, MergedBuildSurvivesPagePressure) {
+TEST_F(DiskAnnBufferedBuildTest, DirectAndMergedBuildsSurvivePagePressure) {
   for (bool fp16 : {false, true}) {
     SCOPED_TRACE(fp16);
+    ASSERT_NO_FATAL_FAILURE(run_lifecycle(fp16, false, true));
     ASSERT_NO_FATAL_FAILURE(run_lifecycle(fp16, true, true));
   }
 }
@@ -435,17 +500,15 @@ TEST_F(DiskAnnBufferedBuildTest, FailedDumpRetainsScratchAndRetryCleansIt) {
     ASSERT_NE(builder, nullptr);
     ASSERT_TRUE(builder->buffered_build());
     EXPECT_EQ(builder->stats().built_count(), kDocCount);
-    const auto scratch = scratch_directories();
-    ASSERT_EQ(scratch.size(), 1u);
-    EXPECT_TRUE(std::filesystem::exists(scratch[0] / "graph"));
-    EXPECT_FALSE(std::filesystem::exists(scratch[0] / "vectors"));
-    const auto codes = ReadBytes(scratch[0] / "codes");
+    check_pending_scratch(*builder, false);
+    const auto codes = ReadCodes(*builder);
     ASSERT_FALSE(codes.empty());
     EXPECT_EQ(ReadBytes(marker), "unrelated output-directory content");
 
     EXPECT_NE(target->train(), 0);
     EXPECT_EQ(inspected->builder(), builder);
-    EXPECT_EQ(ReadBytes(scratch[0] / "codes"), codes);
+    check_pending_scratch(*builder, false);
+    EXPECT_EQ(codes, ReadCodes(*builder));
     EXPECT_TRUE(std::filesystem::exists(marker));
     ASSERT_TRUE(std::filesystem::remove(marker));
     ASSERT_TRUE(std::filesystem::remove(output));
@@ -453,8 +516,10 @@ TEST_F(DiskAnnBufferedBuildTest, FailedDumpRetainsScratchAndRetryCleansIt) {
     builder.reset();
     ASSERT_EQ(target->train(), 0);
     EXPECT_TRUE(previous_builder.expired());
-    EXPECT_FALSE(std::filesystem::exists(scratch[0]));
+    EXPECT_TRUE(scratch_directories().empty());
     ASSERT_NO_FATAL_FAILURE(fetch_all(target, values, kDimension, fp16));
+    QueryResult result;
+    ASSERT_NO_FATAL_FAILURE(query(target, values, kDimension, 73, &result));
     ASSERT_EQ(target->close(), 0);
     target.reset();
     inspected.reset();
@@ -492,9 +557,7 @@ TEST_F(DiskAnnBufferedBuildTest, MutableMergeDumpRetryUsesBuiltVectors) {
     ASSERT_NE(0, target->merge({source}, {}, {2, nullptr}));
     ASSERT_NE(inspected->builder(), nullptr);
     EXPECT_EQ(kDocCount, inspected->builder()->stats().built_count());
-    const auto scratch = scratch_directories();
-    ASSERT_EQ(1u, scratch.size());
-    EXPECT_TRUE(std::filesystem::exists(scratch[0] / "vectors"));
+    check_pending_scratch(*inspected->builder(), true);
 
     const std::vector<float> changed(dimension, 42.0f);
     ASSERT_EQ(0, source->add(VectorData{DenseVector{changed.data()}}, 2));
@@ -532,7 +595,7 @@ TEST_F(DiskAnnBufferedBuildTest, AbandonedFailedDumpCleansOwnedScratchOnly) {
     ASSERT_NO_FATAL_FAILURE(add_all(target, values, kDimension));
     ASSERT_NE(target->train(), 0);
     ASSERT_TRUE(inspected->builder()->buffered_build());
-    ASSERT_FALSE(scratch_directories().empty());
+    check_pending_scratch(*inspected->builder(), false);
   }
   EXPECT_TRUE(scratch_directories().empty());
   EXPECT_EQ(ReadBytes(marker), "keep");

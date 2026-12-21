@@ -33,12 +33,9 @@ namespace {
 class DiskAnnBuilderEntityBufferTest : public testing::Test {
  protected:
   static void SetUpTestSuite() {
-    // Writable pools also charge their stable page table, lock stripes and
-    // 128-page writeback staging. On macOS staging alone is 2 MiB per file.
-    // Leave only 1 MiB for resident data across our two temporary storages,
-    // irrespective of the platform's page size and metadata requirements.
+    // Stage two writable temporary pools with 1 MiB of resident headroom.
     const size_t metadata =
-        ailego::PoolPayloadBudget::storage_metadata_bytes(4096);
+        ailego::VecBufferPool::metadata_bytes_for_page_count(4096, true, true);
     ailego::PoolPayloadBudget::get_instance().init(2 * metadata +
                                                    1024UL * 1024UL);
   }
@@ -120,8 +117,29 @@ TEST_F(DiskAnnBuilderEntityBufferTest, SealedBatchKeepsDuplicateRowsAlive) {
   }
 }
 
+TEST_F(DiskAnnBuilderEntityBufferTest, SmallMultiTileMappingStaysResident) {
+  constexpr size_t count = 4097;
+  DiskAnnKeyMapping mapping;
+  ASSERT_EQ(0, BuildDiskAnnKeyMapping(
+                   count,
+                   [](size_t id, uint64_t *out) {
+                     *out = count - id;
+                     return 0;
+                   },
+                   &mapping, directory_ + "/unused/build"));
+  EXPECT_FALSE(mapping.paged());
+  EXPECT_FALSE(std::filesystem::exists(directory_ + "/unused"));
+  uint32_t first = 0;
+  ASSERT_EQ(0, mapping.read(0, &first, sizeof(first)));
+  EXPECT_EQ(count - 1, first);
+}
+
 TEST_F(DiskAnnBuilderEntityBufferTest, PagedKeyMappingSortsAcrossTileBoundary) {
-  constexpr size_t kCount = 8195;
+  const size_t kCount = ailego::PoolPayloadBudget::get_instance().capacity() /
+                            (2 * sizeof(DiskAnnKeyOrderRecord)) +
+                        3;
+  const auto parent = directory_ + "/keys";
+  AILEGO_DEFER([&] { EXPECT_TRUE(std::filesystem::remove(parent)); });
   auto key = [](size_t id) -> uint64_t { return (id * 29 + 17) % 61; };
   DiskAnnKeyMapping mapping;
   ASSERT_EQ(0, BuildDiskAnnKeyMapping(
@@ -130,8 +148,9 @@ TEST_F(DiskAnnBuilderEntityBufferTest, PagedKeyMappingSortsAcrossTileBoundary) {
                      *out = key(id);
                      return 0;
                    },
-                   &mapping));
+                   &mapping, parent + "/build"));
   EXPECT_TRUE(mapping.paged());
+  EXPECT_TRUE(std::filesystem::is_directory(parent));
   EXPECT_EQ(kCount * sizeof(uint32_t), mapping.size());
   std::vector<uint32_t> ids(kCount), expected(kCount);
   ASSERT_EQ(0, mapping.read(0, ids.data(), mapping.size()));

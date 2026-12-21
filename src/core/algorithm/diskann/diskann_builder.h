@@ -71,6 +71,7 @@ class DiskAnnBuilder : public IndexBuilder {
   int do_norm(const void *data_ptr, std::string *norm_data);
 
  private:
+  friend struct DiskAnnBuilderTestPeer;
   int train_quantized_data(IndexThreads::Pointer threads);
   int generate_quantized_data(IndexThreads::Pointer threads);
 
