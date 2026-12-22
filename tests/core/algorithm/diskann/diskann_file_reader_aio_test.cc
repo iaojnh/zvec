@@ -63,6 +63,17 @@ class IoUringStagingTestPeer {
  private:
   static int enter(int, unsigned submitted, unsigned, unsigned) {
     auto &self = *current_;
+    if (submitted == 1 || submitted == 2) {
+      for (unsigned i = 0; i < submitted; ++i) {
+        const auto slot = self.cq_tail_++ & self.mask_;
+        const auto &sqe = self.sqes_[slot];
+        auto &cqe = self.cqes_[slot];
+        cqe.user_data = sqe.user_data;
+        cqe.res = ::pread(sqe.fd, reinterpret_cast<void *>(sqe.addr), sqe.len,
+                          sqe.off);
+      }
+      return static_cast<int>(submitted);
+    }
     if (submitted == 3) {
       const auto &sqe = self.sqes_[1];
       std::memset(reinterpret_cast<void *>(sqe.addr), 0x37, sqe.len);
@@ -977,6 +988,60 @@ static void check_buffer_ring_retry(bool cache_enabled) {
 
 TEST(DiskAnnLinuxAioTest, BufferPlanRetriesOnlyUnreportedRingReads) {
   check_buffer_ring_retry(true);
+}
+
+TEST(DiskAnnLinuxAioTest, GrowingReadPlanPreservesPagedPqHeadroom) {
+  const size_t page = ailego::kVectorPageSize;
+  TemporaryFile file;
+  std::vector<uint8_t> source(3 * page, 0x51);
+  source[page] = 0x52;
+  source[2 * page] = 0x53;
+  ASSERT_EQ(static_cast<ssize_t>(source.size()),
+            ::pwrite(file.fd(), source.data(), source.size(), 0));
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = budget.capacity();
+  ASSERT_EQ(0, budget.init(4UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous)); });
+  auto pool = std::make_shared<ailego::VecBufferPool>(file.path(), false);
+  ASSERT_EQ(0, pool->init());
+  BufferPoolAlignedFileReader reader(pool);
+  ASSERT_EQ(0, reader.open_from_pool(file.path()));
+  IoBackend backend;
+  backend.type = ailego::IOBackendType::kIoUring;
+  ailego::IoUringStagingTestPeer ring(backend.ring, file.fd());
+  IOContext ctx = &backend;
+  std::unique_ptr<void, decltype(&std::free)> storage(
+      allocate_aligned(2 * page), &std::free);
+  ASSERT_NE(nullptr, storage);
+  auto *out = static_cast<uint8_t *>(storage.get());
+  PendingBatch batch;
+  std::vector<uint32_t> completed;
+  std::vector<AlignedRead> requests{{0, page, out}};
+  ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 2 * page));
+  ASSERT_TRUE(batch.has_async_requests());
+  ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
+  ASSERT_TRUE(batch.idle_buffer);
+  ASSERT_TRUE(backend.ring.has_read_workspace());
+
+  // The staging already fits. Leave one byte beyond the PQ allowance so
+  // growing the plan for the next frontier would eat into that allowance.
+  const size_t pq = ailego::MemoryLimitPool::page_buffer_size() + page;
+  const size_t room =
+      budget.capacity() - budget.metadata_used() - budget.external_used();
+  ASSERT_GT(room, pq + 1);
+  ailego::MemoryReservation pressure;
+  pressure.add(room - pq - 1);
+  // Reverse the offsets so the two reads cannot coalesce into one slot.
+  requests = {{2 * page, page, out}, {page, page, out + page}};
+  ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 2 * page));
+  ASSERT_EQ(2, reader.get_completed(batch, ctx, 2, completed));
+  EXPECT_EQ(0, std::memcmp(out, source.data() + 2 * page, page));
+  EXPECT_EQ(0, std::memcmp(out + page, source.data() + page, page));
+  EXPECT_GE(budget.capacity() - budget.metadata_used() - budget.external_used(),
+            pq);
+  EXPECT_FALSE(batch.idle_buffer);
+  EXPECT_FALSE(backend.ring.has_read_workspace());
 }
 
 TEST(DiskAnnLinuxAioTest, BypassOnlyDeliversRingReadsBeforeBatchFinishes) {

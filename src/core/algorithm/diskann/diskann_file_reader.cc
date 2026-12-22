@@ -1834,6 +1834,22 @@ int BufferPoolAlignedFileReader::submit_for_search(
         read_for_search(requests, ctx, workspace_bytes));
   };
   if (!can_submit || occurrences > MAX_IO_DEPTH) return synchronous();
+#if defined(__linux__) && !defined(__ANDROID__)
+  // The initial estimate excludes plan storage. Recheck after allocating the
+  // plan and ring slots, including growth on a later frontier. Staging is
+  // already charged here. No requests have been submitted yet.
+  const auto admit_plan = [&](size_t slots) {
+    if (!workspace_bytes) return true;
+    const bool ring = ctx && ctx->type == ailego::IOBackendType::kIoUring;
+    if ((!ring || ctx->ring.prepare_search_read(workspace_bytes,
+                                                occurrences * unit, slots)) &&
+        can_retain_search_workspace(0))
+      return true;
+    if (ring) ctx->ring.release_read_workspace();
+    workspace_bytes = 0;
+    return false;
+  };
+#endif
   if (!pool_->cache_enabled()) {
 #if defined(__linux__) && !defined(__ANDROID__)
     const int status = prepare_bypass_read_context(ctx);
@@ -1858,7 +1874,10 @@ int BufferPoolAlignedFileReader::submit_for_search(
       plan.reset();
       return synchronous();
     }
-    set_search_workspace(ctx, workspace_bytes);
+    if (!admit_plan(plan->reads.size())) {
+      plan.reset();
+      return synchronous();
+    }
     const int ret = bypass_reader_.submit_impl(plan->native, plan->reads, ctx,
                                                /*plan_owns_requests=*/true);
     if (ret != 0) return ret;
@@ -1913,7 +1932,6 @@ int BufferPoolAlignedFileReader::submit_for_search(
       return 0;
     }
   }
-  bool cache_new_pages = true;
 #if defined(__linux__) && !defined(__ANDROID__)
   const auto read_under_pressure = [&] {
     return complete_synchronously(
@@ -1924,13 +1942,8 @@ int BufferPoolAlignedFileReader::submit_for_search(
         !can_retain_search_workspace(workspace_bytes)) {
       return complete_synchronously(read_without_admission(requests, ctx, 0));
     }
-    // Give this frontier's I/O backing priority over installing new graph
-    // pages. Fully resident searches never reach this point.
     if (!ctx && setup_io_ctx(ctx, /*report_failure=*/false) != 0)
       return read_under_pressure();
-    if (ctx->type == ailego::IOBackendType::kIoUring)
-      cache_new_pages = ctx->ring.prepare_search_read(workspace_bytes,
-                                                      occurrences * page_size);
   } else if ((ctx && ctx->type == ailego::IOBackendType::kPread) ||
              (!ctx &&
               pool_->io_backend_type() == ailego::IOBackendType::kPread)) {
@@ -1973,6 +1986,13 @@ int BufferPoolAlignedFileReader::submit_for_search(
           occurrences * sizeof(uint32_t),
           [&] { plan->completed.reserve(occurrences); });
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Each occurrence can require one SQE. Admit before taking page claims.
+    if (!admit_plan(occurrences)) {
+      plan.reset();
+      return read_under_pressure();
+    }
+#endif
     plan->remaining.resize(requests.size());
     for (size_t r = 0; r < requests.size(); ++r) {
       const auto &request = requests[r];
@@ -1997,7 +2017,7 @@ int BufferPoolAlignedFileReader::submit_for_search(
           plan->finish(i);
           continue;
         }
-        if (cache_new_pages && admit_graph_page(*pool_, page.id)) {
+        if (admit_graph_page(*pool_, page.id)) {
           const auto claim = pool_->claim_read_page(page.id, page.claimed);
           if (claim == ailego::VecBufferPool::ReadPageClaim::kJoin) {
             // Join the existing page load; do not issue duplicate disk I/O.
@@ -2058,7 +2078,6 @@ int BufferPoolAlignedFileReader::submit_for_search(
       }
     }
     pool_->record_bypass_recheck(rechecked, 0);
-    set_search_workspace(ctx, workspace_bytes);
 #if defined(__linux__) && !defined(__ANDROID__)
     const int ret = bypass_reader_.submit_impl(plan->native, plan->reads, ctx,
                                                /*plan_owns_requests=*/true);
@@ -2145,7 +2164,8 @@ int BufferPoolAlignedFileReader::get_completed(
   batch.n_reaped += completed_indices.size();
   if (batch.n_reaped == batch.n_submitted) {
 #if defined(__linux__) && !defined(__ANDROID__)
-    if (plan->reusable_pages && plan.use_count() == 2) {
+    if (plan->reusable_pages && plan.use_count() == 2 &&
+        can_retain_search_workspace(0)) {
       plan->pages.clear();
       plan->pieces.clear();
       plan->remaining.clear();

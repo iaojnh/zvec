@@ -115,9 +115,11 @@ class IoUringRing {
   void set_read_workspace_size(size_t bytes) {
     read_workspace_size_ = bytes;
   }
-  bool prepare_search_read(size_t workspace_bytes, size_t batch_bytes) {
+  bool prepare_search_read(size_t workspace_bytes, size_t batch_bytes,
+                           size_t slots = 0) {
     set_read_workspace_size(workspace_bytes);
-    return prepare_read_staging(batch_bytes);
+    return prepare_read_staging(batch_bytes) &&
+           (!slots || reserve_read_slots(slots));
   }
   bool has_read_workspace() const {
     return read_workspace_size_ != 0;
@@ -188,6 +190,7 @@ class IoUringRing {
   std::unique_ptr<AsyncReads> idle_reads_;
   size_t read_workspace_size_{0};
   void finish_read_batch();
+  bool reserve_read_slots(size_t count);
   bool prepare_read_staging(size_t bytes);
   int reap_reads(size_t minimum, uint32_t *indices, size_t capacity,
                  bool deliver);

@@ -88,19 +88,29 @@ void IoUringRing::release_read_workspace() {
   release_staging();
 }
 
+bool IoUringRing::reserve_read_slots(size_t count) try {
+  if (!idle_reads_) {
+    MemoryReservation memory;
+    memory.add_for_allocation<false>(sizeof(AsyncReads), [&] {
+      idle_reads_ = std::make_unique<AsyncReads>();
+    });
+    idle_reads_->memory.swap(memory);
+  }
+  idle_reads_->slots.reserve(count);
+  return true;
+} catch (const std::bad_alloc &) {
+  idle_reads_.reset();
+  return false;
+}
+
 int IoUringRing::submit_reads(int fd, const IoUringRead *reads, size_t count) {
   if (async_reads_ || !is_valid() || !reads || count == 0 ||
       count > std::min<size_t>(sq_entries_, kIoUringMaxBatch))
     return -1;
   try {
+    if (!reserve_read_slots(count))
+      return has_read_workspace() ? kReadWorkspaceUnavailable : -1;
     auto state = std::move(idle_reads_);
-    if (!state) {
-      MemoryReservation memory;
-      memory.add_for_allocation<false>(
-          sizeof(AsyncReads), [&] { state = std::make_unique<AsyncReads>(); });
-      state->memory.swap(memory);
-    }
-    state->slots.reserve(count);
     size_t bytes = 0;
     for (size_t i = 0; i < count; ++i) {
       const auto &read = reads[i];
