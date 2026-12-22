@@ -993,7 +993,7 @@ TEST(DiskAnnLinuxAioTest, BufferPlanRetriesOnlyUnreportedRingReads) {
 TEST(DiskAnnLinuxAioTest, GrowingReadPlanPreservesPagedPqHeadroom) {
   const size_t page = ailego::kVectorPageSize;
   TemporaryFile file;
-  std::vector<uint8_t> source(3 * page, 0x51);
+  std::vector<uint8_t> source(4 * page, 0x51);
   source[page] = 0x52;
   source[2 * page] = 0x53;
   ASSERT_EQ(static_cast<ssize_t>(source.size()),
@@ -1018,6 +1018,21 @@ TEST(DiskAnnLinuxAioTest, GrowingReadPlanPreservesPagedPqHeadroom) {
   PendingBatch batch;
   std::vector<uint32_t> completed;
   std::vector<AlignedRead> requests{{0, page, out}};
+  {
+    // A cold one-page frontier fits, but retaining a full beam does not.
+    const size_t available = budget.available();
+    ASSERT_GT(available, 16 * page);
+    ailego::MemoryReservation pressure;
+    pressure.add(available - 16 * page);
+    requests[0].offset = 3 * page;
+    ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 32 * page));
+    ASSERT_TRUE(batch.has_async_requests());
+    ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
+    EXPECT_FALSE(batch.idle_buffer);
+    EXPECT_FALSE(backend.ring.has_read_workspace());
+    EXPECT_TRUE(pool->is_page_resident(3));
+    requests[0].offset = 0;
+  }
   ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 2 * page));
   ASSERT_TRUE(batch.has_async_requests());
   ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));

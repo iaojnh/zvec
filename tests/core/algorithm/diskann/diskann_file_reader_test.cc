@@ -687,8 +687,8 @@ TEST(DiskAnnFileReaderTest, TinyPoolLeavesSpaceForPagedPqBetweenGraphReads) {
   ASSERT_TRUE(pool->cache_enabled());
   BufferPoolAlignedFileReader reader(pool);
   ASSERT_EQ(0, reader.open_from_pool(file.path()));
-  ASSERT_GT(budget.available(), 3 * page);
-  const size_t pressure = budget.available() - 3 * page;
+  ASSERT_GT(budget.available(), 16 * page);
+  size_t pressure = budget.available() - 3 * page;
   ASSERT_TRUE(budget.try_charge_external(pressure));
   const auto release =
       ailego::ScopeGuard::Make([&] { budget.release_external(pressure); });
@@ -709,6 +709,17 @@ TEST(DiskAnnFileReaderTest, TinyPoolLeavesSpaceForPagedPqBetweenGraphReads) {
   EXPECT_EQ(0, std::memcmp(data.data(), output.get(), page));
   EXPECT_FALSE(batch.idle_buffer);
   EXPECT_EQ(before, budget.available());
+
+  // A one-page frontier fits now, even though the full beam does not.
+  // Repeated misses must still get a chance to enter the cache.
+  budget.release_external(13 * page);
+  pressure -= 13 * page;
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 32 * page));
+    ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
+    EXPECT_FALSE(batch.idle_buffer);
+  }
+  EXPECT_TRUE(pool->is_page_resident(0));
 }
 
 TEST(DiskAnnFileReaderTest,

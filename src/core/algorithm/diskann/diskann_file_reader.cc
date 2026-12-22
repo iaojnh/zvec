@@ -1838,11 +1838,11 @@ int BufferPoolAlignedFileReader::submit_for_search(
   // The initial estimate excludes plan storage. Recheck after allocating the
   // plan and ring slots, including growth on a later frontier. Staging is
   // already charged here. No requests have been submitted yet.
-  const auto admit_plan = [&](size_t slots) {
-    if (!workspace_bytes) return true;
+  const size_t batch_bytes = occurrences * unit;
+  const auto admit_plan = [&](size_t bytes, size_t slots) {
+    if (!bytes) return true;
     const bool ring = ctx && ctx->type == ailego::IOBackendType::kIoUring;
-    if ((!ring || ctx->ring.prepare_search_read(workspace_bytes,
-                                                occurrences * unit, slots)) &&
+    if ((!ring || ctx->ring.prepare_search_read(bytes, batch_bytes, slots)) &&
         can_retain_search_workspace(0))
       return true;
     if (ring) ctx->ring.release_read_workspace();
@@ -1874,7 +1874,7 @@ int BufferPoolAlignedFileReader::submit_for_search(
       plan.reset();
       return synchronous();
     }
-    if (!admit_plan(plan->reads.size())) {
+    if (!admit_plan(workspace_bytes, plan->reads.size())) {
       plan.reset();
       return synchronous();
     }
@@ -1937,10 +1937,15 @@ int BufferPoolAlignedFileReader::submit_for_search(
     return complete_synchronously(
         read_without_admission(requests, ctx, workspace_bytes));
   };
-  if (workspace_bytes) {
+  const bool search = workspace_bytes != 0;
+  if (search) {
     if (!batch.idle_buffer && (!ctx || !ctx->ring.has_read_workspace()) &&
         !can_retain_search_workspace(workspace_bytes)) {
-      return complete_synchronously(read_without_admission(requests, ctx, 0));
+      // A full beam is optional. Smaller frontiers can still submit I/O
+      // and admit hot pages without retaining a plan or staging across hops.
+      workspace_bytes = 0;
+      if (!can_retain_search_workspace(batch_bytes))
+        return read_under_pressure();
     }
     if (!ctx && setup_io_ctx(ctx, /*report_failure=*/false) != 0)
       return read_under_pressure();
@@ -1949,6 +1954,16 @@ int BufferPoolAlignedFileReader::submit_for_search(
               pool_->io_backend_type() == ailego::IOBackendType::kPread)) {
     return synchronous();
   }
+  // A one-batch reservation lives until completion, or only until this
+  // function returns if no I/O was submitted.
+  const auto release_transient = ailego::ScopeGuard::Make([&] {
+    if (!search || workspace_bytes || !ctx || !ctx->ring.has_read_workspace())
+      return;
+    if (ctx->ring.has_pending_reads())
+      ctx->ring.set_read_workspace_size(0);
+    else
+      ctx->ring.release_read_workspace();
+  });
 #elif !defined(_WIN32) && !defined(_WIN64)
   // In particular, preserve Darwin's native batched cache loader instead of
   // replacing it with the portable file reader's scalar pread fallback.
@@ -1987,10 +2002,16 @@ int BufferPoolAlignedFileReader::submit_for_search(
           [&] { plan->completed.reserve(occurrences); });
     }
 #if defined(__linux__) && !defined(__ANDROID__)
-    // Each occurrence can require one SQE. Admit before taking page claims.
-    if (!admit_plan(occurrences)) {
-      plan.reset();
-      return read_under_pressure();
+    // Recheck after plan allocation. If reuse was denied, leave PQ room
+    // alongside the current batch before taking any page claims.
+    if (search &&
+        (!workspace_bytes || !admit_plan(workspace_bytes, occurrences))) {
+      plan->reusable_pages = 0;
+      if (!can_retain_search_workspace(batch_bytes) ||
+          !admit_plan(batch_bytes, occurrences)) {
+        plan.reset();
+        return read_under_pressure();
+      }
     }
 #endif
     plan->remaining.resize(requests.size());
@@ -2055,7 +2076,11 @@ int BufferPoolAlignedFileReader::submit_for_search(
   } catch (const std::bad_alloc &) {
     plan.reset();
 #if defined(__linux__) && !defined(__ANDROID__)
-    if (workspace_bytes) return read_under_pressure();
+    if (search) {
+      // Plan growth can fail before admit_plan rechecks an idle workspace.
+      workspace_bytes = 0;
+      return read_under_pressure();
+    }
 #endif
     return synchronous();
   }
