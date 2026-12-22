@@ -95,7 +95,7 @@ struct DiskAnnBuilderEntity::BufferedBuildState {
     }
     auto *data = static_cast<char *>(arena->data());
     if (!vector_pages->read_immutable_pages(pages.data(), unique, pins.data(),
-                                             data, arena->size()))
+                                            data, arena->size()))
       return false;
 
     std::array<bool, kVectorReadBatchSize> transferred{};

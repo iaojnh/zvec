@@ -679,8 +679,8 @@ TEST(DiskAnnFileReaderTest, TinyPoolLeavesSpaceForPagedPqBetweenGraphReads) {
   ASSERT_TRUE(file.write_all(data.data(), data.size()));
   auto &budget = ailego::PoolPayloadBudget::get_instance();
   const auto previous = budget.capacity();
-  const auto restore = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, budget.init(previous)); });
+  const auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous)); });
   ASSERT_EQ(0, budget.init(4 << 20));
   auto pool = std::make_shared<ailego::VecBufferPool>(file.path(), false);
   ASSERT_EQ(0, pool->init());
@@ -690,8 +690,8 @@ TEST(DiskAnnFileReaderTest, TinyPoolLeavesSpaceForPagedPqBetweenGraphReads) {
   ASSERT_GT(budget.available(), 3 * page);
   const size_t pressure = budget.available() - 3 * page;
   ASSERT_TRUE(budget.try_charge_external(pressure));
-  const auto release = ailego::ScopeGuard::Make(
-      [&] { budget.release_external(pressure); });
+  const auto release =
+      ailego::ScopeGuard::Make([&] { budget.release_external(pressure); });
 
   const auto before = budget.available();
   reader.prepare_search_read_reserve();

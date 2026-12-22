@@ -609,8 +609,8 @@ TEST_F(BufferPoolTest, ImmutablePagesRollBackPinsAfterBypassError) {
   ASSERT_NE(nullptr, pool.acquire_buffer(0, 10));
   {
     const int fd = VecBufferPoolTestPeer::swap_fd(pool, -1);
-    auto restore = ScopeGuard::Make(
-        [&] { VecBufferPoolTestPeer::swap_fd(pool, fd); });
+    auto restore =
+        ScopeGuard::Make([&] { VecBufferPoolTestPeer::swap_fd(pool, fd); });
     EXPECT_FALSE(handle.read_immutable_pages(ids, 2, pins, data, bytes));
   }
   EXPECT_EQ(nullptr, pins[0]);

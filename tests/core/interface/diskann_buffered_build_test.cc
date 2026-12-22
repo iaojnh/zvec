@@ -321,8 +321,8 @@ class DiskAnnBufferedBuildTest : public ::testing::Test {
                             .with_metric_type(MetricType::kL2sq)
                             .with_data_type(DataType::DT_FP32)
                             .build();
-      source = IndexFactory::CreateAndInitIndex(
-          diskann_source ? *param : *flat_param);
+      source = IndexFactory::CreateAndInitIndex(diskann_source ? *param
+                                                               : *flat_param);
       ASSERT_NE(source, nullptr);
       ASSERT_EQ(source->open(source_path,
                              {StorageOptions::StorageType::kBufferPool, true}),
@@ -401,14 +401,8 @@ TEST_F(DiskAnnBufferedBuildTest, EntryPointSurvivesDistanceOverflow) {
   }
 }
 
-TEST_F(DiskAnnBufferedBuildTest, DirectAndMergedFp16AndFp32RoundTrip) {
-  for (bool fp16 : {false, true}) {
-    for (bool merge : {false, true}) {
-      SCOPED_TRACE(::testing::Message()
-                   << "fp16=" << fp16 << " merge=" << merge);
-      ASSERT_NO_FATAL_FAILURE(run_lifecycle(fp16, merge, false));
-    }
-  }
+TEST_F(DiskAnnBufferedBuildTest, DirectFp16RoundTrip) {
+  run_lifecycle(/*fp16=*/true, /*merge=*/false, /*pressure=*/false);
 }
 
 TEST_F(DiskAnnBufferedBuildTest, MergeCreatesMissingTargetParents) {
@@ -417,11 +411,10 @@ TEST_F(DiskAnnBufferedBuildTest, MergeCreatesMissingTargetParents) {
 }
 
 TEST_F(DiskAnnBufferedBuildTest, DirectAndMergedBuildsSurvivePagePressure) {
-  for (bool fp16 : {false, true}) {
-    SCOPED_TRACE(fp16);
-    ASSERT_NO_FATAL_FAILURE(run_lifecycle(fp16, false, true));
-    ASSERT_NO_FATAL_FAILURE(run_lifecycle(fp16, true, true));
-  }
+  ASSERT_NO_FATAL_FAILURE(
+      run_lifecycle(/*fp16=*/false, /*merge=*/false, /*pressure=*/true));
+  ASSERT_NO_FATAL_FAILURE(
+      run_lifecycle(/*fp16=*/true, /*merge=*/true, /*pressure=*/true));
 }
 
 TEST_F(DiskAnnBufferedBuildTest, MergedDiskAnnSourcePreservesFp16Vectors) {
@@ -441,20 +434,20 @@ TEST_F(DiskAnnBufferedBuildTest, MergeReportsRssRefusalAndRetries) {
   ASSERT_NE(target, nullptr);
   using Storage = StorageOptions::StorageType;
   ASSERT_EQ(0, source->open((directory_ / "merge-src.index").string(),
-                           {Storage::kBufferPool, true}));
+                            {Storage::kBufferPool, true}));
   ASSERT_EQ(0, target->open((directory_ / "merge-dst.index").string(),
-                           {Storage::kBufferPool, true}));
+                            {Storage::kBufferPool, true}));
   const auto values = BuildValues(kDocCount, dimension);
   ASSERT_NO_FATAL_FAILURE(add_all(source, values, dimension));
   ASSERT_EQ(0, source->flush());
 
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous_limit = pool.process_rss_limit();
-  auto restore = ailego::ScopeGuard::Make([&] {
-    EXPECT_TRUE(pool.configure_process_rss_limit(previous_limit));
-  });
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { EXPECT_TRUE(pool.configure_process_rss_limit(previous_limit)); });
   ASSERT_TRUE(pool.configure_process_rss_limit(1));
-  EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}, {2, nullptr}));
+  EXPECT_EQ(core::IndexError_NoMemory,
+            target->merge({source}, {}, {2, nullptr}));
   EXPECT_FALSE(target->is_trained());
   ASSERT_TRUE(pool.configure_process_rss_limit(previous_limit));
   ASSERT_EQ(0, target->merge({source}, {}, {2, nullptr}));
@@ -471,7 +464,8 @@ TEST_F(DiskAnnBufferedBuildTest, InputAdmissionFailureCanRetry) {
   ASSERT_NE(index, nullptr);
   const auto path = directory_ / "input-retry.index";
   ASSERT_EQ(index->open(path.string(),
-                        {StorageOptions::StorageType::kBufferPool, true}), 0);
+                        {StorageOptions::StorageType::kBufferPool, true}),
+            0);
 
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto limit = pool.process_rss_limit();

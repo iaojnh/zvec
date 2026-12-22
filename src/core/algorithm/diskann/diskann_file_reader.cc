@@ -2377,8 +2377,8 @@ int LinuxAlignedFileReader::get_completed(
     std::array<uint32_t, ailego::kIoUringMaxBatch> indices{};
     const int count = ctx->ring.get_completed_reads(
         std::max(0, min_completed), indices.data(), indices.size());
-    auto *requests = batch.plan_ring_reads ? batch.plan_ring_reads
-                                           : batch.ring_reads.data();
+    auto *requests =
+        batch.plan_ring_reads ? batch.plan_ring_reads : batch.ring_reads.data();
     if (count < 0) {
       // The ring has drained or quarantined its staging. Retry only requests
       // that were not delivered by an earlier call to get_completed().

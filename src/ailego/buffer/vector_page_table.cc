@@ -3308,8 +3308,8 @@ bool VecBufferPoolHandle::read_immutable_pages(const block_id_t *ids,
       if (!pins[i]) append_bypass(i);
     }
   }
-  success = !bypass.count ||
-            pool_.read_ranges_bypass(bypass.ranges, bypass.count);
+  success =
+      !bypass.count || pool_.read_ranges_bypass(bypass.ranges, bypass.count);
   return success;
 }
 
@@ -4454,9 +4454,8 @@ bool VecBufferPool::load_pages_aio(const block_id_t *page_ids, size_t count,
       // Both sets have disjoint destinations. Only admitted pages take
       // load claims. Never publish or retry a partial bypass result.
       const size_t extra =
-          bypass && bypass->count <= requests.size() - allocated
-              ? bypass->count
-              : 0;
+          bypass && bypass->count <= requests.size() - allocated ? bypass->count
+                                                                 : 0;
       for (size_t i = 0; i < extra; ++i) {
         const auto &range = bypass->ranges[i];
         requests[allocated + i] =

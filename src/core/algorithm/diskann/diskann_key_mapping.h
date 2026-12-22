@@ -184,7 +184,7 @@ inline int SortDiskAnnKeys(DiskAnnKeyMapping *records, size_t count) {
         }
         if (pending == tile) {
           ret = records->write(output_base + written * sizeof(T), merged,
-                              pending * sizeof(T));
+                               pending * sizeof(T));
           if (ret != 0) return ret;
           written += pending;
           pending = 0;
@@ -192,7 +192,7 @@ inline int SortDiskAnnKeys(DiskAnnKeyMapping *records, size_t count) {
       }
       if (pending) {
         ret = records->write(output_base + written * sizeof(T), merged,
-                            pending * sizeof(T));
+                             pending * sizeof(T));
         if (ret != 0) return ret;
       }
       first = end;
@@ -217,8 +217,8 @@ int BuildDiskAnnKeyMapping(size_t count, ReadKey &&read_key,
                            DiskAnnKeyMapping *mapping,
                            const std::string &scratch_prefix) try {
   if (!mapping || count > std::numeric_limits<uint32_t>::max() ||
-      count >
-          std::numeric_limits<size_t>::max() / 2 / sizeof(DiskAnnKeyOrderRecord))
+      count > std::numeric_limits<size_t>::max() / 2 /
+                  sizeof(DiskAnnKeyOrderRecord))
     return IndexError_InvalidArgument;
   DiskAnnKeyMapping records;
   const size_t copies = count > 4096 ? 2 : 1;
