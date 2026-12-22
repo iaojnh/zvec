@@ -230,19 +230,23 @@ int DiskAnnIndex::open(const std::string &file_path,
       LOG_ERROR("Failed to open streamer, path: %s", next_path.c_str());
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
-  } else if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
-             ailego::MemoryLimitPool::get_instance().capacity() != 0) {
-    if (!TargetPathExistsForOverwrite(next_path)) {
-      input = std::make_shared<BufferedInput>(input_vector_meta_,
-                                              next_path + ".input");
-    } else {
-      budget_doc_cache = true;
+  } else {
+    if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
+        ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+      if (!TargetPathExistsForOverwrite(next_path)) {
+        input = std::make_shared<BufferedInput>(input_vector_meta_,
+                                                next_path + ".input");
+      } else {
+        budget_doc_cache = true;
+      }
     }
+    proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_BUFFERED_BUILD,
+                              input != nullptr || budget_doc_cache);
+    proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_BUILD_STORAGE_PATH,
+                              next_path + ".build");
   }
-  proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_BUFFERED_BUILD,
-                            input != nullptr || budget_doc_cache);
-  proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_BUILD_STORAGE_PATH,
-                            next_path + ".build");
+  // An existing stream is already loaded. Commit the session without
+  // allocating.
   storage_ = std::move(storage);
   file_path_ = std::move(next_path);
   is_read_only_ = storage_options.read_only;

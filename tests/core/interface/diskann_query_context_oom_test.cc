@@ -5,11 +5,13 @@
 #include <array>
 #include <numeric>
 #include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "algorithm/diskann/diskann_builder_entity.h"
 #include "algorithm/diskann/diskann_context.h"
 #include "algorithm/diskann/diskann_searcher_entity.h"
+#include "algorithm/diskann/diskann_streamer.h"
 #include "query_context_oom_fixture.h"
 
 namespace zvec {
@@ -82,6 +84,43 @@ TEST(DiskAnnBuilderOomTest, BufferedPqCleanupDoesNotAllocate) {
     const bool no_allocation = std::exchange(refuse_next_allocation, false);
     EXPECT_TRUE(no_allocation);
     EXPECT_TRUE(fs::is_empty(directory));
+  }
+}
+
+TEST_P(QueryContextOomTest, ExistingIndexCommitsOpenWithoutAllocation) {
+  class LoadedStreamer : public core::DiskAnnStreamer {
+    int open(core::IndexStorage::Pointer storage) override {
+      const int status = DiskAnnStreamer::open(std::move(storage));
+      if (status == 0) refuse_next_allocation = true;
+      return status;
+    }
+  };
+  class TestIndex : public ci::DiskAnnIndex {
+   public:
+    using ci::DiskAnnIndex::open;
+    int initialize(const ci::BaseIndexParam &param) {
+      const int status = init(param);
+      if (status != 0) return status;
+      streamer_ = std::make_shared<LoadedStreamer>();
+      return streamer_->init(proxima_index_meta_, proxima_index_params_);
+    }
+  };
+  const auto path = (directory_ / "existing.index").string();
+  const auto param = diskann_parameters(1);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_diskann_file(path, *param, rows));
+  TestIndex index;
+  ASSERT_EQ(0, index.initialize(*param));
+  const ci::StorageOptions options{
+      GetParam() ? ci::StorageOptions::StorageType::kBufferPool
+                 : ci::StorageOptions::StorageType::kMMAP,
+      false, true};
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const int status = index.open(path, options);
+    const bool no_allocation = std::exchange(refuse_next_allocation, false);
+    EXPECT_TRUE(no_allocation);
+    ASSERT_EQ(0, status);
+    ASSERT_EQ(0, index.close());
   }
 }
 
