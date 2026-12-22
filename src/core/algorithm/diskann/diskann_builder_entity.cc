@@ -48,7 +48,7 @@ namespace core {
 struct DiskAnnBuilderEntity::BufferedBuildState {
   std::string prefix;
 #if defined(_WIN32)
-  std::string code_path;
+  std::filesystem::path code_path;
 #endif
   TemporaryBufferStorage::Pointer vector_storage;
   TemporaryBufferStorage::Pointer graph_storage;
@@ -141,9 +141,10 @@ struct DiskAnnBuilderEntity::BufferedBuildState {
       const auto name = ".zvec-diskann-codes-" + std::to_string(stamp) + "-" +
                         std::to_string(sequence.fetch_add(1));
 #if defined(_WIN32)
-      auto path = ailego::FileHelper::PathToUtf8(parent / name);
+      auto native_path = parent / name;
+      const auto path = ailego::FileHelper::PathToUtf8(native_path);
       if (codes.create_exclusive(path.c_str())) {
-        code_path = std::move(path);
+        code_path.swap(native_path);
         return 0;
       }
       if (::GetLastError() != ERROR_FILE_EXISTS) return IndexError_OpenFile;
@@ -159,10 +160,10 @@ struct DiskAnnBuilderEntity::BufferedBuildState {
     return IndexError_OpenFile;
   }
 
-  void close_codes() {
+  void close_codes() noexcept {
 #if defined(_WIN32)
     if (!code_path.empty()) {
-      ailego::File::DeleteIfSame(code_path, codes.identity());
+      ailego::File::DeleteIfSameNative(code_path.c_str(), codes.identity());
       code_path.clear();
     }
 #endif

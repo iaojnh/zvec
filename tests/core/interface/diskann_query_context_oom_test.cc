@@ -4,6 +4,7 @@
 #if DISKANN_SUPPORTED
 #include <array>
 #include <numeric>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "algorithm/diskann/diskann_builder_entity.h"
@@ -53,6 +54,35 @@ TEST(DiskAnnBuilderOomTest, MmapPqCodesPreserveNoMemoryAndCanRetry) {
   ASSERT_EQ(0u, refused_allocation_size);
   EXPECT_EQ(core::IndexError_NoMemory, status);
   EXPECT_EQ(0, entity.prepare_codes(bytes));
+}
+
+TEST(DiskAnnBuilderOomTest, BufferedPqCleanupDoesNotAllocate) {
+  const auto directory =
+      ailego::FileHelper::PathFromUtf8("diskann_pq_cleanup_\xe5\x9b\xbe");
+  ASSERT_TRUE(fs::create_directory(directory));
+  const auto cleanup = ailego::ScopeGuard::Make([&] {
+    std::error_code error;
+    fs::remove_all(directory, error);
+  });
+  const auto prefix = ailego::FileHelper::PathToUtf8(directory / "index");
+  const std::array<uint8_t, 2> codes{1, 2};
+  for (bool complete : {true, false}) {
+    SCOPED_TRACE(complete);
+    auto entity = std::make_unique<core::DiskAnnBuilderEntity>();
+    ASSERT_EQ(0, entity->enable_buffered_build(prefix));
+    ASSERT_EQ(0, entity->prepare_codes(codes.size()));
+    ASSERT_EQ(0,
+              entity->append_codes(codes.data(), complete ? codes.size() : 1));
+#if defined(_WIN32)
+    ASSERT_FALSE(fs::is_empty(directory));
+#endif
+    // Fail even a small path conversion during destruction.
+    refuse_next_allocation = true;
+    entity.reset();
+    const bool no_allocation = std::exchange(refuse_next_allocation, false);
+    EXPECT_TRUE(no_allocation);
+    EXPECT_TRUE(fs::is_empty(directory));
+  }
 }
 
 TEST_P(QueryContextOomTest, DiskAnnCloneFailurePreservesNoMemoryAndCanRetry) {

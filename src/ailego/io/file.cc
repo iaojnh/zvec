@@ -704,8 +704,14 @@ bool File::DeleteIfSame(const std::string &path, const Identity &identity) {
   if (!identity.valid) return false;
   const auto wpath = FileHelper::Utf8ToWide(path);
   if (!Utf8PathOk(path.c_str(), wpath)) return false;
+  return DeleteIfSameNative(wpath.c_str(), identity);
+}
+
+bool File::DeleteIfSameNative(const wchar_t *path,
+                              const Identity &identity) noexcept {
+  if (!identity.valid || !path || !*path) return false;
   const HANDLE handle = ::CreateFileW(
-      wpath.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+      path, DELETE | FILE_READ_ATTRIBUTES,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
