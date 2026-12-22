@@ -146,8 +146,6 @@ struct AlignedRead {
 struct PendingBatch {
   std::shared_ptr<BufferReadBatch> buffer;
 #if defined(__linux__) && !defined(__ANDROID__)
-  // Reuse only fully reaped, search-owned BP plans across frontier batches.
-  std::shared_ptr<BufferReadBatch> idle_buffer;
   DiskAnnReadVector<AlignedRead> ring_reads;
   // BP's enclosing BufferReadBatch owns these until the native batch is reaped.
   AlignedRead *plan_ring_reads{nullptr};
@@ -227,8 +225,7 @@ class LinuxAlignedFileReader : public AlignedFileReader {
 #elif defined(__linux__) && !defined(__ANDROID__)
   friend class BufferPoolAlignedFileReader;
   int submit_impl(PendingBatch &batch, std::vector<AlignedRead> &requests,
-                  IOContext &ctx, bool plan_owns_requests,
-                  bool preserve_pq_headroom);
+                  IOContext &ctx, bool buffer_pool);
   DiskAnnReadReserve *read_reserve_{nullptr};
 #endif
 
@@ -337,10 +334,6 @@ class BufferPoolAlignedFileReader : public AlignedFileReader {
            bool async = false) override;
   int submit(PendingBatch &batch, std::vector<AlignedRead> &read_reqs,
              IOContext &ctx) override;
-  int read_for_search(std::vector<AlignedRead> &requests, IOContext &ctx,
-                      size_t workspace_bytes);
-  int submit_for_search(PendingBatch &batch, std::vector<AlignedRead> &requests,
-                        IOContext &ctx, size_t workspace_bytes);
   // Copy only each requested node into its original sector-buffer position.
   // Returns false without writing destinations when any source is not resident;
   // the caller must then submit the complete sector reads normally.
@@ -360,7 +353,7 @@ class BufferPoolAlignedFileReader : public AlignedFileReader {
 #if defined(__linux__) && !defined(__ANDROID__)
   DiskAnnReadReserve read_reserve_;
   int read_without_admission(const std::vector<AlignedRead> &requests,
-                             IOContext &ctx, size_t workspace_bytes);
+                             IOContext &ctx);
 #endif
   std::shared_ptr<ailego::VecBufferPool> pool_;
   PlatformAlignedFileReader bypass_reader_;

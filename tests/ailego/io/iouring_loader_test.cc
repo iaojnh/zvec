@@ -204,7 +204,7 @@ TEST(IoUringStagingTest, CancellationAfterPartialReapReleasesAsyncReadBacking) {
   EXPECT_EQ(before, pool.external_used());
 }
 
-TEST_F(IoUringLoaderTest, SearchReusesAdmittedReadsUntilWorkspaceRelease) {
+TEST_F(IoUringLoaderTest, DeclinedBatchReleasesStagingBeforeRetry) {
   TemporaryFile file;
   ASSERT_GE(file.fd(), 0);
   IoUringStagingTestPeer fake(file.fd(), /*duplicate=*/false);
@@ -217,39 +217,18 @@ TEST_F(IoUringLoaderTest, SearchReusesAdmittedReadsUntilWorkspaceRelease) {
   auto &ring = fake.ring;
   auto &pool = MemoryLimitPool::get_instance();
   const size_t before = pool.external_used();
-  ring.set_read_workspace_size(2 * kIoUringStagingAlign);
+  EXPECT_EQ(IoUringRing::kReadWorkspaceUnavailable,
+            ring.submit_reads(file.fd(), reads.data(), reads.size(),
+                              []() noexcept { return false; }));
+  EXPECT_FALSE(ring.has_pending_reads());
   EXPECT_EQ(before, pool.external_used());
-  using Pending = MemoryLimitPool::PendingAllocation;
-  const auto room = [&] {
-    return pool.capacity() - std::max(pool.used(), pool.committed());
-  };
-  {
-    Pending pressure(pool, Pending::Kind::kLockedExternal);
-    ASSERT_TRUE(pressure.reserve(room()));
-    EXPECT_NE(0, ring.execute(file.fd(), reads.data(), reads.size()));
-    EXPECT_NE(0, ring.submit_reads(file.fd(), reads.data(), reads.size()));
-    EXPECT_FALSE(ring.has_pending_reads());
-  }
   ASSERT_EQ(0, ring.submit_reads(file.fd(), reads.data(), reads.size()));
   uint32_t indices[2]{};
   ASSERT_EQ(2, ring.get_completed_reads(2, indices, 2));
-  EXPECT_GT(pool.external_used(), before);
-  {
-    Pending pressure(pool, Pending::Kind::kLockedExternal);
-    ASSERT_TRUE(pressure.reserve(room()));
-    ASSERT_EQ(0, ring.execute(file.fd(), reads.data(), reads.size()));
-    output.fill(0);
-    ASSERT_EQ(0, ring.submit_reads(file.fd(), reads.data(), reads.size()));
-    ASSERT_EQ(1, ring.get_completed_reads(1, indices, 1));
-    ring.release_read_workspace();
-    EXPECT_FALSE(ring.has_pending_reads());
-    EXPECT_EQ(0x51, output.front());
-    EXPECT_EQ(0, output.back());
-  }
   EXPECT_EQ(before, pool.external_used());
 }
 
-TEST_F(IoUringLoaderTest, SearchCompletesInSmallerBatchesWithAdmittedStaging) {
+TEST_F(IoUringLoaderTest, SearchReleasesStagingAfterSmallerBatches) {
   TemporaryFile file;
   ASSERT_GE(file.fd(), 0);
   IoUringStagingTestPeer fake(file.fd(), false);
@@ -259,17 +238,21 @@ TEST_F(IoUringLoaderTest, SearchCompletesInSmallerBatchesWithAdmittedStaging) {
       {kBlockSize, kBlockSize, output.data() + kBlockSize},
   }};
   auto &ring = fake.ring;
-  ASSERT_TRUE(
-      ring.prepare_search_read(kIoUringStagingAlign, kIoUringStagingAlign));
   auto &pool = MemoryLimitPool::get_instance();
   using Pending = MemoryLimitPool::PendingAllocation;
   Pending pressure(pool, Pending::Kind::kLockedExternal);
-  ASSERT_TRUE(pressure.reserve(pool.capacity() -
-                               std::max(pool.used(), pool.committed())));
-  ASSERT_EQ(0, ring.execute(file.fd(), reads.data(), reads.size()));
+  const size_t remaining =
+      pool.capacity() - std::max(pool.used(), pool.committed());
+  const auto bytes = BudgetedMappedBuffer::mapping_size(kIoUringStagingAlign);
+  ASSERT_GT(remaining, bytes);
+  ASSERT_TRUE(pressure.reserve(remaining - bytes));
+  const size_t before = pool.external_used();
+  size_t completed = 0;
+  ASSERT_EQ(0, ring.execute(file.fd(), reads.data(), reads.size(), &completed));
+  EXPECT_EQ(reads.size(), completed);
+  EXPECT_EQ(before, pool.external_used());
   EXPECT_TRUE(std::all_of(output.begin(), output.end(),
                           [](char v) { return v == 0x51; }));
-  ring.release_read_workspace();
 }
 
 TEST(IoUringStagingTest, AmbiguousWriteCompletionKeepsStagingCharged) {

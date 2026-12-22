@@ -318,16 +318,6 @@ int setup_io_ctx(IOContext &ctx) {
   return setup_io_ctx(ctx, /*report_failure=*/true);
 }
 
-static void set_search_workspace(IOContext ctx, size_t bytes) {
-#if defined(__linux__) && !defined(__ANDROID__)
-  if (bytes && ctx && ctx->type == ailego::IOBackendType::kIoUring)
-    ctx->ring.set_read_workspace_size(bytes);
-#else
-  (void)ctx;
-  (void)bytes;
-#endif
-}
-
 static int prepare_bypass_read_context(IOContext &ctx) {
   if (ctx) return 0;
 #if !defined(_WIN32) && !defined(_WIN64)
@@ -645,8 +635,7 @@ int execute_io_libaio(IoBackend &ctx, int fd,
 #if defined(__linux__) && !defined(__ANDROID__)
 bool DiskAnnReadReserve::open() {
   if (!ring_.setup(1)) return false;
-  if (!ring_.prepare_search_read(ailego::kVectorPageSize,
-                                 ailego::kVectorPageSize)) {
+  if (!ring_.ensure_staging(ailego::kVectorPageSize)) {
     close();
     return false;
   }
@@ -678,7 +667,7 @@ size_t DiskAnnReadReserve::read(int fd, const AlignedRead *requests,
       const auto len = std::min<uint64_t>(req.len - off, page_size);
       AlignedRead page(req.offset + off, len, dest + off,
                        std::min(len, expected - off));
-      if (ring_.execute(fd, &page, 1) != 0) return i;
+      if (ring_.execute_reserved_read(fd, page) != 0) return i;
     }
   }
   return count;
@@ -1179,9 +1168,10 @@ int BufferPoolAlignedFileReader::open_from_pool(const std::string &fname) {
 
 #if defined(__linux__) && !defined(__ANDROID__)
 // A search alternates graph reads and paged PQ lookups. Keep room for a
-// PQ page and its aligned read scratch before retaining optional graph I/O.
-// Actual allocations still require admission under the current pool limits.
-static bool can_retain_search_workspace(size_t bytes) {
+// PQ page and its aligned read scratch while asynchronous graph reads are in
+// flight. Actual allocations still require admission under the current pool
+// limits.
+static bool has_pq_headroom(size_t bytes) noexcept {
   const auto &budget = ailego::MemoryLimitPool::get_instance();
   size_t available = budget.capacity();
   if (!available) return true;
@@ -1192,12 +1182,15 @@ static bool can_retain_search_workspace(size_t bytes) {
   return available > pq_bytes && available - pq_bytes > bytes;
 }
 
+static bool admit_graph_io() noexcept {
+  return has_pq_headroom(0);
+}
+
 void BufferPoolAlignedFileReader::prepare_search_read_reserve() {
   if (opened_ && !pool_->writable() &&
       ailego::IOBackend::Instance().available() ==
           ailego::IOBackendType::kIoUring &&
-      can_retain_search_workspace(ailego::kVectorPageSize) &&
-      read_reserve_.open())
+      has_pq_headroom(ailego::kVectorPageSize) && read_reserve_.open())
     bypass_reader_.read_reserve_ = &read_reserve_;
 }
 #endif
@@ -1227,17 +1220,6 @@ static bool admit_graph_page(ailego::VecBufferPool &pool,
 
 int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
                                       IOContext &ctx, bool /*async*/) {
-  return read_for_search(read_reqs, ctx, 0);
-}
-
-int BufferPoolAlignedFileReader::read_for_search(
-    std::vector<AlignedRead> &read_reqs, IOContext &ctx,
-    size_t workspace_bytes) {
-#if defined(__linux__) && !defined(__ANDROID__)
-  if (workspace_bytes && (!ctx || !ctx->ring.has_read_workspace()) &&
-      !can_retain_search_workspace(workspace_bytes))
-    workspace_bytes = 0;
-#endif
   if (!pool_ || !opened_) {
     LOG_ERROR("BufferPoolAlignedFileReader: backing file is not open");
     return IndexError_Runtime;
@@ -1300,7 +1282,6 @@ int BufferPoolAlignedFileReader::read_for_search(
     if (!pool_->cache_enabled()) {
       const int status = prepare_bypass_read_context(ctx);
       if (status != 0) return status;
-      set_search_workspace(ctx, workspace_bytes);
       return bypass();
     }
 
@@ -1544,7 +1525,6 @@ int BufferPoolAlignedFileReader::read_for_search(
     if (!bypass_requests.empty()) {
       const int status = prepare_bypass_read_context(ctx);
       if (status != 0) return status;
-      set_search_workspace(ctx, workspace_bytes);
       const int read_ret = bypass_reader_.read(bypass_requests, ctx);
       if (read_ret != 0) {
         return read_ret;
@@ -1582,9 +1562,6 @@ struct BufferReadBatch {
   std::shared_ptr<ailego::VecBufferPool> pool;
   const BufferPoolAlignedFileReader *owner{nullptr};
   PendingBatch native;
-#if defined(__linux__) && !defined(__ANDROID__)
-  size_t reusable_pages{0};
-#endif
   struct Page {
     ailego::block_id_t id;
     char *destination;
@@ -1708,19 +1685,12 @@ bool BufferPoolAlignedFileReader::try_submit_cached_nodes(
   return true;
 }
 
-int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
-                                        std::vector<AlignedRead> &requests,
-                                        IOContext &ctx) {
-  return submit_for_search(batch, requests, ctx, 0);
-}
-
 #if defined(__linux__) && !defined(__ANDROID__)
 // The caller validated read-only, disjoint, full-page destinations and bounded
 // the total number of pages. A plan allocation may have just been denied:
 // use the caller's destinations and a bounded list of cold pages.
 int BufferPoolAlignedFileReader::read_without_admission(
-    const std::vector<AlignedRead> &requests, IOContext &ctx,
-    size_t workspace_bytes) {
+    const std::vector<AlignedRead> &requests, IOContext &ctx) {
   const size_t page_size = ailego::kVectorPageSize;
   std::array<AlignedRead, MAX_IO_DEPTH> cold;
   size_t count = 0;
@@ -1755,7 +1725,6 @@ int BufferPoolAlignedFileReader::read_without_admission(
     }
   }
   if (!count) return 0;
-  set_search_workspace(ctx, workspace_bytes);
   const int ret = bypass_reader_.read_batch(cold.data(), count, ctx);
   if (ret != 0) return ret;
   pool_->record_bypass_read(count * page_size, count);
@@ -1765,9 +1734,9 @@ int BufferPoolAlignedFileReader::read_without_admission(
 }
 #endif
 
-int BufferPoolAlignedFileReader::submit_for_search(
-    PendingBatch &batch, std::vector<AlignedRead> &requests, IOContext &ctx,
-    size_t workspace_bytes) {
+int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
+                                        std::vector<AlignedRead> &requests,
+                                        IOContext &ctx) {
   if (batch.has_async_requests()) return IndexError_InvalidArgument;
 #if defined(__linux__) && !defined(__ANDROID__)
   if (ctx && (ctx->aio_active || ctx->ring.has_pending_reads()))
@@ -1830,32 +1799,14 @@ int BufferPoolAlignedFileReader::submit_for_search(
     return ret;
   };
   const auto synchronous = [&] {
-    return complete_synchronously(
-        read_for_search(requests, ctx, workspace_bytes));
+    return complete_synchronously(read(requests, ctx));
   };
   if (!can_submit || occurrences > MAX_IO_DEPTH) return synchronous();
-#if defined(__linux__) && !defined(__ANDROID__)
-  const bool search = workspace_bytes != 0;
-  // Account for plan growth and ring staging before taking any page claims.
-  // libaio allocates its staging later, once the actual reads are known.
-  const auto admit_plan = [&](size_t bytes, size_t batch_bytes, size_t slots) {
-    if (!bytes) return true;
-    const bool ring = ctx && ctx->type == ailego::IOBackendType::kIoUring;
-    if ((!ring || ctx->ring.prepare_search_read(bytes, batch_bytes, slots)) &&
-        can_retain_search_workspace(0))
-      return true;
-    if (ring) ctx->ring.release_read_workspace();
-    workspace_bytes = 0;
-    return false;
-  };
-#endif
   if (!pool_->cache_enabled()) {
 #if defined(__linux__) && !defined(__ANDROID__)
     const int status = prepare_bypass_read_context(ctx);
     if (status != 0) return status;
-    if (!ctx || ctx->type == ailego::IOBackendType::kPread ||
-        (workspace_bytes && !ctx->ring.has_read_workspace() &&
-         !can_retain_search_workspace(workspace_bytes)))
+    if (!ctx || ctx->type == ailego::IOBackendType::kPread || !admit_graph_io())
       return synchronous();
 
     // Keep request lengths for accounting and retry after the caller drops
@@ -1873,12 +1824,12 @@ int BufferPoolAlignedFileReader::submit_for_search(
       plan.reset();
       return synchronous();
     }
-    if (!admit_plan(workspace_bytes, occurrences * unit, plan->reads.size())) {
+    if (!admit_graph_io()) {
       plan.reset();
       return synchronous();
     }
-    const int ret = bypass_reader_.submit_impl(
-        plan->native, plan->reads, ctx, /*plan_owns_requests=*/true, search);
+    const int ret = bypass_reader_.submit_impl(plan->native, plan->reads, ctx,
+                                               /*buffer_pool=*/true);
     if (ret != 0) return ret;
     if (plan->native.used_pread) {
       for (const auto &req : requests) pool_->record_bypass_read(req.len);
@@ -1933,35 +1884,11 @@ int BufferPoolAlignedFileReader::submit_for_search(
   }
 #if defined(__linux__) && !defined(__ANDROID__)
   const auto read_under_pressure = [&] {
-    return complete_synchronously(
-        read_without_admission(requests, ctx, workspace_bytes));
+    return complete_synchronously(read_without_admission(requests, ctx));
   };
-  if (search) {
-    if (!batch.idle_buffer && (!ctx || !ctx->ring.has_read_workspace()) &&
-        !can_retain_search_workspace(workspace_bytes)) {
-      // A full beam is optional. Smaller frontiers can still submit I/O
-      // and admit hot pages without retaining a plan or staging across hops.
-      workspace_bytes = 0;
-      // A miss needs at least one page. Count distinct misses below.
-      if (!can_retain_search_workspace(unit)) return read_under_pressure();
-    }
-    if (!ctx && setup_io_ctx(ctx, /*report_failure=*/false) != 0)
-      return read_under_pressure();
-  } else if ((ctx && ctx->type == ailego::IOBackendType::kPread) ||
-             (!ctx &&
-              pool_->io_backend_type() == ailego::IOBackendType::kPread)) {
-    return synchronous();
-  }
-  // A one-batch reservation lives until completion, or only until this
-  // function returns if no I/O was submitted.
-  const auto release_transient = ailego::ScopeGuard::Make([&] {
-    if (!search || workspace_bytes || !ctx || !ctx->ring.has_read_workspace())
-      return;
-    if (ctx->ring.has_pending_reads())
-      ctx->ring.set_read_workspace_size(0);
-    else
-      ctx->ring.release_read_workspace();
-  });
+  if (!has_pq_headroom(page_size) ||
+      (!ctx && setup_io_ctx(ctx, /*report_failure=*/false) != 0))
+    return read_under_pressure();
 #elif !defined(_WIN32) && !defined(_WIN64)
   // In particular, preserve Darwin's native batched cache loader instead of
   // replacing it with the portable file reader's scalar pread fallback.
@@ -1971,34 +1898,22 @@ int BufferPoolAlignedFileReader::submit_for_search(
   try {
     // Overlap is optional. Do not wait for cache capacity that a
     // synchronous read can bypass.
-#if defined(__linux__) && !defined(__ANDROID__)
-    plan = std::move(batch.idle_buffer);
-    if (plan &&
-        (!workspace_bytes || plan.use_count() != 1 || plan->pool != pool_ ||
-         plan->owner != this || plan->reusable_pages < occurrences))
-      plan.reset();
-#endif
-    if (!plan) {
-      plan = std::allocate_shared<BufferReadBatch>(
-          ailego::OptionalBudgetedAllocator<BufferReadBatch>{});
-      plan->pool = pool_;
-      plan->owner = this;
-      plan->pages.reserve(occurrences);
-      plan->pieces.reserve(occurrences);
-      plan->order.reserve(occurrences);
-      plan->ends.reserve(occurrences);
-      plan->ready.reserve(occurrences);
-      plan->remaining.reserve(occurrences);
-#if defined(__linux__) && !defined(__ANDROID__)
-      if (workspace_bytes) plan->reusable_pages = occurrences;
-#endif
-      plan->io_memory.add_for_allocation<false>(
-          occurrences * sizeof(AlignedRead),
-          [&] { plan->reads.reserve(occurrences); });
-      plan->io_memory.add_for_allocation<false>(
-          occurrences * sizeof(uint32_t),
-          [&] { plan->completed.reserve(occurrences); });
-    }
+    plan = std::allocate_shared<BufferReadBatch>(
+        ailego::OptionalBudgetedAllocator<BufferReadBatch>{});
+    plan->pool = pool_;
+    plan->owner = this;
+    plan->pages.reserve(occurrences);
+    plan->pieces.reserve(occurrences);
+    plan->order.reserve(occurrences);
+    plan->ends.reserve(occurrences);
+    plan->ready.reserve(occurrences);
+    plan->remaining.reserve(occurrences);
+    plan->io_memory.add_for_allocation<false>(
+        occurrences * sizeof(AlignedRead),
+        [&] { plan->reads.reserve(occurrences); });
+    plan->io_memory.add_for_allocation<false>(
+        occurrences * sizeof(uint32_t),
+        [&] { plan->completed.reserve(occurrences); });
     plan->remaining.resize(requests.size());
     for (size_t r = 0; r < requests.size(); ++r) {
       const auto &request = requests[r];
@@ -2025,20 +1940,9 @@ int BufferPoolAlignedFileReader::submit_for_search(
       }
     }
 #if defined(__linux__) && !defined(__ANDROID__)
-    // Each distinct cold page needs staging and at most one SQE, even when
-    // several nodes in the frontier share that page.
-    if (search && !plan->order.empty()) {
-      const size_t cold_pages = plan->order.size();
-      const size_t batch_bytes = cold_pages * page_size;
-      if (!workspace_bytes ||
-          !admit_plan(workspace_bytes, batch_bytes, cold_pages)) {
-        plan->reusable_pages = 0;
-        if (!can_retain_search_workspace(batch_bytes) ||
-            !admit_plan(batch_bytes, batch_bytes, cold_pages)) {
-          plan.reset();
-          return read_under_pressure();
-        }
-      }
+    if (!admit_graph_io()) {
+      plan.reset();
+      return read_under_pressure();
     }
 #endif
     for (const size_t index : plan->order) {
@@ -2054,12 +1958,11 @@ int BufferPoolAlignedFileReader::submit_for_search(
 #if defined(__linux__) && !defined(__ANDROID__)
     // A cache claim can also allocate a slab header. Drop the plan before
     // returning to PQ scoring if that consumed the remaining headroom.
-    if (search && !can_retain_search_workspace(0)) {
+    if (!admit_graph_io()) {
       plan.reset();
-      workspace_bytes = 0;
       IOContext pread_ctx = nullptr;
       return complete_synchronously(
-          read_without_admission(requests, pread_ctx, 0));
+          read_without_admission(requests, pread_ctx));
     }
 #endif
     // Preserve result/comparison order while presenting scattered cold pages
@@ -2089,13 +1992,10 @@ int BufferPoolAlignedFileReader::submit_for_search(
   } catch (const std::bad_alloc &) {
     plan.reset();
 #if defined(__linux__) && !defined(__ANDROID__)
-    if (search) {
-      // Plan growth can fail before admit_plan rechecks an idle workspace.
-      workspace_bytes = 0;
-      return read_under_pressure();
-    }
-#endif
+    return read_under_pressure();
+#else
     return synchronous();
+#endif
   }
   if (!plan->reads.empty()) {
     if (!ctx && setup_io_ctx(ctx, /*report_failure=*/false) != 0) {
@@ -2117,8 +2017,8 @@ int BufferPoolAlignedFileReader::submit_for_search(
     }
     pool_->record_bypass_recheck(rechecked, 0);
 #if defined(__linux__) && !defined(__ANDROID__)
-    const int ret = bypass_reader_.submit_impl(
-        plan->native, plan->reads, ctx, /*plan_owns_requests=*/true, search);
+    const int ret = bypass_reader_.submit_impl(plan->native, plan->reads, ctx,
+                                               /*buffer_pool=*/true);
 #else
     const int ret = bypass_reader_.submit(plan->native, plan->reads, ctx);
 #endif
@@ -2200,22 +2100,7 @@ int BufferPoolAlignedFileReader::get_completed(
   completed_indices.assign(plan->ready.begin(), plan->ready.end());
   plan->ready.clear();
   batch.n_reaped += completed_indices.size();
-  if (batch.n_reaped == batch.n_submitted) {
-#if defined(__linux__) && !defined(__ANDROID__)
-    if (plan->reusable_pages && plan.use_count() == 2 &&
-        can_retain_search_workspace(0)) {
-      plan->pages.clear();
-      plan->pieces.clear();
-      plan->remaining.clear();
-      plan->order.clear();
-      plan->ends.clear();
-      plan->reads.clear();
-      plan->completed.clear();
-      batch.idle_buffer = std::move(batch.buffer);
-    }
-#endif
-    batch.buffer.reset();
-  }
+  if (batch.n_reaped == batch.n_submitted) batch.buffer.reset();
   return completed_indices.size();
 }
 
@@ -2228,14 +2113,12 @@ void BufferPoolAlignedFileReader::release_io_ctx(IOContext &ctx) {
 int LinuxAlignedFileReader::submit(PendingBatch &batch,
                                    std::vector<AlignedRead> &read_reqs,
                                    IOContext &ctx) {
-  return submit_impl(batch, read_reqs, ctx, /*plan_owns_requests=*/false,
-                     /*preserve_pq_headroom=*/false);
+  return submit_impl(batch, read_reqs, ctx, /*buffer_pool=*/false);
 }
 
 int LinuxAlignedFileReader::submit_impl(PendingBatch &batch,
                                         std::vector<AlignedRead> &read_reqs,
-                                        IOContext &ctx, bool plan_owns_requests,
-                                        bool preserve_pq_headroom) {
+                                        IOContext &ctx, bool buffer_pool) {
   if ((ctx && (ctx->aio_active || ctx->ring.has_pending_reads())) ||
       batch.has_async_requests())
     return IndexError_InvalidArgument;
@@ -2273,25 +2156,26 @@ int LinuxAlignedFileReader::submit_impl(PendingBatch &batch,
     return read_synchronously();
 
   if (ctx->type == ailego::IOBackendType::kIoUring) {
-    const bool search = ctx->ring.has_read_workspace();
-    if (n_ops > ailego::kIoUringMaxBatch) return read_synchronously(search);
-    if (!plan_owns_requests) {
+    if (n_ops > ailego::kIoUringMaxBatch)
+      return read_synchronously(buffer_pool);
+    if (!buffer_pool) {
       try {
         batch.ring_reads.assign(read_reqs.begin(), read_reqs.end());
       } catch (const std::bad_alloc &) {
-        return read_synchronously(search);
+        return read_synchronously(buffer_pool);
       }
     }
     const int ret =
-        ctx->ring.submit_reads(file_desc, read_reqs.data(), read_reqs.size());
+        ctx->ring.submit_reads(file_desc, read_reqs.data(), read_reqs.size(),
+                               buffer_pool ? admit_graph_io : nullptr);
     if (ret != 0) {
       batch.ring_reads.clear();
-      if (search && ret == ailego::IoUringRing::kReadWorkspaceUnavailable)
+      if (buffer_pool && ret == ailego::IoUringRing::kReadWorkspaceUnavailable)
         return read_synchronously(true);
       LOG_WARN("submit: io_uring submission failed; falling back to pread");
       return read_synchronously();
     }
-    batch.plan_ring_reads = plan_owns_requests ? read_reqs.data() : nullptr;
+    batch.plan_ring_reads = buffer_pool ? read_reqs.data() : nullptr;
     ctx->ring_batch = &batch;
     batch.n_submitted = n_ops;
     return 0;
@@ -2301,7 +2185,7 @@ int LinuxAlignedFileReader::submit_impl(PendingBatch &batch,
     return read_synchronously();
   // The search can start scoring PQ codes on the first completion, while
   // libaio still owns the entire batch. Release all optional storage before
-  // falling back, including descriptor capacity in a reusable plan.
+  // falling back, including descriptor capacity in the pending batch.
   const auto fallback = [&] {
     finish_libaio_reads(*ctx);
     decltype(batch.cbs)().swap(batch.cbs);
@@ -2320,7 +2204,7 @@ int LinuxAlignedFileReader::submit_impl(PendingBatch &batch,
   }
 
   if (!prepare_libaio_staging(*ctx, read_reqs.data(), n_ops) ||
-      (preserve_pq_headroom && !can_retain_search_workspace(0)))
+      (buffer_pool && !admit_graph_io()))
     return fallback();
   size_t offset = 0;
   for (uint32_t j = 0; j < n_ops; ++j) {

@@ -645,7 +645,6 @@ TEST(DiskAnnFileReaderTest, ReservedRingReadsColdPagesAtZeroHeadroom) {
   ASSERT_EQ(0, pool.init(4 << 20));
   ailego::IoUringRing primary;
   if (!primary.setup(2)) GTEST_SKIP() << "io_uring unavailable";
-  primary.set_read_workspace_size(3 * page);
   const auto initial = rss.external_used();
   DiskAnnReadReserve reserve;
   ASSERT_TRUE(reserve.open());
@@ -658,8 +657,10 @@ TEST(DiskAnnFileReaderTest, ReservedRingReadsColdPagesAtZeroHeadroom) {
   });
   ASSERT_TRUE(Budget::configure_with_headroom(rss, 0));
   const AlignedRead first(0, page, dest);
+  size_t completed = 0;
   EXPECT_EQ(ailego::IoUringRing::kReadWorkspaceUnavailable,
-            primary.execute(file.fd(), &first, 1));
+            primary.execute(file.fd(), &first, 1, &completed));
+  EXPECT_EQ(0u, completed);
   ASSERT_EQ(1u, reserve.read(file.fd(), &merged, 1));
   EXPECT_EQ(0, std::memcmp(dest, source.data(), source.size()));
   EXPECT_TRUE(std::all_of(dest + source.size(), dest + 3 * page,
@@ -704,26 +705,25 @@ TEST(DiskAnnFileReaderTest, TinyPoolLeavesSpaceForPagedPqBetweenGraphReads) {
   std::vector<AlignedRead> requests{{0, page, output.get()}};
   std::vector<uint32_t> completed;
   PendingBatch batch;
-  ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 3 * page));
+  ASSERT_EQ(0, reader.submit(batch, requests, ctx));
   ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
   EXPECT_EQ(0, std::memcmp(data.data(), output.get(), page));
-  EXPECT_FALSE(batch.idle_buffer);
+  EXPECT_FALSE(batch.buffer);
   EXPECT_EQ(before, budget.available());
 
-  // A one-page frontier fits now, even though the full beam does not.
+  // A one-page frontier fits now.
   // Repeated misses must still get a chance to enter the cache.
   budget.release_external(13 * page);
   pressure -= 13 * page;
   for (int i = 0; i < 3; ++i) {
-    ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 32 * page));
+    ASSERT_EQ(0, reader.submit(batch, requests, ctx));
     ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
-    EXPECT_FALSE(batch.idle_buffer);
+    EXPECT_FALSE(batch.buffer);
   }
   EXPECT_TRUE(pool->is_page_resident(0));
 }
 
-TEST(DiskAnnFileReaderTest,
-     SearchReusesCompletedPlanAndBypassesAtZeroHeadroom) {
+TEST(DiskAnnFileReaderTest, SearchBypassesAtZeroHeadroom) {
   namespace ailego = zvec::ailego;
   using Budget = ailego::QueueResidentSampleTestPeer;
   const size_t page = ailego::kVectorPageSize;
@@ -757,20 +757,16 @@ TEST(DiskAnnFileReaderTest,
   completed.reserve(3);
   auto read = [&](PendingBatch &batch) {
     std::memset(out, 0, 3 * page);
-    ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 3 * page));
+    ASSERT_EQ(0, reader.submit(batch, requests, ctx));
     ASSERT_EQ(3, reader.get_completed(batch, ctx, 3, completed));
     std::sort(completed.begin(), completed.end());
     EXPECT_EQ((std::vector<uint32_t>{0, 1, 2}), completed);
     for (const auto &req : requests)
       EXPECT_EQ(0, std::memcmp(req.buf, source.data() + req.offset, req.len));
   };
-  PendingBatch reuse;
-  ASSERT_NO_FATAL_FAILURE(read(reuse));
-  const auto *plan = reuse.idle_buffer.get();
-  ASSERT_NE(nullptr, plan);
-  requests[1].offset = requests[2].offset = 2 * page;
-  ASSERT_NO_FATAL_FAILURE(read(reuse));
-  EXPECT_EQ(plan, reuse.idle_buffer.get());
+  PendingBatch batch;
+  ASSERT_NO_FATAL_FAILURE(read(batch));
+  EXPECT_FALSE(batch.buffer);
 
   const auto hot = ailego::block_id_t{0};
   ASSERT_NE(nullptr, pool->acquire_buffer(hot));
@@ -782,11 +778,10 @@ TEST(DiskAnnFileReaderTest,
     if (running) Budget::resume_background(rss);
   });
   ASSERT_TRUE(Budget::configure_with_headroom(rss, 0));
-  PendingBatch denied;
   requests[1].offset = requests[2].offset = 4 * page;
   const auto before = pool->stats();
-  ASSERT_NO_FATAL_FAILURE(read(denied));
-  EXPECT_FALSE(denied.idle_buffer);
+  ASSERT_NO_FATAL_FAILURE(read(batch));
+  EXPECT_FALSE(batch.buffer);
   EXPECT_EQ(page, pool->stats().bypass_bytes - before.bypass_bytes);
 }
 #endif

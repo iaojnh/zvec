@@ -61,56 +61,18 @@ bool IoUringRing::has_pending_reads() const {
   return async_reads_ != nullptr;
 }
 
-bool IoUringRing::prepare_read_staging(size_t bytes) {
-  if (!staging_ && read_workspace_size_ > bytes &&
-      ensure_staging(read_workspace_size_)) {
-    return true;
-  }
-  return ensure_staging(bytes);
-}
-
-void IoUringRing::finish_read_batch() {
-  if (read_workspace_size_) {
-    async_reads_->slots.clear();
-    async_reads_->submitted = async_reads_->completed = 0;
-    idle_reads_ = std::move(async_reads_);
-  } else {
-    async_reads_.reset();
-    release_staging();
-  }
-}
-
-void IoUringRing::release_read_workspace() {
-  if (!read_workspace_size_) return;
-  read_workspace_size_ = 0;
-  cancel_reads();
-  idle_reads_.reset();
-  release_staging();
-}
-
-bool IoUringRing::reserve_read_slots(size_t count) try {
-  if (!idle_reads_) {
-    MemoryReservation memory;
-    memory.add_for_allocation<false>(sizeof(AsyncReads), [&] {
-      idle_reads_ = std::make_unique<AsyncReads>();
-    });
-    idle_reads_->memory.swap(memory);
-  }
-  idle_reads_->slots.reserve(count);
-  return true;
-} catch (const std::bad_alloc &) {
-  idle_reads_.reset();
-  return false;
-}
-
-int IoUringRing::submit_reads(int fd, const IoUringRead *reads, size_t count) {
+int IoUringRing::submit_reads(int fd, const IoUringRead *reads, size_t count,
+                              bool (*admit)() noexcept) {
   if (async_reads_ || !is_valid() || !reads || count == 0 ||
       count > std::min<size_t>(sq_entries_, kIoUringMaxBatch))
     return -1;
   try {
-    if (!reserve_read_slots(count))
-      return has_read_workspace() ? kReadWorkspaceUnavailable : -1;
-    auto state = std::move(idle_reads_);
+    MemoryReservation memory;
+    std::unique_ptr<AsyncReads> state;
+    memory.add_for_allocation<false>(
+        sizeof(AsyncReads), [&] { state = std::make_unique<AsyncReads>(); });
+    state->memory.swap(memory);
+    state->slots.reserve(count);
     size_t bytes = 0;
     for (size_t i = 0; i < count; ++i) {
       const auto &read = reads[i];
@@ -125,8 +87,11 @@ int IoUringRing::submit_reads(int fd, const IoUringRead *reads, size_t count) {
       state->slots.push_back({read, bytes, false});
       bytes += size;
     }
-    if (!prepare_read_staging(bytes))
-      return has_read_workspace() ? kReadWorkspaceUnavailable : -1;
+    if (!ensure_staging(bytes)) return admit ? kReadWorkspaceUnavailable : -1;
+    if (admit && !admit()) {
+      release_staging();
+      return kReadWorkspaceUnavailable;
+    }
     const unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_ACQUIRE);
     const unsigned mask = *sq_ring_mask_;
     for (size_t i = 0; i < count; ++i) {
@@ -164,7 +129,7 @@ int IoUringRing::submit_reads(int fd, const IoUringRead *reads, size_t count) {
     }
     return 0;
   } catch (const std::bad_alloc &) {
-    return has_read_workspace() ? kReadWorkspaceUnavailable : -1;
+    return admit ? kReadWorkspaceUnavailable : -1;
   }
 }
 
@@ -208,7 +173,8 @@ int IoUringRing::reap_reads(size_t minimum, uint32_t *indices, size_t capacity,
       indices[count++] = id;
     }
     if (state.completed == state.submitted) {
-      finish_read_batch();
+      async_reads_.reset();
+      release_staging();
       return static_cast<int>(count);
     }
     if (count >= minimum) return static_cast<int>(count);
@@ -233,7 +199,8 @@ void IoUringRing::cancel_reads() {
   size_t retries = 0;
   while (async_reads_) {
     if (async_reads_->completed == async_reads_->submitted) {
-      finish_read_batch();
+      async_reads_.reset();
+      release_staging();
       break;
     }
     if (reap_reads(1, discarded.data(), discarded.size(), false) >= 0) continue;
@@ -425,9 +392,7 @@ IoUringRing::SetupResult IoUringRing::map_control_regions(
 }
 
 void IoUringRing::teardown() {
-  read_workspace_size_ = 0;
   cancel_reads();
-  idle_reads_.reset();
   const auto release_region = [](void *region, size_t size,
                                  ProcessRssBudget::MaterializationStamp stamp) {
     if (!region) return;
@@ -534,11 +499,14 @@ int IoUringRing::execute(int fd, const IoUringRead *read_reqs, size_t count,
                          size_t *completed_prefix) {
   if (completed_prefix) *completed_prefix = 0;
   if (async_reads_) return -1;
-  auto release = ScopeGuard::Make([&] {
-    if (!read_workspace_size_) release_staging();
-  });
+  auto release = ScopeGuard::Make([&] { release_staging(); });
   const int ret = execute_impl(fd, read_reqs, nullptr, count, completed_prefix);
   return ret == kQuarantined ? -1 : ret;
+}
+
+int IoUringRing::execute_reserved_read(int fd, const IoUringRead &read) {
+  if (!staging_ || read.len > staging_size_) return -1;
+  return execute_impl(fd, &read, nullptr, 1) == 0 ? 0 : -1;
 }
 
 int IoUringRing::execute_writes(int fd, const IoUringWrite *write_reqs,
@@ -604,9 +572,8 @@ int IoUringRing::execute_impl(int fd, const IoUringRead *read_reqs,
       slot_offsets[j] = staging_bytes;
       staging_bytes += aligned_len;
     }
-    if (!(is_write ? ensure_staging(staging_bytes)
-                   : prepare_read_staging(staging_bytes))) {
-      if (is_write || !has_read_workspace()) return -1;
+    if (!ensure_staging(staging_bytes)) {
+      if (is_write || !completed_prefix) return -1;
       // No SQEs have been published. Keep a smaller search batch on the ring
       // when its staging can fit, then use that width for subsequent chunks.
       do {

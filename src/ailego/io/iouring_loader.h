@@ -111,20 +111,9 @@ class IoUringRing {
   // the ring is quiesced (the old pool is freed here).  In iouring_loader.cc.
   bool ensure_staging(size_t bytes);
 
-  // Keep admitted read backing across batches of one bounded search.
-  void set_read_workspace_size(size_t bytes) {
-    read_workspace_size_ = bytes;
-  }
-  bool prepare_search_read(size_t workspace_bytes, size_t batch_bytes,
-                           size_t slots = 0) {
-    set_read_workspace_size(workspace_bytes);
-    return prepare_read_staging(batch_bytes) &&
-           (!slots || reserve_read_slots(slots));
-  }
-  bool has_read_workspace() const {
-    return read_workspace_size_ != 0;
-  }
-  void release_read_workspace();
+  // A separate single-slot fallback ring owns a fixed, preallocated page.
+  // Never grow it or retain staging on the normal batch path.
+  int execute_reserved_read(int fd, const IoUringRead &read);
 
   // Take ownership of an existing metadata reservation for writeback staging.
   // Must be called before staging allocation. No second charge is taken.
@@ -161,7 +150,10 @@ class IoUringRing {
   // One bounded batch may remain in flight while the caller computes.
   // Requests are copied and the kernel only sees charged ring-owned staging.
   // Destinations must remain alive until completion or cancel_reads().
-  int submit_reads(int fd, const IoUringRead *reads, size_t count);
+  // An optional admission check runs after charging the batch and before
+  // publishing SQEs. A refused batch releases its storage immediately.
+  int submit_reads(int fd, const IoUringRead *reads, size_t count,
+                   bool (*admit)() noexcept = nullptr);
   int get_completed_reads(size_t minimum, uint32_t *indices, size_t capacity);
   void cancel_reads();
   bool has_pending_reads() const;
@@ -187,11 +179,6 @@ class IoUringRing {
                    size_t *completed_prefix = nullptr);
   struct AsyncReads;
   std::unique_ptr<AsyncReads> async_reads_;
-  std::unique_ptr<AsyncReads> idle_reads_;
-  size_t read_workspace_size_{0};
-  void finish_read_batch();
-  bool reserve_read_slots(size_t count);
-  bool prepare_read_staging(size_t bytes);
   int reap_reads(size_t minimum, uint32_t *indices, size_t capacity,
                  bool deliver);
   int enter(unsigned submit, unsigned minimum, unsigned flags);
