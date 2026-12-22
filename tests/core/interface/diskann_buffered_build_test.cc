@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +28,7 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
+#include <zvec/ailego/logger/logger.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
@@ -454,6 +456,66 @@ TEST_F(DiskAnnBufferedBuildTest, MergeReportsRssRefusalAndRetries) {
   ASSERT_NO_FATAL_FAILURE(fetch_all(target, values, dimension, false));
   ASSERT_EQ(0, target->close());
   ASSERT_EQ(0, source->close());
+}
+
+TEST_F(DiskAnnBufferedBuildTest, PruneLogFailureDiscardsGraphButKeepsInput) {
+  struct FaultLogger : ailego::Logger {
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      if (std::strcmp(format, "Start final cleanup..") == 0) {
+        // Deny the prune worker's visit filter after the graph is built.
+        EXPECT_TRUE(pool.configure_process_rss_limit(1));
+      } else if (std::strcmp(format, "Failed to initialize prune context") ==
+                 0) {
+        EXPECT_TRUE(pool.configure_process_rss_limit(previous_limit));
+        injected = true;
+        throw std::bad_alloc();
+      }
+    }
+    const size_t previous_limit =
+        ailego::MemoryLimitPool::get_instance().process_rss_limit();
+    bool injected{false};
+  };
+  constexpr uint32_t dim = 32;
+  auto inspected = std::make_shared<InspectableBufferedDiskAnn>();
+  ASSERT_EQ(0, inspected->initialize(*BuildParam(false, dim)));
+  Index::Pointer index = inspected;
+  const auto path = directory_ / "prune-retry.index";
+  ASSERT_EQ(0, index->open(path.string(),
+                           {StorageOptions::StorageType::kBufferPool, true}));
+  const auto values = BuildValues(kDocCount, dim);
+  ASSERT_NO_FATAL_FAILURE(add_all(index, values, dim));
+  {
+    auto fault = std::make_shared<FaultLogger>();
+    auto previous = ailego::LoggerBroker::Register(fault);
+    int level = ailego::Logger::LEVEL_DEBUG;
+    while (level < ailego::Logger::LEVEL_FATAL &&
+           !ailego::LoggerBroker::IsLevelEnabled(level))
+      ++level;
+    auto restore = ailego::ScopeGuard::Make([&] {
+      ailego::LoggerBroker::SetLevel(level);
+      ailego::LoggerBroker::Register(std::move(previous));
+      EXPECT_TRUE(
+          ailego::MemoryLimitPool::get_instance().configure_process_rss_limit(
+              fault->previous_limit));
+    });
+    ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+    EXPECT_EQ(core::IndexError_NoMemory, index->train());
+    EXPECT_TRUE(fault->injected);
+  }
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_FALSE(inspected->builder());
+  EXPECT_TRUE(scratch_directories().empty());
+  EXPECT_EQ(kDocCount, index->get_doc_count());
+  ASSERT_EQ(0, index->train());
+  ASSERT_NO_FATAL_FAILURE(fetch_all(index, values, dim, false));
+  EXPECT_EQ(0, index->close());
 }
 
 TEST_F(DiskAnnBufferedBuildTest, InputAdmissionFailureCanRetry) {

@@ -57,6 +57,8 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
   params.get(PARAM_DISKANN_BUILDER_LIST_SIZE, &list_size_);
   params.get(PARAM_DISKANN_BUILDER_THREAD_COUNT, &build_thread_count_);
 
+  if (list_size_ == 0) return IndexError_InvalidArgument;
+
   if (build_thread_count_ == 0) {
     build_thread_count_ = std::max(1U, std::thread::hardware_concurrency());
   }
@@ -201,7 +203,6 @@ int DiskAnnBuilder::cleanup() {
   codebook_prefix_.clear();
   index_path_prefix_ = "./diskann";
   errcode_ = 0;
-  error_ = false;
   state_ = BUILD_STATE_INIT;
   return 0;
 }
@@ -395,11 +396,10 @@ int DiskAnnBuilder::build_internal(IndexThreads::Pointer threads) {
 
   {
     std::unique_lock<std::mutex> lk(mutex_);
-    while (finished.load() < entity_.doc_cnt() &&
-           !error_.load(std::memory_order_acquire)) {
+    while (finished.load() < entity_.doc_cnt() && errcode_.load() == 0) {
       cond_.wait_until(lk, std::chrono::system_clock::now() +
                                std::chrono::seconds(check_interval_secs_));
-      if (error_.load(std::memory_order_acquire)) {
+      if (errcode_.load() != 0) {
         break;
       }
       LOG_INFO("Built cnt %zu, finished percent %.3f%%",
@@ -411,9 +411,9 @@ int DiskAnnBuilder::build_internal(IndexThreads::Pointer threads) {
   // Workers still reference finished and entity_ after another worker fails.
   // Join outside mutex_: each worker locks it before notifying cond_.
   task_group->wait_finish();
-  if (error_.load(std::memory_order_acquire)) {
+  if (const int ret = errcode_.load(); ret != 0) {
     LOG_ERROR("Failed to build index while waiting finish");
-    return errcode_;
+    return ret;
   }
 
   return 0;
@@ -435,11 +435,10 @@ int DiskAnnBuilder::prune_internal(IndexThreads::Pointer threads) {
 
   {
     std::unique_lock<std::mutex> lk(mutex_);
-    while (finished.load() < entity_.doc_cnt() &&
-           !error_.load(std::memory_order_acquire)) {
+    while (finished.load() < entity_.doc_cnt() && errcode_.load() == 0) {
       cond_.wait_until(lk, std::chrono::system_clock::now() +
                                std::chrono::seconds(check_interval_secs_));
-      if (error_.load(std::memory_order_acquire)) {
+      if (errcode_.load() != 0) {
         break;
       }
       LOG_INFO("Prune cnt %zu, finished percent %.3f%%",
@@ -449,9 +448,9 @@ int DiskAnnBuilder::prune_internal(IndexThreads::Pointer threads) {
   }
 
   task_group->wait_finish();
-  if (error_.load(std::memory_order_acquire)) {
+  if (const int ret = errcode_.load(); ret != 0) {
     LOG_ERROR("Failed to prune index while waiting finish");
-    return errcode_;
+    return ret;
   }
 
   return 0;
@@ -655,9 +654,8 @@ void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
       data_quantizer_);
 
   if (ailego_unlikely(ctx == nullptr)) {
-    if (!error_.exchange(true)) {
+    if (record_error(IndexError_NoMemory)) {
       LOG_ERROR("Failed to create context");
-      errcode_ = IndexError_NoMemory;
     }
     return;
   }
@@ -666,16 +664,15 @@ void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
   int ret = ctx->init(DiskAnnContext::kBuilderContext, max_degree_,
                       pq_chunk_num_, build_meta_.element_size());
   if (ailego_unlikely(ret != 0)) {
-    if (!error_.exchange(true)) {
+    if (record_error(ret)) {
       LOG_ERROR("Failed to initialize build context");
-      errcode_ = ret;
     }
     return;
   }
   ctx->set_list_size(list_size_);
 
   for (uint64_t id = idx; id < entity_.doc_cnt(); id += step_size) {
-    if (error_.load(std::memory_order_acquire)) return;
+    if (errcode_.load() != 0) return;
     // The medoid is the initial graph seed. Its edges are supplied by the
     // other nodes' inter_insert calls. Adding the seed concurrently can
     // replace those edges with an empty list computed before they arrived.
@@ -685,9 +682,8 @@ void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
     }
     ret = algo_->add_node(id, ctx);
     if (ailego_unlikely(ret != 0)) {
-      if (!error_.exchange(true)) {
+      if (record_error(ret)) {
         LOG_ERROR("DiskAnn graph add node failed");
-        errcode_ = ret;
       }
       return;
     }
@@ -696,7 +692,7 @@ void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
   }
 } catch (const std::bad_alloc &) {
   std::lock_guard<std::mutex> latch(mutex_);
-  if (!error_.exchange(true)) errcode_ = IndexError_NoMemory;
+  record_error(IndexError_NoMemory);
   cond_.notify_one();
 }
 
@@ -713,9 +709,8 @@ void DiskAnnBuilder::do_prune(uint64_t idx, size_t step_size,
       data_quantizer_);
 
   if (ailego_unlikely(ctx == nullptr)) {
-    if (!error_.exchange(true)) {
+    if (record_error(IndexError_NoMemory)) {
       LOG_ERROR("Failed to create context");
-      errcode_ = IndexError_NoMemory;
     }
     return;
   }
@@ -724,21 +719,19 @@ void DiskAnnBuilder::do_prune(uint64_t idx, size_t step_size,
   int ret = ctx->init(DiskAnnContext::kBuilderContext, max_degree_,
                       pq_chunk_num_, build_meta_.element_size());
   if (ailego_unlikely(ret != 0)) {
-    if (!error_.exchange(true)) {
+    if (record_error(ret)) {
       LOG_ERROR("Failed to initialize prune context");
-      errcode_ = ret;
     }
     return;
   }
   ctx->set_list_size(list_size_);
 
   for (uint64_t id = idx; id < entity_.doc_cnt(); id += step_size) {
-    if (error_.load(std::memory_order_acquire)) return;
+    if (errcode_.load() != 0) return;
     ret = algo_->prune_node(id, ctx);
     if (ailego_unlikely(ret != 0)) {
-      if (!error_.exchange(true)) {
-        LOG_ERROR("DiskAnn graph add node failed");
-        errcode_ = ret;
+      if (record_error(ret)) {
+        LOG_ERROR("DiskAnn graph prune node failed");
       }
       return;
     }
@@ -747,7 +740,7 @@ void DiskAnnBuilder::do_prune(uint64_t idx, size_t step_size,
   }
 } catch (const std::bad_alloc &) {
   std::lock_guard<std::mutex> latch(mutex_);
-  if (!error_.exchange(true)) errcode_ = IndexError_NoMemory;
+  record_error(IndexError_NoMemory);
   cond_.notify_one();
 }
 
@@ -903,7 +896,7 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   }
   ret = entity_.reserve_space(holder->count(), std::move(lifetime));
   if (ret != 0) return ret;
-  error_ = false;
+  errcode_ = 0;
   while (iter->is_valid()) {
     if (iter->status() != 0) return iter->status();
     if (entity_.doc_cnt() >= holder->count()) return IndexError_Mismatch;

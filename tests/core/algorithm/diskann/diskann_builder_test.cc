@@ -72,6 +72,15 @@ void DiskAnnBuilderTest::TearDown() {
   zvec::test_util::RemoveTestPath(_dir);
 }
 
+TEST_F(DiskAnnBuilderTest, RejectsZeroBuildListSize) {
+  auto builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
+  ASSERT_NE(nullptr, builder);
+  Params params;
+  params.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 0);
+  EXPECT_EQ(IndexError_InvalidArgument,
+            builder->init(*_index_meta_ptr, params));
+}
+
 TEST_F(DiskAnnBuilderTest, TestGeneral) {
   IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
   ASSERT_NE(builder, nullptr);

@@ -80,6 +80,12 @@ class DiskAnnBuilder : public IndexBuilder {
   int build_internal(IndexThreads::Pointer threads);
   int prune_internal(IndexThreads::Pointer threads);
 
+  // Publish the first failure before logging, which can itself throw.
+  bool record_error(int code) noexcept {
+    int expected = 0;
+    return errcode_.compare_exchange_strong(expected, code);
+  }
+
   void do_build(uint64_t idx, size_t step_size,
                 std::atomic<uint64_t> *finished);
 
@@ -128,8 +134,7 @@ class DiskAnnBuilder : public IndexBuilder {
   BuildState state_{BUILD_STATE_INIT};
   Stats stats_;
 
-  int errcode_{0};
-  std::atomic_bool error_{false};
+  std::atomic<int> errcode_{0};
 
   IndexMetric::Pointer metric_{};
 

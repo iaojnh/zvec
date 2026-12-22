@@ -313,6 +313,16 @@ bool DiskAnnIndex::allow_deferred_dump_reads() const {
 int DiskAnnIndex::train() try {
   if (is_trained_) return 0;
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
+  // Only a complete graph can retry publication. On an earlier failure keep
+  // the original input, but release the partial graph and its budget now.
+  AILEGO_DEFER([&] {
+    if (build_stage_ == BuildStage::kCollecting ||
+        build_stage_ == BuildStage::kTrained) {
+      builder_.reset();
+      holder_.reset();
+      build_stage_ = BuildStage::kCollecting;
+    }
+  });
   if (buffered_input_) buffered_input_->reset_status();
   if (build_stage_ == BuildStage::kCollecting) {
     int ret = reset_builder();
@@ -328,19 +338,12 @@ int DiskAnnIndex::train() try {
   if (build_stage_ == BuildStage::kTrained) {
     const int ret = builder_->build(holder_);
     const int read_status = buffered_input_ ? buffered_input_->status() : 0;
-    if (ret != 0 || read_status != 0) {
-      // A partial graph cannot be resumed. Recreate it on the next attempt
-      // from the retained input cache.
-      build_stage_ = BuildStage::kCollecting;
-      return read_status != 0 ? read_status : ret;
-    }
+    if (read_status != 0) return read_status;
+    if (ret != 0) return ret;
     build_stage_ = BuildStage::kBuilt;
   }
   return dump_and_open();
 } catch (const std::bad_alloc &) {
-  if (build_stage_ == BuildStage::kTrained) {
-    build_stage_ = BuildStage::kCollecting;
-  }
   return core::IndexError_NoMemory;
 }
 
