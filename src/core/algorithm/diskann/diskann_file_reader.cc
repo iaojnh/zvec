@@ -1835,11 +1835,10 @@ int BufferPoolAlignedFileReader::submit_for_search(
   };
   if (!can_submit || occurrences > MAX_IO_DEPTH) return synchronous();
 #if defined(__linux__) && !defined(__ANDROID__)
-  // The initial estimate excludes plan storage. Recheck after allocating the
-  // plan and ring slots, including growth on a later frontier. Staging is
-  // already charged here. No requests have been submitted yet.
-  const size_t batch_bytes = occurrences * unit;
-  const auto admit_plan = [&](size_t bytes, size_t slots) {
+  const bool search = workspace_bytes != 0;
+  // Account for plan growth and ring staging before taking any page claims.
+  // libaio allocates its staging later, once the actual reads are known.
+  const auto admit_plan = [&](size_t bytes, size_t batch_bytes, size_t slots) {
     if (!bytes) return true;
     const bool ring = ctx && ctx->type == ailego::IOBackendType::kIoUring;
     if ((!ring || ctx->ring.prepare_search_read(bytes, batch_bytes, slots)) &&
@@ -1874,12 +1873,12 @@ int BufferPoolAlignedFileReader::submit_for_search(
       plan.reset();
       return synchronous();
     }
-    if (!admit_plan(workspace_bytes, plan->reads.size())) {
+    if (!admit_plan(workspace_bytes, occurrences * unit, plan->reads.size())) {
       plan.reset();
       return synchronous();
     }
-    const int ret = bypass_reader_.submit_impl(plan->native, plan->reads, ctx,
-                                               /*plan_owns_requests=*/true);
+    const int ret = bypass_reader_.submit_impl(
+        plan->native, plan->reads, ctx, /*plan_owns_requests=*/true, search);
     if (ret != 0) return ret;
     if (plan->native.used_pread) {
       for (const auto &req : requests) pool_->record_bypass_read(req.len);
@@ -1937,15 +1936,14 @@ int BufferPoolAlignedFileReader::submit_for_search(
     return complete_synchronously(
         read_without_admission(requests, ctx, workspace_bytes));
   };
-  const bool search = workspace_bytes != 0;
   if (search) {
     if (!batch.idle_buffer && (!ctx || !ctx->ring.has_read_workspace()) &&
         !can_retain_search_workspace(workspace_bytes)) {
       // A full beam is optional. Smaller frontiers can still submit I/O
       // and admit hot pages without retaining a plan or staging across hops.
       workspace_bytes = 0;
-      if (!can_retain_search_workspace(batch_bytes))
-        return read_under_pressure();
+      // A miss needs at least one page. Count distinct misses below.
+      if (!can_retain_search_workspace(unit)) return read_under_pressure();
     }
     if (!ctx && setup_io_ctx(ctx, /*report_failure=*/false) != 0)
       return read_under_pressure();
@@ -2001,19 +1999,6 @@ int BufferPoolAlignedFileReader::submit_for_search(
           occurrences * sizeof(uint32_t),
           [&] { plan->completed.reserve(occurrences); });
     }
-#if defined(__linux__) && !defined(__ANDROID__)
-    // Recheck after plan allocation. If reuse was denied, leave PQ room
-    // alongside the current batch before taking any page claims.
-    if (search &&
-        (!workspace_bytes || !admit_plan(workspace_bytes, occurrences))) {
-      plan->reusable_pages = 0;
-      if (!can_retain_search_workspace(batch_bytes) ||
-          !admit_plan(batch_bytes, occurrences)) {
-        plan.reset();
-        return read_under_pressure();
-      }
-    }
-#endif
     plan->remaining.resize(requests.size());
     for (size_t r = 0; r < requests.size(); ++r) {
       const auto &request = requests[r];
@@ -2031,24 +2016,52 @@ int BufferPoolAlignedFileReader::submit_for_search(
     }
     for (size_t i = 0; i < plan->pages.size(); ++i) {
       auto &page = plan->pages[i];
-      if (pool_->cache_enabled()) {
-        if (char *cached = pool_->try_acquire_buffer(page.id)) {
-          std::memcpy(page.destination, cached, page_size);
-          pool_->release_pages(&page.id, 1);
-          plan->finish(i);
-          continue;
-        }
-        if (admit_graph_page(*pool_, page.id)) {
-          const auto claim = pool_->claim_read_page(page.id, page.claimed);
-          if (claim == ailego::VecBufferPool::ReadPageClaim::kJoin) {
-            // Join the existing page load; do not issue duplicate disk I/O.
-            plan.reset();
-            return synchronous();
-          }
+      if (char *cached = pool_->try_acquire_buffer(page.id)) {
+        std::memcpy(page.destination, cached, page_size);
+        pool_->release_pages(&page.id, 1);
+        plan->finish(i);
+      } else {
+        plan->order.push_back(i);
+      }
+    }
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Each distinct cold page needs staging and at most one SQE, even when
+    // several nodes in the frontier share that page.
+    if (search && !plan->order.empty()) {
+      const size_t cold_pages = plan->order.size();
+      const size_t batch_bytes = cold_pages * page_size;
+      if (!workspace_bytes ||
+          !admit_plan(workspace_bytes, batch_bytes, cold_pages)) {
+        plan->reusable_pages = 0;
+        if (!can_retain_search_workspace(batch_bytes) ||
+            !admit_plan(batch_bytes, batch_bytes, cold_pages)) {
+          plan.reset();
+          return read_under_pressure();
         }
       }
-      plan->order.push_back(i);
     }
+#endif
+    for (const size_t index : plan->order) {
+      auto &page = plan->pages[index];
+      if (!admit_graph_page(*pool_, page.id)) continue;
+      const auto claim = pool_->claim_read_page(page.id, page.claimed);
+      if (claim == ailego::VecBufferPool::ReadPageClaim::kJoin) {
+        // Join the existing page load; do not issue duplicate disk I/O.
+        plan.reset();
+        return synchronous();
+      }
+    }
+#if defined(__linux__) && !defined(__ANDROID__)
+    // A cache claim can also allocate a slab header. Drop the plan before
+    // returning to PQ scoring if that consumed the remaining headroom.
+    if (search && !can_retain_search_workspace(0)) {
+      plan.reset();
+      workspace_bytes = 0;
+      IOContext pread_ctx = nullptr;
+      return complete_synchronously(
+          read_without_admission(requests, pread_ctx, 0));
+    }
+#endif
     // Preserve result/comparison order while presenting scattered cold pages
     // in file order, coalescing adjacent source and destination ranges.
     std::sort(plan->order.begin(), plan->order.end(), [&](size_t a, size_t b) {
@@ -2104,8 +2117,8 @@ int BufferPoolAlignedFileReader::submit_for_search(
     }
     pool_->record_bypass_recheck(rechecked, 0);
 #if defined(__linux__) && !defined(__ANDROID__)
-    const int ret = bypass_reader_.submit_impl(plan->native, plan->reads, ctx,
-                                               /*plan_owns_requests=*/true);
+    const int ret = bypass_reader_.submit_impl(
+        plan->native, plan->reads, ctx, /*plan_owns_requests=*/true, search);
 #else
     const int ret = bypass_reader_.submit(plan->native, plan->reads, ctx);
 #endif
@@ -2215,13 +2228,14 @@ void BufferPoolAlignedFileReader::release_io_ctx(IOContext &ctx) {
 int LinuxAlignedFileReader::submit(PendingBatch &batch,
                                    std::vector<AlignedRead> &read_reqs,
                                    IOContext &ctx) {
-  return submit_impl(batch, read_reqs, ctx, /*plan_owns_requests=*/false);
+  return submit_impl(batch, read_reqs, ctx, /*plan_owns_requests=*/false,
+                     /*preserve_pq_headroom=*/false);
 }
 
 int LinuxAlignedFileReader::submit_impl(PendingBatch &batch,
                                         std::vector<AlignedRead> &read_reqs,
-                                        IOContext &ctx,
-                                        bool plan_owns_requests) {
+                                        IOContext &ctx, bool plan_owns_requests,
+                                        bool preserve_pq_headroom) {
   if ((ctx && (ctx->aio_active || ctx->ring.has_pending_reads())) ||
       batch.has_async_requests())
     return IndexError_InvalidArgument;
@@ -2285,25 +2299,29 @@ int LinuxAlignedFileReader::submit_impl(PendingBatch &batch,
 
   if (!ctx->aio_ctx || ctx->aio_quarantined || n_ops > MAX_EVENTS)
     return read_synchronously();
+  // The search can start scoring PQ codes on the first completion, while
+  // libaio still owns the entire batch. Release all optional storage before
+  // falling back, including descriptor capacity in a reusable plan.
+  const auto fallback = [&] {
+    finish_libaio_reads(*ctx);
+    decltype(batch.cbs)().swap(batch.cbs);
+    decltype(batch.cb_ptrs)().swap(batch.cb_ptrs);
+    decltype(batch.events)().swap(batch.events);
+    decltype(batch.destinations)().swap(batch.destinations);
+    return read_synchronously();
+  };
   try {
     batch.cbs.resize(n_ops);
     batch.cb_ptrs.resize(n_ops);
     batch.events.resize(n_ops);
     batch.destinations.resize(n_ops);
   } catch (const std::bad_alloc &) {
-    // Nothing has been submitted. Free any partial scratch before falling
-    // back to reading directly into the already admitted destinations.
-    decltype(batch.cbs)().swap(batch.cbs);
-    decltype(batch.cb_ptrs)().swap(batch.cb_ptrs);
-    decltype(batch.events)().swap(batch.events);
-    decltype(batch.destinations)().swap(batch.destinations);
-    return read_synchronously();
+    return fallback();
   }
 
-  if (!prepare_libaio_staging(*ctx, read_reqs.data(), n_ops)) {
-    finish_libaio_reads(*ctx);
-    return read_synchronously();
-  }
+  if (!prepare_libaio_staging(*ctx, read_reqs.data(), n_ops) ||
+      (preserve_pq_headroom && !can_retain_search_workspace(0)))
+    return fallback();
   size_t offset = 0;
   for (uint32_t j = 0; j < n_ops; ++j) {
     prepare_libaio_request(*ctx, &batch.cbs[j], file_desc, read_reqs[j],

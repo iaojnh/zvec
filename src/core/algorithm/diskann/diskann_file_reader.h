@@ -227,7 +227,8 @@ class LinuxAlignedFileReader : public AlignedFileReader {
 #elif defined(__linux__) && !defined(__ANDROID__)
   friend class BufferPoolAlignedFileReader;
   int submit_impl(PendingBatch &batch, std::vector<AlignedRead> &requests,
-                  IOContext &ctx, bool plan_owns_requests);
+                  IOContext &ctx, bool plan_owns_requests,
+                  bool preserve_pq_headroom);
   DiskAnnReadReserve *read_reserve_{nullptr};
 #endif
 

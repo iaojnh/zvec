@@ -992,6 +992,7 @@ TEST(DiskAnnLinuxAioTest, BufferPlanRetriesOnlyUnreportedRingReads) {
 
 TEST(DiskAnnLinuxAioTest, GrowingReadPlanPreservesPagedPqHeadroom) {
   const size_t page = ailego::kVectorPageSize;
+  constexpr size_t shared_nodes = 16;
   TemporaryFile file;
   std::vector<uint8_t> source(4 * page, 0x51);
   source[page] = 0x52;
@@ -1012,27 +1013,30 @@ TEST(DiskAnnLinuxAioTest, GrowingReadPlanPreservesPagedPqHeadroom) {
   ailego::IoUringStagingTestPeer ring(backend.ring, file.fd());
   IOContext ctx = &backend;
   std::unique_ptr<void, decltype(&std::free)> storage(
-      allocate_aligned(2 * page), &std::free);
+      allocate_aligned(shared_nodes * page), &std::free);
   ASSERT_NE(nullptr, storage);
   auto *out = static_cast<uint8_t *>(storage.get());
   PendingBatch batch;
   std::vector<uint32_t> completed;
-  std::vector<AlignedRead> requests{{0, page, out}};
+  std::vector<AlignedRead> requests;
   {
-    // A cold one-page frontier fits, but retaining a full beam does not.
+    // Sixteen nodes share one cold page. Only one staging page is needed.
     const size_t available = budget.available();
     ASSERT_GT(available, 16 * page);
     ailego::MemoryReservation pressure;
     pressure.add(available - 16 * page);
-    requests[0].offset = 3 * page;
+    for (size_t i = 0; i < shared_nodes; ++i)
+      requests.emplace_back(3 * page, page, out + i * page);
     ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 32 * page));
     ASSERT_TRUE(batch.has_async_requests());
-    ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
+    ASSERT_EQ(shared_nodes, reader.get_completed(batch, ctx, 1, completed));
+    for (size_t i = 0; i < shared_nodes; ++i)
+      EXPECT_EQ(0, std::memcmp(out + i * page, source.data() + 3 * page, page));
     EXPECT_FALSE(batch.idle_buffer);
     EXPECT_FALSE(backend.ring.has_read_workspace());
     EXPECT_TRUE(pool->is_page_resident(3));
-    requests[0].offset = 0;
   }
+  requests = {{0, page, out}};
   ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, 2 * page));
   ASSERT_TRUE(batch.has_async_requests());
   ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
@@ -1057,6 +1061,65 @@ TEST(DiskAnnLinuxAioTest, GrowingReadPlanPreservesPagedPqHeadroom) {
             pq);
   EXPECT_FALSE(batch.idle_buffer);
   EXPECT_FALSE(backend.ring.has_read_workspace());
+}
+
+TEST(DiskAnnLinuxAioTest, LibAioStagingPreservesPagedPqHeadroom) {
+  for (bool cache_enabled : {false, true}) {
+    SCOPED_TRACE(cache_enabled);
+    const size_t page = ailego::kVectorPageSize;
+    TemporaryFile file;
+    std::vector<uint8_t> source(2 * page, 0x51);
+    ASSERT_EQ(static_cast<ssize_t>(source.size()),
+              ::pwrite(file.fd(), source.data(), source.size(), 0));
+    auto &budget = ailego::PoolPayloadBudget::get_instance();
+    const auto previous = budget.capacity();
+    ASSERT_EQ(0, budget.init(4UL << 20));
+    const auto restore =
+        ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous)); });
+    auto pool = std::make_shared<ailego::VecBufferPool>(file.path(), false);
+    if (cache_enabled) {
+      ASSERT_EQ(0, pool->init());
+    }
+    ASSERT_EQ(cache_enabled, pool->cache_enabled());
+    BufferPoolAlignedFileReader reader(pool);
+    ASSERT_EQ(0, reader.open_from_pool(file.path()));
+    std::unique_ptr<void, decltype(&std::free)> out(allocate_aligned(page),
+                                                    &std::free);
+    ASSERT_NE(nullptr, out);
+    FakeAioState state;
+    state.submit_results = {1};
+    state.completion_results = {1};
+    state.destroy_result = 0;
+    FakeAioGuard guard(&state);
+    IOContext ctx = new IoBackend;
+    ctx->type = ailego::IOBackendType::kLibAio;
+    ctx->aio_ctx = reinterpret_cast<io_context_t>(uintptr_t{1});
+    PendingBatch batch;
+    const auto release = ailego::ScopeGuard::Make([&] { destroy_io_ctx(ctx); });
+    std::vector<uint32_t> completed;
+    std::vector<AlignedRead> requests{{0, page, out.get()}};
+    {
+      // The beam fits until libaio allocates its descriptors and staging.
+      // With caching enabled, the first slab header can consume this room too.
+      const size_t pq = ailego::MemoryLimitPool::page_buffer_size() + page;
+      ASSERT_GT(budget.available(), pq + page + 1);
+      ailego::MemoryReservation pressure;
+      pressure.add(budget.available() - pq - page - 1);
+      ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, page));
+      EXPECT_EQ(0u, state.submit_call);
+      EXPECT_TRUE(batch.used_pread);
+      EXPECT_FALSE(ctx->aio_staging);
+      EXPECT_GE(
+          budget.capacity() - budget.metadata_used() - budget.external_used(),
+          pq);
+      ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
+      EXPECT_EQ(0, std::memcmp(out.get(), source.data(), page));
+    }
+    requests[0].offset = page;
+    ASSERT_EQ(0, reader.submit_for_search(batch, requests, ctx, page));
+    ASSERT_TRUE(batch.has_async_requests());
+    ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, completed));
+  }
 }
 
 TEST(DiskAnnLinuxAioTest, BypassOnlyDeliversRingReadsBeforeBatchFinishes) {
