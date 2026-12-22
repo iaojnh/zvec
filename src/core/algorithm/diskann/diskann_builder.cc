@@ -670,6 +670,9 @@ void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
     }
     return;
   }
+  // Only insertion traverses the graph. Final pruning shares the context
+  // type but never needs a per-worker visitation bitmap.
+  ctx->visit_filter().init(entity_.doc_cnt(), entity_.build_allocator());
   ctx->set_list_size(list_size_);
 
   for (uint64_t id = idx; id < entity_.doc_cnt(); id += step_size) {

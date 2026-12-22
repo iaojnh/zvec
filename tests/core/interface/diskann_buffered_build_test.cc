@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
+#include <zvec/ailego/hash/crc32c.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
@@ -84,9 +85,10 @@ class CodeDumper : public core::IndexDumper {
     return 0;
   }
   int append(const std::string &, size_t size, size_t padding,
-             uint32_t) override {
+             uint32_t crc) override {
     if (bytes.size() != size + padding) return core::IndexError_Mismatch;
     bytes.resize(size);
+    EXPECT_EQ(ailego::Crc32c::Hash(bytes.data(), size), crc);
     return 0;
   }
   size_t write(const void *data, size_t size) override {
@@ -469,10 +471,10 @@ TEST_F(DiskAnnBufferedBuildTest, PruneLogFailureDiscardsGraphButKeepsInput) {
     void log(int, const char *, int, const char *format, va_list) override {
       auto &pool = ailego::MemoryLimitPool::get_instance();
       if (std::strcmp(format, "Start final cleanup..") == 0) {
-        // Deny the prune worker's visit filter after the graph is built.
+        // Prune context setup must succeed without a visit filter. Deny the
+        // first allocation for the node's adjacency instead.
         EXPECT_TRUE(pool.configure_process_rss_limit(1));
-      } else if (std::strcmp(format, "Failed to initialize prune context") ==
-                 0) {
+      } else if (std::strcmp(format, "DiskAnn graph prune node failed") == 0) {
         EXPECT_TRUE(pool.configure_process_rss_limit(previous_limit));
         injected = true;
         throw std::bad_alloc();
@@ -578,6 +580,31 @@ TEST_F(DiskAnnBufferedBuildTest,
         core::DiskAnnBuilderTestPeer::encode_holder(*builder, &reference));
     EXPECT_EQ(reference, ReadCodes(*builder));
   }
+}
+
+TEST_F(DiskAnnBufferedBuildTest, PqDumpFitsOnePageOfScratch) {
+  core::DiskAnnBuilderEntity entity;
+  ASSERT_EQ(0, entity.enable_buffered_build((directory_ / "pq").string()));
+  constexpr size_t rows = 4097, chunks = 256;
+  *entity.mutable_doc_cnt() = rows;
+  entity.mutable_pq_meta()->chunk_num = chunks;
+  std::string codes(rows * chunks, '\0');
+  for (size_t i = 0; i < codes.size(); ++i)
+    codes[i] = static_cast<char>(i + i / 4096);
+  ASSERT_EQ(0, entity.prepare_codes(codes.size()));
+  ASSERT_EQ(0, entity.append_codes(codes.data(), codes.size()));
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t page = ailego::MemoryLimitPool::page_buffer_size();
+  // Allow a single mapping and its descriptor, but not a second page.
+  ASSERT_GT(pool.available(), page + page / 2);
+  const size_t pressure = pool.available() - page - page / 2;
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  auto dumper = std::make_shared<CodeDumper>();
+  ASSERT_EQ(0, entity.dump_pq_data_segment(dumper));
+  EXPECT_EQ(codes, dumper->bytes);
 }
 
 TEST_F(DiskAnnBufferedBuildTest, FailedDumpRetainsScratchAndRetryCleansIt) {

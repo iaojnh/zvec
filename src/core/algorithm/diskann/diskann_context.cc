@@ -267,7 +267,6 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
       if (allocator.enabled()) best_list_nodes_.admit_build_workspace();
       expanded_nodes_ = PruneCandidates(allocator);
       occlude_factor_ = decltype(occlude_factor_)(allocator);
-      visit_filter_.init(entity_->doc_cnt(), allocator);
       break;
     }
 

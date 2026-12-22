@@ -462,6 +462,7 @@ TEST(DiskAnnNeighborPoolErrors, AlgorithmPropagatesAllocationFailures) {
     auto ctx = std::make_shared<DiskAnnContext>(meta, metric, entity);
     EXPECT_EQ(0, ctx->init(DiskAnnContext::kBuilderContext, 4, 4,
                            meta.element_size()));
+    ctx->visit_filter().init(entity->doc_cnt(), entity->build_allocator());
     ctx->set_list_size(10);
     return ctx;
   };

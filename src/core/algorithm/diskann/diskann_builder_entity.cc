@@ -855,7 +855,15 @@ int DiskAnnBuilderEntity::dump_pq_data_segment(
 
   if (buffered_state_) {
     constexpr size_t kCopyBytes = 1024UL * 1024UL;
-    ailego::BudgetedMappedBuffer buffer(std::min(size_total, kCopyBytes));
+    const size_t page = ailego::MemoryLimitPool::page_buffer_size();
+    ailego::BudgetedMappedBuffer buffer;
+    // Only the minimum copy buffer may wait for cache reclaim.
+    for (size_t bytes = std::min(size_total, kCopyBytes); bytes > page;
+         bytes /= 2) {
+      if (buffer.try_resize(bytes)) break;
+    }
+    if (!buffer.size() && buffer.resize(std::min(size_total, page)) != 0)
+      return IndexError_NoMemory;
     for (size_t offset = 0; offset < size_total;) {
       const size_t bytes = std::min(buffer.size(), size_total - offset);
       if (buffered_state_->codes.read(static_cast<ssize_t>(offset),
