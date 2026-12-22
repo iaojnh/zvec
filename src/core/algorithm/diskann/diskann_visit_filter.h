@@ -27,15 +27,16 @@ namespace zvec::core {
 template <template <typename> class Vector>
 class DiskAnnVisitFilter {
  public:
-  void init(uint64_t vectors) {
+  using Allocator = typename Vector<uint64_t>::allocator_type;
+  void init(uint64_t vectors, const Allocator &allocator = Allocator()) {
     const uint64_t words =
         vectors / kBitsPerWord + (vectors % kBitsPerWord != 0);
     if (words > (std::numeric_limits<size_t>::max)()) throw std::bad_alloc();
 
     // Hold the partial allocation locally so a rejected second allocation
     // releases the first before the caller retries context creation.
-    Vector<uint64_t> bits(static_cast<size_t>(words));
-    Vector<uint8_t> generations(static_cast<size_t>(words));
+    Vector<uint64_t> bits(static_cast<size_t>(words), allocator);
+    Vector<uint8_t> generations(static_cast<size_t>(words), allocator);
     bits_.swap(bits);
     generations_.swap(generations);
     generation_ = 1;
@@ -73,6 +74,7 @@ class DiskAnnVisitFilter {
 
 // Keep search workspace charged to RSS independently of the page cache.
 using DiskAnnSearchVisitFilter = DiskAnnVisitFilter<DiskAnnReadVector>;
-using DiskAnnBuildVisitFilter = DiskAnnVisitFilter<ailego::BudgetedVector>;
+using DiskAnnBuildVisitFilter =
+    DiskAnnVisitFilter<ailego::ConditionalBudgetedVector>;
 
 }  // namespace zvec::core

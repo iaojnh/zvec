@@ -49,37 +49,35 @@ class DiskAnnAlgorithm {
     }
   };
 
-  int search_neighbor_and_prune(
-      diskann_id_t id, ailego::BudgetedVector<diskann_id_t> &pruned_list,
-      DiskAnnContext *ctx);
-  int iterate_to_fixed_point(
-      const ailego::BudgetedVector<diskann_id_t> &init_ids,
-      diskann_id_t excluded, DiskAnnContext *ctx);
+  int search_neighbor_and_prune(diskann_id_t id, DiskAnnBuildIds &pruned_list,
+                                DiskAnnContext *ctx);
+  int iterate_to_fixed_point(const DiskAnnBuildIds &init_ids,
+                             diskann_id_t excluded, DiskAnnContext *ctx);
   int prune_neighbors(diskann_id_t id, PruneCandidates &pool,
-                      ailego::BudgetedVector<diskann_id_t> &pruned_list,
-                      DiskAnnContext *ctx, PruneVectorCache *cache = nullptr);
-  int collect_prune_candidates(
-      diskann_id_t center,
-      const ailego::BudgetedVector<diskann_id_t> &neighbors,
-      PruneCandidates &pool, DiskAnnContext *ctx, PruneVectorCache *cache);
-  int inter_insert(diskann_id_t id,
-                   ailego::BudgetedVector<diskann_id_t> &pruned_list,
+                      DiskAnnBuildIds &pruned_list, DiskAnnContext *ctx,
+                      PruneVectorCache *cache = nullptr);
+  int collect_prune_candidates(diskann_id_t center,
+                               const DiskAnnBuildIds &neighbors,
+                               PruneCandidates &pool, DiskAnnContext *ctx,
+                               PruneVectorCache *cache);
+  int inter_insert(diskann_id_t id, DiskAnnBuildIds &pruned_list,
                    DiskAnnContext *ctx);
   int occlude_list(diskann_id_t id, PruneCandidates &pool,
-                   ailego::BudgetedVector<diskann_id_t> &result,
-                   DiskAnnContext *ctx, PruneVectorCache *cache);
+                   DiskAnnBuildIds &result, DiskAnnContext *ctx,
+                   PruneVectorCache *cache);
 
-  ailego::BudgetedVector<diskann_id_t> get_init_ids(DiskAnnContext *ctx);
+  DiskAnnBuildIds get_init_ids(DiskAnnContext *ctx);
 
  private:
   static constexpr uint32_t kLockCnt{1U << 16};
 
   DiskAnnEntity &entity_;
+  const DiskAnnBuildIds::allocator_type build_allocator_;
 
   uint32_t max_degree_{DiskAnnEntity::kDefaultMaxDegree};
   uint32_t max_candidate_size_{DiskAnnEntity::kDefaultMaxOcclusionSize};
 
-  std::vector<std::mutex, ailego::BudgetedAllocator<std::mutex>> lock_pool_{};
+  ailego::ConditionalBudgetedVector<std::mutex> lock_pool_;
 
   //! Acquire the striped lock guarding the given id (RAII).
   [[nodiscard]] std::unique_lock<std::mutex> lock_for(diskann_id_t id) {

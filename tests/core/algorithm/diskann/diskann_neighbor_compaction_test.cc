@@ -173,7 +173,7 @@ class DiskAnnNeighborCompaction : public testing::Test {
     entity.block_compressed_data().assign(count, 0);
   }
 
-  ailego::BudgetedVector<diskann_id_t> neighbors(size_t id) const {
+  DiskAnnBuildIds neighbors(size_t id) const {
     auto row = entity.get_neighbors(id);
     return {row.second, row.second + row.first};
   }
@@ -182,7 +182,7 @@ class DiskAnnNeighborCompaction : public testing::Test {
 TEST_F(DiskAnnNeighborCompaction, PreservesOverlappingRowsAndReturnsPages) {
   constexpr size_t count = 8192;
   prepare(count);
-  std::vector<ailego::BudgetedVector<diskann_id_t>> expected(count);
+  std::vector<DiskAnnBuildIds> expected(count);
   for (size_t id = 0; id < count; ++id) {
     // Include zero-degree nodes and dense rows to exercise overlapping moves.
     for (size_t j = 0; j < id % 101; ++j) {
@@ -207,7 +207,7 @@ TEST_F(DiskAnnNeighborCompaction, PreservesOverlappingRowsAndReturnsPages) {
   prepare(3, 4);
   ASSERT_EQ(0, entity.set_neighbors(0, {2, 1}));
   ASSERT_EQ(0, entity.compact_neighbors());
-  EXPECT_EQ((ailego::BudgetedVector<diskann_id_t>{2, 1}), neighbors(0));
+  EXPECT_EQ((DiskAnnBuildIds{2, 1}), neighbors(0));
 }
 
 TEST_F(DiskAnnNeighborCompaction, ValidatesAllRowsBeforeMovingAnyEdges) {
@@ -217,26 +217,24 @@ TEST_F(DiskAnnNeighborCompaction, ValidatesAllRowsBeforeMovingAnyEdges) {
   const auto *first = entity.get_neighbors(0).second;
   EXPECT_EQ(IndexError_InvalidLength, entity.compact_neighbors());
   EXPECT_EQ(first, entity.get_neighbors(0).second);
-  EXPECT_EQ((ailego::BudgetedVector<diskann_id_t>{4, 2, 1}), neighbors(0));
-  EXPECT_EQ((ailego::BudgetedVector<diskann_id_t>{0, 1, 2, 3, 4}),
-            neighbors(5));
+  EXPECT_EQ((DiskAnnBuildIds{4, 2, 1}), neighbors(0));
+  EXPECT_EQ((DiskAnnBuildIds{0, 1, 2, 3, 4}), neighbors(5));
   ASSERT_EQ(0, entity.set_neighbors(5, {0, 1, 2, 3}));
   ASSERT_EQ(0, entity.compact_neighbors());
-  EXPECT_EQ((ailego::BudgetedVector<diskann_id_t>{0, 1, 2, 3}), neighbors(5));
+  EXPECT_EQ((DiskAnnBuildIds{0, 1, 2, 3}), neighbors(5));
 }
 
 TEST_F(DiskAnnNeighborCompaction, RejectsWritesOutsideReservedRowsAndSlots) {
   prepare(2, 4);
   for (size_t i = 0; i < 5; ++i) ASSERT_EQ(0, entity.add_neighbor(0, 1));
   EXPECT_EQ(IndexError_InvalidLength, entity.add_neighbor(0, 1));
-  EXPECT_EQ(
-      IndexError_InvalidArgument,
-      entity.set_neighbors(0, ailego::BudgetedVector<diskann_id_t>(6, 1)));
+  EXPECT_EQ(IndexError_InvalidArgument,
+            entity.set_neighbors(0, DiskAnnBuildIds(6, 1)));
   EXPECT_EQ(IndexError_InvalidArgument, entity.set_neighbors(2, {0}));
   EXPECT_EQ(IndexError_InvalidArgument, entity.add_neighbor(2, 0));
   EXPECT_EQ(IndexError_InvalidArgument, entity.add_vector(6, holder.get()));
   EXPECT_EQ(2U, entity.doc_cnt());
-  EXPECT_EQ(ailego::BudgetedVector<diskann_id_t>(5, 1), neighbors(0));
+  EXPECT_EQ(DiskAnnBuildIds(5, 1), neighbors(0));
   EXPECT_TRUE(neighbors(1).empty());
 }
 
@@ -246,7 +244,7 @@ TEST_F(DiskAnnNeighborCompaction,
   prepare(count);
   const size_t empty_bytes = entity.neighbor_memory_size();
   EXPECT_LT(empty_bytes, 2u * 1024u * 1024u);
-  ailego::BudgetedVector<diskann_id_t> expected;
+  DiskAnnBuildIds expected;
   for (uint32_t i = 0; i < 130; ++i) {
     expected.push_back(i + 1);
     ASSERT_EQ(0, entity.add_neighbor(0, expected.back()));
@@ -272,8 +270,8 @@ TEST_F(DiskAnnNeighborCompaction, ConcurrentGrowthShrinkAndChunkReuse) {
     workers.emplace_back([&, thread]() {
       for (size_t iteration = 0; iteration < 30; ++iteration) {
         for (size_t id = thread; id < count; id += 4) {
-          ailego::BudgetedVector<diskann_id_t> row(
-              (iteration * 17 + id) % 100, static_cast<diskann_id_t>(id));
+          DiskAnnBuildIds row((iteration * 17 + id) % 100,
+                              static_cast<diskann_id_t>(id));
           ASSERT_EQ(0, entity.set_neighbors(id, row));
           ASSERT_EQ(0, entity.add_neighbor(id, (id + 1) % count));
           row.push_back((id + 1) % count);
@@ -288,7 +286,7 @@ TEST_F(DiskAnnNeighborCompaction, ConcurrentGrowthShrinkAndChunkReuse) {
       ASSERT_EQ(0, entity.set_neighbors(id, {1, 2, 3}));
     }
   }
-  std::vector<ailego::BudgetedVector<diskann_id_t>> expected(count);
+  std::vector<DiskAnnBuildIds> expected(count);
   for (size_t id = 0; id < count; ++id) expected[id] = neighbors(id);
   ASSERT_EQ(0, entity.compact_neighbors());
   for (size_t id = 0; id < count; ++id) ASSERT_EQ(expected[id], neighbors(id));
@@ -298,9 +296,8 @@ class FailedNeighborEntity : public DiskAnnBuilderEntity {
  public:
   bool fail_set{false};
   bool fail_append{false};
-  int set_neighbors(
-      diskann_id_t id,
-      const ailego::BudgetedVector<diskann_id_t> &neighbors) override {
+  int set_neighbors(diskann_id_t id,
+                    const DiskAnnBuildIds &neighbors) override {
     return fail_set ? IndexError_NoMemory
                     : DiskAnnBuilderEntity::set_neighbors(id, neighbors);
   }
@@ -383,7 +380,7 @@ TEST(DiskAnnPruneCandidates, StreamsBatchesWhenRetentionExceedsBudget) {
   ASSERT_EQ(0, ctx.init(DiskAnnContext::kBuilderContext, degree, 4,
                         meta.element_size()));
   auto &dc = ctx.dist_calculator();
-  ailego::BudgetedVector<diskann_id_t> ids(count - 1);
+  DiskAnnBuildIds ids(count - 1);
   std::iota(ids.begin(), ids.end(), 1);
   size_t visited = 0;
   ASSERT_EQ(0, dc.visit_vector_batches(
@@ -415,7 +412,7 @@ TEST(DiskAnnPruneCandidates, StreamsBatchesWhenRetentionExceedsBudget) {
   const auto comparisons = dc.compare_cnt();
   const auto reference = std::move(trace);
   trace.clear();
-  ailego::BudgetedVector<diskann_id_t> expected, actual;
+  DiskAnnBuildIds expected, actual;
   ASSERT_EQ(0, entity->read_neighbors(0, &expected));
   ASSERT_EQ(degree, expected.size());
   EXPECT_EQ(expected.end(), std::find(expected.begin(), expected.end(), 9));
@@ -544,7 +541,7 @@ TEST_F(DiskAnnNeighborCompaction, DumpIsByteIdenticalAndCanRetryAfterFailure) {
   ASSERT_EQ(0, entity.dump(holder, meta, packed));
   EXPECT_EQ(original->bytes, packed->bytes);
   EXPECT_EQ(original->segments, packed->segments);
-  EXPECT_EQ((ailego::BudgetedVector<diskann_id_t>{10, 8, 6}), neighbors(0));
+  EXPECT_EQ((DiskAnnBuildIds{10, 8, 6}), neighbors(0));
 }
 
 }  // namespace

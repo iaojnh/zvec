@@ -339,6 +339,7 @@ int DiskAnnBuilderEntity::reserve_space(uint32_t docs,
     return IndexError_InvalidArgument;
   }
   try {
+    entrypoints_ = DiskAnnBuildIds(build_allocator());
     if (buffered_state_) {
       auto open = [&](size_t bytes, TemporaryBufferStorage::Pointer *scratch,
                       IndexStorage::Segment::Pointer *segment) -> int {
@@ -590,9 +591,8 @@ std::pair<uint32_t, const diskann_id_t *> DiskAnnBuilderEntity::get_neighbors(
   return neighbor_pool_.get(id);
 }
 
-int DiskAnnBuilderEntity::read_neighbors(
-    diskann_id_t id, ailego::BudgetedVector<diskann_id_t> *neighbors) const
-    try {
+int DiskAnnBuilderEntity::read_neighbors(diskann_id_t id,
+                                         DiskAnnBuildIds *neighbors) const try {
   if (!neighbors || id >= doc_cnt()) return IndexError_InvalidArgument;
   neighbors->clear();
   if (!buffered_state_) return DiskAnnEntity::read_neighbors(id, neighbors);
@@ -628,8 +628,7 @@ int DiskAnnBuilderEntity::read_neighbors(
 }
 
 int DiskAnnBuilderEntity::set_neighbors(
-    diskann_id_t id,
-    const ailego::BudgetedVector<diskann_id_t> &neighbor_ids) try {
+    diskann_id_t id, const DiskAnnBuildIds &neighbor_ids) try {
   if (id >= doc_cnt() || neighbor_ids.size() > max_build_degree_ ||
       std::any_of(
           neighbor_ids.begin(), neighbor_ids.end(),
@@ -994,7 +993,7 @@ int DiskAnnBuilderEntity::dump_key_mapping_segment(
 
 int DiskAnnBuilderEntity::dump_entrypoint_segment(
     const IndexDumper::Pointer &dumper) const {
-  ailego::BudgetedVector<char> entrypoint_buffer;
+  ailego::ConditionalBudgetedVector<char> entrypoint_buffer(build_allocator());
 
   size_t size = sizeof(uint32_t) + entrypoints_.size() * sizeof(diskann_id_t);
   entrypoint_buffer.resize(size);
@@ -1046,10 +1045,20 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
     return IndexError_NoMemory;
   }
   const size_t buffer_bytes = sectors_per_node * DiskAnnUtil::kSectorSize;
-  ailego::BudgetedAlignedBuffer sector_storage(buffer_bytes,
-                                               AILEGO_CACHE_LINE_SIZE);
-  auto *sector_buffer = static_cast<char *>(sector_storage.data());
-  ailego::BudgetedVector<diskann_id_t> neighbors;
+  ailego::BudgetedAlignedBuffer sector_storage;
+  std::unique_ptr<void, decltype(&DiskAnnUtil::free_aligned)> heap_sector(
+      nullptr, DiskAnnUtil::free_aligned);
+  if (buffered_build()) {
+    sector_storage.resize(buffer_bytes, AILEGO_CACHE_LINE_SIZE);
+  } else {
+    void *data = nullptr;
+    DiskAnnUtil::alloc_aligned(&data, buffer_bytes, AILEGO_CACHE_LINE_SIZE);
+    if (!data) return IndexError_NoMemory;
+    heap_sector.reset(data);
+  }
+  auto *sector_buffer = static_cast<char *>(
+      heap_sector ? heap_sector.get() : sector_storage.data());
+  DiskAnnBuildIds neighbors(build_allocator());
   neighbors.reserve(max_observed_degree);
 
   LOG_INFO(
@@ -1180,6 +1189,7 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
   }
 
   sector_storage = {};
+  heap_sector.reset();
   decltype(neighbors)().swap(neighbors);
   ret = dumper->append(kDiskAnnVectorSegmentId, write_size, 0UL, crc);
   if (ret != 0) {

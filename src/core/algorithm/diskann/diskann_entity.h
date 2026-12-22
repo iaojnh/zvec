@@ -24,6 +24,7 @@ namespace core {
 using dist_t = float;
 using diskann_key_t = uint64_t;
 using diskann_id_t = uint32_t;
+using DiskAnnBuildIds = ailego::ConditionalBudgetedVector<diskann_id_t>;
 
 constexpr diskann_id_t kInvalidId = static_cast<diskann_id_t>(-1);
 constexpr diskann_key_t kInvalidKey = static_cast<diskann_key_t>(-1);
@@ -173,6 +174,15 @@ class DiskAnnEntity {
     return 0;
   }
 
+  // Only buffered builds charge graph and encoding workspaces to the page
+  // pool. A configured process-wide pool can also exist for MMAP builds.
+  virtual bool buffered_build() const {
+    return false;
+  }
+  DiskAnnBuildIds::allocator_type build_allocator() const {
+    return DiskAnnBuildIds::allocator_type(buffered_build());
+  }
+
   // A bounded neighbor batch. All returned handles remain valid together;
   // failure releases every handle, including those filled before the error.
   static constexpr size_t kVectorReadBatchSize = 32;
@@ -202,8 +212,7 @@ class DiskAnnEntity {
   }
 
   //! Snapshot adjacency before releasing a page or changing another node.
-  virtual int read_neighbors(
-      diskann_id_t id, ailego::BudgetedVector<diskann_id_t> *neighbors) const
+  virtual int read_neighbors(diskann_id_t id, DiskAnnBuildIds *neighbors) const
       try {
     if (neighbors == nullptr) {
       return IndexError_InvalidArgument;
@@ -221,9 +230,8 @@ class DiskAnnEntity {
     return IndexError_NoMemory;
   }
 
-  virtual int set_neighbors(
-      diskann_id_t /*id*/,
-      const ailego::BudgetedVector<diskann_id_t> & /*neighbor_ids*/) {
+  virtual int set_neighbors(diskann_id_t /*id*/,
+                            const DiskAnnBuildIds & /*neighbor_ids*/) {
     return IndexError_NotImplemented;
   }
 

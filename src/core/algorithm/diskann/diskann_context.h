@@ -294,7 +294,7 @@ class DiskAnnContext : public IndexContext,
     return expanded_nodes_;
   }
 
-  ailego::BudgetedVector<float> &occlude_factor() {
+  ailego::ConditionalBudgetedVector<float> &occlude_factor() {
     return occlude_factor_;
   }
 
@@ -451,7 +451,7 @@ class DiskAnnContext : public IndexContext,
 
   NeighborPriorityQueue best_list_nodes_;
   PruneCandidates expanded_nodes_;
-  ailego::BudgetedVector<float> occlude_factor_;
+  ailego::ConditionalBudgetedVector<float> occlude_factor_;
 
   DiskAnnBuildVisitFilter visit_filter_{};
   DiskAnnSearchVisitFilter search_visit_filter_;

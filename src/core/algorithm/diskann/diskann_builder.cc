@@ -553,7 +553,8 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
   const size_t thread_count =
       threads ? std::max<size_t>(1, threads->count()) : 1;
   DiskAnnEncodeBuffer buffer;
-  ret = buffer.init(num_vecs, elem_size, pq_chunk_num_);
+  ret = buffer.init(num_vecs, elem_size, pq_chunk_num_,
+                    entity_.build_allocator());
   if (ret != 0) return ret;
   const size_t batch_size = buffer.rows();
 

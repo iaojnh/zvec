@@ -205,7 +205,7 @@ class DiskAnnBufferedBuildTest : public ::testing::Test {
   void check_pending_scratch(const core::DiskAnnBuilder &builder,
                              bool merge) const {
     const auto &entity = core::DiskAnnBuilderTestPeer::entity(builder);
-    ailego::BudgetedVector<core::diskann_id_t> neighbors;
+    core::DiskAnnBuildIds neighbors(entity.build_allocator());
     ASSERT_EQ(0, entity.read_neighbors(0, &neighbors));
     EXPECT_FALSE(neighbors.empty());
     core::IndexStorage::MemoryBlock row;

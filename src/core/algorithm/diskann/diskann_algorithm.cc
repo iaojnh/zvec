@@ -24,7 +24,9 @@ namespace core {
 
 DiskAnnAlgorithm::DiskAnnAlgorithm(DiskAnnEntity &entity, uint32_t max_degree,
                                    size_t thread_count)
-    : entity_(entity), max_degree_(max_degree) {
+    : entity_(entity),
+      build_allocator_(entity.build_allocator()),
+      max_degree_(max_degree) {
   const size_t concurrency = std::max<size_t>(1, thread_count);
   const size_t target = std::max<size_t>(
       1, std::min<size_t>(entity.doc_cnt(), concurrency >= kLockCnt / 64
@@ -34,7 +36,7 @@ DiskAnnAlgorithm::DiskAnnAlgorithm(DiskAnnEntity &entity, uint32_t max_degree,
   while (count * 2 <= target) count *= 2;
   for (;;) {
     try {
-      decltype(lock_pool_) replacement(count);
+      decltype(lock_pool_) replacement(count, build_allocator_);
       lock_pool_.swap(replacement);
       break;
     } catch (const std::bad_alloc &) {
@@ -44,11 +46,10 @@ DiskAnnAlgorithm::DiskAnnAlgorithm(DiskAnnEntity &entity, uint32_t max_degree,
   }
 }
 
-ailego::BudgetedVector<diskann_id_t> DiskAnnAlgorithm::get_init_ids(
-    DiskAnnContext *ctx) {
+DiskAnnBuildIds DiskAnnAlgorithm::get_init_ids(DiskAnnContext *ctx) {
   const auto &entity = ctx->get_entity();
 
-  ailego::BudgetedVector<diskann_id_t> init_ids;
+  DiskAnnBuildIds init_ids(build_allocator_);
 
   init_ids.emplace_back(entity.medoid());
 
@@ -70,7 +71,7 @@ int DiskAnnAlgorithm::add_node(diskann_id_t id, DiskAnnContext *ctx) try {
     ctx->reset_query(block.data());
   }
 
-  ailego::BudgetedVector<diskann_id_t> pruned_list;
+  DiskAnnBuildIds pruned_list(build_allocator_);
 
   int ret = search_neighbor_and_prune(id, pruned_list, ctx);
   if (ret != 0) {
@@ -96,7 +97,7 @@ int DiskAnnAlgorithm::prune_node(diskann_id_t id, DiskAnnContext *ctx) try {
   DistCalculator &dc = ctx->dist_calculator();
   dc.clear();
 
-  ailego::BudgetedVector<diskann_id_t> neighbors;
+  DiskAnnBuildIds neighbors(build_allocator_);
   int ret;
   {
     auto lock = lock_for(id);
@@ -107,8 +108,8 @@ int DiskAnnAlgorithm::prune_node(diskann_id_t id, DiskAnnContext *ctx) try {
   }
 
   if (neighbors.size() > max_degree_) {
-    PruneCandidates dummy_pool;
-    ailego::BudgetedVector<diskann_id_t> new_out_neighbors;
+    PruneCandidates dummy_pool(build_allocator_);
+    DiskAnnBuildIds new_out_neighbors(build_allocator_);
     PruneVectorCache cache;
     ret = collect_prune_candidates(id, neighbors, dummy_pool, ctx, &cache);
     if (ret != 0) return ret;
@@ -134,17 +135,17 @@ int DiskAnnAlgorithm::prune_node(diskann_id_t id, DiskAnnContext *ctx) try {
   return IndexError_NoMemory;
 }
 
-int DiskAnnAlgorithm::inter_insert(
-    diskann_id_t id, ailego::BudgetedVector<diskann_id_t> &pruned_list,
-    DiskAnnContext *ctx) {
+int DiskAnnAlgorithm::inter_insert(diskann_id_t id,
+                                   DiskAnnBuildIds &pruned_list,
+                                   DiskAnnContext *ctx) {
   for (auto &des : pruned_list) {
-    ailego::BudgetedVector<diskann_id_t> new_neighbors;
+    DiskAnnBuildIds new_neighbors(build_allocator_);
     bool need_prune = false;
 
     {
       auto lock = lock_for(des);
 
-      ailego::BudgetedVector<diskann_id_t> neighbors;
+      DiskAnnBuildIds neighbors(build_allocator_);
       const int ret = entity_.read_neighbors(des, &neighbors);
       if (ret != 0) {
         return ret;
@@ -177,7 +178,7 @@ int DiskAnnAlgorithm::inter_insert(
     }
 
     if (need_prune) {
-      PruneCandidates new_pool;
+      PruneCandidates new_pool(build_allocator_);
 
       size_t reserve_size = static_cast<size_t>(std::ceil(
           1.05 * DiskAnnEntity::kDefaultGraphSlackFactor * max_degree_));
@@ -189,7 +190,7 @@ int DiskAnnAlgorithm::inter_insert(
           collect_prune_candidates(des, new_neighbors, new_pool, ctx, &cache);
       if (ret != 0) return ret;
 
-      ailego::BudgetedVector<diskann_id_t> new_pruned_neighbors;
+      DiskAnnBuildIds new_pruned_neighbors(build_allocator_);
       ret = prune_neighbors(des, new_pool, new_pruned_neighbors, ctx, &cache);
       if (ret != 0) {
         return ret;
@@ -209,9 +210,9 @@ int DiskAnnAlgorithm::inter_insert(
   return 0;
 }
 
-int DiskAnnAlgorithm::iterate_to_fixed_point(
-    const ailego::BudgetedVector<diskann_id_t> &init_ids, diskann_id_t excluded,
-    DiskAnnContext *ctx) {
+int DiskAnnAlgorithm::iterate_to_fixed_point(const DiskAnnBuildIds &init_ids,
+                                             diskann_id_t excluded,
+                                             DiskAnnContext *ctx) {
   DistCalculator &dc = ctx->dist_calculator();
   auto &expanded_nodes = ctx->expanded_nodes();
   expanded_nodes.clear();
@@ -237,10 +238,10 @@ int DiskAnnAlgorithm::iterate_to_fixed_point(
     CollectPruneCandidate(expanded_nodes, neighbor, excluded,
                           max_candidate_size_);
 
-    ailego::BudgetedVector<diskann_id_t> id_scratch;
+    DiskAnnBuildIds id_scratch(build_allocator_);
     {
       auto lock = lock_for(node_id);
-      ailego::BudgetedVector<diskann_id_t> neighbors;
+      DiskAnnBuildIds neighbors(build_allocator_);
       const int ret = entity_.read_neighbors(node_id, &neighbors);
       if (ret != 0) {
         return ret;
@@ -281,9 +282,11 @@ int DiskAnnAlgorithm::iterate_to_fixed_point(
   return 0;
 }
 
-int DiskAnnAlgorithm::collect_prune_candidates(
-    diskann_id_t center, const ailego::BudgetedVector<diskann_id_t> &neighbors,
-    PruneCandidates &pool, DiskAnnContext *ctx, PruneVectorCache *cache) {
+int DiskAnnAlgorithm::collect_prune_candidates(diskann_id_t center,
+                                               const DiskAnnBuildIds &neighbors,
+                                               PruneCandidates &pool,
+                                               DiskAnnContext *ctx,
+                                               PruneVectorCache *cache) {
   auto &dc = ctx->dist_calculator();
   if (std::none_of(neighbors.begin(), neighbors.end(),
                    [center](diskann_id_t id) { return id != center; }))
@@ -378,8 +381,7 @@ int DiskAnnAlgorithm::collect_prune_candidates(
 }
 
 int DiskAnnAlgorithm::occlude_list(diskann_id_t id, PruneCandidates &pool,
-                                   ailego::BudgetedVector<diskann_id_t> &result,
-                                   DiskAnnContext *ctx,
+                                   DiskAnnBuildIds &result, DiskAnnContext *ctx,
                                    PruneVectorCache *cache) {
   if (pool.size() == 0) return 0;
 
@@ -521,10 +523,10 @@ int DiskAnnAlgorithm::occlude_list(diskann_id_t id, PruneCandidates &pool,
   return 0;
 }
 
-int DiskAnnAlgorithm::prune_neighbors(
-    diskann_id_t id, PruneCandidates &pool,
-    ailego::BudgetedVector<diskann_id_t> &pruned_list, DiskAnnContext *ctx,
-    PruneVectorCache *cache) {
+int DiskAnnAlgorithm::prune_neighbors(diskann_id_t id, PruneCandidates &pool,
+                                      DiskAnnBuildIds &pruned_list,
+                                      DiskAnnContext *ctx,
+                                      PruneVectorCache *cache) {
   if (pool.size() == 0) {
     pruned_list.clear();
     return 0;
@@ -569,10 +571,10 @@ int DiskAnnAlgorithm::prune_neighbors(
   return 0;
 }
 
-int DiskAnnAlgorithm::search_neighbor_and_prune(
-    diskann_id_t id, ailego::BudgetedVector<diskann_id_t> &pruned_list,
-    DiskAnnContext *ctx) {
-  const ailego::BudgetedVector<diskann_id_t> init_ids = get_init_ids(ctx);
+int DiskAnnAlgorithm::search_neighbor_and_prune(diskann_id_t id,
+                                                DiskAnnBuildIds &pruned_list,
+                                                DiskAnnContext *ctx) {
+  const DiskAnnBuildIds init_ids = get_init_ids(ctx);
 
   int ret = iterate_to_fixed_point(init_ids, id, ctx);
   if (ret != 0) {

@@ -39,9 +39,8 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   std::pair<uint32_t, const diskann_id_t *> get_neighbors(
       diskann_id_t id) const override;
 
-  int set_neighbors(
-      diskann_id_t id,
-      const ailego::BudgetedVector<diskann_id_t> &neighbor_ids) override;
+  int set_neighbors(diskann_id_t id,
+                    const DiskAnnBuildIds &neighbor_ids) override;
 
   int add_neighbor(diskann_id_t id, diskann_id_t neighbor_id) override;
 
@@ -56,9 +55,8 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   bool prefer_vector_batch() const override {
     return buffered_build();
   }
-  int read_neighbors(
-      diskann_id_t id,
-      ailego::BudgetedVector<diskann_id_t> *neighbors) const override;
+  int read_neighbors(diskann_id_t id,
+                     DiskAnnBuildIds *neighbors) const override;
 
  public:
   int init(const IndexMeta &meta, uint32_t max_degree, uint32_t list_size,
@@ -87,7 +85,7 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   // Use private temporary BufferStorage files for build vectors and the
   // mutable graph. The default in-memory build remains unchanged.
   int enable_buffered_build(const std::string &scratch_prefix);
-  bool buffered_build() const {
+  bool buffered_build() const override {
     return buffered_state_ != nullptr;
   }
 
@@ -146,7 +144,7 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   std::string keys_buffer_{};
   DiskAnnNeighborPool neighbor_pool_{};
   bool neighbors_compacted_{false};
-  ailego::BudgetedVector<diskann_id_t> entrypoints_{};
+  DiskAnnBuildIds entrypoints_{};
 
   IndexMeta meta_;
 

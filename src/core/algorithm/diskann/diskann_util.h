@@ -406,8 +406,7 @@ struct Neighbor {
   bool expanded;
 };
 
-using PruneCandidates =
-    std::vector<Neighbor, ailego::BudgetedAllocator<Neighbor>>;
+using PruneCandidates = ailego::ConditionalBudgetedVector<Neighbor>;
 
 // Retain exactly the prefix that sort + resize would pass to occlusion. The
 // traversal queue is independent: discarded history must not stop exploration.
@@ -429,8 +428,9 @@ inline void CollectPruneCandidate(PruneCandidates &candidates,
 // pressure; even a one-row batch must be admitted before either buffer exists.
 class DiskAnnEncodeBuffer {
  public:
-  int init(size_t rows, size_t element_bytes, size_t code_bytes) {
-    decltype(data_)().swap(data_);
+  int init(size_t rows, size_t element_bytes, size_t code_bytes,
+           ailego::ConditionalBudgetedAllocator<uint8_t> allocator) {
+    decltype(data_)(allocator).swap(data_);
     rows_ = 0;
     input_bytes_ = 0;
     if (!rows || !element_bytes || !code_bytes ||
@@ -440,7 +440,7 @@ class DiskAnnEncodeBuffer {
     if (row_bytes > data_.max_size()) return IndexError_InvalidArgument;
     size_t budget = 4u * 1024u * 1024u;
     auto &pool = ailego::MemoryLimitPool::get_instance();
-    if (pool.capacity()) {
+    if (allocator.enabled() && pool.capacity()) {
       size_t available = pool.capacity();
       available -= std::min(available, pool.external_used());
       available -= std::min(available, pool.metadata_used());
@@ -470,7 +470,7 @@ class DiskAnnEncodeBuffer {
   }
 
  private:
-  std::vector<uint8_t, ailego::BudgetedAllocator<uint8_t>> data_;
+  ailego::ConditionalBudgetedVector<uint8_t> data_;
   size_t rows_{0};
   size_t input_bytes_{0};
 };
