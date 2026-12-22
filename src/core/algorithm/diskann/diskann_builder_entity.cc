@@ -728,6 +728,8 @@ int DiskAnnBuilderEntity::prepare_codes(size_t bytes) {
     }
     code_bytes_ = bytes;
     return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   } catch (const std::exception &error) {
     LOG_ERROR("Failed to prepare DiskANN PQ codes: %s", error.what());
     return IndexError_Runtime;
@@ -1010,8 +1012,10 @@ int DiskAnnBuilderEntity::dump_entrypoint_segment(
 
   uint32_t point_cnt = entrypoints_.size();
   memcpy(buffer_ptr, &point_cnt, sizeof(uint32_t));
-  memcpy(buffer_ptr + sizeof(uint32_t), entrypoints_.data(),
-         entrypoints_.size() * sizeof(diskann_id_t));
+  if (!entrypoints_.empty()) {
+    memcpy(buffer_ptr + sizeof(uint32_t), entrypoints_.data(),
+           entrypoints_.size() * sizeof(diskann_id_t));
+  }
 
   int64_t ret = dump_segment(dumper, kDiskAnnEntryPointSegmentId,
                              entrypoint_buffer.data(), size);
@@ -1151,11 +1155,13 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
     status = read_vector(id, out);
     if (status != 0) return status;
     const auto count = static_cast<uint32_t>(neighbors.size());
-    ailego_assert(count > 0 && count <= max_observed_degree);
+    ailego_assert((count > 0 || doc_cnt == 1) && count <= max_observed_degree);
     auto *adjacency = out + meta_.element_size();
     std::memcpy(adjacency, &count, sizeof(count));
-    std::memcpy(adjacency + sizeof(count), neighbors.data(),
-                neighbors.size() * sizeof(diskann_id_t));
+    if (count != 0) {
+      std::memcpy(adjacency + sizeof(count), neighbors.data(),
+                  count * sizeof(diskann_id_t));
+    }
     return 0;
   };
 

@@ -582,6 +582,31 @@ TEST_F(DiskAnnBufferedBuildTest,
   }
 }
 
+TEST_F(DiskAnnBufferedBuildTest, SingleVectorUsesEmptyAdjacency) {
+  auto values = BuildValues(1, 16);
+  for (auto storage : {StorageOptions::StorageType::kMMAP,
+                       StorageOptions::StorageType::kBufferPool}) {
+    const auto path =
+        directory_ / (storage == StorageOptions::StorageType::kMMAP
+                          ? "single-mmap"
+                          : "single-bp");
+    auto index = IndexFactory::CreateAndInitIndex(*BuildParam(false, 16));
+    ASSERT_NE(nullptr, index);
+    ASSERT_EQ(0, index->open(path.string(), {storage, true}));
+    const VectorData input{DenseVector{values.data()}};
+    ASSERT_EQ(0, index->add(input, 42));
+    ASSERT_EQ(0, index->train());
+    auto query = std::make_shared<DiskAnnQueryParam>();
+    query->topk = 1;
+    query->list_size = 32;
+    SearchResult result;
+    ASSERT_EQ(0, index->search(input, query, &result));
+    ASSERT_EQ(1u, result.doc_list_.size());
+    EXPECT_EQ(42u, result.doc_list_.front().key());
+    ASSERT_EQ(0, index->close());
+  }
+}
+
 TEST_F(DiskAnnBufferedBuildTest, PqDumpFitsOnePageOfScratch) {
   core::DiskAnnBuilderEntity entity;
   ASSERT_EQ(0, entity.enable_buffered_build((directory_ / "pq").string()));

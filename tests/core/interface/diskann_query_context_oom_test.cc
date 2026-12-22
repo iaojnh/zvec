@@ -6,6 +6,7 @@
 #include <numeric>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
+#include "algorithm/diskann/diskann_builder_entity.h"
 #include "algorithm/diskann/diskann_context.h"
 #include "algorithm/diskann/diskann_searcher_entity.h"
 #include "query_context_oom_fixture.h"
@@ -40,6 +41,18 @@ void build_diskann_file(const std::string &path,
   }
   ASSERT_EQ(0, writer->train());
   ASSERT_EQ(0, writer->close());
+}
+
+TEST(DiskAnnBuilderOomTest, MmapPqCodesPreserveNoMemoryAndCanRetry) {
+  core::DiskAnnBuilderEntity entity;
+  constexpr size_t bytes = 4097;
+  refused_allocation_size = bytes;
+  const auto reset =
+      ailego::ScopeGuard::Make([] { refused_allocation_size = 0; });
+  const int status = entity.prepare_codes(bytes);
+  ASSERT_EQ(0u, refused_allocation_size);
+  EXPECT_EQ(core::IndexError_NoMemory, status);
+  EXPECT_EQ(0, entity.prepare_codes(bytes));
 }
 
 TEST_P(QueryContextOomTest, DiskAnnCloneFailurePreservesNoMemoryAndCanRetry) {
