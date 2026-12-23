@@ -22,10 +22,12 @@
 #include <ailego/pattern/defer.h>
 #include <magic_enum/magic_enum.hpp>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
+#include "algorithm/diskann/diskann_read_memory.h"
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "utility/ordinal_access_holder.h"
@@ -37,6 +39,70 @@ namespace {
 
 bool has_group_by_search(const BaseIndexQueryParam::Pointer &search_param) {
   return search_param->group_by_param && search_param->group_by_param->group_by;
+}
+
+// Final arrays move into the DB index results. Bind their charge to the
+// documents so block merges, iterators and callers may outlive the index.
+// Pinned pages and DiskANN shared strings already own their payload budget.
+void retain_result_memory(SearchResult &result,
+                          ailego::MemoryReservation memory,
+                          size_t *diskann_pending) {
+  size_t bytes = 0;
+  auto add = [&](size_t count, size_t size) {
+    if (size && count > (SIZE_MAX - bytes) / size) throw std::bad_alloc();
+    bytes += count * size;
+  };
+  auto add_string = [&](const std::string &s) {
+    if (s.capacity() > std::string{}.capacity()) add(s.capacity() + 1, 1);
+  };
+  auto add_docs = [&](const auto &docs) {
+    add(docs.capacity(), sizeof(core::IndexDocument));
+    for (const auto &doc : docs) {
+      if (!diskann_pending) add_string(doc.vector_string());
+      add_string(doc.sparse_doc().sparse_indices());
+      add_string(doc.sparse_doc().sparse_values());
+    }
+  };
+  auto add_strings = [&](const auto &strings) {
+    add(strings.capacity(), sizeof(std::string));
+    for (const auto &s : strings) add_string(s);
+  };
+  add_docs(result.doc_list_);
+  add(result.group_doc_list_.capacity(), sizeof(core::GroupIndexDocument));
+  for (const auto &group : result.group_doc_list_) {
+    add_string(group.group_id());
+    add_docs(group.docs());
+  }
+  add_strings(result.reverted_vector_list_);
+  add_strings(result.reverted_sparse_values_list_);
+  for (auto *groups : {&result.group_reverted_vector_list_,
+                       &result.group_reverted_sparse_values_list_}) {
+    add(groups->capacity(), sizeof(std::vector<std::string>));
+    for (const auto &strings : *groups) add_strings(strings);
+  }
+  if (!bytes) return;
+  std::shared_ptr<void> owner;
+  if (diskann_pending) {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    if (bytes > *diskann_pending) {
+      if (!pool.try_reserve_process_backing(bytes - *diskann_pending))
+        throw std::bad_alloc();
+      *diskann_pending = bytes;
+    }
+    auto rss = std::make_shared<core::DiskAnnReadReservation>();
+    rss->adopt(bytes,
+               pool.finish_reserved_process_backing(*diskann_pending, bytes));
+    *diskann_pending = 0;
+    owner = std::move(rss);
+  } else {
+    if (memory.bytes() < bytes) memory.add(bytes - memory.bytes());
+    memory.retain_at_most(bytes);
+    owner = std::make_shared<ailego::MemoryReservation>(std::move(memory));
+  }
+  for (auto &doc : result.doc_list_) doc.retain_result_owner(owner);
+  for (auto &group : result.group_doc_list_) {
+    for (auto &doc : *group.mutable_docs()) doc.retain_result_owner(owner);
+  }
 }
 
 // A multipass training view over merge sources. Decode through each source's
@@ -1086,6 +1152,13 @@ int Index::search_with_source(
   return core::IndexError_Unsupported;
 }
 
+bool Index::budget_query() const {
+  return storage_ &&
+         (storage_->name() == "BufferStorage" ||
+          storage_->name() == "BufferReadStorage") &&
+         ailego::MemoryLimitPool::get_instance().capacity() != 0;
+}
+
 int Index::search(const VectorData &vector_data,
                   const BaseIndexQueryParam::Pointer &search_param,
                   SearchResult *result) try {
@@ -1116,9 +1189,49 @@ int Index::search(const VectorData &vector_data,
   QueryContext acquired(*this);
   auto &context = acquired.get();
   if (acquired.status() != 0 || !context) return acquired.status();
+  const bool buffered = budget_query();
+  // Publish only after the whole result has been admitted. A refused retry
+  // must leave the previous result (and its owners) intact.
+  ailego::MemoryReservation result_memory;
+  size_t diskann_pending = 0;
+  AILEGO_DEFER([&] {
+    if (diskann_pending) {
+      ailego::MemoryLimitPool::get_instance().finish_process_backing(
+          diskann_pending, false);
+    }
+  });
   SearchResult pending;
   SearchResult *output = result;
-  if (is_diskann()) result = &pending;
+  if (is_diskann() || buffered) result = &pending;
+  if (buffered) {
+    size_t rows = search_param->topk;
+    if (has_group_by) {
+      const auto &group = *search_param->group_by_param;
+      if (group.group_count && group.group_topk > SIZE_MAX / group.group_count)
+        return core::IndexError_NoMemory;
+      rows = size_t(group.group_topk) * group.group_count;
+    }
+    // DiskANN can bypass the page cache entirely. Its read buffers use
+    // process RSS admission even when a single page would exceed capacity.
+    if (is_diskann()) {
+      if (rows > SIZE_MAX / sizeof(core::IndexDocument))
+        return core::IndexError_NoMemory;
+      const size_t bytes = rows * sizeof(core::IndexDocument);
+      if (bytes &&
+          !ailego::MemoryLimitPool::get_instance().try_reserve_process_backing(
+              bytes))
+        return core::IndexError_NoMemory;
+      diskann_pending = bytes;
+    } else {
+      result_memory.add_array(rows, sizeof(core::IndexDocument));
+    }
+    if (!is_diskann() && search_param->fetch_vector && !is_sparse_ &&
+        (turbo_quantizer_ || (reformer_ && reformer_->need_revert()) ||
+         param_.index_type == IndexType::kIVF)) {
+      result_memory.add_array(
+          rows, sizeof(std::string) + input_vector_meta_.element_size());
+    }
+  }
 
   int prepare_ret = _prepare_for_search(vector_data, search_param, context);
   if (prepare_ret != 0) {
@@ -1127,17 +1240,10 @@ int Index::search(const VectorData &vector_data,
     return prepare_ret;
   }
 
-  if (is_sparse_) {
-    int ret = _sparse_search(vector_data, search_param, result, context);
-    if (context) {
-      context->reset();
-    }
-    return ret;
-  }
-
-  // dense supports refiner, but sparse doesn't
   int ret = 0;
-  if (search_param->refiner_param == nullptr) {
+  if (is_sparse_) {
+    ret = _sparse_search(vector_data, search_param, result, context);
+  } else if (search_param->refiner_param == nullptr) {
     ret = _dense_search(vector_data, search_param, result, context);
   } else {
     auto &reference_index = search_param->refiner_param->reference_index;
@@ -1159,12 +1265,22 @@ int Index::search(const VectorData &vector_data,
       return coarse_topk;
     }
     try {
+      ailego::MemoryReservation candidate_memory;
+      std::vector<std::vector<uint64_t>> keys(1);
+      if (buffered) {
+        ailego::ReserveVectorCapacity(keys.front(), candidate_memory,
+                                      coarse_topk);
+      }
       context->set_topk(coarse_topk);
       context->set_fetch_vector(false);  // no need to fetch vector
-      std::string transformed_vector;
+      ailego::BudgetedStringWorkspace transformed;
+      if (budget_query() && (turbo_quantizer_ || reformer_)) {
+        transformed.reserve(std::max(input_vector_meta_.element_size(),
+                                     streamer_vector_meta_.element_size()));
+      }
       const void *query = nullptr;
       core::IndexQueryMeta query_meta;
-      ret = _prepare_dense_query(vector_data, &transformed_vector, &query,
+      ret = _prepare_dense_query(vector_data, &transformed.value, &query,
                                  &query_meta);
       if (ret != 0) {
         context->reset();
@@ -1173,7 +1289,6 @@ int Index::search(const VectorData &vector_data,
       // Refine replaces the coarse scores; only candidate membership and order
       // cross this boundary, not document/vector materialization or
       // normalization.
-      std::vector<std::vector<uint64_t>> keys(1);
       ret = _execute_dense_search(query, query_meta, search_param, context,
                                   &keys[0]);
       if (ret != 0) {
@@ -1199,12 +1314,18 @@ int Index::search(const VectorData &vector_data,
   if (context) {
     context->reset();
   }
-  if (ret == 0 && result == &pending) *output = std::move(pending);
+  if (ret == 0 && result == &pending) {
+    if (buffered) {
+      retain_result_memory(pending, std::move(result_memory),
+                           is_diskann() ? &diskann_pending : nullptr);
+    }
+    *output = std::move(pending);
+  }
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
   // Buffered IVF PQ can also exhaust the budget while collecting vectors.
-  if (!query_contexts_) throw;
+  if (!query_contexts_ && !budget_query()) throw;
   return core::IndexError_NoMemory;
 }
 
@@ -1352,10 +1473,14 @@ int Index::_dense_search(const VectorData &vector_data,
                          const BaseIndexQueryParam::Pointer &search_param,
                          SearchResult *result,
                          core::IndexContext::Pointer &context) {
-  std::string transformed_vector;
+  ailego::BudgetedStringWorkspace transformed;
+  if (budget_query() && (turbo_quantizer_ || reformer_)) {
+    transformed.reserve(std::max(input_vector_meta_.element_size(),
+                                 streamer_vector_meta_.element_size()));
+  }
   const void *query = nullptr;
   core::IndexQueryMeta query_meta;
-  int ret = _prepare_dense_query(vector_data, &transformed_vector, &query,
+  int ret = _prepare_dense_query(vector_data, &transformed.value, &query,
                                  &query_meta);
   if (ret != 0) return ret;
   ret = _execute_dense_search(query, query_meta, search_param, context);
@@ -1470,10 +1595,14 @@ int Index::_refine_dense_candidates(
   _set_group_by_on_context(search_param, context);
 
   // Transform the original query with the reference index's own reformer.
-  std::string transformed_vector;
+  ailego::BudgetedStringWorkspace transformed;
+  if (budget_query() && (turbo_quantizer_ || reformer_)) {
+    transformed.reserve(std::max(input_vector_meta_.element_size(),
+                                 streamer_vector_meta_.element_size()));
+  }
   const void *query = nullptr;
   core::IndexQueryMeta query_meta;
-  int ret = _prepare_dense_query(vector_data, &transformed_vector, &query,
+  int ret = _prepare_dense_query(vector_data, &transformed.value, &query,
                                  &query_meta);
   if (ret != 0) {
     context->reset();

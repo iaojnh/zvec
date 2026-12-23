@@ -33,6 +33,7 @@ namespace zvec::sqlengine {
 class SQLEngineImpl : public SQLEngine {
  public:
   SQLEngineImpl(zvec::Profiler::Ptr profiler);
+  SQLEngineImpl(zvec::Profiler::Ptr profiler, bool budget_results);
 
   //! Build analyzed query info from a structured search query.
   Result<QueryInfo::Ptr> build_query_info(CollectionSchema::Ptr collection,
@@ -77,6 +78,7 @@ class SQLEngineImpl : public SQLEngine {
  private:
   zvec::Profiler::Ptr profiler_;
   std::string execution_time_info_{};
+  bool budget_results_{false};
 };
 
 }  // namespace zvec::sqlengine

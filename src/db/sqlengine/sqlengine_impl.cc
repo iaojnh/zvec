@@ -33,6 +33,7 @@
 #include "db/sqlengine/parser/zvec_parser.h"
 #include "db/sqlengine/planner/op_register.h"
 #include "db/sqlengine/planner/query_planner.h"
+#include "db/sqlengine/query_result_memory.h"
 #include "db/sqlengine/row_interpreter/predicate.h"
 
 namespace zvec::sqlengine {
@@ -93,6 +94,9 @@ SQLEngine::~SQLEngine() = default;
 SQLEngineImpl::SQLEngineImpl(zvec::Profiler::Ptr profiler)
     : profiler_(std::move(profiler)) {}
 
+SQLEngineImpl::SQLEngineImpl(zvec::Profiler::Ptr profiler, bool budget_results)
+    : profiler_(std::move(profiler)), budget_results_(budget_results) {}
+
 Result<DocPtrList> SQLEngineImpl::execute(
     CollectionSchema::Ptr collection, SearchQuery query,
     const std::vector<Segment::Ptr> &segments) try {
@@ -132,7 +136,10 @@ Result<DocPtrList> SQLEngineImpl::execute(
   }
   return fill_result(select_item_meta_ptrs, reader.value().get());
 } catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::INTERNAL_ERROR, std::string{}));
+  return tl::make_unexpected(Status(budget_results_
+                                        ? StatusCode::RESOURCE_EXHAUSTED
+                                        : StatusCode::INTERNAL_ERROR,
+                                    std::string{}));
 }
 
 SearchQuery from_group_by(const GroupByVectorQuery &gq) {
@@ -595,15 +602,26 @@ Result<DocPtrList> SQLEngineImpl::fill_result(
     if (record_batch == nullptr) {
       break;
     }
+    ailego::MemoryReservation batch;
+    if (budget_results_) {
+      reserve_query_result(batch, *record_batch, output_fields.size());
+    }
     size_t cur_size = docs.size();
     docs.resize(docs.size() + record_batch->num_rows());
-    for (int i = 0; i < record_batch->num_rows(); i++) {
-      docs[cur_size + i] = std::make_shared<Doc>();
+    for (size_t i = cur_size; i < docs.size(); ++i) {
+      docs[i] = budget_results_ ? std::make_shared<QueryResultDoc>()
+                                : std::make_shared<Doc>();
     }
     auto status = record_batch_to_doc_list(output_fields, *record_batch,
                                            docs.begin() + cur_size);
     if (!status.ok()) {
       return tl::make_unexpected(status);
+    }
+    if (budget_results_) {
+      for (size_t i = cur_size; i < docs.size(); ++i) {
+        static_cast<QueryResultDoc &>(*docs[i]).adopt(batch,
+                                                      output_fields.size());
+      }
     }
   }
   return docs;
@@ -611,12 +629,15 @@ Result<DocPtrList> SQLEngineImpl::fill_result(
 
 
 Result<GroupResults> SQLEngineImpl::fill_group_by_result(
-    const QueryInfo &query_info, arrow::RecordBatchReader *reader) {
+    const QueryInfo &query_info, arrow::RecordBatchReader *reader) try {
   const std::vector<FieldAndSchema> &output_fields =
       query_info.select_item_schema_ptrs();
   uint32_t group_count = query_info.group_by()->group_count;
   uint32_t group_topk = query_info.group_by()->group_topk;
   std::shared_ptr<RecordBatch> record_batch;
+  // GroupResults returns Docs by value. Keep the accumulated payload
+  // admitted while grouping, sorting and transferring it to the caller.
+  ailego::MemoryReservation retained;
   std::unordered_map<std::string, std::vector<Doc>> group_to_docs;
   while (true) {
     auto read_res = reader->ReadNext(&record_batch);
@@ -631,6 +652,9 @@ Result<GroupResults> SQLEngineImpl::fill_group_by_result(
     if (record_batch == nullptr) {
       break;
     }
+    ailego::MemoryReservation batch;
+    if (budget_results_)
+      reserve_query_result(batch, *record_batch, output_fields.size());
     DocPtrList docs(record_batch->num_rows());
     for (int i = 0; i < record_batch->num_rows(); i++) {
       docs[i] = std::make_shared<Doc>();
@@ -652,6 +676,11 @@ Result<GroupResults> SQLEngineImpl::fill_group_by_result(
         // docs already order by score
         auto &group_docs = group_to_docs[typed_arr->GetString(i)];
         if (group_docs.size() < group_topk) {
+          if (budget_results_) {
+            const size_t bytes = docs[i]->memory_usage();
+            if (bytes > batch.bytes()) batch.add(bytes - batch.bytes());
+            retained.absorb(batch.take(bytes));
+          }
           group_docs.push_back(std::move(*docs[i]));
         }
       }
@@ -679,6 +708,9 @@ Result<GroupResults> SQLEngineImpl::fill_group_by_result(
     }
   }
   return group_results;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, "Group results exceed budget"));
 }
 
 }  // namespace zvec::sqlengine

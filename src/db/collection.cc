@@ -61,6 +61,7 @@
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
 #include "db/sqlengine/analyzer/query_analyzer.h"
+#include "db/sqlengine/query_result_memory.h"
 #include "db/sqlengine/sqlengine.h"
 #include "zvec/core/interface/index.h"
 
@@ -477,7 +478,7 @@ Status CollectionImpl::open(const CollectionOptions &options) {
   }
 
   auto profiler = std::make_shared<Profiler>();
-  sql_engine_ = sqlengine::SQLEngine::create(profiler);
+  sql_engine_ = sqlengine::SQLEngine::create(profiler, !options_.enable_mmap_);
 
   return s;
 }
@@ -2022,6 +2023,11 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_fallback(
   }
 
   const size_t topk = static_cast<size_t>(query.topk_);
+  ailego::MemoryReservation output_memory;
+  if (!options_.enable_mmap_) {
+    output_memory.add_array(
+        topk, sizeof(int64_t) + (return_scores ? sizeof(float) : 0));
+  }
   InternalIdsQueryResult out;
   out.ids.resize(topk, int64_t{-1});
   if (return_scores) {
@@ -2055,7 +2061,7 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids(
 
 Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
     const SearchQuery &query, bool return_scores,
-    bool preserve_refine_order) const {
+    bool preserve_refine_order) const try {
   const auto &field_name = query.target_.field_name_;
   const auto field = query_internal_ids_fields_.find(field_name);
   if (!query.filter_.empty() || field == query_internal_ids_fields_.end()) {
@@ -2076,6 +2082,14 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
 
   const auto &segments = read_only_segments_;
   const auto &indexers = field->second.indexers;
+  // The caller owns the returned standard vectors. Admit both arrays while
+  // constructing them, including the score scratch used by a segment merge.
+  ailego::MemoryReservation output_memory;
+  if (!options_.enable_mmap_) {
+    const bool scores = return_scores || segments.size() > 1;
+    output_memory.add_array(topk,
+                            sizeof(int64_t) + (scores ? sizeof(float) : 0));
+  }
   InternalIdsQueryResult out;
   out.ids.resize(static_cast<size_t>(topk), int64_t{-1});
   // Segment merging needs scores even when the caller only requests IDs.
@@ -2105,9 +2119,17 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
   vector_column_params::VectorData vector_data;
   vector_data.vector = vector_column_params::DenseVector{query_vector};
 
+  ailego::MemoryReservation merge_memory;
   std::vector<std::pair<float, int64_t>> candidates;
   if (segments.size() > 1) {
-    candidates.reserve(static_cast<size_t>(topk) * segments.size());
+    if (segments.size() > SIZE_MAX / static_cast<size_t>(topk))
+      throw std::bad_alloc();
+    const size_t count = static_cast<size_t>(topk) * segments.size();
+    if (options_.enable_mmap_) {
+      candidates.reserve(count);
+    } else {
+      ailego::ReserveVectorCapacity(candidates, merge_memory, count);
+    }
   }
   bool searched = false;
   for (size_t segment_id = 0; segment_id < segments.size(); ++segment_id) {
@@ -2159,6 +2181,9 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
     out.scores.clear();
   }
   return out;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Internal ID result exceeds budget"));
 }
 
 Result<std::vector<std::optional<std::string>>>
@@ -2242,8 +2267,8 @@ CollectionImpl::query_result_snapshot_impl(const Query &query) const {
                                        std::move(schema_snapshot)};
 }
 
-Result<DocPtrList> CollectionImpl::query_unsafe(
-    const SearchQuery &query) const {
+Result<DocPtrList> CollectionImpl::query_unsafe(const SearchQuery &query) const
+    try {
   // When field_name_ is set, use get_field to retrieve the schema uniformly.
   // validate checks that the field type matches the query type
   // (FTS query requires an FTS field, vector query requires a vector field).
@@ -2276,8 +2301,13 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
       CombinedVectorColumnIndexer::sort_query_results(
           it->second.metric_type, result->ids.data(), result->scores.data(),
           result->ids.size());
+      ailego::MemoryReservation rows_memory;
       std::vector<int> rows;
-      rows.reserve(result->ids.size());
+      if (options_.enable_mmap_) {
+        rows.reserve(result->ids.size());
+      } else {
+        ailego::ReserveVectorCapacity(rows, rows_memory, result->ids.size());
+      }
       for (const auto id : result->ids) {
         if (id == -1) break;
         if (id < 0 || id > std::numeric_limits<int>::max()) {
@@ -2298,13 +2328,27 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
         return tl::make_unexpected(
             Status::InternalError("Failed to fetch dense query primary keys"));
       }
+      ailego::MemoryReservation batch;
+      if (!options_.enable_mmap_) {
+        batch.add_array(rows.size(),
+                        sizeof(sqlengine::QueryResultDoc) + sizeof(Doc::Ptr));
+        const auto bytes =
+            arrow::util::ReferencedBufferSize(*table.ValueOrDie());
+        if (!bytes.ok() || *bytes < 0) throw std::bad_alloc();
+        batch.add(*bytes);
+      }
       docs.reserve(rows.size());
       size_t offset = 0;
       for (const auto &chunk : (*table)->column(0)->chunks()) {
         const auto &keys = static_cast<const arrow::StringArray &>(*chunk);
         for (int64_t i = 0; i < keys.length(); ++i, ++offset) {
-          auto doc = std::make_shared<Doc>();
+          Doc::Ptr doc = options_.enable_mmap_
+                             ? std::make_shared<Doc>()
+                             : std::make_shared<sqlengine::QueryResultDoc>();
           doc->set_pk(keys.GetString(i));
+          if (!options_.enable_mmap_) {
+            static_cast<sqlengine::QueryResultDoc &>(*doc).adopt(batch, 0);
+          }
           doc->set_score(result->scores[offset]);
           if (query.include_doc_id_) {
             doc->set_doc_id(static_cast<uint64_t>(result->ids[offset]));
@@ -2345,6 +2389,9 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
     return result;
   }
   return tl::make_unexpected(Status::InternalError("Query execution failed"));
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, "Query result exceeds budget"));
 }
 
 Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
@@ -2402,8 +2449,8 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
 
     auto execute_query = [&](const SearchQuery &pending) -> Result<DocPtrList> {
       try {
-        auto engine =
-            sqlengine::SQLEngine::create(std::make_shared<Profiler>());
+        auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>(),
+                                                   !options_.enable_mmap_);
         return engine->execute(schema_, pending, segments);
       } catch (const std::bad_alloc &) {
         return tl::make_unexpected(

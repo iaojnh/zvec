@@ -305,6 +305,8 @@ class ZVEC_CORE_API Index {
  private:
   bool restore_before_open_{false};
 
+  bool budget_query() const;
+
   bool is_diskann() const {
     return param_.index_type == IndexType::kDiskAnn;
   }

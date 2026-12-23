@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <limits>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/diskann/diskann_read_memory.h"
@@ -61,6 +62,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
   }
 
   const size_t topk = search_param->topk;
+  const bool buffered = budget_query();
   if (search_param->refiner_param && !search_param->bf_pks &&
       !search_param->is_linear) {
     const int ret = _search_refine_internal_ids(vector_data, search_param,
@@ -71,7 +73,8 @@ int Index::search_internal_ids(const VectorData &vector_data,
     thread_local SearchResult shared_result;
     // Fetched rows can own charged storage even after the index closes.
     SearchResult local_result;
-    const bool keep_local = is_diskann() || search_param->fetch_vector;
+    const bool keep_local =
+        buffered || is_diskann() || search_param->fetch_vector;
     auto &result = keep_local ? local_result : shared_result;
     const int ret = search(vector_data, search_param, &result);
     if (ret != 0) return ret;
@@ -91,22 +94,32 @@ int Index::search_internal_ids(const VectorData &vector_data,
   if (acquired.status() != 0 || !context) return acquired.status();
 
   int ret = _prepare_for_search(vector_data, search_param, context);
-  std::string transformed_query;
+  ailego::BudgetedStringWorkspace transformed;
+  if (buffered && (turbo_quantizer_ || reformer_)) {
+    transformed.reserve(std::max(input_vector_meta_.element_size(),
+                                 streamer_vector_meta_.element_size()));
+  }
   const void *query = nullptr;
   core::IndexQueryMeta query_meta;
   if (ret == 0) {
-    ret = _prepare_dense_query(vector_data, &transformed_query, &query,
+    ret = _prepare_dense_query(vector_data, &transformed.value, &query,
                                &query_meta);
   }
 
   thread_local std::vector<uint64_t> shared_keys;
   thread_local std::vector<float> shared_scores;
-  std::vector<uint64_t> diskann_keys;
-  std::vector<float> diskann_scores;
-  auto &keys = is_diskann() ? diskann_keys : shared_keys;
-  auto &score_buffer = is_diskann() ? diskann_scores : shared_scores;
+  ailego::MemoryReservation keys_memory, scores_memory;
+  std::vector<uint64_t> local_keys;
+  std::vector<float> local_scores;
+  const bool local = buffered || is_diskann();
+  auto &keys = local ? local_keys : shared_keys;
+  auto &score_buffer = local ? local_scores : shared_scores;
   auto *scores = output_scores ? &score_buffer : nullptr;
   if (ret == 0) {
+    if (buffered) {
+      ailego::ReserveVectorCapacity(keys, keys_memory, topk);
+      if (scores) ailego::ReserveVectorCapacity(*scores, scores_memory, topk);
+    }
     ret = streamer_->search_candidates_impl(query, query_meta, keys, context,
                                             scores);
   }
@@ -134,7 +147,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
-  if (!query_contexts_) throw;
+  if (!query_contexts_ && !budget_query()) throw;
   return core::IndexError_NoMemory;
 }
 
@@ -187,15 +200,29 @@ int Index::_search_refine_internal_ids(
     context->reset();
     return coarse_topk;
   }
+  // Call-local ownership prevents an idle query worker retaining charged
+  // candidates or encodings after the index is closed. Keep mmap reuse.
+  const bool buffered = budget_query() || reference->budget_query();
+  thread_local std::string shared_coarse, shared_reference;
+  thread_local std::vector<uint64_t> shared_keys;
+  ailego::BudgetedStringWorkspace coarse, refined;
+  ailego::MemoryReservation candidate_memory;
+  std::vector<uint64_t> local_keys;
+  auto &keys = buffered ? local_keys : shared_keys;
+  auto &coarse_query_storage = buffered ? coarse.value : shared_coarse;
+  auto &reference_query_storage = buffered ? refined.value : shared_reference;
+  if (buffered) {
+    ailego::ReserveVectorCapacity(keys, candidate_memory, coarse_topk);
+    if (turbo_quantizer_ || reformer_)
+      coarse.reserve(std::max(input_vector_meta_.element_size(),
+                              streamer_vector_meta_.element_size()));
+    if (reference->turbo_quantizer_ || reference->reformer_)
+      refined.reserve(
+          std::max(reference->input_vector_meta_.element_size(),
+                   reference->streamer_vector_meta_.element_size()));
+  }
   context->set_topk(coarse_topk);
   context->set_fetch_vector(false);
-
-  // Only capacity is retained across calls, never pointers into an index.
-  // This path invokes no user filter/group callbacks and is non-reentrant
-  // within a thread, as is the existing candidate/context scratch.
-  thread_local std::string coarse_query_storage;
-  thread_local std::string reference_query_storage;
-  thread_local std::vector<uint64_t> keys;
   const void *query = nullptr;
   core::IndexQueryMeta query_meta;
   ret = _prepare_dense_query(vector_data, &coarse_query_storage, &query,
@@ -227,8 +254,19 @@ int Index::_search_refine_internal_ids(
           return reference->_normalize_buffer_scores(vector_data, ids, scores,
                                                      topk, is_diskann());
         };
-        if (is_diskann() && output_scores && reference->reformer_ &&
+        if (buffered && output_scores && reference->reformer_ &&
             keys.size() >= topk) {
+          // Normalize before publishing. A rejected normalization buffer must
+          // not expose a mix of new IDs and stale scores to the caller.
+          ailego::BudgetedVector<int64_t> ids(topk);
+          ailego::BudgetedVector<float> scores(topk);
+          ret = run_fast(ids.data(), scores.data());
+          if (ret == 0) {
+            std::copy(ids.begin(), ids.end(), output_ids);
+            std::copy(scores.begin(), scores.end(), output_scores);
+          }
+        } else if (is_diskann() && output_scores && reference->reformer_ &&
+                   keys.size() >= topk) {
           // A reformer can fail after the fast path has produced its scores.
           core::DiskAnnReadVector<int64_t> ids;
           core::DiskAnnReadVector<float> scores;
@@ -254,7 +292,13 @@ int Index::_search_refine_internal_ids(
           reference_context->reset();
           std::vector<std::vector<uint64_t>> candidates(1);
           candidates[0].swap(keys);
-          thread_local SearchResult result;
+          ailego::MemoryReservation fallback_memory;
+          if (buffered) {
+            fallback_memory.add_array(topk, sizeof(core::IndexDocument));
+          }
+          thread_local SearchResult shared_result;
+          SearchResult local_result;
+          auto &result = buffered ? local_result : shared_result;
           ret = reference->_refine_dense_candidates(vector_data, search_param,
                                                     candidates, &result);
           candidates[0].swap(keys);
@@ -292,8 +336,11 @@ int Index::_normalize_buffer_scores(const VectorData &vector_data,
     return core::IndexError_Runtime;
   }
   core::DiskAnnReadReservation normalization_memory;
+  ailego::MemoryReservation workspace;
   core::IndexDocumentList documents;
-  if (process_rss)
+  if (budget_query())
+    ailego::ReserveVectorCapacity(documents, workspace, count);
+  else if (process_rss)
     normalization_memory.reserve(documents, count);
   else
     documents.reserve(count);

@@ -177,6 +177,45 @@ class IndexDocument {
     return *this;
   }
 
+  IndexDocument(IndexDocument &&rhs) noexcept {
+    *this = std::move(rhs);
+  }
+
+  IndexDocument &operator=(IndexDocument &&rhs) noexcept {
+    if (this != &rhs) {
+      key_ = rhs.key_;
+      score_ = rhs.score_;
+      index_ = rhs.index_;
+      vector_ = std::exchange(rhs.vector_, nullptr);
+      vector_string_ = std::move(rhs.vector_string_);
+      vector_backing_ =
+          std::exchange(rhs.vector_backing_, VectorBacking::kNone);
+      vec_mem_block_ = std::move(rhs.vec_mem_block_);
+      sparse_doc_ = std::move(rhs.sparse_doc_);
+    }
+    return *this;
+  }
+
+  // Results move from Core through block and segment merges. Preserve any
+  // existing pin or independently owned payload alongside the result lease.
+  void retain_result_owner(const std::shared_ptr<void> &owner) {
+    if (vector_backing_ == VectorBacking::kNone) {
+      vec_mem_block_ =
+          IndexStorage::MemoryBlock::MakeSharedView(nullptr, owner);
+      vector_backing_ = VectorBacking::kResultOwner;
+      return;
+    }
+    struct Backing {
+      std::shared_ptr<void> owner;
+      IndexStorage::MemoryBlock block;
+    };
+    auto backing = std::make_shared<Backing>();
+    backing->owner = owner;
+    backing->block = std::move(vec_mem_block_);
+    vec_mem_block_ = IndexStorage::MemoryBlock::MakeSharedView(
+        const_cast<void *>(backing->block.data()), backing);
+  }
+
   //! Less than
   bool operator<(const IndexDocument &rhs) const {
     return (this->score_ < rhs.score_);
@@ -256,7 +295,12 @@ class IndexDocument {
   uint32_t index_{0u};
   const void *vector_{nullptr};
   std::string vector_string_{};
-  enum class VectorBacking : uint8_t { kNone, kMemoryBlock, kSharedString };
+  enum class VectorBacking : uint8_t {
+    kNone,
+    kMemoryBlock,
+    kSharedString,
+    kResultOwner
+  };
   VectorBacking vector_backing_{VectorBacking::kNone};
   mutable IndexStorage::MemoryBlock vec_mem_block_{};
   IndexSparseDocument sparse_doc_{};
