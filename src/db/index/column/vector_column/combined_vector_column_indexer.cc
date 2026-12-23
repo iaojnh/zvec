@@ -17,6 +17,7 @@
 #include <limits>
 #include <numeric>
 #include <unordered_map>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 
 namespace zvec {
 
@@ -52,7 +53,9 @@ struct ResultDoc {
   std::string reverted_sparse_values;
 };
 
-void SortResults(std::vector<ResultDoc> &docs, MetricType metric_type) {
+template <typename Allocator>
+void SortResults(std::vector<ResultDoc, Allocator> &docs,
+                 MetricType metric_type) {
   std::sort(docs.begin(), docs.end(),
             [metric_type](const ResultDoc &lhs, const ResultDoc &rhs) {
               return IsBetterScore(metric_type, lhs.doc.score(),
@@ -60,8 +63,12 @@ void SortResults(std::vector<ResultDoc> &docs, MetricType metric_type) {
             });
 }
 
+using ResultDocs = ailego::ConditionalBudgetedVector<ResultDoc>;
+
 class VectorResultAccumulator {
  public:
+  explicit VectorResultAccumulator(bool buffered)
+      : docs_(ResultDocs::allocator_type(buffered)) {}
   // Collect plain topk results from each block after translating block-local
   // doc IDs back to segment-level IDs.
   void add_block(uint32_t block_offset, VectorIndexResults *results) {
@@ -123,17 +130,19 @@ class VectorResultAccumulator {
   }
 
  private:
-  std::vector<ResultDoc> docs_;
+  ResultDocs docs_;
 };
 
 class GroupResultAccumulator {
  private:
   struct GroupResult {
     std::string group_id;
-    std::vector<ResultDoc> docs;
+    ResultDocs docs;
   };
 
  public:
+  explicit GroupResultAccumulator(bool buffered) : buffered_(buffered) {}
+
   // Merge same-named groups across blocks. The per-doc payload stays inside
   // ResultDoc until the final GroupVectorIndexResults is materialized.
   void add_block(uint32_t block_offset, GroupVectorIndexResults *results) {
@@ -144,7 +153,11 @@ class GroupResultAccumulator {
     for (size_t group_idx = 0; group_idx < groups.size(); ++group_idx) {
       auto &group = groups[group_idx];
       auto *docs = group.mutable_docs();
-      auto &merged_docs = docs_by_group_[group.group_id()];
+      auto &merged_docs =
+          docs_by_group_
+              .try_emplace(group.group_id(),
+                           ResultDocs::allocator_type(buffered_))
+              .first->second;
       merged_docs.reserve(merged_docs.size() + docs->size());
 
       for (size_t doc_idx = 0; doc_idx < docs->size(); ++doc_idx) {
@@ -253,7 +266,8 @@ class GroupResultAccumulator {
   }
 
  private:
-  std::unordered_map<std::string, std::vector<ResultDoc>> docs_by_group_;
+  bool buffered_;
+  std::unordered_map<std::string, ResultDocs> docs_by_group_;
 };
 
 }  // namespace
@@ -293,13 +307,15 @@ CombinedVectorColumnIndexer::CombinedVectorColumnIndexer(
 
 Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
     const vector_column_params::VectorData &vector_data,
-    const vector_column_params::QueryParams &query_params) {
+    const vector_column_params::QueryParams &query_params) try {
   // Search runs each block with block-local query params, then folds those
   // partial results into one segment-level result. The accumulators keep doc
   // IDs and fetched/reverted payloads aligned while final sorting and
   // truncation are deferred until every block has been searched.
-  VectorResultAccumulator vector_results;
-  GroupResultAccumulator group_results;
+  const bool buffered =
+      !indexers_.empty() && indexers_.front()->budget_results();
+  VectorResultAccumulator vector_results(buffered);
+  GroupResultAccumulator group_results(buffered);
 
   // query_params.bf_pks is segment level, here we need to convert it to block
   // level
@@ -416,6 +432,9 @@ Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
   }
   return vector_results.finish(field_schema_.is_sparse_vector(), metric_type_,
                                query_params.topk);
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Merging vector results exceeds budget"));
 }
 
 void CombinedVectorColumnIndexer::sort_query_results(MetricType metric_type,

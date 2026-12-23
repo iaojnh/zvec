@@ -37,6 +37,8 @@ class SQLEngine {
 
  public:
   static SQLEngine::Ptr create(zvec::Profiler::Ptr profiler);
+  static SQLEngine::Ptr create(zvec::Profiler::Ptr profiler,
+                               bool budget_results);
 };
 
 }  // namespace zvec::sqlengine

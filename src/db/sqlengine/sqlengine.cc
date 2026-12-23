@@ -21,4 +21,9 @@ SQLEngine::Ptr SQLEngine::create(zvec::Profiler::Ptr profiler) {
   return std::make_shared<SQLEngineImpl>(std::move(profiler));
 }
 
+SQLEngine::Ptr SQLEngine::create(zvec::Profiler::Ptr profiler,
+                                 bool budget_results) {
+  return std::make_shared<SQLEngineImpl>(std::move(profiler), budget_results);
+}
+
 }  // namespace zvec::sqlengine
