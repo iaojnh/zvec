@@ -1017,13 +1017,20 @@ class ZVEC_AILEGO_API VecBufferPool {
   void write_pinned_fragments(const VecBufferWriteFragment *writes,
                               size_t count, const block_id_t *ids,
                               char *const *pages, size_t page_count) noexcept;
+  // A successful combined submission consumes the pending bypass ranges.
+  // Otherwise the caller still owns and must read the entire batch.
+  struct PendingBypass {
+    ReadRange *ranges;
+    size_t count;
+  };
   bool acquire_pages_impl(const block_id_t *page_ids, size_t count,
                           char **pages, int retry,
-                          bool *allocation_failed = nullptr);
+                          bool *allocation_failed = nullptr,
+                          PendingBypass *bypass = nullptr);
   void prefetch_pages_sync(block_id_t first_page, size_t page_count,
                            uint8_t priority);
   bool load_pages_aio(const block_id_t *page_ids, size_t count,
-                      uint8_t priority);
+                      uint8_t priority, PendingBypass *bypass = nullptr);
   bool read_ranges_bypass_aio(const ReadRange *ranges, size_t count);
   bool enqueue_writeback(block_id_t page_id);
   void start_writeback();
@@ -1166,6 +1173,14 @@ class ZVEC_AILEGO_API VecBufferPoolHandle {
                                   char **pages);
 
   bool acquire_pages(const block_id_t *page_ids, size_t count, char **pages);
+
+  // Read sorted, unique full pages from a read-only file. Each non-null
+  // output is a pin owned by the caller. For a null output i, the bytes are
+  // in slot i of the caller's page-aligned, budgeted result buffer. No pins
+  // are transferred on failure.
+  static constexpr size_t kMaxImmutableBatch = 32;
+  bool read_immutable_pages(const block_id_t *ids, size_t count, char **pins,
+                            char *results, size_t bytes);
 
   void release_pages(const block_id_t *page_ids, size_t count);
 

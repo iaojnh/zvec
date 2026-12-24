@@ -13,11 +13,14 @@
 // limitations under the License.
 #pragma once
 
+#include <array>
+#include <limits>
 #include <memory>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_factory.h>
@@ -61,7 +64,7 @@ class DistCalculator {
 
   //! Reset query vector data
   inline void reset_query(const void *query) {
-    error_ = false;
+    error_code_ = 0;
     query_ = query;
   }
 
@@ -70,7 +73,7 @@ class DistCalculator {
     if (ailego_unlikely(vec_lhs == nullptr || vec_rhs == nullptr)) {
       LOG_ERROR("Nullptr of dense vector");
 
-      error_ = true;
+      error_code_ = IndexError_ReadData;
       return 0.0f;
     }
 
@@ -90,34 +93,145 @@ class DistCalculator {
   inline dist_t dist(diskann_id_t id) {
     compare_cnt_++;
 
-    const void *vec = entity_->get_vector(id);
-    if (ailego_unlikely(vec == nullptr)) {
-      LOG_ERROR("Get nullptr vector, id=%u", id);
-      error_ = true;
+    IndexStorage::MemoryBlock block;
+    const int ret = entity_->read_vector(id, block);
+    if (ailego_unlikely(ret != 0 || block.data() == nullptr)) {
+      LOG_ERROR("Read vector failed, id=%u, ret=%d", id, ret);
+      error_code_ = ret != 0 ? ret : IndexError_ReadData;
       return 0.0f;
     }
 
-    return dist(vec, query_);
+    return dist(block.data(), query_);
   }
 
   inline dist_t dist(diskann_id_t lhs, diskann_id_t rhs) {
     compare_cnt_++;
 
-    const void *vec_lhs = entity_->get_vector(lhs);
-    if (ailego_unlikely(vec_lhs == nullptr)) {
-      LOG_ERROR("Get nullptr vector, lhs id=%u", lhs);
-      error_ = true;
+    IndexStorage::MemoryBlock lhs_block;
+    int ret = entity_->read_vector(lhs, lhs_block);
+    if (ailego_unlikely(ret != 0 || lhs_block.data() == nullptr)) {
+      LOG_ERROR("Read vector failed, lhs id=%u, ret=%d", lhs, ret);
+      error_code_ = ret != 0 ? ret : IndexError_ReadData;
       return 0.0f;
     }
 
-    const void *vec_rhs = entity_->get_vector(rhs);
-    if (ailego_unlikely(vec_rhs == nullptr)) {
-      LOG_ERROR("Get nullptr vector, rhs id=%u", rhs);
-      error_ = true;
+    IndexStorage::MemoryBlock rhs_block;
+    ret = entity_->read_vector(rhs, rhs_block);
+    if (ailego_unlikely(ret != 0 || rhs_block.data() == nullptr)) {
+      LOG_ERROR("Read vector failed, rhs id=%u, ret=%d", rhs, ret);
+      error_code_ = ret != 0 ? ret : IndexError_ReadData;
       return 0.0f;
     }
 
-    return dist(vec_lhs, vec_rhs);
+    return dist(lhs_block.data(), rhs_block.data());
+  }
+
+  inline dist_t dist(const IndexStorage::MemoryBlock &lhs,
+                     const IndexStorage::MemoryBlock &rhs) {
+    compare_cnt_++;
+    return dist(lhs.data(), rhs.data());
+  }
+
+  // Compare one center with a bounded neighbor batch. Keeping the center
+  // alive avoids re-reading it, and cold neighbors can share one I/O submit.
+  // Optional batch scratch must not make a two-vector operation fail.
+  void dist_batch(diskann_id_t center, const diskann_id_t *ids, size_t count,
+                  dist_t *distances,
+                  IndexStorage::MemoryBlock *retained = nullptr,
+                  const IndexStorage::MemoryBlock *retained_center = nullptr) {
+    if (count == 0) return;
+    if (!ids || !distances || count > DiskAnnEntity::kVectorReadBatchSize) {
+      error_code_ = IndexError_InvalidArgument;
+      return;
+    }
+    IndexStorage::MemoryBlock center_block;
+    error_code_ =
+        retained_center ? 0 : entity_->read_vector(center, center_block);
+    if (error_code_ != 0) return;
+    const auto &anchor = retained_center ? *retained_center : center_block;
+    if (!anchor.data()) {
+      error_code_ = IndexError_ReadData;
+      return;
+    }
+
+    std::array<IndexStorage::MemoryBlock, DiskAnnEntity::kVectorReadBatchSize>
+        scratch;
+    auto *blocks = retained ? retained : scratch.data();
+    try {
+      error_code_ = entity_->read_vectors(ids, blocks, count);
+    } catch (const std::bad_alloc &) {
+      error_code_ = IndexError_NoMemory;
+    }
+    if (error_code_ == IndexError_NoMemory) {
+      for (size_t i = 0; i < count; ++i) blocks[i].reset();
+      // Drop earlier optional cache entries before retrying with two vectors.
+      // No distances have been computed for this batch yet.
+      if (retained) return;
+      error_code_ = 0;
+      for (size_t i = 0; i < count; ++i) {
+        IndexStorage::MemoryBlock block;
+        error_code_ = entity_->read_vector(ids[i], block);
+        if (error_code_ != 0) return;
+        distances[i] = dist(anchor, block);
+        if (error()) return;
+      }
+      return;
+    }
+    if (error()) return;
+    for (size_t i = 0; i < count; ++i) {
+      distances[i] = dist(anchor, blocks[i]);
+      if (error()) return;
+    }
+  }
+
+  void dist_batch(const diskann_id_t *ids, size_t count, dist_t *distances) {
+    std::array<IndexStorage::MemoryBlock, DiskAnnEntity::kVectorReadBatchSize>
+        blocks;
+    error_code_ = entity_->read_vectors(ids, blocks.data(), count);
+    if (error_code_ != 0) return;
+    for (size_t i = 0; i < count; ++i) {
+      distances[i] = dist(blocks[i].data());
+      if (error()) return;
+    }
+  }
+
+  // Use the same immutable page admission and borrowing policy for every
+  // batch. Release the current pins before requesting the next batch.
+  template <class Consume>
+  int visit_vector_batches(const diskann_id_t *ids, size_t total,
+                           Consume consume) {
+    if (!total) return 0;
+    if (!ids) return error_code_ = IndexError_InvalidArgument;
+    std::array<IndexStorage::MemoryBlock, DiskAnnEntity::kVectorReadBatchSize>
+        blocks;
+    for (size_t begin = 0; begin < total;) {
+      const size_t count = std::min(blocks.size(), total - begin);
+      int ret;
+      try {
+        ret = entity_->read_vectors(ids + begin, blocks.data(), count);
+      } catch (const std::bad_alloc &) {
+        ret = IndexError_NoMemory;
+      }
+      if (ret == IndexError_NoMemory) {
+        for (auto &block : blocks) block.reset();
+        // Optional buffering must yield to the original one-vector read.
+        for (size_t i = 0; i < count; ++i) {
+          IndexStorage::MemoryBlock block;
+          ret = entity_->read_vector(ids[begin + i], block);
+          if (ret) return error_code_ = ret;
+          ret = consume(ids + begin + i, &block, size_t{1});
+          if (ret) return error_code_ = ret;
+        }
+        begin += count;
+        continue;
+      }
+      if (ret) return error_code_ = ret;
+      ret = consume(ids + begin, blocks.data(), count);
+      if (ret) return error_code_ = ret;
+      for (auto &block : blocks) block.reset();
+      begin += count;
+    }
+    return 0;
   }
 
   dist_t operator()(const void *vec) {
@@ -222,7 +336,7 @@ class DistCalculator {
 
   inline void clear() {
     compare_cnt_ = 0;
-    error_ = false;
+    error_code_ = 0;
   }
 
   inline void clear_compare_cnt() {
@@ -230,7 +344,11 @@ class DistCalculator {
   }
 
   inline bool error() const {
-    return error_;
+    return error_code_ != 0;
+  }
+
+  inline int error_code() const {
+    return error_code_;
   }
 
   //! Get distances compute times
@@ -319,7 +437,7 @@ class DistCalculator {
   uint32_t dim_;
 
   uint32_t compare_cnt_;
-  bool error_{false};
+  int error_code_{0};
 
   const turbo::Quantizer *quantizer_{nullptr};
   const turbo::PqInt8Quantizer *adc_pq_{nullptr};

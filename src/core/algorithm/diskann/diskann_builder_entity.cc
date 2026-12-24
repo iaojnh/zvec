@@ -13,17 +13,223 @@
 // limitations under the License.
 
 #include "diskann_builder_entity.h"
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <filesystem>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <ailego/pattern/defer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
+#include <zvec/ailego/io/file.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include "utility/ordinal_access_holder.h"
+#include "utility/temporary_buffer_storage.h"
 #include "diskann_algorithm.h"
+#include "diskann_key_mapping.h"
 #include "diskann_util.h"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace zvec {
 namespace core {
 
+struct DiskAnnBuilderEntity::BufferedBuildState {
+  std::string prefix;
+#if defined(_WIN32)
+  std::filesystem::path code_path;
+#endif
+  TemporaryBufferStorage::Pointer vector_storage;
+  TemporaryBufferStorage::Pointer graph_storage;
+  IndexStorage::Segment::Pointer vectors;
+  size_t vector_stride{0};
+  size_t vector_prefix{0};
+  IndexStorage::Segment::Pointer graph;
+  IndexStorage::Segment::Pointer keys;
+  mutable ailego::File codes;
+  bool vectors_sealed{false};
+  ailego::VecBufferPoolHandle::Pointer vector_pages;
+  ailego::block_id_t first_vector_page{0};
+
+  bool try_read_vector_pages(const diskann_id_t *ids,
+                             IndexStorage::MemoryBlock *blocks,
+                             size_t count) const {
+    static_assert(kVectorReadBatchSize <=
+                  ailego::VecBufferPoolHandle::kMaxImmutableBatch);
+    std::array<ailego::block_id_t, kVectorReadBatchSize> pages{};
+    std::array<char *, kVectorReadBatchSize> pins;
+    for (size_t i = 0; i < count; ++i) pages[i] = first_vector_page + ids[i];
+    if (vector_pages->try_acquire_resident_pages(pages.data(), count,
+                                                 pins.data())) {
+      for (size_t i = 0; i < count; ++i)
+        blocks[i].reset(vector_pages, pages[i], pins[i]);
+      return true;
+    }
+
+    // Reserve the final output before taking any pins. A repeated id shares
+    // one slot or gets an additional reference to the same pinned page.
+    std::sort(pages.begin(), pages.begin() + count);
+    const auto end = std::unique(pages.begin(), pages.begin() + count);
+    const size_t unique = end - pages.begin();
+    const size_t page = ailego::kVectorPageSize;
+    using Arena = ailego::BudgetedAlignedBuffer;
+    std::shared_ptr<Arena> arena;
+    try {
+      arena = std::allocate_shared<Arena>(
+          ailego::OptionalBudgetedAllocator<Arena>{});
+      arena->resize_optional(unique * page, page);
+    } catch (const std::bad_alloc &) {
+      // The segment reader can retry with smaller or scalar reads.
+      return false;
+    }
+    auto *data = static_cast<char *>(arena->data());
+    if (!vector_pages->read_immutable_pages(pages.data(), unique, pins.data(),
+                                            data, arena->size()))
+      return false;
+
+    std::array<bool, kVectorReadBatchSize> transferred{};
+    for (size_t i = 0; i < count; ++i) {
+      const auto id = first_vector_page + ids[i];
+      const size_t slot =
+          std::lower_bound(pages.begin(), end, id) - pages.begin();
+      if (pins[slot]) {
+        if (transferred[slot]) vector_pages->acquire_one(id);
+        transferred[slot] = true;
+        blocks[i].reset(vector_pages, id, pins[slot]);
+      } else {
+        blocks[i] = IndexStorage::MemoryBlock::MakeSharedView(
+            data + slot * page, arena);
+      }
+    }
+    return true;
+  }
+
+  // Codes are streamed sequentially. Keep just a file handle for dump retry.
+  int create_codes(std::filesystem::path parent) {
+    if (parent.empty()) parent = ".";
+#if defined(_WIN32)
+    std::error_code error;
+    parent = std::filesystem::absolute(parent, error);
+    if (error) return IndexError_OpenFile;
+#else
+#if defined(O_SEARCH)
+    constexpr int access = O_SEARCH;
+#elif defined(O_PATH)
+    constexpr int access = O_PATH;
+#else
+    constexpr int access = O_RDONLY;
+#endif
+    const int dir = ::open(parent.c_str(), access | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return IndexError_OpenFile;
+    AILEGO_DEFER([&] { ::close(dir); });
+#endif
+    static std::atomic<uint64_t> sequence{0};
+    const auto stamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    for (size_t attempt = 0; attempt < 64; ++attempt) {
+      const auto name = ".zvec-diskann-codes-" + std::to_string(stamp) + "-" +
+                        std::to_string(sequence.fetch_add(1));
+#if defined(_WIN32)
+      auto native_path = parent / name;
+      const auto path = ailego::FileHelper::PathToUtf8(native_path);
+      if (codes.create_exclusive(path.c_str())) {
+        code_path.swap(native_path);
+        return 0;
+      }
+      if (::GetLastError() != ERROR_FILE_EXISTS) return IndexError_OpenFile;
+#else
+      if (codes.create_exclusive_at(dir, name.c_str())) {
+        if (::unlinkat(dir, name.c_str(), 0) == 0) return 0;
+        codes.close();
+        return IndexError_OpenFile;
+      }
+      if (errno != EEXIST) return IndexError_OpenFile;
+#endif
+    }
+    return IndexError_OpenFile;
+  }
+
+  void close_codes() noexcept {
+#if defined(_WIN32)
+    if (!code_path.empty()) {
+      ailego::File::DeleteIfSameNative(code_path.c_str(), codes.identity());
+      code_path.clear();
+    }
+#endif
+    codes.close();
+  }
+
+  void release_vectors() {
+    vector_pages.reset();
+    vectors.reset();
+    vector_storage.reset();
+    vectors_sealed = false;
+    vector_stride = 0;
+    vector_prefix = 0;
+  }
+
+  void clear_files() {
+    release_vectors();
+    graph.reset();
+    keys.reset();
+    graph_storage.reset();
+    close_codes();
+  }
+
+  ~BufferedBuildState() {
+    clear_files();
+  }
+};
+
+DiskAnnBuilderEntity::DiskAnnBuilderEntity() = default;
+DiskAnnBuilderEntity::~DiskAnnBuilderEntity() = default;
+
+int DiskAnnBuilderEntity::enable_buffered_build(
+    const std::string &scratch_prefix) {
+  if (scratch_prefix.empty() || doc_cnt() != 0 || reserved_docs_ != 0 ||
+      buffered_state_) {
+    return IndexError_InvalidArgument;
+  }
+  try {
+    auto state = std::make_unique<BufferedBuildState>();
+    // Configuration and post-dump builder reset must not require writable
+    // scratch storage. Create it only when a build actually needs it.
+    state->prefix = scratch_prefix;
+    buffered_state_ = std::move(state);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  } catch (const std::exception &error) {
+    LOG_ERROR("Failed to configure DiskANN build scratch storage: %s",
+              error.what());
+    return IndexError_Runtime;
+  }
+}
+
+void DiskAnnBuilderEntity::observe_degree(uint32_t degree) {
+  uint32_t previous = max_observed_degree_.load(std::memory_order_relaxed);
+  while (previous < degree &&
+         !max_observed_degree_.compare_exchange_weak(
+             previous, degree, std::memory_order_relaxed)) {
+  }
+}
+
 void DiskAnnBuilderEntity::clear() {
+  buffered_state_.reset();
+  reserved_docs_ = 0;
+  code_bytes_ = 0;
+  code_bytes_written_ = 0;
   max_degree_ = 0;
   list_size_ = 0;
   memory_limit_ = 0;
@@ -36,7 +242,6 @@ void DiskAnnBuilderEntity::clear() {
   std::string().swap(keys_buffer_);
   neighbor_pool_.clear();
   neighbors_compacted_ = false;
-  reserved_docs_ = 0;
   entrypoints_.clear();
   meta_.clear();
   ailego::ConditionalBudgetedString().swap(pq_quantizer_meta_buffer_);
@@ -58,7 +263,16 @@ int DiskAnnBuilderEntity::init(const IndexMeta &meta, uint32_t max_degree,
 
   num_threads_ = build_threads;
 
+  const double build_degree = static_cast<double>(max_degree_) *
+                              static_cast<double>(kDefaultGraphSlackFactor);
+  if (meta_.element_size() == 0 || max_degree_ == 0 ||
+      build_degree > (std::numeric_limits<uint32_t>::max() - sizeof(uint32_t)) /
+                         sizeof(diskann_id_t)) {
+    return IndexError_InvalidArgument;
+  }
+  // Preserve the original float multiplication/rounding for ordinary inputs.
   max_build_degree_ = max_degree_ * kDefaultGraphSlackFactor;
+  neighbor_size_ = sizeof(uint32_t) + max_build_degree_ * sizeof(diskann_id_t);
 
   return 0;
 }
@@ -66,43 +280,304 @@ int DiskAnnBuilderEntity::init(const IndexMeta &meta, uint32_t max_degree,
 void DiskAnnBuilderEntity::release_vectors() {
   std::vector<const void *>().swap(vector_ptrs_);
   vector_lifetime_.reset();
+  if (buffered_state_) {
+    buffered_state_->release_vectors();
+  }
+}
+
+int DiskAnnBuilderEntity::prepare_vectors_for_graph() try {
+  if (!buffered_state_) return 0;
+  auto &state = *buffered_state_;
+  if (state.vectors_sealed) return 0;
+  if (doc_cnt() == 0 || doc_cnt() != reserved_docs_ || !state.vectors ||
+      !state.vector_storage) {
+    return IndexError_NoReady;
+  }
+  // No graph worker or borrowed row is live across the transition.
+  state.vectors.reset();
+  const int ret = state.vector_storage->seal();
+  if (ret != 0) return ret;
+  const auto &storage = state.vector_storage->storage();
+  auto vectors = storage->get("data");
+  if (!vectors) return IndexError_ReadData;
+#if defined(__linux__) && !defined(__ANDROID__)
+  // Only the sealed, padded one-row-per-page layout supports direct
+  // delivery. Other layouts and backends retain the segment reader.
+  const size_t page = ailego::kVectorPageSize;
+  const size_t offset = vectors->data_offset() + state.vector_prefix;
+  auto pool = storage->vec_buffer_pool();
+  if (state.vector_stride == page && offset % page == 0 && pool &&
+      pool->cache_enabled() && !pool->writable() &&
+      pool->io_backend_type() == ailego::IOBackendType::kIoUring &&
+      offset <= pool->readable_file_end() &&
+      doc_cnt() <= (pool->readable_file_end() - offset) / page) {
+    using Handle = ailego::VecBufferPoolHandle;
+    try {
+      state.vector_pages = std::allocate_shared<Handle>(
+          ailego::OptionalBudgetedAllocator<Handle>{}, pool);
+      state.first_vector_page = offset / page;
+    } catch (const std::bad_alloc &) {
+      // The optional handle must not prevent a budgeted build.
+    }
+  }
+#endif
+  state.vectors = std::move(vectors);
+  state.vectors_sealed = true;
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int DiskAnnBuilderEntity::reserve_space(uint32_t docs,
                                         std::shared_ptr<const void> lifetime) {
-  if (doc_cnt() != 0 || !lifetime || neighbors_compacted_) {
+  const size_t count = docs;
+  if (count == 0 || doc_cnt() != 0 || reserved_docs_ != 0 ||
+      meta_.element_size() == 0 || neighbor_size_ == 0 ||
+      count > std::numeric_limits<size_t>::max() / meta_.element_size() ||
+      count > std::numeric_limits<size_t>::max() / neighbor_size_ ||
+      count > std::numeric_limits<size_t>::max() / sizeof(diskann_key_t) ||
+      (!buffered_state_ && !lifetime)) {
     return IndexError_InvalidArgument;
   }
-  int ret = neighbor_pool_.reserve(docs, max_build_degree_);
-  if (ret != 0) return ret;
-  reserved_docs_ = docs;
-  vector_lifetime_ = std::move(lifetime);
-  vector_ptrs_.reserve(docs);
-  keys_buffer_.reserve(sizeof(diskann_key_t) * docs);
-  return 0;
+  try {
+    entrypoints_ = DiskAnnBuildIds(build_allocator());
+    if (buffered_state_) {
+      auto open = [&](size_t bytes, TemporaryBufferStorage::Pointer *scratch,
+                      IndexStorage::Segment::Pointer *segment) -> int {
+        int ret = TemporaryBufferStorage::CreateEmptyWithDefault(
+            buffered_state_->prefix, "zvec-diskann", scratch,
+            /*allow_current_dir=*/true);
+        if (ret != 0) return ret;
+        const auto &storage = (*scratch)->storage();
+        ret = storage->append("data", bytes);
+        if (ret != 0) return ret;
+        *segment = storage->get("data");
+        return *segment ? 0 : IndexError_Runtime;
+      };
+      auto &state = *buffered_state_;
+      const size_t page = ailego::kVectorPageSize;
+      const size_t vector_size = meta_.element_size();
+      // A near-page-sized vector otherwise straddles two pages on most reads.
+      // Pad only these temporary rows: each vector then fits in one cache page,
+      // with at most one-third extra scratch space. Small/multi-page vectors
+      // and the final index format stay unchanged.
+      const bool aligned = vector_size >= page - page / 4 && vector_size < page;
+      const size_t stride = aligned ? page : vector_size;
+      const size_t prefix_room = aligned ? page - 1 : 0;
+      if (count > (std::numeric_limits<size_t>::max() - prefix_room) / stride) {
+        return IndexError_InvalidArgument;
+      }
+      state.vector_stride = stride;
+      state.vector_prefix = 0;
+      int ret = open(stride * count + prefix_room, &state.vector_storage,
+                     &state.vectors);
+      if (ret == 0 && aligned) {
+        state.vector_prefix =
+            (page - state.vectors->data_offset() % page) % page;
+      }
+      if (ret == 0) {
+        ret = open(static_cast<size_t>(neighbor_size_) * count,
+                   &state.graph_storage, &state.graph);
+      }
+      if (ret == 0) {
+        const auto &storage = state.graph_storage->storage();
+        ret = storage->append("keys", sizeof(diskann_key_t) * count);
+        if (ret == 0) {
+          state.keys = storage->get("keys");
+          if (!state.keys) ret = IndexError_Runtime;
+        }
+      }
+      if (ret != 0) {
+        state.clear_files();
+        return ret;
+      }
+    } else {
+      keys_buffer_.reserve(sizeof(diskann_key_t) * count);
+      vector_ptrs_.reserve(count);
+      int ret = neighbor_pool_.reserve(docs, max_build_degree_);
+      if (ret != 0) return ret;
+      vector_lifetime_ = std::move(lifetime);
+    }
+    reserved_docs_ = docs;
+    return 0;
+  } catch (const std::bad_alloc &) {
+    if (buffered_state_) buffered_state_->clear_files();
+    return IndexError_NoMemory;
+  } catch (const std::exception &error) {
+    if (buffered_state_) buffered_state_->clear_files();
+    LOG_ERROR("Failed to reserve DiskANN build storage: %s", error.what());
+    return IndexError_Runtime;
+  }
 }
 
-int DiskAnnBuilderEntity::add_vector(diskann_key_t key, const void *vec) {
-  if (!vector_lifetime_ || neighbors_compacted_) return IndexError_NoReady;
+int DiskAnnBuilderEntity::add_vector(diskann_key_t key, const void *vec) try {
+  if (neighbors_compacted_) return IndexError_NoReady;
   if (!vec) return IndexError_ReadData;
-  if (doc_cnt() >= reserved_docs_) return IndexError_InvalidLength;
+  if (buffered_state_) {
+    auto &state = *buffered_state_;
+    if (doc_cnt() >= reserved_docs_ || !state.vectors || !state.graph) {
+      return IndexError_InvalidArgument;
+    }
+    const size_t vector_size = meta_.element_size();
+    const uint32_t neighbor_count = 0;
+    if (state.vectors->write(
+            state.vector_prefix + doc_cnt() * state.vector_stride, vec,
+            vector_size) != vector_size)
+      return state.vectors->write_error();
+    if (state.graph->write(doc_cnt() * neighbor_size_, &neighbor_count,
+                           sizeof(neighbor_count)) != sizeof(neighbor_count))
+      return state.graph->write_error();
+    if (!state.keys) return IndexError_WriteData;
+    if (state.keys->write(doc_cnt() * sizeof(key), &key, sizeof(key)) !=
+        sizeof(key))
+      return state.keys->write_error();
+    ++*mutable_doc_cnt();
+    return 0;
+  }
+  if (!vector_lifetime_) return IndexError_NoReady;
+  if (doc_cnt() >= reserved_docs_) return IndexError_InvalidArgument;
   vector_ptrs_.push_back(vec);
   keys_buffer_.append(reinterpret_cast<const char *>(&key), sizeof(key));
 
   (*mutable_doc_cnt())++;
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::exception &error) {
+  LOG_ERROR("Failed to stage DiskANN vector: %s", error.what());
+  return IndexError_Runtime;
 }
 
 const void *DiskAnnBuilderEntity::get_vector(diskann_id_t id) const {
+  if (buffered_state_ || id >= vector_ptrs_.size()) return nullptr;
   return vector_ptrs_[id];
 }
 
-diskann_key_t DiskAnnBuilderEntity::get_key(diskann_id_t id) const {
-  size_t offset = (size_t)id * sizeof(diskann_key_t);
+int DiskAnnBuilderEntity::read_vector(diskann_id_t id,
+                                      IndexStorage::MemoryBlock &block) const
+    try {
+  block.reset();
+  if (id >= doc_cnt()) return IndexError_InvalidArgument;
+  if (!buffered_state_) return DiskAnnEntity::read_vector(id, block);
+  const auto &segment = buffered_state_->vectors;
+  const size_t size = meta_.element_size();
+  if (!segment ||
+      segment->read_immutable(
+          buffered_state_->vector_prefix +
+              static_cast<size_t>(id) * buffered_state_->vector_stride,
+          block, size) != size ||
+      !block.data()) {
+    block.reset();
+    const int ret = segment ? segment->read_error() : IndexError_ReadData;
+    return ret != 0 ? ret : IndexError_ReadData;
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  block.reset();
+  return IndexError_NoMemory;
+} catch (const std::exception &error) {
+  block.reset();
+  LOG_ERROR("Failed to read DiskANN build vector: %s", error.what());
+  return IndexError_Runtime;
+}
 
-  return *(
-      reinterpret_cast<const diskann_key_t *>(keys_buffer_.data() + offset));
+int DiskAnnBuilderEntity::read_staged_vectors(size_t first, size_t count,
+                                              size_t row_bytes,
+                                              uint8_t *output) const {
+  if (!buffered_state_ || !buffered_state_->vectors_sealed)
+    return IndexError_NoReady;
+  if (!output || !row_bytes || row_bytes > meta_.element_size() ||
+      first > doc_cnt() || count > doc_cnt() - first)
+    return IndexError_InvalidArgument;
+
+  // Pack only the PQ input prefix. Storage rows may include a cosine norm
+  // and padding. Release borrowed rows before the next read or encoding.
+  while (count) {
+    const size_t n = std::min(count, kVectorReadBatchSize);
+    if (n > 1) {
+      std::array<diskann_id_t, kVectorReadBatchSize> ids;
+      std::iota(ids.begin(), ids.begin() + n, first);
+      std::array<IndexStorage::MemoryBlock, kVectorReadBatchSize> blocks;
+      const int ret = read_vectors(ids.data(), blocks.data(), n);
+      if (ret == 0) {
+        for (size_t i = 0; i < n; ++i)
+          std::memcpy(output + i * row_bytes, blocks[i].data(), row_bytes);
+        first += n;
+        count -= n;
+        output += n * row_bytes;
+        continue;
+      }
+      if (ret != IndexError_NoMemory) return ret;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      IndexStorage::MemoryBlock row;
+      const int ret = read_vector(static_cast<diskann_id_t>(first++), row);
+      if (ret != 0) return ret;
+      std::memcpy(output, row.data(), row_bytes);
+      output += row_bytes;
+    }
+    count -= n;
+  }
+  return 0;
+}
+
+int DiskAnnBuilderEntity::read_vectors(const diskann_id_t *ids,
+                                       IndexStorage::MemoryBlock *blocks,
+                                       size_t count) const try {
+  if (count == 0) return 0;
+  if (!ids || !blocks || count > kVectorReadBatchSize)
+    return IndexError_InvalidArgument;
+  for (size_t i = 0; i < count; ++i) blocks[i].reset();
+  for (size_t i = 0; i < count; ++i) {
+    if (ids[i] >= doc_cnt()) return IndexError_InvalidArgument;
+  }
+  if (!buffered_state_) return DiskAnnEntity::read_vectors(ids, blocks, count);
+  const auto &segment = buffered_state_->vectors;
+  if (!segment) return IndexError_ReadData;
+  if (buffered_state_->vector_pages &&
+      buffered_state_->try_read_vector_pages(ids, blocks, count))
+    return 0;
+  std::array<IndexStorage::Segment::BorrowedRead, kVectorReadBatchSize> reads;
+  const size_t size = meta_.element_size();
+  for (size_t i = 0; i < count; ++i) {
+    reads[i] = {
+        segment.get(),
+        buffered_state_->vector_prefix +
+            static_cast<size_t>(ids[i]) * buffered_state_->vector_stride,
+        size, &blocks[i]};
+  }
+  if (!segment->read_borrowed_batch_immutable(reads.data(), count)) {
+    for (size_t i = 0; i < count; ++i) blocks[i].reset();
+    const int ret = segment->read_error();
+    return ret != 0 ? ret : IndexError_ReadData;
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  for (size_t i = 0; i < count; ++i) blocks[i].reset();
+  return IndexError_NoMemory;
+} catch (const std::exception &) {
+  for (size_t i = 0; i < count; ++i) blocks[i].reset();
+  return IndexError_ReadData;
+}
+
+diskann_key_t DiskAnnBuilderEntity::get_key(diskann_id_t id) const {
+  diskann_key_t key = kInvalidKey;
+  return read_key(id, &key) == 0 ? key : kInvalidKey;
+}
+
+int DiskAnnBuilderEntity::read_key(diskann_id_t id, diskann_key_t *key) const {
+  if (!key || id >= doc_cnt()) return IndexError_InvalidArgument;
+  size_t offset = (size_t)id * sizeof(diskann_key_t);
+  if (buffered_state_) {
+    const auto &segment = buffered_state_->keys;
+    if (!segment) return IndexError_ReadData;
+    if (segment->fetch(offset, key, sizeof(*key)) == sizeof(*key)) return 0;
+    const int status = segment->read_error();
+    return status != 0 ? status : IndexError_ReadData;
+  }
+  std::memcpy(key, keys_buffer_.data() + offset, sizeof(*key));
+  return 0;
 }
 
 //! Get vector local id by key
@@ -113,45 +588,172 @@ diskann_id_t DiskAnnBuilderEntity::get_id(diskann_key_t /*key*/) const {
 
 std::pair<uint32_t, const diskann_id_t *> DiskAnnBuilderEntity::get_neighbors(
     diskann_id_t id) const {
+  if (buffered_state_ || id >= doc_cnt()) return {0, nullptr};
   return neighbor_pool_.get(id);
 }
 
-int DiskAnnBuilderEntity::set_neighbors(
-    diskann_id_t id, const std::vector<diskann_id_t> &neighbor_ids) {
-  if (neighbors_compacted_) return IndexError_NoReady;
-  if (id >= doc_cnt() || neighbor_ids.size() > max_build_degree_) {
-    return IndexError_InvalidLength;
+int DiskAnnBuilderEntity::read_neighbors(diskann_id_t id,
+                                         DiskAnnBuildIds *neighbors) const try {
+  if (!neighbors || id >= doc_cnt()) return IndexError_InvalidArgument;
+  neighbors->clear();
+  if (!buffered_state_) return DiskAnnEntity::read_neighbors(id, neighbors);
+  const auto &segment = buffered_state_->graph;
+  if (!segment) return IndexError_ReadData;
+  const size_t offset = static_cast<size_t>(id) * neighbor_size_;
+  uint32_t count = 0;
+  if (segment->fetch(offset, &count, sizeof(count)) != sizeof(count)) {
+    return segment->read_error();
   }
-  int ret = neighbor_pool_.set(id, neighbor_ids.data(), neighbor_ids.size());
+  if (count > max_build_degree_) return IndexError_ReadData;
+  neighbors->resize(count);
+  const size_t size = count * sizeof(diskann_id_t);
+  if (size != 0 &&
+      segment->fetch(offset + sizeof(count), neighbors->data(), size) != size) {
+    neighbors->clear();
+    return segment->read_error();
+  }
+  if (std::any_of(
+          neighbors->begin(), neighbors->end(),
+          [&](diskann_id_t neighbor) { return neighbor >= doc_cnt(); })) {
+    neighbors->clear();
+    return IndexError_ReadData;
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  if (neighbors) neighbors->clear();
+  return IndexError_NoMemory;
+} catch (const std::exception &error) {
+  if (neighbors) neighbors->clear();
+  LOG_ERROR("Failed to read DiskANN build adjacency: %s", error.what());
+  return IndexError_Runtime;
+}
+
+int DiskAnnBuilderEntity::set_neighbors(
+    diskann_id_t id, const DiskAnnBuildIds &neighbor_ids) try {
+  if (id >= doc_cnt() || neighbor_ids.size() > max_build_degree_ ||
+      std::any_of(
+          neighbor_ids.begin(), neighbor_ids.end(),
+          [&](diskann_id_t neighbor) { return neighbor >= doc_cnt(); })) {
+    return IndexError_InvalidArgument;
+  }
+  if (buffered_state_) {
+    const auto &segment = buffered_state_->graph;
+    if (!segment) return IndexError_WriteData;
+    // Graph callers hold the per-node lock. Publish the count last and let
+    // the storage coalesce same-page writes without a per-update heap copy.
+    // Any partial I/O failure aborts the build; it must not be dumped.
+    const size_t offset = static_cast<size_t>(id) * neighbor_size_;
+    const uint32_t count = static_cast<uint32_t>(neighbor_ids.size());
+    const std::array<IndexStorage::SegmentData, 2> writes{
+        {{offset + sizeof(count), neighbor_ids.size() * sizeof(diskann_id_t),
+          neighbor_ids.data()},
+         {offset, sizeof(count), &count}}};
+    if (!segment->write_batch(writes.data(), writes.size()))
+      return segment->write_error();
+    observe_degree(count);
+    return 0;
+  }
+  if (neighbors_compacted_) return IndexError_NoReady;
+  const int ret =
+      neighbor_pool_.set(id, neighbor_ids.data(), neighbor_ids.size());
   if (ret == 0) observe_degree(static_cast<uint32_t>(neighbor_ids.size()));
   return ret;
+} catch (const std::exception &error) {
+  LOG_ERROR("Failed to write DiskANN build adjacency: %s", error.what());
+  return IndexError_Runtime;
 }
 
 int DiskAnnBuilderEntity::add_neighbor(diskann_id_t id,
-                                       diskann_id_t neighbor_id) {
+                                       diskann_id_t neighbor_id) try {
+  if (id >= doc_cnt() || neighbor_id >= doc_cnt())
+    return IndexError_InvalidArgument;
+  if (buffered_state_) {
+    const auto &segment = buffered_state_->graph;
+    if (!segment) return IndexError_WriteData;
+    const size_t offset = static_cast<size_t>(id) * neighbor_size_;
+    uint32_t count = 0;
+    if (segment->fetch(offset, &count, sizeof(count)) != sizeof(count)) {
+      return segment->read_error();
+    }
+    if (count >= max_build_degree_) return IndexError_InvalidArgument;
+    const uint32_t next_count = count + 1;
+    const std::array<IndexStorage::SegmentData, 2> writes{
+        {{offset + sizeof(count) + count * sizeof(diskann_id_t),
+          sizeof(neighbor_id), &neighbor_id},
+         {offset, sizeof(next_count), &next_count}}};
+    if (!segment->write_batch(writes.data(), writes.size()))
+      return segment->write_error();
+    observe_degree(next_count);
+    return 0;
+  }
   if (neighbors_compacted_) return IndexError_NoReady;
-  if (id >= doc_cnt()) return IndexError_InvalidLength;
-  int ret = neighbor_pool_.append(id, neighbor_id);
+  const int ret = neighbor_pool_.append(id, neighbor_id);
   if (ret == 0) observe_degree(neighbor_pool_.get(id).first);
   return ret;
-}
-
-void DiskAnnBuilderEntity::observe_degree(uint32_t degree) {
-  uint32_t observed = max_observed_degree_.load(std::memory_order_relaxed);
-  while (degree > observed &&
-         !max_observed_degree_.compare_exchange_weak(
-             observed, degree, std::memory_order_relaxed)) {
-  }
+} catch (const std::exception &error) {
+  LOG_ERROR("Failed to append DiskANN build adjacency: %s", error.what());
+  return IndexError_Runtime;
 }
 
 int DiskAnnBuilderEntity::compact_neighbors() {
-  const size_t before = neighbor_memory_size();
-  int ret = neighbor_pool_.compact(max_degree_);
-  if (ret != 0) return ret;
-  neighbors_compacted_ = true;
-  // Preserve the historical maximum for the existing serialized layout.
-  LOG_INFO("Compacted DiskAnn neighbors: %zu -> %zu bytes", before,
-           neighbor_memory_size());
+  // Pageable adjacency already avoids resident capacity for unused edges.
+  if (buffered_state_) return 0;
+  if (neighbors_compacted_) return 0;
+  const int ret = neighbor_pool_.compact(max_degree_);
+  if (ret == 0) neighbors_compacted_ = true;
+  return ret;
+}
+
+int DiskAnnBuilderEntity::prepare_codes(size_t bytes) {
+  if (bytes > static_cast<size_t>(std::numeric_limits<ssize_t>::max())) {
+    return IndexError_InvalidArgument;
+  }
+  code_bytes_ = 0;
+  code_bytes_written_ = 0;
+  try {
+    if (buffered_state_) {
+      auto &state = *buffered_state_;
+      state.close_codes();
+      const auto parent =
+          ailego::FileHelper::PathFromUtf8(state.prefix).parent_path();
+      int ret = state.create_codes(parent);
+      if (ret == IndexError_OpenFile) {
+        std::error_code error;
+        auto temp = std::filesystem::temp_directory_path(error);
+        if (!error) ret = state.create_codes(temp);
+      }
+      if (ret != 0) return ret;
+      std::vector<uint8_t>().swap(block_compressed_data_);
+    } else {
+      block_compressed_data_.resize(bytes);
+    }
+    code_bytes_ = bytes;
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  } catch (const std::exception &error) {
+    LOG_ERROR("Failed to prepare DiskANN PQ codes: %s", error.what());
+    return IndexError_Runtime;
+  }
+}
+
+int DiskAnnBuilderEntity::append_codes(const void *data, size_t bytes) {
+  if (code_bytes_written_ > code_bytes_ ||
+      bytes > code_bytes_ - code_bytes_written_ || (bytes != 0 && !data)) {
+    return IndexError_InvalidArgument;
+  }
+  if (bytes == 0) return 0;
+  if (buffered_state_) {
+    if (!buffered_state_->codes.is_valid() ||
+        buffered_state_->codes.write(static_cast<ssize_t>(code_bytes_written_),
+                                     data, bytes) != bytes) {
+      return IndexError_WriteData;
+    }
+  } else {
+    if (block_compressed_data_.size() < code_bytes_) return IndexError_Runtime;
+    memcpy(block_compressed_data_.data() + code_bytes_written_, data, bytes);
+  }
+  code_bytes_written_ += bytes;
   return 0;
 }
 
@@ -235,24 +837,53 @@ int DiskAnnBuilderEntity::dump_pq_meta_segment(
 }
 
 int DiskAnnBuilderEntity::dump_pq_data_segment(
-    const IndexDumper::Pointer &dumper) const {
+    const IndexDumper::Pointer &dumper) const try {
   uint64_t doc_cnt = meta_header_.doc_cnt;
   uint64_t chunk_num = pq_meta_.chunk_num;
 
-  uint32_t crc = 0U;
-
-  // write pq data
-  size_t size_total =
-      dumper->write(block_compressed_data_.data(), doc_cnt * chunk_num);
-
-  if (size_total != doc_cnt * chunk_num) {
-    LOG_ERROR("Failed to dump block compressed data, expect: %zu, actual: %zu",
-              (size_t)(doc_cnt * chunk_num), size_total);
-    return IndexError_WriteData;
+  if (chunk_num != 0 &&
+      doc_cnt > std::numeric_limits<size_t>::max() / chunk_num) {
+    return IndexError_InvalidArgument;
+  }
+  const size_t size_total = static_cast<size_t>(doc_cnt * chunk_num);
+  if ((code_bytes_ != 0 &&
+       (code_bytes_ != size_total || code_bytes_written_ != size_total)) ||
+      (buffered_state_ &&
+       (code_bytes_ != size_total || code_bytes_written_ != size_total)) ||
+      (!buffered_state_ && block_compressed_data_.size() < size_total)) {
+    return IndexError_Mismatch;
   }
 
-  crc = ailego::Crc32c::Hash(block_compressed_data_.data(), doc_cnt * chunk_num,
-                             crc);
+  uint32_t crc = 0U;
+
+  if (buffered_state_) {
+    constexpr size_t kCopyBytes = 1024UL * 1024UL;
+    const size_t page = ailego::MemoryLimitPool::page_buffer_size();
+    ailego::BudgetedMappedBuffer buffer;
+    // Only the minimum copy buffer may wait for cache reclaim.
+    for (size_t bytes = std::min(size_total, kCopyBytes); bytes > page;
+         bytes /= 2) {
+      if (buffer.try_resize(bytes)) break;
+    }
+    if (!buffer.size() && buffer.resize(std::min(size_total, page)) != 0)
+      return IndexError_NoMemory;
+    for (size_t offset = 0; offset < size_total;) {
+      const size_t bytes = std::min(buffer.size(), size_total - offset);
+      if (buffered_state_->codes.read(static_cast<ssize_t>(offset),
+                                      buffer.data(), bytes) != bytes)
+        return IndexError_ReadData;
+      if (dumper->write(buffer.data(), bytes) != bytes)
+        return IndexError_WriteData;
+      crc = ailego::Crc32c::Hash(buffer.data(), bytes, crc);
+      offset += bytes;
+    }
+  } else {
+    if (dumper->write(block_compressed_data_.data(), size_total) !=
+        size_total) {
+      return IndexError_WriteData;
+    }
+    crc = ailego::Crc32c::Hash(block_compressed_data_.data(), size_total, crc);
+  }
 
   // write pad
   size_t padding_size = AlignSize(size_total) - size_total;
@@ -272,6 +903,11 @@ int DiskAnnBuilderEntity::dump_pq_data_segment(
   }
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::exception &error) {
+  LOG_ERROR("Failed to dump DiskANN PQ codes: %s", error.what());
+  return IndexError_Runtime;
 }
 
 int DiskAnnBuilderEntity::dump_dummy_segment(
@@ -302,6 +938,24 @@ int DiskAnnBuilderEntity::dump_dummy_segment(
 
 int DiskAnnBuilderEntity::dump_key_segment(
     const IndexDumper::Pointer &dumper) const {
+  if (buffered_state_) {
+    const size_t bytes = doc_cnt() * sizeof(diskann_key_t);
+    const auto &keys = buffered_state_->keys;
+    ailego::BudgetedVector<uint8_t> data(std::min<size_t>(bytes, 64 * 1024));
+    uint32_t crc = 0;
+    for (size_t offset = 0; offset < bytes;) {
+      const size_t n = std::min(data.size(), bytes - offset);
+      if (keys->fetch(offset, data.data(), n) != n) return keys->read_error();
+      crc = ailego::Crc32c::Hash(data.data(), n, crc);
+      if (dumper->write(data.data(), n) != n) return IndexError_WriteData;
+      offset += n;
+    }
+    const size_t padding = AlignSize(bytes) - bytes;
+    const char zeros[4096]{};
+    if (padding && dumper->write(zeros, padding) != padding)
+      return IndexError_WriteData;
+    return dumper->append(kDiskAnnKeySegmentId, bytes, padding, crc);
+  }
   //! Dump keys
   size_t key_segment_size = doc_cnt() * sizeof(diskann_key_t);
   int64_t keys_size = dump_segment(dumper, kDiskAnnKeySegmentId,
@@ -315,6 +969,17 @@ int DiskAnnBuilderEntity::dump_key_segment(
 
 int DiskAnnBuilderEntity::dump_key_mapping_segment(
     const IndexDumper::Pointer &dumper) const {
+  if (buffered_state_) {
+    DiskAnnKeyMapping mapping;
+    int ret = BuildDiskAnnKeyMapping(
+        doc_cnt(),
+        [this](size_t id, uint64_t *key) {
+          return read_key(static_cast<diskann_id_t>(id), key);
+        },
+        &mapping, buffered_state_->prefix);
+    if (ret != 0) return ret;
+    return mapping.dump(dumper, kDiskAnnKeyMappingSegmentId, 4096);
+  }
   std::vector<diskann_id_t> mapping(doc_cnt());
 
   const diskann_key_t *keys = reinterpret_cast<diskann_key_t *>(
@@ -339,7 +1004,7 @@ int DiskAnnBuilderEntity::dump_key_mapping_segment(
 
 int DiskAnnBuilderEntity::dump_entrypoint_segment(
     const IndexDumper::Pointer &dumper) const {
-  std::string entrypoint_buffer;
+  ailego::ConditionalBudgetedVector<char> entrypoint_buffer(build_allocator());
 
   size_t size = sizeof(uint32_t) + entrypoints_.size() * sizeof(diskann_id_t);
   entrypoint_buffer.resize(size);
@@ -348,8 +1013,10 @@ int DiskAnnBuilderEntity::dump_entrypoint_segment(
 
   uint32_t point_cnt = entrypoints_.size();
   memcpy(buffer_ptr, &point_cnt, sizeof(uint32_t));
-  memcpy(buffer_ptr + sizeof(uint32_t), entrypoints_.data(),
-         entrypoints_.size() * sizeof(diskann_id_t));
+  if (!entrypoints_.empty()) {
+    memcpy(buffer_ptr + sizeof(uint32_t), entrypoints_.data(),
+           entrypoints_.size() * sizeof(diskann_id_t));
+  }
 
   int64_t ret = dump_segment(dumper, kDiskAnnEntryPointSegmentId,
                              entrypoint_buffer.data(), size);
@@ -364,31 +1031,54 @@ int DiskAnnBuilderEntity::dump_entrypoint_segment(
 }
 
 int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
-                               const IndexDumper::Pointer &dumper) {
+                               const IndexDumper::Pointer &dumper,
+                               bool use_staged_vectors) try {
   if (!holder || holder->count() != this->doc_cnt() ||
       holder->element_size() != meta_.element_size()) {
     return IndexError_Mismatch;
   }
+  if (use_staged_vectors &&
+      (!buffered_state_ || !buffered_state_->vectors_sealed)) {
+    return IndexError_NoReady;
+  }
   uint64_t doc_cnt = holder->count();
+  const uint32_t max_observed_degree =
+      max_observed_degree_.load(std::memory_order_relaxed);
   uint64_t max_node_size =
-      (uint64_t)max_observed_degree_ * sizeof(diskann_id_t) + sizeof(uint32_t) +
+      (uint64_t)max_observed_degree * sizeof(diskann_id_t) + sizeof(uint32_t) +
       meta_.element_size();
   uint64_t node_per_sector =
       DiskAnnUtil::kSectorSize /
       max_node_size;  // 0 if max_node_size > DiskAnnUtil::kSectorSize
 
-  std::string node_buf;
-  node_buf.resize(max_node_size);
-
-  diskann_id_t *neighbor_buf =
-      (diskann_id_t *)(node_buf.data() + (meta_.element_size()) +
-                       sizeof(uint32_t));
+  const uint64_t sectors_per_node =
+      DiskAnnUtil::div_round_up(max_node_size, DiskAnnUtil::kSectorSize);
+  if (sectors_per_node >
+      (std::numeric_limits<size_t>::max)() / DiskAnnUtil::kSectorSize) {
+    return IndexError_NoMemory;
+  }
+  const size_t buffer_bytes = sectors_per_node * DiskAnnUtil::kSectorSize;
+  ailego::BudgetedAlignedBuffer sector_storage;
+  std::unique_ptr<void, decltype(&DiskAnnUtil::free_aligned)> heap_sector(
+      nullptr, DiskAnnUtil::free_aligned);
+  if (buffered_build()) {
+    sector_storage.resize(buffer_bytes, AILEGO_CACHE_LINE_SIZE);
+  } else {
+    void *data = nullptr;
+    DiskAnnUtil::alloc_aligned(&data, buffer_bytes, AILEGO_CACHE_LINE_SIZE);
+    if (!data) return IndexError_NoMemory;
+    heap_sector.reset(data);
+  }
+  auto *sector_buffer = static_cast<char *>(
+      heap_sector ? heap_sector.get() : sector_storage.data());
+  DiskAnnBuildIds neighbors(build_allocator());
+  neighbors.reserve(max_observed_degree);
 
   LOG_INFO(
       "Dump Data, medoid: %zu, max node size: %zu, node per sector: %zu, "
       "max observed degree: %zu",
       (size_t)medoid(), (size_t)max_node_size, (size_t)node_per_sector,
-      (size_t)max_observed_degree_);
+      (size_t)max_observed_degree);
 
   // write a dummy segment to make data align
   int ret = dump_dummy_segment(dumper);
@@ -405,27 +1095,36 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
 
   // no need to write first sector
   OrdinalAccessHolder::Reader::Pointer reader;
-  if (auto *source = dynamic_cast<OrdinalAccessHolder *>(holder.get())) {
-    ret = source->create_ordinal_reader(&reader);
-    if (ret == IndexError_NoMemory) {
-      // Ordinal lookup is optional for sequential dump. Fall back to the same
-      // holder's sequential iterator before consuming any row.
-      reader.reset();
-    } else if (ret != 0 && ret != IndexError_NotImplemented) {
-      return ret;
-    } else if (ret == 0 && !reader) {
-      return IndexError_Runtime;
-    }
-  }
   IndexHolder::Iterator::Pointer iter;
-  if (!reader) {
-    ret = CreateHolderIterator(holder.get(), &iter);
-    if (ret != 0) return ret;
+  if (!use_staged_vectors) {
+    if (auto *source = dynamic_cast<OrdinalAccessHolder *>(holder.get())) {
+      ret = source->create_ordinal_reader(&reader);
+      if (ret == IndexError_NoMemory) {
+        // Ordinal lookup is optional for sequential dump. Fall back to the same
+        // holder's sequential iterator before consuming any row.
+        reader.reset();
+      } else if (ret != 0 && ret != IndexError_NotImplemented) {
+        return ret;
+      } else if (ret == 0 && !reader) {
+        return IndexError_Runtime;
+      }
+    }
+    if (!reader) {
+      ret = CreateHolderIterator(holder.get(), &iter);
+      if (ret != 0) return ret;
+    }
   }
   AILEGO_DEFER([&]() {
     if (reader) reader->reset();
   });
   auto read_vector = [&](size_t id, void *output) -> int {
+    if (use_staged_vectors) {
+      IndexStorage::MemoryBlock block;
+      const int result = this->read_vector(id, block);
+      if (result != 0) return result;
+      std::memcpy(output, block.data(), meta.element_size());
+      return 0;
+    }
     uint64_t key = 0;
     const void *data = nullptr;
     if (reader) {
@@ -442,140 +1141,48 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
       if (!iter->is_valid()) return IndexError_ReadData;
     }
     if (!data) return IndexError_ReadData;
-    if (key != get_key(id)) return IndexError_Mismatch;
+    diskann_key_t expected_key = 0;
+    const int key_status = read_key(id, &expected_key);
+    if (key_status != 0) return key_status;
+    if (key != expected_key) return IndexError_Mismatch;
     memcpy(output, data, meta.element_size());
     if (iter) iter->next();
     return 0;
   };
 
-  uint64_t index_size = 0;
-  uint32_t neighbor_num;
-  if (node_per_sector > 0) {
-    uint64_t sector_num =
-        DiskAnnUtil::round_up(doc_cnt, node_per_sector) / node_per_sector;
-
-    diskann_id_t cur_node_id = 0;
-
-    std::string sector_buf;
-    sector_buf.resize(DiskAnnUtil::kSectorSize);
-
-    for (uint64_t sector = 0; sector < sector_num; sector++) {
-      if (sector != 0 && sector % 100000 == 0) {
-        LOG_INFO("Sector #%zu written", (size_t)sector);
-      }
-
-      memset(&(sector_buf[0]), 0, DiskAnnUtil::kSectorSize);
-
-      for (uint64_t sector_node_id = 0;
-           sector_node_id < node_per_sector && cur_node_id < doc_cnt;
-           sector_node_id++) {
-        memset(&(node_buf[0]), 0, max_node_size);
-
-        auto neighbors = get_neighbors(cur_node_id);
-        neighbor_num = neighbors.first;
-
-        ailego_assert(neighbor_num > 0);
-        ailego_assert(neighbor_num <= max_observed_degree_);
-
-        memcpy(&(neighbor_buf[0]), neighbors.second,
-               neighbors.first * sizeof(diskann_id_t));
-
-        ret = read_vector(cur_node_id, &node_buf[0]);
-        if (ret != 0) return ret;
-
-        // write neighbor num
-        *(uint32_t *)(node_buf.data() + meta_.element_size()) = neighbor_num;
-
-        // write neighbor buffer
-        memcpy(&(node_buf[0]) + meta_.element_size() + sizeof(uint32_t),
-               neighbor_buf, neighbor_num * sizeof(diskann_id_t));
-
-        // get offset into sector_buf
-        char *sector_node_buf = &sector_buf[sector_node_id * max_node_size];
-
-        // copy node buf into sector_node_buf
-        memcpy(sector_node_buf, node_buf.data(), max_node_size);
-
-        cur_node_id++;
-      }
-
-      // flush sector to disk
-      len = dumper->write(sector_buf.data(), DiskAnnUtil::kSectorSize);
-      if (len != DiskAnnUtil::kSectorSize) {
-        LOG_ERROR("Write Vector Error, write=%zu, expect=%zu", len,
-                  (size_t)DiskAnnUtil::kSectorSize);
-
-        return IndexError_WriteData;
-      }
-      write_size += DiskAnnUtil::kSectorSize;
-      crc = ailego::Crc32c::Hash(sector_buf.data(), DiskAnnUtil::kSectorSize,
-                                 crc);
+  auto encode_node = [&](diskann_id_t id, char *out) -> int {
+    int status = read_neighbors(id, &neighbors);
+    if (status != 0) return status;
+    status = read_vector(id, out);
+    if (status != 0) return status;
+    const auto count = static_cast<uint32_t>(neighbors.size());
+    ailego_assert((count > 0 || doc_cnt == 1) && count <= max_observed_degree);
+    auto *adjacency = out + meta_.element_size();
+    std::memcpy(adjacency, &count, sizeof(count));
+    if (count != 0) {
+      std::memcpy(adjacency + sizeof(count), neighbors.data(),
+                  count * sizeof(diskann_id_t));
     }
+    return 0;
+  };
 
-    LOG_INFO("Total Sector #%zu written", (size_t)sector_num);
-
-    index_size = sector_num * DiskAnnUtil::kSectorSize;
-  } else {
-    // Write multi-sector nodes
-    std::string multisector_buf;
-    multisector_buf.resize(
-        DiskAnnUtil::round_up(max_node_size, DiskAnnUtil::kSectorSize));
-
-    uint64_t sector_num_per_node =
-        DiskAnnUtil::div_round_up(max_node_size, DiskAnnUtil::kSectorSize);
-
-    for (uint64_t i = 0; i < doc_cnt; i++) {
-      if (i != 0 && (i * sector_num_per_node) % 100000 == 0) {
-        LOG_INFO("Sector # %zu written", (size_t)(i * sector_num_per_node));
-      }
-
-      memset(&(multisector_buf[0]), 0,
-             sector_num_per_node * DiskAnnUtil::kSectorSize);
-      memset(&(node_buf[0]), 0, max_node_size);
-
-      auto neighbors = get_neighbors(i);
-      neighbor_num = neighbors.first;
-
-      ailego_assert(neighbor_num > 0);
-      ailego_assert(neighbor_num <= max_observed_degree_);
-
-      // read node's nhood
-      memcpy((char *)neighbor_buf, neighbors.second,
-             neighbor_num * sizeof(diskann_id_t));
-
-      ret = read_vector(i, &multisector_buf[0]);
+  // Pack small nodes into one sector, or give a large node its own aligned
+  // extent. The same pre-admitted buffer covers both layouts.
+  const uint64_t nodes_per_write = node_per_sector ? node_per_sector : 1;
+  for (uint64_t first = 0; first < doc_cnt; first += nodes_per_write) {
+    std::memset(sector_buffer, 0, buffer_bytes);
+    const uint64_t count = std::min(nodes_per_write, doc_cnt - first);
+    for (uint64_t i = 0; i < count; ++i) {
+      ret = encode_node(static_cast<diskann_id_t>(first + i),
+                        sector_buffer + i * max_node_size);
       if (ret != 0) return ret;
-
-      // write neighbor
-      *(uint32_t *)(&(multisector_buf[0]) + meta_.element_size()) =
-          neighbor_num;
-
-      // write nhood next
-      memcpy(&(multisector_buf[0]) + meta_.element_size() + sizeof(uint32_t),
-             neighbor_buf, neighbor_num * sizeof(diskann_id_t));
-
-      // flush sector to disk
-      len = dumper->write(multisector_buf.data(),
-                          sector_num_per_node * DiskAnnUtil::kSectorSize);
-      if (len != sector_num_per_node * DiskAnnUtil::kSectorSize) {
-        LOG_ERROR("Write Vector Error, write=%zu, expect=%zu", len,
-                  (size_t)(sector_num_per_node * DiskAnnUtil::kSectorSize));
-
-        return IndexError_WriteData;
-      }
-
-      write_size += sector_num_per_node * DiskAnnUtil::kSectorSize;
-
-      crc = ailego::Crc32c::Hash(multisector_buf.data(),
-                                 sector_num_per_node * DiskAnnUtil::kSectorSize,
-                                 crc);
     }
-
-    LOG_INFO("Total Sector #%zu written",
-             (size_t)(doc_cnt * sector_num_per_node));
-
-    index_size = doc_cnt * sector_num_per_node * DiskAnnUtil::kSectorSize;
+    len = dumper->write(sector_buffer, buffer_bytes);
+    if (len != buffer_bytes) return IndexError_WriteData;
+    write_size += buffer_bytes;
+    crc = ailego::Crc32c::Hash(sector_buffer, buffer_bytes, crc);
   }
+  const uint64_t index_size = write_size;
 
   if (iter) {
     if (const int status = iter->status(); status != 0) {
@@ -589,15 +1196,16 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
     }
   }
 
-  size_t padding_size = AlignSize(write_size) - write_size;
-  if (padding_size > 0) {
-    std::string padding(padding_size, '\0');
-    if (dumper->write(padding.data(), padding_size) != padding_size) {
-      LOG_ERROR("Append padding failed, size %lu", padding_size);
-      return IndexError_WriteData;
-    }
+  const size_t padding_size = AlignSize(write_size) - write_size;
+  const char padding[4096]{};
+  if (padding_size && dumper->write(padding, padding_size) != padding_size) {
+    LOG_ERROR("Append padding failed, size %zu", padding_size);
+    return IndexError_WriteData;
   }
 
+  sector_storage = {};
+  heap_sector.reset();
+  decltype(neighbors)().swap(neighbors);
   ret = dumper->append(kDiskAnnVectorSegmentId, write_size, 0UL, crc);
   if (ret != 0) {
     LOG_ERROR("Dump vectors segment failed, ret %d", ret);
@@ -609,7 +1217,7 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
   meta_header_.ndims = meta_.dimension();
   meta_header_.medoid = medoid();
   meta_header_.max_node_size = max_node_size;
-  meta_header_.max_degree = max_observed_degree_;
+  meta_header_.max_degree = max_observed_degree;
   meta_header_.node_per_sector = node_per_sector;
   meta_header_.vamana_frozen_num = 0;
   meta_header_.vamana_frozen_loc = medoid();
@@ -667,6 +1275,8 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
   LOG_INFO("DiskAnn Index File Dumped");
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 }  // namespace core

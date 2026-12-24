@@ -544,6 +544,144 @@ TEST_F(BufferPoolTest, AdmissionControlRejectsFirstColdMissAfterPressure) {
   EXPECT_EQ(stats.admission_admitted, 1u);
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+TEST_F(BufferPoolTest, ImmutablePagesCombineAdmissionAndDirectDelivery) {
+  // A sparse file larger than the budget enables frequency admission
+  // without exhausting the space needed by the ring and result slots.
+  constexpr size_t kBudget = 256UL << 20;
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(kBudget));
+  const auto path = new_file(4);
+  // PoolPayloadBudget adds the queue's allocator overhead to kBudget.
+  const size_t capacity = MemoryLimitPool::get_instance().capacity();
+  ASSERT_EQ(0, ::truncate(path.c_str(), capacity + kVectorPageSize));
+  VecBufferPool pool(path, /*writable=*/false);
+  ASSERT_EQ(0, pool.init());
+  auto handle = pool.get_handle();
+  const block_id_t ids[] = {0, 1, 2};
+  char *pins[3]{};
+  BudgetedMappedBuffer results(3 * kVectorPageSize);
+
+  // Page zero is resident. Warm the admission history of page one only.
+  ASSERT_NE(nullptr, pool.acquire_buffer(0, 10));
+  handle.release_one(0);
+  ASSERT_FALSE(pool.should_admit_page(1));
+  (void)pool.should_admit_page(1);
+  const auto before = pool.stats();
+  // Keep this ring and its thread-local backing within the test's budget.
+  auto read = std::async(std::launch::async, [&] {
+    return handle.read_immutable_pages(ids, 3, pins, results.data(),
+                                       results.size());
+  });
+  ASSERT_TRUE(read.get());
+  auto release = ScopeGuard::Make([&] {
+    for (size_t i = 0; i < 3; ++i) {
+      if (pins[i]) handle.release_one(ids[i]);
+    }
+  });
+  ASSERT_NE(nullptr, pins[0]);
+  ASSERT_NE(nullptr, pins[1]);
+  ExpectPageContent(pins[0], 0);
+  ExpectPageContent(pins[1], 1);
+  EXPECT_EQ(nullptr, pins[2]);
+  ExpectPageContent(results.data() + 2 * kVectorPageSize, 2);
+  EXPECT_FALSE(pool.is_page_resident(2));
+  const auto after = pool.stats();
+  EXPECT_EQ(before.admission_admitted + 1, after.admission_admitted);
+  EXPECT_EQ(before.admission_rejected + 1, after.admission_rejected);
+  EXPECT_EQ(before.bypass_reads + 1, after.bypass_reads);
+  if (pool.io_backend_type() == IOBackendType::kIoUring) {
+    // A separate one-page bypass would use pread, not the ring.
+    EXPECT_EQ(before.aio_pages_submitted + 2, after.aio_pages_submitted);
+  }
+}
+
+TEST_F(BufferPoolTest, ImmutablePagesRollBackPinsAfterBypassError) {
+  init_vec_pool(/*capacity_pages=*/1, /*file_pages=*/4);
+  VecBufferPool pool(new_file(4), /*writable=*/false);
+  ASSERT_EQ(0, pool.init());
+  auto handle = pool.get_handle();
+  const block_id_t ids[] = {0, 1};
+  char *pins[2]{};
+  const size_t bytes = 2 * kVectorPageSize;
+  auto *data = static_cast<char *>(File::MemoryMap(bytes, 0));
+  ASSERT_NE(nullptr, data);
+  auto unmap = ScopeGuard::Make([&] { File::MemoryUnmap(data, bytes); });
+  ASSERT_NE(nullptr, pool.acquire_buffer(0, 10));
+  {
+    const int fd = VecBufferPoolTestPeer::swap_fd(pool, -1);
+    auto restore =
+        ScopeGuard::Make([&] { VecBufferPoolTestPeer::swap_fd(pool, fd); });
+    EXPECT_FALSE(handle.read_immutable_pages(ids, 2, pins, data, bytes));
+  }
+  EXPECT_EQ(nullptr, pins[0]);
+  EXPECT_EQ(nullptr, pins[1]);
+  EXPECT_EQ(0u, pool.stats().bypass_reads);
+  handle.release_one(0);
+  EXPECT_TRUE(pool.page_table_.is_released(0));
+  EXPECT_TRUE(pool.page_table_.is_released(1));
+  auto retry = std::async(std::launch::async, [&] {
+    return handle.read_immutable_pages(ids, 2, pins, data, bytes);
+  });
+  ASSERT_TRUE(retry.get());
+  for (size_t i = 0; i < 2; ++i) {
+    ExpectPageContent(pins[i] ? pins[i] : data + i * kVectorPageSize, i);
+    if (pins[i]) handle.release_one(ids[i]);
+  }
+}
+
+TEST_F(BufferPoolTest, ImmutablePagesBypassWhenAdmissionCannotGetSpace) {
+  init_vec_pool(/*capacity_pages=*/1, /*file_pages=*/4);
+  VecBufferPool pool(new_file(4), /*writable=*/false);
+  ASSERT_EQ(0, pool.init());
+  auto handle = pool.get_handle();
+  const size_t bytes = 3 * kVectorPageSize;
+  auto *data = static_cast<char *>(File::MemoryMap(bytes, 0));
+  ASSERT_NE(nullptr, data);
+  auto unmap = ScopeGuard::Make([&] { File::MemoryUnmap(data, bytes); });
+
+  // Keep the only cache page pinned. Page one earns admission but must
+  // still land in its own result slot when the cache cannot grow.
+  ASSERT_NE(nullptr, pool.acquire_buffer(0, 10));
+  auto release = ScopeGuard::Make([&] { handle.release_one(0); });
+  ASSERT_FALSE(pool.should_admit_page(1));
+  const block_id_t ids[] = {0, 1, 2};
+  char *pins[3]{};
+  // Retire any thread-local AIO fallback before the next pool is created.
+  auto read = std::async(std::launch::async, [&] {
+    return handle.read_immutable_pages(ids, 3, pins, data, bytes);
+  });
+  ASSERT_TRUE(read.get());
+  ASSERT_NE(nullptr, pins[0]);
+  handle.release_one(0);
+  EXPECT_EQ(nullptr, pins[1]);
+  EXPECT_EQ(nullptr, pins[2]);
+  ExpectPageContent(data + kVectorPageSize, 1);
+  ExpectPageContent(data + 2 * kVectorPageSize, 2);
+  EXPECT_EQ(1u, pool.stats().admission_admitted);
+  EXPECT_EQ(2u, pool.stats().bypass_reads);
+}
+
+TEST_F(BufferPoolTest, ImmutablePagesRejectInvalidLayoutsBeforePinning) {
+  init_vec_pool(/*capacity_pages=*/16, /*file_pages=*/3);
+  VecBufferPool pool(new_file(3), /*writable=*/false);
+  ASSERT_EQ(0, pool.init());
+  auto handle = pool.get_handle();
+  const block_id_t ids[] = {0, 1};
+  const block_id_t duplicate[] = {0, 0};
+  const block_id_t past_end[] = {0, 3};
+  char *pins[2]{};
+  BudgetedMappedBuffer results(2 * kVectorPageSize);
+  auto *data = results.data();
+  const auto bytes = results.size();
+  EXPECT_FALSE(handle.read_immutable_pages(ids, 2, pins, data, bytes - 1));
+  EXPECT_FALSE(handle.read_immutable_pages(ids, 2, pins, data + 1, bytes));
+  EXPECT_FALSE(handle.read_immutable_pages(duplicate, 2, pins, data, bytes));
+  EXPECT_FALSE(handle.read_immutable_pages(past_end, 2, pins, data, bytes));
+  EXPECT_FALSE(pool.is_page_resident(0));
+  EXPECT_EQ(0u, pool.stats().bypass_reads);
+}
+#endif
+
 TEST_F(BufferPoolTest, BulkReadDoesNotAdmitFirstTouchScanUnderPressure) {
   constexpr size_t kFilePages = 5;
   init_vec_pool(/*capacity_pages=*/1, /*file_pages=*/kFilePages);

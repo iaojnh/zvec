@@ -262,14 +262,13 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
 
   int ret;
   switch (type) {
-    case kBuilderContext:
-      ret = visit_filter_.init(VisitFilter::ByteMap, entity_->doc_cnt(),
-                               entity_->doc_cnt(), negative_probility_);
-      if (ret != 0) {
-        LOG_ERROR("Create build visit filter failed");
-        return ret;
-      }
+    case kBuilderContext: {
+      const auto allocator = entity_->build_allocator();
+      if (allocator.enabled()) best_list_nodes_.admit_build_workspace();
+      expanded_nodes_ = PruneCandidates(allocator);
+      occlude_factor_ = decltype(occlude_factor_)(allocator);
       break;
+    }
 
     case kSearcherContext:
       if (pq_chunk_num_ == 0) {
@@ -321,7 +320,6 @@ DiskAnnContext::~DiskAnnContext() {
     destroy_io_ctx(io_ctx_);
   }
 
-  visit_filter_.destroy();
   if (type_ != kSearcherContext) {
     DiskAnnUtil::free_aligned(query_);
     DiskAnnUtil::free_aligned(query_rotated_);

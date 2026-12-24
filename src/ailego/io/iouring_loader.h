@@ -111,6 +111,10 @@ class IoUringRing {
   // the ring is quiesced (the old pool is freed here).  In iouring_loader.cc.
   bool ensure_staging(size_t bytes);
 
+  // A separate single-slot fallback ring owns a fixed, preallocated page.
+  // Never grow it or retain staging on the normal batch path.
+  int execute_reserved_read(int fd, const IoUringRead &read);
+
   // Take ownership of an existing metadata reservation for writeback staging.
   // Must be called before staging allocation. No second charge is taken.
   void adopt_staging_reservation(size_t bytes);
@@ -133,9 +137,11 @@ class IoUringRing {
   }
 
   // Execute a batch of aligned reads via io_uring. Returns 0 on success and
-  // -1 on failure. The caller may always fall back to pread because the
+  // kReadWorkspaceUnavailable if the next search read cannot fit, or -1
+  // on other failures. The caller may always fall back to pread because the
   // kernel only writes into the ring-owned staging pool.
-  int execute(int fd, const IoUringRead *read_reqs, size_t count);
+  int execute(int fd, const IoUringRead *read_reqs, size_t count,
+              size_t *completed_prefix = nullptr);
 
   int execute(int fd, const std::vector<IoUringRead> &read_reqs) {
     return execute(fd, read_reqs.data(), read_reqs.size());
@@ -144,7 +150,10 @@ class IoUringRing {
   // One bounded batch may remain in flight while the caller computes.
   // Requests are copied and the kernel only sees charged ring-owned staging.
   // Destinations must remain alive until completion or cancel_reads().
-  int submit_reads(int fd, const IoUringRead *reads, size_t count);
+  // An optional admission check runs after charging the batch and before
+  // publishing SQEs. A refused batch releases its storage immediately.
+  int submit_reads(int fd, const IoUringRead *reads, size_t count,
+                   bool (*admit)() noexcept = nullptr);
   int get_completed_reads(size_t minimum, uint32_t *indices, size_t capacity);
   void cancel_reads();
   bool has_pending_reads() const;
@@ -153,6 +162,8 @@ class IoUringRing {
   // accepted requests have completed, but the requests execute concurrently
   // in the kernel. A quarantined write can still modify the file after return.
   static constexpr int kQuarantined = -2;
+  // No SQE was published for the uncompleted suffix.
+  static constexpr int kReadWorkspaceUnavailable = -3;
   int execute_writes(int fd, const IoUringWrite *write_reqs, size_t count);
 
   int execute_writes(int fd, const std::vector<IoUringWrite> &write_reqs) {
@@ -164,7 +175,8 @@ class IoUringRing {
   SetupResult map_control_regions(const io_uring_params &params);
   bool release_staging();
   int execute_impl(int fd, const IoUringRead *read_reqs,
-                   const IoUringWrite *write_reqs, size_t count);
+                   const IoUringWrite *write_reqs, size_t count,
+                   size_t *completed_prefix = nullptr);
   struct AsyncReads;
   std::unique_ptr<AsyncReads> async_reads_;
   int reap_reads(size_t minimum, uint32_t *indices, size_t capacity,

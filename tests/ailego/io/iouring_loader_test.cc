@@ -60,7 +60,7 @@ class IoUringStagingTestPeer {
  private:
   static int Enter(int, unsigned submitted, unsigned, unsigned) {
     auto &self = *instance_;
-    if (submitted != self.sqes_.size()) {
+    if (!submitted || submitted > self.sqes_.size()) {
       errno = EIO;
       return -1;
     }
@@ -68,15 +68,17 @@ class IoUringStagingTestPeer {
     self.size_ = self.ring.staging_size_;
     self.projection_ = self.ring.staging_projection_;
     for (size_t i = 0; i < submitted; ++i) {
-      const auto &sqe = self.sqes_[i];
+      const auto slot = (self.cq_tail_ + i) & self.ring_mask_;
+      const auto &sqe = self.sqes_[slot];
       auto *buf = reinterpret_cast<void *>(sqe.addr);
-      EXPECT_NE(buf, self.destinations[i]);
+      EXPECT_NE(buf,
+                self.destinations[sqe.user_data % self.destinations.size()]);
       if (sqe.opcode == IORING_OP_READ) std::memset(buf, 0x51, sqe.len);
-      self.cqes_[i].user_data =
-          self.sqes_[self.duplicate_ ? 0 : i].user_data;
-      self.cqes_[i].res = sqe.len;
+      self.cqes_[slot].user_data =
+          self.duplicate_ ? self.sqes_[0].user_data : sqe.user_data;
+      self.cqes_[slot].res = sqe.len;
     }
-    self.cq_tail_ = submitted;
+    self.cq_tail_ += submitted;
     return static_cast<int>(submitted);
   }
 
@@ -200,6 +202,57 @@ TEST(IoUringStagingTest, CancellationAfterPartialReapReleasesAsyncReadBacking) {
   EXPECT_TRUE(std::all_of(output.begin() + kBlockSize, output.end(),
                           [](char value) { return value == 0; }));
   EXPECT_EQ(before, pool.external_used());
+}
+
+TEST_F(IoUringLoaderTest, DeclinedBatchReleasesStagingBeforeRetry) {
+  TemporaryFile file;
+  ASSERT_GE(file.fd(), 0);
+  IoUringStagingTestPeer fake(file.fd(), /*duplicate=*/false);
+  alignas(kBlockSize) std::array<char, 2 * kBlockSize> output{};
+  fake.destinations = {output.data(), output.data() + kBlockSize};
+  const std::array<IoUringRead, 2> reads{{
+      {0, kBlockSize, fake.destinations[0]},
+      {kBlockSize, kBlockSize, fake.destinations[1]},
+  }};
+  auto &ring = fake.ring;
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t before = pool.external_used();
+  EXPECT_EQ(IoUringRing::kReadWorkspaceUnavailable,
+            ring.submit_reads(file.fd(), reads.data(), reads.size(),
+                              []() noexcept { return false; }));
+  EXPECT_FALSE(ring.has_pending_reads());
+  EXPECT_EQ(before, pool.external_used());
+  ASSERT_EQ(0, ring.submit_reads(file.fd(), reads.data(), reads.size()));
+  uint32_t indices[2]{};
+  ASSERT_EQ(2, ring.get_completed_reads(2, indices, 2));
+  EXPECT_EQ(before, pool.external_used());
+}
+
+TEST_F(IoUringLoaderTest, SearchReleasesStagingAfterSmallerBatches) {
+  TemporaryFile file;
+  ASSERT_GE(file.fd(), 0);
+  IoUringStagingTestPeer fake(file.fd(), false);
+  alignas(kBlockSize) std::array<char, 2 * kBlockSize> output{};
+  const std::array<IoUringRead, 2> reads{{
+      {0, kBlockSize, output.data()},
+      {kBlockSize, kBlockSize, output.data() + kBlockSize},
+  }};
+  auto &ring = fake.ring;
+  auto &pool = MemoryLimitPool::get_instance();
+  using Pending = MemoryLimitPool::PendingAllocation;
+  Pending pressure(pool, Pending::Kind::kLockedExternal);
+  const size_t remaining =
+      pool.capacity() - std::max(pool.used(), pool.committed());
+  const auto bytes = BudgetedMappedBuffer::mapping_size(kIoUringStagingAlign);
+  ASSERT_GT(remaining, bytes);
+  ASSERT_TRUE(pressure.reserve(remaining - bytes));
+  const size_t before = pool.external_used();
+  size_t completed = 0;
+  ASSERT_EQ(0, ring.execute(file.fd(), reads.data(), reads.size(), &completed));
+  EXPECT_EQ(reads.size(), completed);
+  EXPECT_EQ(before, pool.external_used());
+  EXPECT_TRUE(std::all_of(output.begin(), output.end(),
+                          [](char v) { return v == 0x51; }));
 }
 
 TEST(IoUringStagingTest, AmbiguousWriteCompletionKeepsStagingCharged) {

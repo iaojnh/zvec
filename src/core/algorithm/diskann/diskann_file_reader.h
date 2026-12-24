@@ -20,6 +20,7 @@
 #include <atomic>
 
 #if defined(__linux__) && !defined(__ANDROID__)
+#include <mutex>
 #include <ailego/io/iouring_loader.h>  // raw-syscall io_uring wrapper (IoUringRing)
 #include <ailego/io/libaio_loader.h>  // dlopen-based libaio wrapper
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
@@ -146,6 +147,8 @@ struct PendingBatch {
   std::shared_ptr<BufferReadBatch> buffer;
 #if defined(__linux__) && !defined(__ANDROID__)
   DiskAnnReadVector<AlignedRead> ring_reads;
+  // BP's enclosing BufferReadBatch owns these until the native batch is reaped.
+  AlignedRead *plan_ring_reads{nullptr};
   ailego::OptionalBudgetedVector<struct iocb> cbs;
   ailego::OptionalBudgetedVector<struct iocb *> cb_ptrs;
   ailego::OptionalBudgetedVector<struct io_event> events;
@@ -191,6 +194,20 @@ class AlignedFileReader {
   }
 };
 
+#if defined(__linux__) && !defined(__ANDROID__)
+// Shared only when a BP search cannot stage even one read on its own ring.
+class DiskAnnReadReserve {
+ public:
+  bool open();
+  void close();
+  size_t read(int fd, const AlignedRead *requests, size_t count);
+
+ private:
+  std::mutex mutex_;
+  ailego::IoUringRing ring_;
+};
+#endif
+
 // POSIX reader implementation. Linux selects io_uring, libaio, or pread;
 // macOS x86_64 and ARM64 use synchronous pread.
 #if !defined(_WIN32) && !defined(_WIN64)
@@ -205,6 +222,11 @@ class LinuxAlignedFileReader : public AlignedFileReader {
       profile_requested_bytes_{0}, profile_misses_{0}, profile_read_bytes_{0},
       profile_syscalls_{0}, profile_read_ns_{0}, profile_batch_ns_{0};
   int read_cached(const AlignedRead &req);
+#elif defined(__linux__) && !defined(__ANDROID__)
+  friend class BufferPoolAlignedFileReader;
+  int submit_impl(PendingBatch &batch, std::vector<AlignedRead> &requests,
+                  IOContext &ctx, bool buffer_pool);
+  DiskAnnReadReserve *read_reserve_{nullptr};
 #endif
 
  public:
@@ -242,6 +264,8 @@ class LinuxAlignedFileReader : public AlignedFileReader {
 
   int read(std::vector<AlignedRead> &read_reqs, IOContext &ctx,
            bool async = false) override;
+
+  int read_batch(const AlignedRead *requests, size_t count, IOContext ctx);
 
   int submit(PendingBatch &batch, std::vector<AlignedRead> &read_reqs,
              IOContext &ctx) override;
@@ -302,6 +326,9 @@ class BufferPoolAlignedFileReader : public AlignedFileReader {
   //! Capture the pool's file, not a potentially replaced pathname. Also works
   //! when the pool cannot reserve page-table memory and uses bypass-only I/O.
   int open_from_pool(const std::string &fname);
+#if defined(__linux__) && !defined(__ANDROID__)
+  void prepare_search_read_reserve();
+#endif
   void close() override;
   int read(std::vector<AlignedRead> &read_reqs, IOContext &ctx,
            bool async = false) override;
@@ -323,6 +350,11 @@ class BufferPoolAlignedFileReader : public AlignedFileReader {
   }
 
  private:
+#if defined(__linux__) && !defined(__ANDROID__)
+  DiskAnnReadReserve read_reserve_;
+  int read_without_admission(const std::vector<AlignedRead> &requests,
+                             IOContext &ctx);
+#endif
   std::shared_ptr<ailego::VecBufferPool> pool_;
   PlatformAlignedFileReader bypass_reader_;
   bool opened_{false};
