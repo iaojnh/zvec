@@ -2428,19 +2428,22 @@ void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
     for (size_t begin = 0; begin < kCount; begin += 32)
       ASSERT_TRUE(read_batch(reads.data() + begin,
                              std::min<size_t>(32, kCount - begin)));
-    const size_t before = memory.available();
+    // Queue metadata can grow during eviction. Check the batch's workspace
+    // charge and verify that resident results still borrow the pinned pages.
+    const size_t before = memory.external_used();
     for (size_t count : {size_t{33}, size_t{64}, kCount}) {
       if (mixed && count != kCount) continue;
       ASSERT_TRUE(read_batch(reads.data(), count))
           << "count=" << count << " error=" << segment->read_error();
       for (size_t i = 0; i < count; ++i) {
         ASSERT_NE(nullptr, blocks[i].data());
+        if (!mixed) EXPECT_EQ(pins[i].data(), blocks[i].data());
         EXPECT_EQ(0, std::memcmp(payload.data() + reads[i].offset,
                                  blocks[i].data(), reads[i].length));
       }
     }
     if (!mixed) {
-      EXPECT_EQ(before, memory.available());
+      EXPECT_EQ(before, memory.external_used());
       // Repeated output handles may alias across the 32-request boundary.
       IndexStorage::MemoryBlock alias;
       auto aliased = reads;
