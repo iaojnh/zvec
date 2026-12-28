@@ -29,7 +29,7 @@ if(MSVC)
     # abstract default (/Zi) would clash with thirdparty /Z7, producing warning D9025.
     # CACHE FORCE so it propagates into thirdparty subdirectories that call project().
     set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
-        "Embedded" CACHE STRING "" FORCE)
+        "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>" CACHE STRING "" FORCE)
     add_link_options(/DEBUG /OPT:REF /OPT:ICF)
     zvec_add_msvc_c_cxx_compile_options(/EHsc) # def c++ exception behavior
     zvec_add_msvc_c_cxx_compile_options(/Zc:preprocessor /Zc:__cplusplus)
@@ -266,6 +266,10 @@ if(BUILD_CPP_EXAMPLES)
 endif()
 
 cc_directories(tests)
+if(MSVC)
+  target_compile_options(core_knn_diskann_objects PRIVATE /Z7 /bigobj)
+  target_compile_options(diskann_read_budget_test PRIVATE /Z7 /bigobj)
+endif()
 
 add_custom_target(clang_tidy_deps DEPENDS ARROW.BUILD glog gflags Lz4.BUILD)
 
