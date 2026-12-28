@@ -47,7 +47,7 @@ TEST_F(DocIdBudgetTest, ContiguousAndGappedRanges) {
   // Abandon an unpublished range and reuse its slot.
   ASSERT_TRUE(ids.append(start + 100010).ok());
   ASSERT_TRUE(ids.append(start + 100011).ok());
-  ASSERT_TRUE(ids.paged());
+  EXPECT_FALSE(ids.paged());
   EXPECT_EQ(2u, ids.range_count());
   ASSERT_TRUE(ids.at(100000));
   EXPECT_EQ(start + 100010, *ids.at(100000));
@@ -58,6 +58,47 @@ TEST_F(DocIdBudgetTest, ContiguousAndGappedRanges) {
   EXPECT_EQ(50001u,
             ids.count_filtered([](uint64_t id) { return id % 2 == 0; }));
   EXPECT_FALSE(ids.append(start + 100011).ok());
+}
+
+TEST_F(DocIdBudgetTest, ReuseSmallAndOverflowSlotsAcrossFailures) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t baseline = pool.external_used();
+  DocIdMap ids;
+  ASSERT_TRUE(ids.append(0).ok());
+  for (size_t i = 1; i <= 64; ++i) {
+    ASSERT_TRUE(ids.prepare_append(1000 + i).ok());
+    ASSERT_TRUE(ids.append(2 * i).ok());
+  }
+  EXPECT_EQ(65u, ids.range_count());
+  EXPECT_FALSE(ids.paged());
+  EXPECT_GT(pool.external_used(), baseline);
+  {
+    const size_t charge = pool.available();
+    ASSERT_TRUE(pool.try_charge_external(charge));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(charge); });
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, ids.prepare_append(130).code());
+    EXPECT_EQ(65u, ids.size());
+    ASSERT_TRUE(ids.find(128));
+    EXPECT_EQ(64u, *ids.find(128));
+    EXPECT_FALSE(ids.find(130));
+  }
+  ASSERT_TRUE(ids.prepare_append(1000).ok());
+  ASSERT_TRUE(ids.append(130).ok());
+  ASSERT_TRUE(ids.paged());
+  ASSERT_TRUE(ids.append(131).ok());
+  ASSERT_TRUE(ids.append(135).ok());
+  for (size_t i = 0; i <= 65; ++i) {
+    ASSERT_TRUE(ids.at(i));
+    EXPECT_EQ(2 * i, *ids.at(i));
+    ASSERT_TRUE(ids.find(2 * i));
+    EXPECT_EQ(i, *ids.find(2 * i));
+    if (i < 65) EXPECT_FALSE(ids.find(2 * i + 1));
+  }
+  EXPECT_FALSE(ids.find(132));
+  EXPECT_EQ(66u, ids.find(131).value());
+  EXPECT_EQ(67u, ids.find(135).value());
+  EXPECT_EQ(2u, ids.count_filtered([](uint64_t id) { return id % 2; }));
 }
 
 TEST_F(DocIdBudgetTest, ReplayAcrossChunksAndStopOnFailure) {
@@ -95,13 +136,20 @@ TEST_F(DocIdBudgetTest, CloneAndReloadHaveIndependentReservations) {
   {
     DeleteStore source("test", true);
     constexpr uint64_t high = (uint64_t{1} << 32) + 10;
-    ASSERT_TRUE(source.prepare_mark_deleted(5).ok());
+    auto first = source.prepare_mark_deleted(5);
+    ASSERT_TRUE(first);
     auto prepared = pool.external_used();
     EXPECT_GT(prepared, baseline);
-    ASSERT_TRUE(source.mark_deleted(5).ok());
+    ASSERT_TRUE(source.mark_deleted(5, std::move(*first)).ok());
+    EXPECT_FALSE(*first);
     ASSERT_TRUE(source.mark_deleted(5).ok());
     EXPECT_EQ(prepared, pool.external_used());
-    ASSERT_TRUE(source.mark_deleted(high).ok());
+    auto upgrade = source.prepare_mark_deleted(high);
+    ASSERT_TRUE(upgrade);
+    const size_t peak = pool.external_used();
+    EXPECT_GT(peak, prepared);
+    ASSERT_TRUE(source.mark_deleted(high, std::move(*upgrade)).ok());
+    EXPECT_LT(pool.external_used(), peak);
     ASSERT_TRUE(source.flush(path).ok());
     const auto held = pool.external_used();
     {
@@ -120,6 +168,81 @@ TEST_F(DocIdBudgetTest, CloneAndReloadHaveIndependentReservations) {
     EXPECT_GT(pool.external_used(), held);
   }
   EXPECT_EQ(baseline, pool.external_used());
+}
+
+TEST_F(DocIdBudgetTest, AbandonedReservationAndRejectedUpgrade) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  DeleteStore store("test", true);
+  const size_t baseline = pool.external_used();
+  {
+    auto pending = store.prepare_mark_deleted(5);
+    ASSERT_TRUE(pending);
+    EXPECT_GT(pool.external_used(), baseline);
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+  EXPECT_TRUE(store.empty());
+  ASSERT_TRUE(store.mark_deleted(5).ok());
+  const size_t held = pool.external_used();
+  constexpr uint64_t high = (uint64_t{1} << 32) + 6;
+  {
+    const size_t charge = pool.available();
+    ASSERT_TRUE(pool.try_charge_external(charge));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(charge); });
+    auto refused = store.prepare_mark_deleted(high);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, refused.error().code());
+    EXPECT_TRUE(store.is_deleted(5));
+    EXPECT_FALSE(store.is_deleted(high));
+  }
+  EXPECT_EQ(held, pool.external_used());
+  ASSERT_TRUE(store.mark_deleted(high).ok());
+  EXPECT_TRUE(store.is_deleted(5));
+  EXPECT_TRUE(store.is_deleted(high));
+}
+
+TEST_F(DocIdBudgetTest, RecheckAfterConcurrentCommitAndAdmitWithoutHeadroom) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  DeleteStore store("test", true);
+  const size_t baseline = pool.external_used();
+  auto pending = store.prepare_mark_deleted(1);
+  ASSERT_TRUE(pending);
+  const auto first_charge = pool.external_used() - baseline;
+  ASSERT_TRUE(store.mark_deleted(2).ok());
+  ASSERT_TRUE(store.mark_deleted(1, std::move(*pending)).ok());
+  EXPECT_EQ(2u, store.count());
+  EXPECT_EQ(baseline + first_charge, pool.external_used());
+
+  // Leave room for one mutation but not the optional growth window.
+  DeleteStore tight("tight", true);
+  ASSERT_GT(pool.available(), first_charge);
+  const size_t charge = pool.available() - (first_charge - 1);
+  ASSERT_TRUE(pool.try_charge_external(charge));
+  auto release =
+      ailego::ScopeGuard::Make([&] { pool.release_external(charge); });
+  ASSERT_TRUE(tight.mark_deleted(1).ok());
+  EXPECT_TRUE(tight.is_deleted(1));
+}
+
+TEST_F(DocIdBudgetTest, SparseHistoryAmortizesDeletionGrowth) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  DeleteStore store("test", true);
+  for (uint64_t i = 0; i < 4096; ++i) {
+    ASSERT_TRUE(store.mark_deleted(i << 16).ok());
+  }
+  size_t charges = 0;
+  for (uint64_t i = 0; i < 32768; ++i) {
+    const uint64_t id = (4096ULL << 16) + i;
+    const size_t before = pool.external_used();
+    auto pending = store.prepare_mark_deleted(id);
+    ASSERT_TRUE(pending);
+    const size_t prepared = pool.external_used();
+    ASSERT_TRUE(store.mark_deleted(id, std::move(*pending)).ok());
+    EXPECT_EQ(prepared, pool.external_used());
+    charges += prepared > before;
+  }
+  EXPECT_EQ(4096u + 32768u, store.count());
+  EXPECT_LT(charges, 512u);
 }
 
 TEST_F(DocIdBudgetTest, RejectedSnapshotLeavesOldStateIntact) {

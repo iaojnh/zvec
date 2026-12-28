@@ -2740,6 +2740,79 @@ TEST_P(ParquetReadBudgetTest, AutoFlushRejectsWritesBeforeUnrecoverableWal) {
   EXPECT_EQ(rows->at("second")->get<int32_t>("value"), 43);
 }
 
+TEST_P(ParquetReadBudgetTest, FailedUpsertReleasesDeletionBudget) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(write_schema()));
+  Doc seed;
+  seed.set_pk("first");
+  seed.set<std::string>("label", "old");
+  ASSERT_NO_FATAL_FAILURE(insert_rows({seed}));
+  ASSERT_TRUE(collection_->flush().ok());
+  {
+    // Enough workspace for a small insert, but not if a failed update
+    // retains the first bitmap reservation.
+    Pressure pressure(224 << 10);
+    ASSERT_TRUE(pressure.active());
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const auto before = pool.external_used();
+    std::vector<Doc> docs{seed};
+    docs.front().set<std::string>("label", std::string(512 << 10, 'x'));
+    auto refused = collection_->upsert(docs);
+    ASSERT_TRUE(refused && refused->size() == 1);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, refused->front().code());
+    EXPECT_EQ(before, pool.external_used());
+    seed.set_pk("second");
+    ASSERT_NO_FATAL_FAILURE(insert_rows({seed}));
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"first", "second"});
+  ASSERT_TRUE(rows && rows->at("first") && rows->at("second"));
+  EXPECT_EQ("old", rows->at("first")->get<std::string>("label"));
+}
+
+TEST_P(ParquetReadBudgetTest, SmallCompactedGapsOpenReadOnly) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(id_schema()));
+  ASSERT_TRUE(persist_ids(collection_, 10));
+  auto removed = collection_->delete_({"k1", "k3", "k5", "k7"});
+  ASSERT_TRUE(removed && removed->size() == 4);
+  for (const auto &s : *removed) ASSERT_TRUE(s.ok());
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  const auto path = std::filesystem::absolute(path_);
+#ifndef _WIN32
+  // Disable both temporary storage locations for the read-only open.
+  const auto cwd = std::filesystem::current_path();
+  const auto scratch = path / "readonly";
+  ASSERT_TRUE(std::filesystem::create_directory(scratch));
+  const char *tmp = std::getenv("TMPDIR");
+  const bool had_tmp = tmp != nullptr;
+  const std::string saved = tmp ? tmp : "";
+  AILEGO_DEFER([&] {
+    std::filesystem::current_path(cwd);
+    if (had_tmp) {
+      ::setenv("TMPDIR", saved.c_str(), 1);
+    } else {
+      ::unsetenv("TMPDIR");
+    }
+    std::filesystem::permissions(scratch, std::filesystem::perms::owner_all);
+  });
+  std::filesystem::permissions(scratch, std::filesystem::perms::owner_read |
+                                            std::filesystem::perms::owner_exec);
+  std::filesystem::current_path(scratch);
+  ASSERT_EQ(0, ::setenv("TMPDIR", scratch.c_str(), 1));
+#endif
+  auto ro = Collection::Open(path.string(), CollectionOptions{true, false});
+  ASSERT_TRUE(ro) << ro.error().message();
+  auto stats = (*ro)->stats();
+  ASSERT_TRUE(stats);
+  EXPECT_EQ(6u, stats->doc_count);
+  auto rows = (*ro)->fetch({"k0", "k3", "k8", "k9"});
+  ASSERT_TRUE(rows && rows->at("k0") && rows->at("k8") && rows->at("k9"));
+  EXPECT_EQ(nullptr, rows->at("k3"));
+  EXPECT_EQ(8u, rows->at("k8")->doc_id());
+  EXPECT_EQ(9, rows->at("k9")->get<int32_t>("n"));
+}
+
 TEST_P(ParquetReadBudgetTest, BitmapRefusalPrecedesWalAndAllowsRetry) {
   ASSERT_NO_FATAL_FAILURE(open_buffered(id_schema()));
   std::vector<Doc> docs{id_row(0)};

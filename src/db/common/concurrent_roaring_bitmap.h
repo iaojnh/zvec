@@ -17,6 +17,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <utility>
 #include <roaring.hh>
 #include <roaring64map.hh>
 #include <roaring/roaring.h>
@@ -181,6 +182,7 @@ class ConcurrentRoaringBitmap64 {
       bitmap64_ = std::move(bitmap64);
       is_32bit_ = other.is_32bit_;
       memory_ = std::move(memory);
+      reset_growth();
     }
     return *this;
   }
@@ -250,37 +252,41 @@ class ConcurrentRoaringBitmap64 {
   }
 
 
-  // Writers call this before appending their WAL record. The allowance is
-  // retained through mutation so admission failure cannot publish a deletion.
-  Status prepare_add(size_t pos) try {
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (contains_locked(pos)) return Status::OK();
-    reserve_memory();
-    return Status::OK();
-  } catch (const std::bad_alloc &) {
-    return Status(StatusCode::RESOURCE_EXHAUSTED,
-                  "Insufficient deletion bitmap budget");
-  }
-
-  Status add(size_t pos) try {
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (buffered_ && contains_locked(pos)) return Status::OK();
-    reserve_memory();
-    if (ailego_unlikely(pos > std::numeric_limits<uint32_t>::max() &&
-                        is_32bit_)) {
-      upgrade_from_32_to_64();
+  // Dropping a staged write (including on WAL retry) releases both charges.
+  class PendingAdd {
+   public:
+    PendingAdd() = default;
+    PendingAdd(PendingAdd &&other) noexcept {
+      *this = std::move(other);
     }
-    if (is_32bit_) {
-      bitmap32_->add(static_cast<uint32_t>(pos));
-    } else {
-      bitmap64_->add(static_cast<uint64_t>(pos));
+    PendingAdd &operator=(PendingAdd &&other) noexcept {
+      owner_ = std::exchange(other.owner_, nullptr);
+      generation_ = other.generation_;
+      pos_ = other.pos_;
+      remaining_ = other.remaining_;
+      steady_delta_ = std::move(other.steady_delta_);
+      transient_upgrade_ = std::move(other.transient_upgrade_);
+      return *this;
     }
-    return Status::OK();
-  } catch (const std::bad_alloc &) {
-    return Status(StatusCode::RESOURCE_EXHAUSTED,
-                  "Insufficient deletion bitmap budget");
-  }
+    explicit operator bool() const {
+      return owner_ != nullptr;
+    }
 
+   private:
+    friend class ConcurrentRoaringBitmap64;
+    const ConcurrentRoaringBitmap64 *owner_{nullptr};
+    uint64_t generation_{0};
+    size_t pos_{0};
+    size_t remaining_{0};
+    ailego::MemoryReservation steady_delta_;
+    ailego::MemoryReservation transient_upgrade_;
+  };
+
+  Result<PendingAdd> prepare_add(size_t pos) const;
+  Status add(size_t pos, PendingAdd pending);
+  Status add(size_t pos) {
+    return add(pos, PendingAdd{});
+  }
 
   void clear() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
@@ -292,12 +298,15 @@ class ConcurrentRoaringBitmap64 {
       bitmap32_.reset();
     }
     memory_.retain_at_most(0);
+    reset_growth();
   }
 
 
   //! Remove all values in the closed interval [min, max]
   void remove_range_closed(uint64_t min, uint64_t max) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    reset_growth();
+
     if (!is_32bit_) {
       return bitmap64_->removeRangeClosed(min, max);
     }
@@ -339,24 +348,23 @@ class ConcurrentRoaringBitmap64 {
                      : bitmap64_->getSizeInBytes();
   }
 
-  // Roaring's allocator is not replaceable per bitmap. Reserve conservatively
-  // for its container capacities, map nodes and a one-container mutation or
-  // 32->64 conversion, before calling into it. This is an allowance, not a
-  // measurement of allocated bytes or RSS. Retain the high-water reservation
-  // after removals because Roaring can keep container capacity.
+  // The steady allowance covers container capacities, directory growth and
+  // map nodes. Retain the high-water charge after removals. The 32->64 copy
+  // is admitted separately and lives only through the upgrade.
+  static constexpr size_t kMultiplier = 16;
+  static constexpr size_t kSlack = 64 * 1024;
   static size_t memory_allowance(size_t encoded) {
-    constexpr size_t kSlack = 64 * 1024;
-    if (encoded > (std::numeric_limits<size_t>::max() - kSlack) / 16)
+    if (encoded > (std::numeric_limits<size_t>::max() - kSlack) / kMultiplier)
       throw std::bad_alloc();
-    return encoded * 16 + kSlack;
+    return encoded * kMultiplier + kSlack;
   }
 
-  void reserve_memory() {
-    if (!buffered_) return;
-    const size_t needed = memory_allowance(encoded_size());
-    if (needed > memory_.bytes()) memory_.add(needed - memory_.bytes());
-  }
+  PendingAdd prepare_locked(size_t pos) const;
 
+  void reset_growth() {
+    prepaid_adds_ = 0;
+    ++generation_;
+  }
 
   template <typename... Args>
   std::string debug_str(Args &&...args) {
@@ -367,28 +375,13 @@ class ConcurrentRoaringBitmap64 {
   }
 
 
-  void upgrade_from_32_to_64() {
-    if (ailego_unlikely(!is_32bit_)) {
-      LOG_WARN("%s: bitmap is already 64-bit", identifier_.c_str());
-      return;
-    }
-    // Build the replacement without consuming the old bitmap: allocation
-    // failure must not discard previously committed deletions.
-    auto upgraded = std::make_unique<roaring::Roaring64Map>(*bitmap32_);
-    auto identifier = "Roaring bitmap[" + name_ + ", 64-bit]";
-    bitmap64_ = std::move(upgraded);
-    is_32bit_ = false;
-    bitmap32_.reset();
-    identifier_ = std::move(identifier);
-    LOG_DEBUG("%s: upgraded to 64-bit", identifier_.c_str());
-  }
-
-
   std::string name_;
   bool buffered_{false};
   bool is_32bit_;
   std::string identifier_;
   ailego::MemoryReservation memory_;
+  size_t prepaid_adds_{0};
+  uint64_t generation_{0};
   std::unique_ptr<roaring::Roaring> bitmap32_{nullptr};
   std::unique_ptr<roaring::Roaring64Map> bitmap64_{nullptr};
   // Serialize snapshot I/O separately so readers can use the in-memory bitmap.

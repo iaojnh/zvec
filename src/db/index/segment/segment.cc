@@ -456,17 +456,20 @@ class SegmentImpl : public Segment,
   Status insert_fts_indexer(Doc &doc);
   Status insert_vector_indexer(Doc &doc);
   using PendingForward = MemForwardStore::Pending;
+  struct PendingWrite {
+    PendingForward forward;
+    DeleteStore::PendingAdd deletion;
+  };
   Status prepare_forward(const Doc &doc, PendingForward *prepared);
   Status internal_insert(Doc &doc, uint64_t previous_id,
-                         PendingForward prepared = {});
-  Status internal_delete(const Doc &doc);
+                         PendingWrite prepared = {});
+  Status internal_delete(const Doc &doc, DeleteStore::PendingAdd deletion = {});
 
   Status recover();
   Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id,
                                      ailego::MemoryReservation &decoded) const;
-  Status append_wal(const Doc &doc, PendingForward *prepared = nullptr);
-  Status apply_wal(Doc &doc, uint64_t previous_id = INVALID_DOC_ID,
-                   PendingForward prepared = {});
+  Status append_wal(const Doc &doc, PendingWrite *prepared);
+  Status apply_wal(Doc &doc, uint64_t previous_id, PendingWrite prepared);
   Status remove_retired_wal();
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
@@ -1188,15 +1191,16 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
 }
 
 Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
-                                    PendingForward prepared) {
+                                    PendingWrite prepared) {
   if (!options_.enable_mmap_) {
     // Replay has no append step. Admit the row before changing the ID map.
-    if (!prepared) {
+    if (!prepared.forward) {
       if (previous_id != INVALID_DOC_ID) {
-        auto status = delete_store_->prepare_mark_deleted(previous_id);
-        CHECK_RETURN_STATUS(status);
+        auto pending = delete_store_->prepare_mark_deleted(previous_id);
+        if (!pending) return pending.error();
+        prepared.deletion = std::move(*pending);
       }
-      auto s = prepare_forward(doc, &prepared);
+      auto s = prepare_forward(doc, &prepared.forward);
       CHECK_RETURN_STATUS(s);
     }
     // Admission can leave an empty forward store. Allocate the block IDs
@@ -1218,13 +1222,13 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
   auto s = id_map_->upsert(doc.pk_ref(), g_doc_id);
   CHECK_RETURN_STATUS(s);
   if (previous_id != INVALID_DOC_ID) {
-    s = delete_store_->mark_deleted(previous_id);
+    s = delete_store_->mark_deleted(previous_id, std::move(prepared.deletion));
     CHECK_RETURN_STATUS(s);
   }
 
   // write forward
-  if (prepared) {
-    memory_store_->commit_insert(std::move(prepared));
+  if (prepared.forward) {
+    memory_store_->commit_insert(std::move(prepared.forward));
   } else {
     s = memory_store_->insert(doc);
     CHECK_RETURN_STATUS(s);
@@ -1259,17 +1263,20 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
   return Status::OK();
 }
 
-Status SegmentImpl::internal_delete(const Doc &doc) {
-  if (!options_.enable_mmap_) {
-    auto status = delete_store_->prepare_mark_deleted(doc.doc_id());
-    CHECK_RETURN_STATUS(status);
+Status SegmentImpl::internal_delete(const Doc &doc,
+                                    DeleteStore::PendingAdd deletion) {
+  // Only replay arrives without the live writer's pre-WAL reservation.
+  if (!options_.enable_mmap_ && !deletion) {
+    auto pending = delete_store_->prepare_mark_deleted(doc.doc_id());
+    if (!pending) return pending.error();
+    deletion = std::move(*pending);
   }
   // Keep the row visible and retryable if removing its primary key fails.
   if (!doc.pk_ref().empty()) {
     auto s = id_map_->remove(doc.pk_ref());
     CHECK_RETURN_STATUS(s);
   }
-  return delete_store_->mark_deleted(doc.doc_id());
+  return delete_store_->mark_deleted(doc.doc_id(), std::move(deletion));
 }
 
 // Preserve the original failure and recovery guidance if replay encounters
@@ -1285,9 +1292,9 @@ static Status BufferedWalApplyFailure(const Status &status) {
 // Live writes only. Recovery already applies the original WAL privately and
 // does not install the WAL handle until the entire replay succeeds.
 Status SegmentImpl::apply_wal(Doc &doc, uint64_t previous_id,
-                              PendingForward prepared) try {
+                              PendingWrite prepared) try {
   auto status = doc.get_operator() == Operator::DELETE
-                    ? internal_delete(doc)
+                    ? internal_delete(doc, std::move(prepared.deletion))
                     : internal_insert(doc, previous_id, std::move(prepared));
   if (status.ok()) wal_apply_pending_ = false;
   if (!wal_apply_pending_) return status;
@@ -1321,7 +1328,7 @@ Status SegmentImpl::insert(Doc &doc) {
 
   doc.set_operator(Operator::INSERT);
 
-  PendingForward prepared;
+  PendingWrite prepared;
   s = append_wal(doc, &prepared);
   CHECK_RETURN_STATUS(s);
 
@@ -1344,7 +1351,7 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
   doc.set_doc_id(previous_id);
   doc.set_operator(Operator::UPDATE);
 
-  PendingForward prepared;
+  PendingWrite prepared;
   auto s = append_wal(doc, &prepared);
   CHECK_RETURN_STATUS(s);
 
@@ -1368,7 +1375,7 @@ Status SegmentImpl::upsert(Doc &doc) {
     doc.set_doc_id(previous_id);
   }
   doc.set_operator(replacing ? Operator::UPDATE : Operator::INSERT);
-  PendingForward prepared;
+  PendingWrite prepared;
   s = append_wal(doc, &prepared);
   doc.set_operator(Operator::UPSERT);
   if (!s.ok()) {
@@ -1402,10 +1409,11 @@ Status SegmentImpl::Delete(const std::string &pk) {
   mutable_doc.set_operator(Operator::DELETE);
 
   // append WAL
-  s = append_wal(mutable_doc);
+  PendingWrite prepared;
+  s = append_wal(mutable_doc, &prepared);
   CHECK_RETURN_STATUS(s);
 
-  return apply_wal(mutable_doc);
+  return apply_wal(mutable_doc, INVALID_DOC_ID, std::move(prepared));
 }
 
 // Note: Here we have no way to determine if g_doc_id is valid
@@ -1423,9 +1431,10 @@ Status SegmentImpl::Delete(uint64_t g_doc_id) {
   mutable_doc.set_operator(Operator::DELETE);
 
   // append WAL
-  auto s = append_wal(mutable_doc);
+  PendingWrite prepared;
+  auto s = append_wal(mutable_doc, &prepared);
   CHECK_RETURN_STATUS(s);
-  return apply_wal(mutable_doc);
+  return apply_wal(mutable_doc, INVALID_DOC_ID, std::move(prepared));
 }
 
 
@@ -6527,7 +6536,7 @@ Result<Doc::Ptr> SegmentImpl::read_wal_document(
       Status::InternalError("Cannot decode the document. ", error.what()));
 }
 
-Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
+Status SegmentImpl::append_wal(const Doc &doc, PendingWrite *prepared) {
   auto applied = check_wal_applied();
   CHECK_RETURN_STATUS(applied);
   if (has_sealed_indexer_unsafe()) {
@@ -6539,11 +6548,14 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
   }
   ailego::MemoryReservation wal_memory;
   std::vector<uint8_t> buf;
+  const bool stage_forward =
+      !options_.enable_mmap_ && doc.get_operator() != Operator::DELETE;
   auto stage = [&]() -> Status {
     // Upserts of existing keys reach the WAL as UPDATE with the old ID.
     if (!options_.enable_mmap_ && doc.get_operator() != Operator::INSERT) {
-      auto status = delete_store_->prepare_mark_deleted(doc.doc_id());
-      CHECK_RETURN_STATUS(status);
+      auto pending = delete_store_->prepare_mark_deleted(doc.doc_id());
+      if (!pending) return pending.error();
+      prepared->deletion = std::move(*pending);
     }
     // Recheck block IDs after every rotation, before creating the WAL.
     if (doc.get_operator() != Operator::DELETE) {
@@ -6571,10 +6583,11 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
     if (buf.size() > std::numeric_limits<uint32_t>::max()) {
       return Status::InvalidArgument("Document exceeds WAL length limit");
     }
-    if (prepared && !options_.enable_mmap_) {
-      auto s = prepare_forward(doc, prepared);
+    if (stage_forward) {
+      auto s = prepare_forward(doc, &prepared->forward);
       CHECK_RETURN_STATUS(s);
-      return memory_store_->check_flush_workspace(prepared->get(), buf.size());
+      return memory_store_->check_flush_workspace(prepared->forward.get(),
+                                                  buf.size());
     }
     return Status::OK();
   };
@@ -6584,12 +6597,12 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
     CHECK_RETURN_STATUS(s);
   }
   auto status = stage();
-  if (status.code() == StatusCode::RESOURCE_EXHAUSTED && prepared &&
-      !options_.enable_mmap_ && memory_store_ && memory_store_->num_rows()) {
-    // Release the staged row (including its exclusive store lock) and WAL
+  if (status.code() == StatusCode::RESOURCE_EXHAUSTED && stage_forward &&
+      memory_store_ && memory_store_->num_rows()) {
+    // Release the staged row, its lock, the deletion reservation and WAL
     // buffer before checkpointing the accepted prefix. Try only once and
     // never rotate a WAL when external pressure also blocks that checkpoint.
-    prepared->reset();
+    *prepared = PendingWrite{};
     std::vector<uint8_t>().swap(buf);
     wal_memory.retain_at_most(0);
     if (!memory_store_->check_flush_workspace().ok()) return status;
