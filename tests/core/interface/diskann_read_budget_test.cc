@@ -36,6 +36,38 @@
 #include "../../../src/core/algorithm/diskann/diskann_util.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
+#ifdef _MSC_VER
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+static LONG CALLBACK PrintTestStack(EXCEPTION_POINTERS *exception) {
+  if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+    return EXCEPTION_CONTINUE_SEARCH;
+  HANDLE process = GetCurrentProcess();
+  SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+  SymInitialize(process, nullptr, TRUE);
+  void *frames[48]{};
+  int n = CaptureStackBackTrace(0, 48, frames, nullptr);
+  frames[0] = exception->ExceptionRecord->ExceptionAddress;
+  for (int i = 0; i < n; ++i) {
+    alignas(SYMBOL_INFO) char data[sizeof(SYMBOL_INFO) + MAX_SYM_NAME]{};
+    auto *symbol = reinterpret_cast<SYMBOL_INFO *>(data);
+    symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+    symbol->MaxNameLen = MAX_SYM_NAME;
+    DWORD64 offset{};
+    DWORD line_offset{};
+    IMAGEHLP_LINE64 line{};
+    line.SizeOfStruct = sizeof(line);
+    auto address = reinterpret_cast<DWORD64>(frames[i]);
+    SymFromAddr(process, address, &offset, symbol);
+    SymGetLineFromAddr64(process, address, &line_offset, &line);
+    std::fprintf(stderr, "DiskANN frame %d: %s+%llu %s:%lu\n", i, symbol->Name,
+                 offset, line.FileName ? line.FileName : "?", line.LineNumber);
+  }
+  SymCleanup(process);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 namespace {
 thread_local size_t refused_aligned_size = 0;
 thread_local size_t max_sector_bytes = SIZE_MAX;
@@ -142,6 +174,10 @@ class DiskAnnReadBudgetTest : public ::testing::TestWithParam<StorageType> {
   static constexpr uint64_t kHighRss = uint64_t{1} << 40;
 
   void SetUp() override {
+#ifdef _MSC_VER
+    static const auto handler = AddVectoredExceptionHandler(1, PrintTestStack);
+    (void)handler;
+#endif
     auto &pool = ailego::MemoryLimitPool::get_instance();
     previous_rss_ = pool.process_rss_limit();
     previous_capacity_ = ailego::PoolPayloadBudget::get_instance().capacity();

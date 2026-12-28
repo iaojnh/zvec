@@ -1288,16 +1288,26 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
       buffer_backed_ && paged_quant_codes_ && !ctx->group_by_search();
   // Optional batch storage is only needed while expanding the graph.
   bool single_code = false;
+  auto trace = [&](const char *where) {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    if (pool.process_rss_limit() || pool.available() < 100000) {
+      std::fprintf(stderr, "graph %s external %zu pool %zu topk %zu/%zu sectors %zu\n",
+                   where, pool.external_used(), pool.available(), topk_heap.size(),
+                   topk_heap.container().capacity(), ctx->sector_buffer_size());
+    }
+  };
   auto release_scoring = ailego::ScopeGuard::Make([&] {
     if (paged) dc.release_paged_scoring(/*keep_small=*/true);
   });
   auto use_single_code = [&] {
+    trace("before single");
     ctx->release_buffered_sectors();
     decltype(unvisited)(alloc).swap(unvisited);
     decltype(distances)(alloc).swap(distances);
     dc.release_paged_scoring();
     dc.prepare_paged_scoring(1);
     single_code = true;
+    trace("after single");
   };
   auto prepare_scoring = [&] {
     // No pins or graph requests are outstanding here. Admit the complete
@@ -1432,12 +1442,14 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
     // Select candidates and evaluate filters once per hop. Only split the
     // physical reads, even when expanding a node changes the candidate queue.
     if (!frontier.empty()) stats.hop_num++;
+    trace("hop");
     size_t begin = 0;
     do {
       size_t count = std::min(batch_limit, frontier.size() - begin);
       uint8_t *sectors = nullptr;
       if (count) {
         const int reserve = reserve_batch(count);
+        trace("reserved");
         if (reserve != 0) return reserve;
         sectors = static_cast<uint8_t *>(ctx->sector_buffer());
         frontier_read_reqs.clear();
