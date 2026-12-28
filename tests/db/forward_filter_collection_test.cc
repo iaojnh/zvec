@@ -2740,7 +2740,55 @@ TEST_P(ParquetReadBudgetTest, AutoFlushRejectsWritesBeforeUnrecoverableWal) {
   EXPECT_EQ(rows->at("second")->get<int32_t>("value"), 43);
 }
 
-TEST_P(ParquetReadBudgetTest, DocIdBudgetAppliesOnlyToBufferedSegments) {
+TEST_P(ParquetReadBudgetTest, BitmapRefusalPrecedesWalAndAllowsRetry) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(id_schema()));
+  std::vector<Doc> docs{id_row(0)};
+  ASSERT_NO_FATAL_FAILURE(insert_rows(docs));
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  const auto wal = FileHelper::MakeWalPath(path_, 0, 0);
+  const auto before = std::filesystem::file_size(wal);
+  {
+    Pressure pressure(32 << 10);
+    ASSERT_TRUE(pressure.active());
+    auto result = collection_->delete_({"k0"});
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ(result->front().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_NE(result->front().message().find("deletion bitmap"),
+              std::string::npos);
+  }
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  EXPECT_EQ(before, std::filesystem::file_size(wal));
+  auto row = collection_->fetch({"k0"});
+  ASSERT_TRUE(row && row->at("k0"));
+  auto retry = collection_->delete_({"k0"});
+  ASSERT_TRUE(retry && retry->front().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_EQ(0u, collection_->stats()->doc_count);
+}
+
+TEST_P(ParquetReadBudgetTest, PagedDeleteMatchesAcrossBlocksAndReopen) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(id_schema()));
+  ASSERT_TRUE(persist_ids(collection_, 2048));
+  std::vector<Doc> tail{id_row(2048)};
+  ASSERT_NO_FATAL_FAILURE(insert_rows(tail));
+  auto invalid = collection_->delete_by_filter("n >= ");
+  EXPECT_FALSE(invalid.ok());
+  EXPECT_EQ(2049u, collection_->stats()->doc_count);
+  auto status = collection_->delete_by_filter("n >= 100 AND n < 2049");
+  ASSERT_TRUE(status.ok()) << status.message();
+  EXPECT_EQ(100u, collection_->stats()->doc_count);
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto result = collection_->fetch({"k99", "k100", "k2048"});
+  ASSERT_TRUE(result) << result.error().message();
+  EXPECT_NE(result->at("k99"), nullptr);
+  EXPECT_EQ(result->at("k100"), nullptr);
+  EXPECT_EQ(result->at("k2048"), nullptr);
+  EXPECT_EQ(100u, collection_->stats()->doc_count);
+}
+
+TEST_P(ParquetReadBudgetTest, ConsecutiveDocIdsNeedNoReplacementArray) {
   constexpr int kRows = 32 * 1024;
   for (bool mmap : {false, true}) {
     SCOPED_TRACE(mmap);
@@ -2751,55 +2799,34 @@ TEST_P(ParquetReadBudgetTest, DocIdBudgetAppliesOnlyToBufferedSegments) {
     ASSERT_TRUE(persist_ids(collection_, kRows));
     std::vector<Doc> next{id_row(kRows)};
     {
-      // The 256 KiB array is full. The replacement needs another 512 KiB.
+      // An array of IDs would need a 512 KiB replacement at this boundary.
       Pressure pressure(384 << 10);
       ASSERT_TRUE(pressure.active());
       auto result = collection_->insert(next);
       ASSERT_TRUE(result.has_value()) << result.error().message();
       ASSERT_EQ(result->size(), 1u);
-      const auto &status = result->front();
-      if (mmap) {
-        ASSERT_TRUE(status.ok()) << status.message();
-      } else {
-        ASSERT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
-        EXPECT_NE(status.message().find("grow segment document IDs"),
-                  std::string::npos)
-            << status.message();
-        for (const auto &file :
-             std::filesystem::directory_iterator(path_ + "/0")) {
-          EXPECT_NE(file.path().extension(), ".wal");
-        }
-      }
-    }
-    if (!mmap) {
-      ASSERT_NO_FATAL_FAILURE(insert_rows(next));
+      ASSERT_TRUE(result->front().ok()) << result->front().message();
     }
     ASSERT_TRUE(collection_->flush().ok());
     ASSERT_TRUE(collection_->close().ok());
     collection_.reset();
     {
-      Pressure pressure(128 << 10);
+      Pressure pressure(512 << 10);
       ASSERT_TRUE(pressure.active());
       auto opened = Collection::Open(path_, options);
-      if (!mmap) {
-        ASSERT_FALSE(opened.has_value());
-        ASSERT_EQ(opened.error().code(), StatusCode::RESOURCE_EXHAUSTED);
-        EXPECT_NE(
-            opened.error().message().find("load persisted segment blocks"),
-            std::string::npos)
-            << opened.error().message();
-      } else {
-        ASSERT_TRUE(opened.has_value()) << opened.error().message();
-      }
+      ASSERT_TRUE(opened.has_value()) << opened.error().message();
+      auto stats = (*opened)->stats();
+      ASSERT_TRUE(stats.has_value()) << stats.error().message();
+      EXPECT_EQ(kRows + 1, stats->doc_count);
     }
     FileHelper::RemoveDirectory(path_);
   }
 }
 
 #if GTEST_HAS_DEATH_TEST
-TEST_P(ParquetReadBudgetTest, DocIdGrowthRefusalPreservesWalForRetry) {
-  // The live writer has spare ID slots. Reopen reserves exactly the persisted
-  // count, so replaying one more row grows the ID array to 768 KiB.
+TEST_P(ParquetReadBudgetTest, ContiguousReplayReusesOneRange) {
+  // A 384 KiB persisted ID array plus a 768 KiB replacement used to fail
+  // under 1 MiB of headroom. Extending the last range needs no new array.
   constexpr int kRows = 48 * 1024;
   constexpr size_t kHeadroom = 512 * 1024;
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
@@ -2833,19 +2860,19 @@ TEST_P(ParquetReadBudgetTest, DocIdGrowthRefusalPreservesWalForRetry) {
   const auto original = read_wal();
   ASSERT_FALSE(original.empty());
   {
-    // The persisted 384 KiB must stay charged while allocating 768 KiB.
-    Pressure pressure(1 << 20);
+    Pressure pressure(32 << 10);
     ASSERT_TRUE(pressure.active());
     auto failed = Collection::Open(path_, CollectionOptions{false, false});
     ASSERT_FALSE(failed.has_value());
-    ASSERT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED)
-        << failed.error().message();
-    EXPECT_NE(failed.error().message().find("grow segment document IDs"),
-              std::string::npos)
+    EXPECT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED)
         << failed.error().message();
     EXPECT_EQ(read_wal(), original);
   }
-  ASSERT_NO_FATAL_FAILURE(open_for_replay());
+  {
+    Pressure pressure(1 << 20);
+    ASSERT_TRUE(pressure.active());
+    ASSERT_NO_FATAL_FAILURE(open_for_replay());
+  }
   ASSERT_TRUE(collection_->flush().ok());
   EXPECT_FALSE(FileHelper::FileExists(wal.string()));
   ASSERT_NO_FATAL_FAILURE(reopen());

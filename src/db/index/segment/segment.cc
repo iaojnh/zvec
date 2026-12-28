@@ -59,6 +59,7 @@
 #include "db/index/column/vector_column/vector_column_indexer.h"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "db/index/common/doc_field_converter.h"
+#include "db/index/common/doc_id_map.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
 #include "db/index/segment/segment_helper.h"
@@ -98,7 +99,11 @@ class SegmentImpl : public Segment,
                        SegmentImpl::Ptr impl)
         : delete_store_(delete_store), impl_(impl) {}
 
-    bool is_filtered(uint64_t id) const override;
+    bool is_filtered(uint64_t id) const override {
+      auto result = is_filtered_checked(id);
+      return !result || *result;
+    }
+    Result<bool> is_filtered_checked(uint64_t id) const override;
 
    private:
     DeleteStore::Ptr delete_store_;
@@ -627,11 +632,11 @@ class SegmentImpl : public Segment,
 
   // Leaf lock for doc_ids_ mutations and lock-free-of-seg_mtx_ point lookups
   // in get_global_doc_id(). Lock order: seg_mtx_ -> doc_ids_mtx_. Never hold
-  // doc_ids_mtx_ while acquiring any other lock or awaiting FTS iterators.
+  // doc_ids_mtx_ while acquiring another segment lock or awaiting FTS
+  // iterators. Range reads can pin a page in the private scratch storage.
   mutable std::shared_mutex doc_ids_mtx_;
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
-  using DocIds = ailego::ConditionalBudgetedVector<uint64_t>;
-  DocIds doc_ids_;
+  DocIdMap doc_ids_;
 
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
@@ -732,18 +737,17 @@ class SegmentImpl::CombinedRecordBatchReader : public arrow::RecordBatchReader {
 // SegmentImpl implementation
 ////////////////////////////////////////////////////////////////////////////////////
 
-bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
+Result<bool> SegmentImpl::SegmentIndexFilter::is_filtered_checked(
+    uint64_t id) const {
   auto impl = impl_.lock();
-  if (!impl) return false;
-  auto result = impl->get_global_doc_id(id);
-  if (!result.has_value()) {
-    return false;
+  if (!impl || id > UINT32_MAX) return false;
+  auto result = impl->get_global_doc_id(static_cast<uint32_t>(id));
+  if (!result) {
+    // Keep the existing behavior for a row beyond the segment.
+    if (result.error().code() == StatusCode::INVALID_ARGUMENT) return false;
+    return tl::make_unexpected(std::move(result.error()));
   }
-  uint64_t doc_id = result.value();
-  if (delete_store_ && delete_store_->is_deleted(doc_id)) {
-    return true;
-  }
-  return false;
+  return delete_store_ && delete_store_->is_deleted(*result);
 }
 
 Status SegmentImpl::Open(const SegmentOptions &options) {
@@ -798,13 +802,7 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
 
   // All persisted doc IDs must be loaded before checking identity.
   if (options_.read_only_) {
-    has_identity_doc_ids_ = true;
-    for (size_t i = 0; i < doc_ids_.size(); ++i) {
-      if (doc_ids_[i] != i) {
-        has_identity_doc_ids_ = false;
-        break;
-      }
-    }
+    has_identity_doc_ids_ = doc_ids_.identity();
   }
 
   return Status::OK();
@@ -812,7 +810,7 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
 
 Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
   options_ = options;
-  doc_ids_ = DocIds(DocIds::allocator_type(!options_.enable_mmap_));
+  doc_ids_ = DocIdMap(!options_.enable_mmap_);
   filter_ =
       std::make_shared<SegmentIndexFilter>(delete_store_, shared_from_this());
 
@@ -913,16 +911,10 @@ uint64_t SegmentImpl::doc_count_snapshot() const {
 }
 
 uint64_t SegmentImpl::doc_count(const IndexFilter::Ptr filter) {
-  uint64_t doc_count = doc_ids_.size();
-  if (filter) {
-    for (const auto &doc_id : doc_ids_) {
-      if (filter->is_filtered(doc_id)) {
-        doc_count--;
-      }
-    }
-  }
-
-  return doc_count;
+  if (!filter) return doc_ids_.size();
+  return doc_ids_.size() - doc_ids_.count_filtered([&](uint64_t id) {
+    return filter->is_filtered(id);
+  });
 }
 
 bool SegmentImpl::has_record() {
@@ -1178,22 +1170,12 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
     auto s = init_memory_forward();
     CHECK_RETURN_STATUS(s);
   }
-  // Reserve before WAL append. seg_mtx_ excludes writers, so point lookups
-  // can keep reading the old array while we copy it. Budget admission and
-  // release can take other locks and must stay outside the leaf lock.
-  if (doc_ids_.size() == doc_ids_.capacity()) {
-    if (doc_ids_.size() > doc_ids_.max_size() / 2) throw std::bad_alloc();
-    const size_t count = std::max<size_t>(1, doc_ids_.size() * 2);
-    DocIds next(doc_ids_.get_allocator());
-    try {
-      next.reserve(count);
-    } catch (const std::bad_alloc &) {
-      return Status(StatusCode::RESOURCE_EXHAUSTED,
-                    "Insufficient memory to grow segment document IDs");
-    }
-    next.insert(next.end(), doc_ids_.cbegin(), doc_ids_.cend());
+  // Stage any new ID range before the WAL. The visible size changes only
+  // after all the indexes have accepted the row.
+  {
     std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-    doc_ids_.swap(next);
+    auto status = doc_ids_.prepare_append(doc_id_allocator_.load());
+    CHECK_RETURN_STATUS(status);
   }
   // seg_mtx_ protects the next ID. Keep the predecessor in the UPDATE WAL.
   auto row = memory_store_->prepare_insert(doc, doc_id_allocator_.load());
@@ -1210,6 +1192,10 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
   if (!options_.enable_mmap_) {
     // Replay has no append step. Admit the row before changing the ID map.
     if (!prepared) {
+      if (previous_id != INVALID_DOC_ID) {
+        auto status = delete_store_->prepare_mark_deleted(previous_id);
+        CHECK_RETURN_STATUS(status);
+      }
       auto s = prepare_forward(doc, &prepared);
       CHECK_RETURN_STATUS(s);
     }
@@ -1232,7 +1218,8 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
   auto s = id_map_->upsert(doc.pk_ref(), g_doc_id);
   CHECK_RETURN_STATUS(s);
   if (previous_id != INVALID_DOC_ID) {
-    delete_store_->mark_deleted(previous_id);
+    s = delete_store_->mark_deleted(previous_id);
+    CHECK_RETURN_STATUS(s);
   }
 
   // write forward
@@ -1266,20 +1253,23 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
 
   {
     std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-    doc_ids_.push_back(g_doc_id);
+    doc_ids_.commit_append(g_doc_id);
   }
 
   return Status::OK();
 }
 
 Status SegmentImpl::internal_delete(const Doc &doc) {
+  if (!options_.enable_mmap_) {
+    auto status = delete_store_->prepare_mark_deleted(doc.doc_id());
+    CHECK_RETURN_STATUS(status);
+  }
   // Keep the row visible and retryable if removing its primary key fails.
   if (!doc.pk_ref().empty()) {
     auto s = id_map_->remove(doc.pk_ref());
     CHECK_RETURN_STATUS(s);
   }
-  delete_store_->mark_deleted(doc.doc_id());
-  return Status::OK();
+  return delete_store_->mark_deleted(doc.doc_id());
 }
 
 // Preserve the original failure and recovery guidance if replay encounters
@@ -1526,6 +1516,13 @@ arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
     return Doc::Ptr(nullptr);
   }
 
+  auto global_id = doc_ids_.at(row);
+  if (!global_id) {
+    if (global_id.error().code() == StatusCode::RESOURCE_EXHAUSTED)
+      return arrow::Status::OutOfMemory(global_id.error().message());
+    return arrow::Status::IOError(global_id.error().message());
+  }
+
   // Fast path: when all persisted blocks share the anchor layout, check
   // whether the single owning block contains every requested column.
   if (blocks.size() == offsets.size()) {
@@ -1545,8 +1542,8 @@ arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
         if (all_in_block) {
           auto *store =
               dynamic_cast<BufferPoolForwardStore *>(persist_stores_[i].get());
-          return store ? store->fetch_doc_result(
-                             columns, schema, row - offsets[i], doc_ids_[row])
+          return store ? store->fetch_doc_result(columns, schema,
+                                                 row - offsets[i], *global_id)
                        : arrow::Result<Doc::Ptr>(Doc::Ptr(nullptr));
         }
       }
@@ -1611,10 +1608,10 @@ arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
 
   auto doc = std::make_shared<Doc>();
   for (const auto &group : groups) {
-    ARROW_ASSIGN_OR_RAISE(const bool ok,
-                          group.store->fetch_doc_fields_result(
-                              group.cols, group.fields, group.block_row,
-                              doc_ids_[row], doc.get()));
+    ARROW_ASSIGN_OR_RAISE(
+        const bool ok,
+        group.store->fetch_doc_fields_result(
+            group.cols, group.fields, group.block_row, *global_id, doc.get()));
     if (!ok) {
       return Doc::Ptr(nullptr);
     }
@@ -1652,18 +1649,13 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_result(
     return Doc::Ptr(nullptr);
   }
 
-  int segment_doc_id = 0;
-  auto it = std::lower_bound(doc_ids_.begin(), doc_ids_.end(), g_doc_id);
-  if (it != doc_ids_.end() && *it == g_doc_id) {
-    segment_doc_id = static_cast<int>(std::distance(doc_ids_.begin(), it));
-  } else {
-    LOG_ERROR(
-        "g_doc_id[%zu] not found in doc_ids_[%zu], min_doc_id[%zu] "
-        "max_doc_id[%zu], meta[%s]",
-        (size_t)g_doc_id, doc_ids_.size(), (size_t)doc_ids_.front(),
-        (size_t)doc_ids_.back(), segment_meta_->to_string_formatted().c_str());
-    return Doc::Ptr(nullptr);
+  auto position = doc_ids_.find(g_doc_id);
+  if (!position) {
+    if (position.error().code() == StatusCode::NOT_FOUND)
+      return Doc::Ptr(nullptr);
+    return tl::make_unexpected(position.error());
   }
+  const int segment_doc_id = static_cast<int>(*position);
 
   FetchProjection local_projection;
   std::shared_ptr<const FetchProjection> cached_projection;
@@ -2035,9 +2027,12 @@ Result<DocPtrList> SegmentImpl::fetch_batch_mmap(
   rows.reserve(doc_ids.size());
   positions.reserve(doc_ids.size());
   for (size_t pos = 0; pos < doc_ids.size(); ++pos) {
-    auto it = std::lower_bound(doc_ids_.begin(), doc_ids_.end(), doc_ids[pos]);
-    if (it == doc_ids_.end() || *it != doc_ids[pos]) continue;
-    rows.push_back(static_cast<int>(it - doc_ids_.begin()));
+    auto position = doc_ids_.find(doc_ids[pos]);
+    if (!position) {
+      if (position.error().code() == StatusCode::NOT_FOUND) continue;
+      return tl::make_unexpected(position.error());
+    }
+    rows.push_back(static_cast<int>(*position));
     positions.push_back(pos);
   }
   if (rows.empty()) return result;
@@ -2118,9 +2113,12 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
   std::vector<RowTarget> targets;
   targets.reserve(doc_ids.size());
   for (size_t pos = 0; pos < doc_ids.size(); ++pos) {
-    auto it = std::lower_bound(doc_ids_.begin(), doc_ids_.end(), doc_ids[pos]);
-    if (it == doc_ids_.end() || *it != doc_ids[pos]) continue;
-    targets.push_back({static_cast<int>(it - doc_ids_.begin()), pos});
+    auto position = doc_ids_.find(doc_ids[pos]);
+    if (!position) {
+      if (position.error().code() == StatusCode::NOT_FOUND) continue;
+      return tl::make_unexpected(position.error());
+    }
+    targets.push_back({static_cast<int>(*position), pos});
   }
   if (targets.empty()) return result;
 
@@ -5943,8 +5941,7 @@ const std::vector<BlockMeta> &SegmentImpl::get_persist_block_metas(
 }
 
 Status SegmentImpl::load_persist_scalar_blocks() try {
-  DocIds ids{DocIds::allocator_type(!options_.enable_mmap_)};
-  ids.reserve(segment_meta_->doc_count());
+  DocIdMap ids(!options_.enable_mmap_, segment_meta_->doc_count());
   for (const auto &block : segment_meta_->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
       auto forward_path = FileHelper::MakeForwardBlockPath(
@@ -5992,13 +5989,16 @@ Status SegmentImpl::load_persist_scalar_blocks() try {
           return Status::InternalError("Array type mismatch");
         }
         auto *values = uint64_array->raw_values();
-        ids.insert(ids.end(), values, values + uint64_array->length());
+        for (int64_t i = 0; i < uint64_array->length(); ++i) {
+          auto appended = ids.append(values[i]);
+          CHECK_RETURN_STATUS(appended);
+        }
       }
     }
   }
 
   std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-  doc_ids_.swap(ids);
+  std::swap(doc_ids_, ids);
   return Status::OK();
 } catch (const std::bad_alloc &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -6540,6 +6540,11 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
   ailego::MemoryReservation wal_memory;
   std::vector<uint8_t> buf;
   auto stage = [&]() -> Status {
+    // Upserts of existing keys reach the WAL as UPDATE with the old ID.
+    if (!options_.enable_mmap_ && doc.get_operator() != Operator::INSERT) {
+      auto status = delete_store_->prepare_mark_deleted(doc.doc_id());
+      CHECK_RETURN_STATUS(status);
+    }
     // Recheck block IDs after every rotation, before creating the WAL.
     if (doc.get_operator() != Operator::DELETE) {
       auto s = ensure_writing_block_id_headroom();
@@ -6985,7 +6990,9 @@ Status SegmentImpl::get_global_doc_ids(std::vector<int64_t> &doc_ids) const {
     if (doc_id < 0 || static_cast<size_t>(doc_id) >= n) {
       return Status::InvalidArgument("segment_doc_id out of range: ", doc_id);
     }
-    doc_id = static_cast<int64_t>(doc_ids_[doc_id]);
+    auto global = doc_ids_.at(static_cast<size_t>(doc_id));
+    if (!global) return global.error();
+    doc_id = static_cast<int64_t>(*global);
   }
   return Status::OK();
 }
@@ -7000,7 +7007,7 @@ Result<uint64_t> SegmentImpl::get_global_doc_id(uint32_t segment_doc_id) const {
     return tl::make_unexpected(
         Status::InvalidArgument("segment_doc_id out of range"));
   }
-  return doc_ids_[segment_doc_id];
+  return doc_ids_.at(segment_doc_id);
 }
 
 

@@ -211,6 +211,21 @@ class ForwardFilterReadTest : public testing::TestWithParam<bool> {
     ++filter.forward_rows_;
   }
 
+  static void fail_deletion_lookup(sqlengine::DocFilter &filter) {
+    class UnreadableMapping final : public IndexFilter {
+     public:
+      bool is_filtered(uint64_t) const override {
+        ADD_FAILURE() << "Unchecked deletion lookup";
+        return false;
+      }
+      Result<bool> is_filtered_checked(uint64_t) const override {
+        return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                          "Document ID page unavailable"));
+      }
+    };
+    filter.delete_filter_ = std::make_shared<UnreadableMapping>();
+  }
+
   static bool uses_sealed_deletion(const sqlengine::DocFilter &filter) {
     return filter.sealed_deletion_ != nullptr;
   }
@@ -1882,6 +1897,15 @@ TEST_P(ForwardFilterReadTest, LiteralPredicatesAreEvaluatedOnBothPaths) {
       EXPECT_FALSE(always->is_filtered(row)) << row;
     }
   }
+}
+
+TEST_P(ForwardFilterReadTest, UnreadableDeletionMappingFailsRecall) {
+  ASSERT_NO_FATAL_FAILURE(create(24));
+  auto candidate = filter({"i32"}, cp::literal(true));
+  ASSERT_TRUE(candidate->compute_filter().ok());
+  fail_deletion_lookup(*candidate);
+  EXPECT_TRUE(candidate->is_filtered(0));
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, candidate->read_status().code());
 }
 
 TEST_P(ForwardFilterReadTest, BitmapRejectsRowsInsertedAfterScan) {

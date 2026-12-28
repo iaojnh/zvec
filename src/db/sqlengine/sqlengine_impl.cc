@@ -23,6 +23,7 @@
 #include <zvec/db/index_params.h>
 #include <zvec/db/type.h>
 #include "db/common/constants.h"
+#include "db/common/doc_id_buffer.h"
 #include "db/index/column/fts_column/fts_ast_rewriter.h"
 #include "db/index/column/fts_column/fts_pipeline.h"
 #include "db/index/column/fts_column/fts_query_ast.h"
@@ -92,6 +93,56 @@ SQLEngine::~SQLEngine() = default;
 
 SQLEngineImpl::SQLEngineImpl(zvec::Profiler::Ptr profiler)
     : profiler_(std::move(profiler)) {}
+
+Status SQLEngineImpl::scan_doc_ids(CollectionSchema::Ptr collection,
+                                   SearchQuery query,
+                                   const std::vector<Segment::Ptr> &segments,
+                                   DocIdBuffer &matches) try {
+  // Drain a single segment at a time in SegmentNode order. Do not construct
+  // Docs or hold the readers of the remaining segments while staging IDs.
+  for (auto it = segments.rbegin(); it != segments.rend() && query.topk_ > 0;
+       ++it) {
+    auto info = build_query_info(collection, query, nullptr);
+    if (!info) return info.error();
+    if ((*info)->is_filter_unsatisfiable()) return Status::OK();
+    auto reader = search_by_query_info(collection, {*it}, std::move(*info));
+    if (!reader) return reader.error();
+    auto drain = [&]() -> Status {
+      for (;;) {
+        std::shared_ptr<arrow::RecordBatch> batch;
+        auto status = (*reader)->ReadNext(&batch);
+        if (!status.ok()) {
+          if (status.IsOutOfMemory()) {
+            return Status(StatusCode::RESOURCE_EXHAUSTED, status.ToString());
+          }
+          return Status::InternalError("Read document ID batch failed: ",
+                                       status.ToString());
+        }
+        if (!batch) return Status::OK();
+        auto column = batch->GetColumnByName(GLOBAL_DOC_ID);
+        if (!column || column->type_id() != arrow::Type::UINT64 ||
+            column->null_count() != 0 || column->length() > query.topk_) {
+          return Status::InternalError("Missing or invalid document ID column");
+        }
+        if (column->length() == 0) continue;
+        const auto &ids = static_cast<const arrow::UInt64Array &>(*column);
+        auto result =
+            matches.append(ids.raw_values(), static_cast<size_t>(ids.length()));
+        if (!result.ok()) return result;
+        query.topk_ -= static_cast<int>(ids.length());
+      }
+    }();
+    auto closed = (*reader)->Close();
+    if (!drain.ok()) return drain;
+    if (!closed.ok())
+      return Status::InternalError("Close document ID scan failed: ",
+                                   closed.ToString());
+  }
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient document ID scan budget");
+}
 
 Result<DocPtrList> SQLEngineImpl::execute(
     CollectionSchema::Ptr collection, SearchQuery query,

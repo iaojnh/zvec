@@ -45,6 +45,10 @@ class SQLEngineImpl : public SQLEngine {
       const std::vector<Segment::Ptr> &segments,
       sqlengine::QueryInfo::Ptr query_info);
 
+  Status scan_doc_ids(CollectionSchema::Ptr collection, SearchQuery query,
+                      const std::vector<Segment::Ptr> &segments,
+                      DocIdBuffer &matches) override;
+
   Result<DocPtrList> execute(
       CollectionSchema::Ptr collection, SearchQuery query,
       const std::vector<Segment::Ptr> &segments) override;

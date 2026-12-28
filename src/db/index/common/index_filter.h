@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <zvec/db/status.h>
 
 
 namespace zvec {
@@ -38,6 +39,11 @@ class IndexFilter {
    * @return false if the document is not filtered (should be included)
    */
   virtual bool is_filtered(uint64_t id) const = 0;
+
+  // Local-to-global mapping may need to read a nonresident range.
+  virtual Result<bool> is_filtered_checked(uint64_t id) const {
+    return is_filtered(id);
+  }
 };
 
 class EasyIndexFilter : public IndexFilter {

@@ -183,9 +183,15 @@ bool DocFilter::is_filtered(uint64_t id) const {
   // An owning view holds exactly the rows captured at preparation; nothing
   // beyond them can be read. Locked fetch keeps reading the live segment.
   if (forward_view_ && id >= forward_rows_) return true;
-  if (delete_filter_ &&
-      (sealed_deletion_ ? sealed_deletion_ : delete_filter_)->is_filtered(id)) {
-    return true;
+  if (delete_filter_) {
+    auto result = (sealed_deletion_ ? sealed_deletion_ : delete_filter_)
+                      ->is_filtered_checked(id);
+    if (!result) {
+      auto expected = StatusCode::OK;
+      read_error_.compare_exchange_strong(expected, result.error().code());
+      return true;
+    }
+    if (*result) return true;
   }
   if (invert_filter_ && invert_filter_->is_filtered(id)) {
     return true;

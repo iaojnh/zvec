@@ -19,12 +19,21 @@
 #include "db/common/profiler.h"
 #include "db/index/segment/segment.h"
 
+namespace zvec {
+class DocIdBuffer;
+}
+
 namespace zvec::sqlengine {
 
 class SQLEngine {
  public:
   using Ptr = std::shared_ptr<SQLEngine>;
   virtual ~SQLEngine();
+
+  virtual Status scan_doc_ids(CollectionSchema::Ptr collection,
+                              SearchQuery query,
+                              const std::vector<Segment::Ptr> &segments,
+                              DocIdBuffer &matches) = 0;
 
   virtual Result<DocPtrList> execute(
       CollectionSchema::Ptr collection, SearchQuery query,

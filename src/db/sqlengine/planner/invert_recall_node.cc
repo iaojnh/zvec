@@ -49,9 +49,17 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
     indices.reserve(self->batch_size_);
     for (int i = 0; state.iter_->valid() && i < self->batch_size_;
          state.iter_->next()) {
-      if (self->seg_filter_ &&
-          self->seg_filter_->is_filtered(state.iter_->doc_id())) {
-        continue;
+      if (self->seg_filter_) {
+        auto result =
+            self->seg_filter_->is_filtered_checked(state.iter_->doc_id());
+        if (!result) {
+          const auto &err = result.error();
+          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+              err.code() == StatusCode::RESOURCE_EXHAUSTED
+                  ? arrow::Status::OutOfMemory(err.message())
+                  : arrow::Status::IOError(err.message()));
+        }
+        if (*result) continue;
       }
       i++;
       indices.push_back(state.iter_->doc_id());

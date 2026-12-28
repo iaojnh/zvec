@@ -50,7 +50,7 @@ Status ConcurrentRoaringBitmap32::deserialize(const std::string &in) {
 
 Status ConcurrentRoaringBitmap64::serialize_impl(
     const std::string &file_path, bool overwrite,
-    const DurableFile::Hook &hook) {
+    const DurableFile::Hook &hook) try {
   std::lock_guard snapshot_lock(snapshot_mutex_);
   std::shared_lock lock(mutex_);
   if (FILE::IsExist(file_path)) {
@@ -67,6 +67,8 @@ Status ConcurrentRoaringBitmap64::serialize_impl(
   BitmapMetaHeader header{};
   const size_t bitmap_size =
       is_32bit_ ? bitmap32_->getSizeInBytes() : bitmap64_->getSizeInBytes();
+  ailego::MemoryReservation scratch;
+  if (buffered_) scratch.add(sizeof(header) + bitmap_size);
   std::string snapshot(sizeof(header) + bitmap_size, '\0');
   char *data = snapshot.data() + sizeof(header);
   const size_t written =
@@ -101,10 +103,14 @@ Status ConcurrentRoaringBitmap64::serialize_impl(
             identifier.c_str(), file_path.c_str(), header.checksum,
             (size_t)header.timestamp);
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient bitmap snapshot budget");
 }
 
 
-Status ConcurrentRoaringBitmap64::deserialize(const std::string &file_path) {
+Status ConcurrentRoaringBitmap64::deserialize(
+    const std::string &file_path) try {
   std::lock_guard snapshot_lock(snapshot_mutex_);
   std::unique_lock<std::shared_mutex> lock(mutex_);
   FILE file;
@@ -149,10 +155,11 @@ Status ConcurrentRoaringBitmap64::deserialize(const std::string &file_path) {
     LOG_ERROR("%s", msg.c_str());
     return Status::InternalError(msg);
   }
-  is_32bit_ = header.is_32bit == 1 ? true : false;
 
   // Read from file to buffer
   size_t bitmap_size = file.size() - sizeof(BitmapMetaHeader);
+  ailego::MemoryReservation scratch;
+  if (buffered_) scratch.add(bitmap_size);
   std::vector<char> bitmap_buffer(bitmap_size);
   if (file.read(bitmap_buffer.data(), bitmap_size) != bitmap_size) {
     auto msg = debug_str("failed to read bitmap data from ", file_str);
@@ -166,26 +173,40 @@ Status ConcurrentRoaringBitmap64::deserialize(const std::string &file_path) {
     return Status::InternalError(msg);
   }
 
-  // Deserialize from buffer
+  // Keep the old bitmap and its reservation until the replacement is valid.
+  ailego::MemoryReservation memory;
+  if (buffered_) memory.add(memory_allowance(bitmap_size));
   try {
-    if (is_32bit_) {
+    if (header.is_32bit) {
       bitmap32_ = std::make_unique<roaring::Roaring>(
           roaring::Roaring::readSafe(bitmap_buffer.data(), bitmap_size));
+      bitmap64_.reset();
     } else {
       bitmap64_ = std::make_unique<roaring::Roaring64Map>(
           roaring::Roaring64Map::readSafe(bitmap_buffer.data(), bitmap_size));
+      bitmap32_.reset();
     }
+  } catch (const std::bad_alloc &) {
+    throw;
   } catch (...) {
     auto msg = debug_str("failed to deserialize bitmap from ", file_str);
     LOG_ERROR("%s", msg.c_str());
     return Status::InternalError(msg);
   }
 
+  is_32bit_ = header.is_32bit != 0;
+  if (is_32bit_ ? bitmap32_->isEmpty() : bitmap64_->isEmpty())
+    memory.retain_at_most(0);
+  memory_ = std::move(memory);
+
   LOG_DEBUG(
       "%s: deserialized bitmap from file[%s], checksum[%u], timestamp[%zu]",
       identifier_.c_str(), file_path.c_str(), header.checksum,
       (size_t)header.timestamp);
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient bitmap load budget");
 }
 
 
