@@ -13,9 +13,11 @@
 // limitations under the License.
 #pragma once
 
+#include <string_view>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_context.h>
 #include "utility/topk_result_builder.h"
+#include "utility/visit_filter.h"
 #include "diskann_dist_calculator.h"
 #include "diskann_entity.h"
 #include "diskann_file_reader.h"
@@ -49,7 +51,8 @@ class DiskAnnContext : public IndexContext,
     kSearcherContext = 1,
     kBuilderContext = 2,
     kReducerContext = 3,
-    kFetchContext = 4
+    kFetchContext = 4,
+    kPruneContext = 5
   };
 
   //! Construct
@@ -198,7 +201,8 @@ class DiskAnnContext : public IndexContext,
     memcpy(query_, query, element_size_);
     memcpy(query_rotated_, query, element_size_);
 
-    dc_.reset_query(query);
+    // Staged build rows may be unpinned immediately after reset_query.
+    dc_.reset_query(entity_->buffered_build() ? query_ : query);
   }
 
   inline TopkHeap &topk_heap() {
@@ -217,7 +221,12 @@ class DiskAnnContext : public IndexContext,
     return coord_buffer_;
   }
 
-  int ensure_sector_buffer(size_t sectors);
+  int ensure_sector_buffer(size_t sectors, bool optional = false);
+  size_t graph_read_capacity() const;
+
+  void release_buffered_sectors() {
+    if (entity_->uses_buffer_pool()) sector_buffer_ = {};
+  }
 
   inline void *sector_buffer() {
     return sector_buffer_.data();
@@ -290,16 +299,16 @@ class DiskAnnContext : public IndexContext,
     return best_list_nodes_;
   }
 
-  std::vector<Neighbor> &expanded_nodes() {
+  PruneCandidates &expanded_nodes() {
     return expanded_nodes_;
   }
 
-  std::vector<float> &occlude_factor() {
+  ailego::ConditionalBudgetedVector<float> &occlude_factor() {
     return occlude_factor_;
   }
 
-  VisitFilter &visit_filter() {
-    return visit_filter_;
+  VisitFilter &mmap_visit_filter() {
+    return mmap_visit_filter_;
   }
 
   DiskAnnSearchVisitFilter &search_visit_filter() {
@@ -315,8 +324,22 @@ class DiskAnnContext : public IndexContext,
     reset_group_by();
   }
 
-  inline std::map<std::string, TopkHeap> &group_topk_heaps() {
+  inline auto &group_topk_heaps() {
     return group_topk_heaps_;
+  }
+
+  TopkHeap &group_heap(std::string_view id) {
+    auto it = group_topk_heaps_.find(id);
+    if (it == group_topk_heaps_.end()) {
+      GroupKey key(id.data(), id.size(), group_topk_heaps_.get_allocator());
+      it = group_topk_heaps_
+               .try_emplace(std::move(key),
+                            TopkEntries(candidate_vectors_.get_allocator()))
+               .first;
+    }
+    auto &heap = it->second;
+    if (heap.empty()) heap.limit_on_demand(group_topk());
+    return heap;
   }
 
   //! Get group topk
@@ -340,7 +363,6 @@ class DiskAnnContext : public IndexContext,
     group_topk_ = group_topk;
 
     set_topk(group_topk_ * group_num_);
-
     group_topk_heaps_.clear();
   }
 
@@ -349,6 +371,10 @@ class DiskAnnContext : public IndexContext,
   }
 
   void topk_to_result(uint32_t idx);
+  // Return false if an optional scoring batch should yield before growing.
+  bool prepare_result_capacity(size_t eligible, size_t beam_bytes,
+                               bool can_release_batch = false);
+  void ensure_vector_slots(size_t count);
   void emplace_vector_candidate(diskann_id_t id, float score, const void *src);
   void release_candidates() {
     if (candidate_vectors_.empty()) return;
@@ -372,7 +398,8 @@ class DiskAnnContext : public IndexContext,
 
  private:
   void clear_scratch(bool discard_slots = false);
-  void release_result_scratch(bool discard_slots = false);
+  void release_result_scratch(bool discard_slots = false,
+                              size_t prepared_topk = 0);
   void prepare_vector_candidates();
 
   //! Hooks required by TopkResultBuilder.
@@ -397,7 +424,8 @@ class DiskAnnContext : public IndexContext,
       return;
     }
     if (fetch_vector_) {
-      docs.emplace_back(key, score, id, info.vec_);
+      docs.emplace_back(key, score, id,
+                        std::string(info.vec_.data(), info.vec_.size()));
     } else {
       docs.emplace_back(key, score, id);
     }
@@ -422,6 +450,7 @@ class DiskAnnContext : public IndexContext,
   uint32_t list_size_{0};
 
   struct VectorCandidate {
+    explicit VectorCandidate(bool buffered = false) : memory(buffered) {}
     DiskAnnReadReservation memory;
     std::string bytes;
   };
@@ -431,7 +460,11 @@ class DiskAnnContext : public IndexContext,
 
   uint32_t group_topk_{0};
   uint32_t group_num_{0};
-  std::map<std::string, TopkHeap> group_topk_heaps_{};
+  using GroupKey = ailego::ConditionalBudgetedString;
+  using GroupAllocator =
+      ailego::ConditionalBudgetedAllocator<std::pair<const GroupKey, TopkHeap>>;
+  std::map<GroupKey, TopkHeap, std::less<>, GroupAllocator>
+      group_topk_heaps_;
 
   IOContext io_ctx_{};
   SearchStats query_stats_;
@@ -450,12 +483,11 @@ class DiskAnnContext : public IndexContext,
   int error_code_{0};
 
   NeighborPriorityQueue best_list_nodes_;
-  std::vector<Neighbor> expanded_nodes_;
-  std::vector<float> occlude_factor_;
+  PruneCandidates expanded_nodes_;
+  ailego::ConditionalBudgetedVector<float> occlude_factor_;
 
-  VisitFilter visit_filter_{};
+  VisitFilter mmap_visit_filter_{};
   DiskAnnSearchVisitFilter search_visit_filter_;
-  float negative_probility_{DiskAnnEntity::kDefaultBFNegativeProbility};
 };
 
 }  // namespace core

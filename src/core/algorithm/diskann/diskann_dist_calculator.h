@@ -13,11 +13,14 @@
 // limitations under the License.
 #pragma once
 
+#include <array>
+#include <limits>
 #include <memory>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_factory.h>
@@ -25,6 +28,7 @@
 #include "diskann_entity.h"
 #include "diskann_pq_read_batch.h"
 #include "diskann_resident_pq_batch.h"
+#include "diskann_util.h"
 #include "diskann_visit_filter.h"
 
 namespace zvec {
@@ -42,7 +46,11 @@ class DistCalculator {
       : entity_(entity),
         query_(nullptr),
         dim_(meta.dimension()),
-        compare_cnt_(0) {
+        compare_cnt_(0),
+        quant_dp_list_(
+            DiskAnnReadAllocator(entity && entity->uses_buffer_pool())),
+        quant_query_scratch_(quant_dp_list_.get_allocator()),
+        quant_code_scratch_(quant_dp_list_.get_allocator()) {
     bind_distance(meta, measure, data_quantizer);
   }
 
@@ -61,7 +69,7 @@ class DistCalculator {
 
   //! Reset query vector data
   inline void reset_query(const void *query) {
-    error_ = false;
+    error_code_ = 0;
     query_ = query;
   }
 
@@ -70,7 +78,7 @@ class DistCalculator {
     if (ailego_unlikely(vec_lhs == nullptr || vec_rhs == nullptr)) {
       LOG_ERROR("Nullptr of dense vector");
 
-      error_ = true;
+      error_code_ = IndexError_ReadData;
       return 0.0f;
     }
 
@@ -93,7 +101,7 @@ class DistCalculator {
     const void *vec = entity_->get_vector(id);
     if (ailego_unlikely(vec == nullptr)) {
       LOG_ERROR("Get nullptr vector, id=%u", id);
-      error_ = true;
+      error_code_ = IndexError_ReadData;
       return 0.0f;
     }
 
@@ -106,18 +114,63 @@ class DistCalculator {
     const void *vec_lhs = entity_->get_vector(lhs);
     if (ailego_unlikely(vec_lhs == nullptr)) {
       LOG_ERROR("Get nullptr vector, lhs id=%u", lhs);
-      error_ = true;
+      error_code_ = IndexError_ReadData;
       return 0.0f;
     }
 
     const void *vec_rhs = entity_->get_vector(rhs);
     if (ailego_unlikely(vec_rhs == nullptr)) {
       LOG_ERROR("Get nullptr vector, rhs id=%u", rhs);
-      error_ = true;
+      error_code_ = IndexError_ReadData;
       return 0.0f;
     }
 
     return dist(vec_lhs, vec_rhs);
+  }
+
+  inline dist_t dist(const IndexStorage::MemoryBlock &lhs,
+                     const IndexStorage::MemoryBlock &rhs) {
+    compare_cnt_++;
+    return dist(lhs.data(), rhs.data());
+  }
+
+  // Use the same immutable page admission and borrowing policy for every
+  // batch. Release the current pins before requesting the next batch.
+  template <class Consume>
+  int visit_vector_batches(const diskann_id_t *ids, size_t total,
+                           Consume consume) {
+    if (!total) return 0;
+    if (!ids) return error_code_ = IndexError_InvalidArgument;
+    std::array<IndexStorage::MemoryBlock, DiskAnnEntity::kVectorReadBatchSize>
+        blocks;
+    for (size_t begin = 0; begin < total;) {
+      const size_t count = std::min(blocks.size(), total - begin);
+      int ret;
+      try {
+        ret = entity_->read_vectors(ids + begin, blocks.data(), count);
+      } catch (const std::bad_alloc &) {
+        ret = IndexError_NoMemory;
+      }
+      if (ret == IndexError_NoMemory) {
+        for (auto &block : blocks) block.reset();
+        // Optional buffering must yield to the original one-vector read.
+        for (size_t i = 0; i < count; ++i) {
+          IndexStorage::MemoryBlock block;
+          ret = entity_->read_vector(ids[begin + i], block);
+          if (ret) return error_code_ = ret;
+          ret = consume(ids + begin + i, &block, size_t{1});
+          if (ret) return error_code_ = ret;
+        }
+        begin += count;
+        continue;
+      }
+      if (ret) return error_code_ = ret;
+      ret = consume(ids + begin, blocks.data(), count);
+      if (ret) return error_code_ = ret;
+      for (auto &block : blocks) block.reset();
+      begin += count;
+    }
+    return 0;
   }
 
   dist_t operator()(const void *vec) {
@@ -159,7 +212,40 @@ class DistCalculator {
     return IndexError_NoMemory;
   }
 
-  int quantized_dist(const diskann_id_t *ids, uint32_t n, float *dists) try {
+  // The medoid may have borrowed a resident page. Prepare the copy path too,
+  // before graph reads can consume the remaining workspace.
+  void prepare_paged_scoring(size_t count) {
+    quant_dp_list_.reserve(count);
+    if (quant_code_size_ &&
+        count > quant_code_scratch_.max_size() / quant_code_size_)
+      throw std::bad_alloc();
+    quant_code_scratch_.reserve(count * quant_code_size_);
+  }
+
+  void release_query_scoring() {
+    if (quant_query_scratch_.get_allocator().budget() !=
+        ailego::AllocationBudget::kWorkspace)
+      return;
+    release_paged_scoring();
+    quant_dist_impl_ = {};
+    decltype(quant_query_scratch_)(quant_query_scratch_.get_allocator())
+        .swap(quant_query_scratch_);
+  }
+
+  void release_paged_scoring(bool keep_small = false) {
+    if (keep_small &&
+        quant_code_scratch_.capacity() <= DiskAnnUtil::kSectorSize &&
+        quant_dp_list_.capacity() <= DiskAnnUtil::kSectorSize / sizeof(void *))
+      return;
+    decltype(quant_code_scratch_)(quant_code_scratch_.get_allocator())
+        .swap(quant_code_scratch_);
+    decltype(quant_dp_list_)(quant_dp_list_.get_allocator())
+        .swap(quant_dp_list_);
+    resident_pq_batch_.clear();
+  }
+
+  int quantized_dist(const diskann_id_t *ids, uint32_t n, float *dists,
+                     bool borrow_pages = true) try {
     if (n == 0) return 0;
     auto release =
         ailego::ScopeGuard::Make([&] { resident_pq_batch_.release(); });
@@ -174,7 +260,7 @@ class DistCalculator {
       }
     }
     if (paged_codes_ &&
-        !(pq_pool_ && pq_pool_->cache_enabled() &&
+        !(borrow_pages && pq_pool_ && pq_pool_->cache_enabled() &&
           resident_pq_batch_.read(*pq_pool_, *paged_codes_, ids, n,
                                   quant_code_size_, quant_dp_list_, true))) {
       const int status =
@@ -222,7 +308,7 @@ class DistCalculator {
 
   inline void clear() {
     compare_cnt_ = 0;
-    error_ = false;
+    error_code_ = 0;
   }
 
   inline void clear_compare_cnt() {
@@ -230,7 +316,11 @@ class DistCalculator {
   }
 
   inline bool error() const {
-    return error_;
+    return error_code_ != 0;
+  }
+
+  inline int error_code() const {
+    return error_code_;
   }
 
   //! Get distances compute times
@@ -319,7 +409,7 @@ class DistCalculator {
   uint32_t dim_;
 
   uint32_t compare_cnt_;
-  bool error_{false};
+  int error_code_{0};
 
   const turbo::Quantizer *quantizer_{nullptr};
   const turbo::PqInt8Quantizer *adc_pq_{nullptr};
