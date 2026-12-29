@@ -1,8 +1,6 @@
 name: Index Portability
 
 on:
-  push:
-    branches: [test/index-portability-v1]
   workflow_dispatch:
 
 permissions:

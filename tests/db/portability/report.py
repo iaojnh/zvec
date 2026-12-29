@@ -95,7 +95,11 @@ def diagnostics(lines, cases):
     for case in cases:
         for phase in case["phases"]:
             if "env" in phase:
-                environments[phase["host"], phase["phase"]] = phase["env"]
+                # Blocked cases have no probe output. Keep the environment
+                # captured by an executed case on this same runner.
+                key = (phase["host"], phase["phase"])
+                if key not in environments or "compiler" in phase["env"]:
+                    environments[key] = phase["env"]
         failure = failed_phase(case)
         if not failure:
             continue

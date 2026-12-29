@@ -25,7 +25,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from exchange import collect
-from report import write_report
+from report import diagnostics, write_report
 from run import PHASES, RUNNERS, identity, pack, plan, read_result, unpack
 
 
@@ -130,6 +130,26 @@ class PortabilityTest(unittest.TestCase):
         assert (
             read_result(self.root, self.case, "cross", "revision")["status"] == "ERROR"
         )
+
+    def test_blocked_case_keeps_runner_measurements(self):
+        env = {
+            "os": "Windows",
+            "runner": "runner-1",
+            "page_bytes": 4096,
+            "mapping_bytes": 65536,
+        }
+        phase = identity(self.case, "cross", "revision")
+        checked = {
+            **phase,
+            "status": "PASS",
+            "env": {**env, "compiler": "MSVC", "cpu_features": ["AVX2"]},
+        }
+        blocked = {**phase, "status": "MISSING", "env": env}
+        lines = []
+        diagnostics(
+            lines, [{**self.case._asdict(), "phases": [p]} for p in (checked, blocked)]
+        )
+        assert "runner-1 | Windows | MSVC | AVX2" in "\n".join(lines)
 
     @patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""})
     def test_partial_failure_cannot_pass(self):
