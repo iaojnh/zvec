@@ -65,13 +65,16 @@ done
 
 在 GitHub Actions 中手动运行 [Index Portability](../../../.github/workflows/10-index-portability.yml)。每次只验证一个提交。Linux x64、macOS ARM64、Windows x64 各自作为源端和目标端，6 个有向组合 × 2 个索引 × 2 种初始状态，共 24 个回迁用例。Android 和 iOS 留待后续加入。
 
-| 阶段 | 每个运行端的工作 | 产物 |
+每个平台只申请一台 Runner。三个 Job 并行启动，各自在原机编译一次并依次执行 generate、cross 和 return。Linux 同时执行脚本单元测试和最终报告汇总。等待其他平台时会占用当前 Runner。
+
+| 阶段 | 每个运行端的工作 | Actions 产物 |
 | --- | --- | --- |
-| prepare | 生成平台矩阵，执行脚本单元测试 | Runner 列表 |
-| generate | 编译一次，各生成并只读验证 4 份集合 | `probe-<host>`、`data-generate-<host>` |
-| cross | 下载另两端生成的集合，分别验证、修改、重开 | `data-cross-<host>`，每端 8 条结果 |
-| return | 验证两端返回的修改，追加数据后重开 | `data-return-<host>`，每端 8 条结果 |
-| report | 逐条核对预定的 24 个用例，发布 Job Summary | `index-portability-report`，含 Markdown 和 JSON |
+| generate | 各生成并只读验证 4 份集合 | `a<attempt>-data-generate-<host>` |
+| cross | 下载另两端生成的集合，分别验证、修改、重开 | `a<attempt>-data-cross-<host>`，每端 8 条结果 |
+| return | 验证两端返回的修改，追加数据后重开 | `a<attempt>-data-return-<host>`，每端 8 条结果 |
+| report | Linux 收齐回迁结果，逐条核对 24 个用例并发布 Job Summary | `index-portability-report`，含 Markdown 和 JSON |
+
+每端先上传本阶段产物，再用 GitHub CLI 读取同一次运行、同一轮次的其他平台产物。首次等待最多 90 分钟，涵盖排队和编译，后续每个阶段最多等 15 分钟。若某端已失败或取消，其他端继续验证可用方向，缺失项会阻止汇总通过。重跑时选择 **Re-run all jobs**，防止不同轮次的数据混用。
 
 每份集合用 tar.gz 保留空目录和零字节文件，清单位于集合之外。每次解包到新的本地临时目录后核对相对路径和文件 SHA-256，只读打开前后再核对一次。修改后重新计算清单。不同机器独立构建的索引无须哈希一致。
 
@@ -80,5 +83,5 @@ done
 - 矩阵行是初始创建端 A，列是修改端 B。每格两项，分别对应 writing 和 optimized。通过要求完成 A → B → A 的全部操作。
 - 按用例查看源端、迁入后、修改后、回迁后、最后一次追加后的有效行数与索引完成度。HNSW 仅 flush 时可能仍由写入段提供查询，已建图的兼容性要看 optimized。增量写入后完成度可低于 100%。
 - Markdown 展示各次测量中最低的普通和过滤 Recall@10。JSON 的 `cases[].phases[].commands[]` 包含每次命令的操作顺序、退出码、耗时、校验行数、索引完成度、两组命中数和只读检查结果。失败时查看首个失败阶段及最后执行的操作。
-- 按阶段记录编译器、系统页大小、映射分配粒度和 CPU 能力。CPU 能力只说明运行环境。特定 SIMD 内核是否实际执行需另做验证。
+- 按阶段记录 Runner 名称、编译器、系统页大小、映射分配粒度和 CPU 能力。CPU 能力只说明运行环境。特定 SIMD 内核是否实际执行需另做验证。
 - `FAIL` 表示校验未通过，`ERROR` 表示进程异常、超时或产物错误，`MISSING` 表示缺失或被上游阻断。失败用例不阻断其他用例，最终由 report 对所有必测项判定。上游构建失败时还要查看对应构建日志。

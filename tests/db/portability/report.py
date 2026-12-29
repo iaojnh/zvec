@@ -125,17 +125,27 @@ def diagnostics(lines, cases):
         [
             "## Runner environments",
             "",
-            "CPU features indicate availability, not kernel execution.",
+            "CPU features show which instructions the runner supports. The active kernel can vary by query.",
             "",
         ]
     )
     table(
         lines,
-        ["Host", "Phase", "OS", "Compiler", "CPU features", "Page (B)", "Mapping (B)"],
+        [
+            "Host",
+            "Phase",
+            "Runner",
+            "OS",
+            "Compiler",
+            "CPU features",
+            "Page (B)",
+            "Mapping (B)",
+        ],
         (
             [
                 host,
                 phase,
+                env.get("runner", "—"),
                 env["os"],
                 env.get("compiler", "—"),
                 ", ".join(env.get("cpu_features", [])) or "—",

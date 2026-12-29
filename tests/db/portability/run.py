@@ -224,6 +224,7 @@ def execute(root, probe, case, phase, revision):
     result = {
         **identity(case, phase, revision),
         "env": {
+            "runner": os.environ.get("RUNNER_NAME", "local"),
             "os": platform.platform(),
             "machine": platform.machine(),
             "page_bytes": mmap.PAGESIZE,

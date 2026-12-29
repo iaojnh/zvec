@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from exchange import collect
 from report import write_report
 from run import PHASES, RUNNERS, identity, pack, plan, read_result, unpack
 
@@ -42,6 +44,63 @@ class PortabilityTest(unittest.TestCase):
         for phase in ("cross", "return"):
             assert len({c.path(self.root, phase) for c in cases}) == 24
         assert not set(plan("macos-arm64")).intersection(cases)
+
+    @patch.dict(
+        os.environ,
+        GITHUB_REPOSITORY="org/repo",
+        GITHUB_RUN_ID="54",
+        GITHUB_RUN_ATTEMPT="2",
+    )
+    @patch("exchange.time.sleep")
+    @patch("exchange.gh")
+    def test_only_current_attempt_and_retry_partial_download(self, gh, sleep):
+        mac = "a2-data-cross-macos-arm64"
+        win = "a2-data-cross-windows-x64"
+        offers = iter([{mac, win.replace("a2-", "a1-")}, {mac, win}])
+        downloads = []
+
+        def request(*args):
+            if args[0] == "api":
+                if "/artifacts" in args[1]:
+                    return next(offers)
+                return set()
+            assert args[:5] == ("run", "download", "54", "--repo", "org/repo")
+            downloads.append(args[6])
+            dest = Path(args[-1])
+            (dest / "receipt").write_text(args[6], encoding="utf-8")
+            if len(downloads) == 1:
+                raise subprocess.TimeoutExpired("gh", 60)
+            return set()
+
+        gh.side_effect = request
+        with patch("exchange.sys.stderr"):
+            collect("cross", "linux-x64", self.root, 120)
+        assert downloads == [mac, mac, win]
+        sleep.assert_called_once()
+        assert sorted(p.name for p in self.root.iterdir()) == [mac[3:], win[3:]]
+
+    @patch.dict(
+        os.environ,
+        GITHUB_REPOSITORY="org/repo",
+        GITHUB_RUN_ID="54",
+        GITHUB_RUN_ATTEMPT="1",
+    )
+    @patch("exchange.time.sleep")
+    @patch("exchange.gh")
+    def test_cancelled_peer_and_deadline(self, gh, sleep):
+        gh.side_effect = [
+            {"a1-data-generate-windows-x64"},
+            set(),
+            {"Portability (macos-arm64)"},
+            set(),
+            set(),
+        ]
+        with patch("exchange.sys.stdout"):
+            collect("generate", "linux-x64", self.root, 120)
+            collect("return", "linux-x64", self.root, 0)
+        assert (self.root / "data-generate-windows-x64").is_dir()
+        assert not (self.root / "data-generate-macos-arm64").exists()
+        sleep.assert_not_called()
 
     def test_archive_integrity(self):
         db = self.root / "original"
