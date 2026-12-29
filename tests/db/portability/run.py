@@ -1,0 +1,304 @@
+# Copyright 2025-present the zvec project
+#
+# Licensed under the Apache License, Version 2.0 (the "License")
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run one native portability phase or a same-host round trip."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import itertools
+import json
+import mmap
+import os
+import platform
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from typing import NamedTuple
+
+from report import write_report
+
+RUNNERS = {
+    "linux-x64": "ubuntu-24.04",
+    "macos-arm64": "macos-15",
+    "windows-x64": "windows-2022",
+}
+INDEXES = ("flat", "hnsw")
+STATES = ("writing", "optimized")
+PHASES = ("generate", "cross", "return")
+PROBE = "collection_portability" + (".exe" if os.name == "nt" else "")
+
+
+class Case(NamedTuple):
+    source: str
+    target: str
+    index: str
+    state: str
+
+    def owner(self, phase):
+        return self.target if phase == "cross" else self.source
+
+    def path(self, root, phase):
+        # All targets receive separate copies of the same original snapshot.
+        name = self.source if phase == "generate" else f"{self.source}-{self.target}"
+        return (
+            root
+            / f"data-{phase}-{self.owner(phase)}"
+            / f"{name}-{self.index}-{self.state}"
+        )
+
+    def commands(self, phase):
+        create = "create-optimized" if self.state == "optimized" else "create"
+        return {
+            "generate": [create, "check"],
+            "cross": ["check", "mutate", "check-changed"],
+            "return": ["check-changed", "append", "check-returned"],
+        }[phase]
+
+
+def plan(local=None):
+    pairs = [(local, local)] if local else itertools.permutations(RUNNERS, 2)
+    return [
+        Case(a, b, index, state)
+        for (a, b), index, state in itertools.product(pairs, INDEXES, STATES)
+    ]
+
+
+def native_host():
+    arch = platform.machine().lower()
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}.get(arch, arch)
+    system = "macos" if sys.platform == "darwin" else platform.system().lower()
+    return f"{system}-{arch}"
+
+
+def manifest(folder):
+    return {
+        p.relative_to(folder).as_posix(): (
+            None if p.is_dir() else hashlib.sha256(p.read_bytes()).hexdigest()
+        )
+        for p in sorted(folder.rglob("*"))
+    }
+
+
+def pack(path, db, result):
+    result["files"] = manifest(db)
+    with tarfile.open(path.with_suffix(".tar.gz"), "w:gz") as archive:
+        archive.add(db, arcname="collection")
+
+
+def unpack(path, db, previous):
+    with tarfile.open(path.with_suffix(".tar.gz")) as archive:
+        archive.extractall(db.parent, filter="data")
+    if not db.is_dir() or manifest(db) != previous["files"]:
+        raise ValueError("File or directory manifest changed during transfer")
+
+
+def parse_probe(output, command, env):
+    for line in output.splitlines():
+        token, _, data = line.partition(" ")
+        if token == "ZVEC_CPU":
+            env["cpu_features"] = data.split()
+        elif token == "ZVEC_COMPILER":
+            env["compiler"] = data
+        elif token == "ZVEC_STEP":
+            command["steps"].append(data)
+        elif token == "ZVEC_ROWS":
+            count, indexed = data.split()
+            command["rows"] = int(count)
+            command["index_completeness"] = float(indexed)
+        elif token == "ZVEC_RECALL":
+            correct, total = map(int, data.split())
+            command[command["steps"][-1]] = {"correct": correct, "total": total}
+
+
+def invoke(probe, case, mode, db, result):
+    command = {"mode": mode, "steps": []}
+    result["commands"].append(command)
+    readonly = mode.startswith("check")
+    if readonly:
+        before = manifest(db)
+    start = time.monotonic()
+    try:
+        process = subprocess.run(
+            [probe, mode, db, case.index],
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as error:
+        parse_probe(
+            (error.stdout or b"").decode(errors="replace"), command, result["env"]
+        )
+        raise
+    command["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+    command["exit"] = process.returncode
+    parse_probe(process.stdout, command, result["env"])
+    if process.returncode:
+        message = process.stderr.strip()[-2000:] or f"Exit {process.returncode}"
+        if process.returncode == 1 and "FAIL " in message:
+            raise AssertionError(message)
+        raise RuntimeError(message)
+    if not command["steps"] or command["steps"][-1] != "close":
+        raise ValueError("Incomplete probe output")
+    if not mode.startswith("create"):
+        if not {"rows", "query", "filtered-query"}.issubset(command):
+            raise ValueError("Missing row or query measurements")
+        if (
+            mode == "check"
+            and case.state == "optimized"
+            and command["index_completeness"] != 1
+        ):
+            raise AssertionError("Incomplete index on optimized reopen")
+    if readonly:
+        command["unchanged"] = before == manifest(db)
+        if not command["unchanged"]:
+            raise AssertionError("Read-only open changed collection files")
+
+
+def identity(case, phase, revision):
+    return {
+        "revision": revision,
+        "phase": phase,
+        "host": case.owner(phase),
+        "source": case.source,
+        "target": None if phase == "generate" else case.target,
+        "index": case.index,
+        "state": case.state,
+    }
+
+
+def read_result(root, case, phase, revision):
+    expected = identity(case, phase, revision)
+    path = case.path(root, phase).with_suffix(".json")
+    if not path.exists():
+        return {**expected, "status": "MISSING", "error": f"No result for {path.name}"}
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if any(record.get(k) != value for k, value in expected.items()):
+            raise ValueError(
+                "Wrong source, destination, phase, configuration or commit"
+            )
+        if record["status"] not in {"PASS", "FAIL", "ERROR", "MISSING"}:
+            raise ValueError("Unknown status")
+        if record["status"] == "PASS":
+            modes = [item["mode"] for item in record["commands"] if item["exit"] == 0]
+            if modes != case.commands(phase):
+                raise ValueError("Incomplete sequence of successful commands")
+            for cmd in record["commands"]:
+                if not cmd["steps"] or cmd["steps"][-1] != "close":
+                    raise ValueError("Incomplete operation log")
+                if cmd["mode"].startswith("check") and not cmd["unchanged"]:
+                    raise ValueError("Missing read-only integrity check")
+                if not cmd["mode"].startswith("create"):
+                    for key in ("query", "filtered-query"):
+                        if (
+                            cmd[key]["total"] != 60
+                            or not 0 <= cmd[key]["correct"] <= 60
+                        ):
+                            raise ValueError("Invalid query measurements")
+        return record
+    except (ValueError, KeyError, TypeError, AttributeError, OSError) as error:
+        return {**expected, "status": "ERROR", "error": f"{path.name} / {error}"}
+
+
+def execute(root, probe, case, phase, revision):
+    path = case.path(root, phase)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    result = {
+        **identity(case, phase, revision),
+        "env": {
+            "os": platform.platform(),
+            "machine": platform.machine(),
+            "page_bytes": mmap.PAGESIZE,
+            "mapping_bytes": mmap.ALLOCATIONGRANULARITY,
+        },
+        "commands": [],
+    }
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "collection"
+            if phase != "generate":
+                prev = PHASES[PHASES.index(phase) - 1]
+                previous = read_result(root, case, prev, revision)
+                if previous["status"] != "PASS":
+                    result.update(status="MISSING", error=f"Blocked by {prev}")
+                    return
+                unpack(case.path(root, prev), db, previous)
+            for mode in case.commands(phase):
+                invoke(probe, case, mode, db, result)
+            if phase != "return":
+                pack(path, db, result)
+        result["status"] = "PASS"
+    except AssertionError as error:
+        result.update(status="FAIL", error=str(error))
+    except Exception as error:
+        # Keep running the other cases if this archive or process fails.
+        result.update(status="ERROR", error=f"{type(error).__name__} / {error}")
+    finally:
+        path.with_suffix(".json").write_text(
+            json.dumps(result, indent=2), encoding="utf-8"
+        )
+        sys.stdout.write(
+            f"{phase} {path.name} {result['status']} {result.get('error', '')}\n"
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["plan", *PHASES, "report", "local"])
+    parser.add_argument("--root", type=Path, default=Path("build/portability"))
+    parser.add_argument("--probe", type=Path, default=Path("build/bin") / PROBE)
+    parser.add_argument("--host", choices=RUNNERS)
+    args = parser.parse_args()
+    if args.action == "plan":
+        matrix = [{"host": k, "os": v} for k, v in RUNNERS.items()]
+        sys.stdout.write(json.dumps({"include": matrix}) + "\n")
+        return 0
+
+    revision = (
+        os.environ.get("GITHUB_SHA")
+        or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        + " (workspace)"
+    )
+    local = args.action == "local"
+    host = native_host()
+    if args.action in PHASES and host != args.host:
+        parser.error(f"Expected --host {host} for native execution")
+    cases = plan(host if local else None)
+    phases = PHASES if local else [args.action] if args.action in PHASES else []
+    for phase in phases:
+        # Generation is shared by all destinations of a given source.
+        tasks = {c.path(args.root, phase): c for c in cases if c.owner(phase) == host}
+        for case in tasks.values():
+            execute(args.root, args.probe.resolve(), case, phase, revision)
+    if local or args.action == "report":
+        rows = [
+            {
+                **case._asdict(),
+                "phases": [read_result(args.root, case, p, revision) for p in PHASES],
+            }
+            for case in cases
+        ]
+        return write_report(args.root, rows, revision, list(RUNNERS), local)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

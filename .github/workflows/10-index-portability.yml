@@ -1,0 +1,180 @@
+name: Index Portability
+
+on:
+  push:
+    branches: [test/index-portability-v1]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: plan
+        run: |
+          matrix=$(python3 tests/db/portability/run.py plan)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+      - run: python3 -m unittest discover -s tests/db/portability
+
+  generate:
+    name: Build and generate (${{ matrix.host }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1.13.0
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - run: python -m pip install cmake==3.30.0 ninja==1.11.1
+      - name: Identify the Arrow build used by the desktop workflows
+        id: arrow
+        shell: bash
+        run: |
+          rev=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            key="windows-2022-x64-vs17.0-msvc${VCToolsVersion}-crt_static"
+          else
+            compiler=g++
+            sdk=none
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              compiler=clang++
+              sdk=$(xcrun --show-sdk-version)
+            fi
+            version=$("$compiler" -dumpfullversion -dumpversion 2>/dev/null || "$compiler" -dumpversion)
+            key="${{ matrix.host }}-${{ matrix.os }}-gcc-$version-sdk$sdk"
+          fi
+          echo "key=arrow-v2-$key-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: ${{ steps.arrow.outputs.key }}
+      - name: Build the standalone C++ probe
+        shell: bash
+        run: |
+          arrow=ZVEC_EXPORT_ARROW_DIR
+          if [[ "${{ steps.cache.outputs.cache-hit }}" == true ]]; then
+            arrow=ZVEC_PREBUILT_ARROW_DIR
+          fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_PYTHON_BINDINGS=OFF -DBUILD_C_BINDINGS=OFF \
+            "-D$arrow=${RUNNER_TEMP//\\//}/zvec-arrow-cache"
+          cmake --build build --target collection_portability --parallel 4
+      - uses: actions/upload-artifact@v7
+        with:
+          name: probe-${{ matrix.host }}
+          path: build/bin/collection_portability*
+          if-no-files-found: error
+          retention-days: 3
+      - run: python tests/db/portability/run.py generate --host ${{ matrix.host }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: data-generate-${{ matrix.host }}
+          path: build/portability/data-generate-${{ matrix.host }}/
+          if-no-files-found: error
+          retention-days: 7
+
+  cross:
+    name: Import and modify (${{ matrix.host }})
+    needs: [prepare, generate]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          name: probe-${{ matrix.host }}
+          path: build/bin
+      - if: runner.os != 'Windows'
+        run: chmod +x build/bin/collection_portability
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: data-generate-*
+          path: build/portability
+      - run: python tests/db/portability/run.py cross --host ${{ matrix.host }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: data-cross-${{ matrix.host }}
+          path: build/portability/data-cross-${{ matrix.host }}/
+          if-no-files-found: error
+          retention-days: 7
+
+  return:
+    name: Return and append (${{ matrix.host }})
+    needs: [prepare, cross]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          name: probe-${{ matrix.host }}
+          path: build/bin
+      - if: runner.os != 'Windows'
+        run: chmod +x build/bin/collection_portability
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: data-cross-*
+          path: build/portability
+      - run: python tests/db/portability/run.py return --host ${{ matrix.host }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: data-return-${{ matrix.host }}
+          path: build/portability/data-return-${{ matrix.host }}/
+          if-no-files-found: error
+          retention-days: 7
+
+  report:
+    name: Compatibility report
+    if: always()
+    needs: [prepare, generate, cross, return]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: data-*
+          path: build/portability
+      - name: Check all expected routes and publish the job summary
+        if: always()
+        run: python3 tests/db/portability/run.py report
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: index-portability-report
+          path: |
+            build/portability/report.md
+            build/portability/report.json
+          if-no-files-found: error

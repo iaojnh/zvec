@@ -45,6 +45,18 @@ if(APPLE)
   )
 endif()
 
+# Explicitly built by jobs that exchange closed collections between hosts.
+if(NOT IOS)
+  cc_binary(
+    NAME collection_portability
+    SRCS portability/collection_portability.cc
+    LIBS zvec zvec_core ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS}
+    LDFLAGS ${APPLE_FRAMEWORK_LIBS}
+  )
+  set_target_properties(collection_portability PROPERTIES EXCLUDE_FROM_ALL TRUE)
+  db_test_force_load_core(collection_portability)
+endif()
+
 file(GLOB ALL_TEST_SRCS CONFIGURE_DEPENDS *_test.cc)
 
 # The collection DiskAnn stress cases repeatedly rebuild large indexes and are
