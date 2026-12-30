@@ -27,6 +27,10 @@
 
 namespace zvec {
 
+namespace ailego {
+class MemoryReservation;
+}
+
 using float16_t = ailego::Float16;
 
 class ZVEC_API Doc {
@@ -107,12 +111,18 @@ class ZVEC_API Doc {
     return op_;
   }
 
+  void reserve_fields(size_t count) {
+    if (count > 0) {
+      fields_.reserve(count);
+    }
+  }
+
   // Set field value
   template <typename T>
   bool set(const std::string &field_name, T value) {
     // TODO: support char*
     static_assert(is_valid_type_v<T>, "Unsupported type");
-    fields_[field_name] = std::move(value);
+    fields_.insert_or_assign(field_name, std::move(value));
     return true;
   }
 
@@ -308,6 +318,13 @@ class ZVEC_API Doc {
   }
 
  private:
+  friend class MemForwardStore;
+  friend class SegmentImpl;
+
+  static Doc::Ptr deserialize_impl(const uint8_t *data, size_t size,
+                                   ailego::MemoryReservation *array_memory);
+  size_t serialized_size() const;
+  std::vector<uint8_t> serialize_with_capacity(size_t capacity) const;
   static void serialize_value(std::vector<uint8_t> &buffer, const Value &value);
 
   static void write_to_buffer(std::vector<uint8_t> &buffer, const void *src,
