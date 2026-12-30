@@ -1871,6 +1871,13 @@ class MergedProviderIndexHolder::OrdinalReader final
     }
     if (ret != 0) return fail(ret);
     if (!raw) return fail(IndexError_Runtime);
+    if (source.need_revert) {
+      ret = DecodeRow(source, raw, owner_->element_size(),
+                      owner_->budget_memory_, decoded_);
+      block_ = {};
+      if (ret != 0) return fail(ret);
+      raw = decoded_.value.data();
+    }
     *data = raw;
     *key = ordinal;
     return 0;
@@ -1880,6 +1887,7 @@ class MergedProviderIndexHolder::OrdinalReader final
 
   void reset() override {
     block_ = {};
+    decoded_ = {};
     provider_.reset();
     source_index_ = std::numeric_limits<size_t>::max();
     group_cache_.reset();
@@ -1892,8 +1900,22 @@ class MergedProviderIndexHolder::OrdinalReader final
     if (provider_ && ordinal >= source_begin_ &&
         ordinal < owner_->sources_[source_index_].output_end)
       return 0;
-    reset();
+    // A later provider may need decoding even if the first one is FP32.
+    // Charge the row before the first page pin and optional dump buffers.
+    // Only an explicit reset ends this pass and releases the row.
     auto &sources = owner_->sources_;
+    if (!provider_) {
+      size_t begin = 0;
+      for (const auto &source : sources) {
+        if (source.need_revert && source.output_end > begin) {
+          decoded_.reserve(owner_->element_size());
+          break;
+        }
+        begin = source.output_end;
+      }
+    }
+    provider_.reset();
+    group_cache_.reset();
     auto it = std::upper_bound(
         sources.begin(), sources.end(), ordinal,
         [](size_t n, const Source &s) { return n < s.output_end; });
@@ -1922,6 +1944,7 @@ class MergedProviderIndexHolder::OrdinalReader final
   std::shared_ptr<const OrdinalMap> map_;
   IndexProvider::Pointer provider_{};
   IndexStorage::MemoryBlock block_{};
+  ailego::BudgetedStringWorkspace decoded_;
   size_t source_index_{std::numeric_limits<size_t>::max()};
   size_t source_begin_{0};
   OrdinalMap::GroupCache group_cache_{};
@@ -1935,9 +1958,8 @@ int MergedProviderIndexHolder::create_ordinal_reader(
   if (status() != 0) {
     return status();
   }
-  // Builders materialize decoded rows from the sequential iterator.
   for (const auto &source : sources_) {
-    if (source.need_revert) {
+    if (source.need_revert && !source.allow_ordinal_decode) {
       return IndexError_NotImplemented;
     }
   }
@@ -1945,6 +1967,7 @@ int MergedProviderIndexHolder::create_ordinal_reader(
     set_status(IndexError_Canceled);
     return status();
   }
+  if (has_retained_flat_hole_) return IndexError_NotImplemented;
   std::shared_ptr<const OrdinalMap> map;
   int ret = acquire_ordinal_map(&map);
   if (ret != 0) {
@@ -2176,6 +2199,11 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         prev_kept = keep_item;
       }
       if (keep_item) {
+        // Flat holes have a physical row but no lookup key, even when
+        // the source needs no decoding. Sequential reads keep their IDs.
+        if (key == UINT64_MAX && source.owner->name() == "FlatStreamer") {
+          has_retained_flat_hole_ = true;
+        }
         if (key > std::numeric_limits<uint32_t>::max()) {
           source.has_wide_keys = true;
         }
