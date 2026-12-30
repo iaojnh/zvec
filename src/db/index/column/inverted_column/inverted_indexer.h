@@ -73,12 +73,12 @@ class InvertedIndexer {
   }
 
 
-  Status flush();
+  Status flush(bool budgeted = false);
 
   Status create_snapshot(const std::string &snapshot_dir);
 
   Status seal(const std::vector<std::string> &field_names = {},
-              std::atomic<bool> *stop_flag = nullptr);
+              std::atomic<bool> *stop_flag = nullptr, bool budgeted = false);
 
   bool needs_rebuild() const {
     return full_seal_state_ == FullSealState::kFailed;
@@ -132,7 +132,7 @@ class InvertedIndexer {
   Status open(bool create_dir_if_missing, bool read_only);
 
   Status seal_impl(const std::vector<std::string> &field_names,
-                   std::atomic<bool> *stop_flag);
+                   std::atomic<bool> *stop_flag, bool budgeted);
 
   void append_column_families(const FieldSchema &field,
                               std::vector<std::string> &names) const;
