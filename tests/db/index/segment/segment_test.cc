@@ -899,6 +899,75 @@ TEST_P(SegmentTest, Dump) {
   EXPECT_EQ(status.code(), StatusCode::NOT_SUPPORTED);
 }
 
+TEST_P(SegmentTest, FreezeBeforePreparingForReuse) {
+  auto segment = create_segment_with_docs(4);
+  ASSERT_TRUE(segment);
+  EXPECT_FALSE(segment->is_frozen());
+  EXPECT_FALSE(segment->requires_writer_switch());
+  auto active = segment->prepare_for_reuse(nullptr);
+  ASSERT_FALSE(active.has_value());
+  EXPECT_EQ(active.error().code(), StatusCode::NOT_SUPPORTED);
+
+  ASSERT_TRUE(segment->dump(Segment::DumpMode::kFreeze).ok());
+  EXPECT_TRUE(segment->is_frozen());
+  EXPECT_TRUE(segment->requires_writer_switch());
+  auto column = segment->get_scalar_indexer("int32");
+  ASSERT_TRUE(column);
+  EXPECT_FALSE(column->is_sealed());
+  auto doc = test::TestHelper::CreateDoc(4, *schema_);
+  EXPECT_EQ(segment->insert(doc).code(), StatusCode::NOT_SUPPORTED);
+  // The old writer is frozen but the switch has not finished yet.
+  auto switching = segment->prepare_for_reuse(nullptr);
+  ASSERT_FALSE(switching.has_value());
+  EXPECT_EQ(switching.error().code(), StatusCode::NOT_SUPPORTED);
+  segment->remove_writing_forward_block();
+
+  std::atomic<bool> stop{true};
+  auto cancelled = segment->prepare_for_reuse(&stop);
+  ASSERT_FALSE(cancelled.has_value());
+  EXPECT_EQ(cancelled.error().code(), StatusCode::CANCELLED);
+  EXPECT_FALSE(column->is_sealed());
+
+  stop.store(false);
+  auto decision = segment->prepare_for_reuse(&stop);
+  ASSERT_TRUE(decision.has_value()) << decision.error().message();
+  EXPECT_EQ(*decision, Segment::ReuseDecision::kReuse);
+  EXPECT_TRUE(column->is_sealed());
+}
+
+TEST_P(SegmentTest, PartiallySealedWriterStillNeedsFreeze) {
+  auto segment = create_segment_with_docs(4);
+  ASSERT_TRUE(segment);
+  ASSERT_TRUE(segment->flush().ok());
+  auto column = segment->get_scalar_indexer("int32");
+  ASSERT_TRUE(column);
+  ASSERT_TRUE(column->seal().ok());
+  EXPECT_TRUE(segment->requires_writer_switch());
+  EXPECT_FALSE(segment->is_frozen());
+  auto doc = test::TestHelper::CreateDoc(4, *schema_);
+  EXPECT_EQ(segment->insert(doc).code(), StatusCode::NOT_SUPPORTED);
+  ASSERT_TRUE(segment->dump().ok());
+  EXPECT_TRUE(segment->is_frozen());
+}
+
+TEST_P(SegmentTest, ReopenedFrozenInputNeedsRebuildWithoutSealMarker) {
+  auto segment = create_segment_with_docs(4);
+  ASSERT_TRUE(segment);
+  ASSERT_TRUE(segment->dump(Segment::DumpMode::kFreeze).ok());
+  segment->remove_writing_forward_block();
+  auto meta = segment->meta();
+  segment.reset();
+
+  options_.read_only_ = true;
+  auto reopened = Segment::Open(col_path_, *schema_, *meta, id_map_,
+                                delete_store_, version_manager_, options_);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  EXPECT_TRUE((*reopened)->is_frozen());
+  auto decision = (*reopened)->prepare_for_reuse(nullptr);
+  ASSERT_TRUE(decision.has_value()) << decision.error().message();
+  EXPECT_EQ(*decision, Segment::ReuseDecision::kRebuild);
+}
+
 TEST_P(SegmentTest, DocCount) {
   auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
@@ -1120,8 +1189,35 @@ TEST_P(SegmentTest, CombinedVectorColumnIndexerQueryWithPks) {
   query_params.fetch_vector = false;
   query_params.query_params =
       std::make_shared<zvec::QueryParams>(IndexType::HNSW);
-  query_params.bf_pks = bf_pks;
+  // A single ID needs one block-local slot and one streamer batch slot.
+  // Writable blocks use mmap in both modes, so test the segment's policy.
+  query_params.bf_pks = {{999}};
+  for (size_t slots : {0u, 1u, 2u}) {
+    SCOPED_TRACE(slots);
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    auto &queue = ailego::BlockEvictionQueue::get_instance();
+    queue.reclaim_for_allocation(pool.capacity());
+    const auto available = pool.available();
+    ASSERT_GE(available, slots * sizeof(uint64_t));
+    const auto pressure = available - slots * sizeof(uint64_t);
+    ASSERT_TRUE(pool.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    auto limited = combined_indexer->search(query, query_params);
+    if (options_.enable_mmap_ || slots == 2) {
+      ASSERT_TRUE(limited) << limited.error().message();
+      ASSERT_EQ((*limited)->count(), 1u);
+      EXPECT_EQ((*limited)->create_iterator()->doc_id(), 999u);
+    } else {
+      ASSERT_FALSE(limited);
+      EXPECT_EQ(limited.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+      EXPECT_EQ(limited.error().message(),
+                slots == 0 ? "Block candidate keys exceed budget"
+                           : "Vector search exceeds budget");
+    }
+  }
 
+  query_params.bf_pks = bf_pks;
   auto results = combined_indexer->search(query, query_params);
   ASSERT_TRUE(results.has_value());
 

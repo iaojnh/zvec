@@ -1,5 +1,17 @@
 // Copyright 2025-present the zvec project
-// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #pragma once
 
 #include <algorithm>
@@ -8,6 +20,7 @@
 #include <cstdint>
 #include <utility>
 #include <vector>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/heap.h>
 
 namespace zvec::sqlengine {
@@ -31,17 +44,18 @@ class TopKCandidates {
       if (a_nan != b_nan) return !a_nan;
       if (!a_nan && a.score != b.score)
         return descending ? a.score > b.score : a.score < b.score;
-      // Stable ties follow SegmentNode's reverse segment traversal, independent
-      // of the order in which concurrent segment searches finish.
+      // Stable ties follow reverse segment traversal, independent of the order
+      // in which concurrent segment searches finish.
       if (a.segment != b.segment) return a.segment > b.segment;
       return a.ordinal < b.ordinal;
     }
   };
 
-  TopKCandidates(size_t limit, bool descending)
+  TopKCandidates(size_t limit, bool descending, bool budgeted = false)
       : limit_(limit),
-        heap_(ailego::Heap<RankedDoc, Better>::OnDemandTag{}, limit,
-              Better{descending}) {}
+        budgeted_(budgeted),
+        heap_(ailego::Heap<RankedDoc, Better>::OnDemandTag{},
+              budgeted ? 0 : limit, Better{descending}) {}
 
   void offer(RankedDoc candidate) {
     if (limit_ == 0) return;
@@ -52,11 +66,23 @@ class TopKCandidates {
         if (cap < limit_) {
           const size_t next =
               cap == 0 ? 16 : (cap > limit_ - cap ? limit_ : cap * 2);
-          buf.reserve(std::min(limit_, next));
+          if (budgeted_) {
+            ailego::ReserveVectorCapacity(buf, memory_, std::min(limit_, next));
+            // Heap eagerly reserves small limits even with OnDemandTag.
+            // Install the real limit only after admitting the first buffer.
+            if (cap == 0) heap_.limit_on_demand(limit_);
+          } else {
+            buf.reserve(std::min(limit_, next));
+          }
         }
       }
     }
     heap_.push(std::move(candidate));
+  }
+
+  void release() {
+    std::vector<RankedDoc>().swap(heap_.mutable_container());
+    memory_.retain_at_most(0);
   }
 
   void finish() {
@@ -69,6 +95,8 @@ class TopKCandidates {
 
  private:
   size_t limit_{0};
+  bool budgeted_;
+  ailego::MemoryReservation memory_;
   ailego::Heap<RankedDoc, Better> heap_;
 };
 
