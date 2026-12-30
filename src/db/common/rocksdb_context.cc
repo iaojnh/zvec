@@ -52,7 +52,7 @@ Status RocksdbContext::create(Args args) {
   }
 
   create_opts_.create_if_missing = true;
-  prepare_options(std::move(args.merge_op));
+  prepare_options(std::move(args.merge_op), /*read_only=*/false);
 
   rocksdb::DB *db;
   rocksdb::Status s = rocksdb::DB::Open(create_opts_, args.db_path, &db);
@@ -158,7 +158,7 @@ Status RocksdbContext::open(Args args, bool read_only) {
   }
 
   create_opts_.create_if_missing = false;
-  prepare_options(std::move(args.merge_op));
+  prepare_options(std::move(args.merge_op), read_only);
 
   rocksdb::Status s;
   std::vector<std::string> existing_cf_names{};
@@ -273,7 +273,7 @@ Status RocksdbContext::validate_and_set_db_path(const std::string &db_path,
 
 
 void RocksdbContext::prepare_options(
-    std::shared_ptr<rocksdb::MergeOperator> merge_op) {
+    std::shared_ptr<rocksdb::MergeOperator> merge_op, bool read_only) {
   // Increase parallelism with default thread count (typically 16)
   create_opts_.IncreaseParallelism();
 
@@ -329,11 +329,18 @@ void RocksdbContext::prepare_options(
   // Hash skip list memtable for prefix-based lookups
   if (enable_hash_skiplist_) {
     create_opts_.prefix_extractor.reset(rocksdb::NewCappedPrefixTransform(8));
-    create_opts_.memtable_factory.reset(rocksdb::NewHashSkipListRepFactory(
-        1000000,  // bucket_count
-        4,        // skiplist_height
-        4         // skiplist_branching_factor
-        ));
+    if (read_only) {
+      // RocksDB creates a memtable even on read-only opens. Avoid allocating
+      // a million hash buckets per column family while keeping prefix lookups.
+      create_opts_.memtable_factory =
+          std::make_shared<rocksdb::SkipListFactory>();
+    } else {
+      create_opts_.memtable_factory.reset(rocksdb::NewHashSkipListRepFactory(
+          1000000,  // bucket_count
+          4,        // skiplist_height
+          4         // skiplist_branching_factor
+          ));
+    }
     create_opts_.allow_concurrent_memtable_write = false;
     read_opts_.total_order_seek = true;
   }
@@ -722,8 +729,12 @@ Status RocksdbContext::compact(const std::vector<std::string> &column_names,
 
   for (auto *cf : selected) {
     if (auto s = compact_cf(cf, stop_flag); !s.ok()) {
-      if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+      // A concurrent cancellation must not hide an I/O error from the
+      // indexer deciding whether this handle can be used again.
+      if (s.IsManualCompactionPaused() && stop_flag &&
+          stop_flag->load(std::memory_order_relaxed)) {
         return Status::Cancelled();
+      }
       LOG_ERROR("Failed to compact cf[%s] of RocksDB[%s], code[%d], reason[%s]",
                 cf->GetName().c_str(), db_path_.c_str(), s.code(),
                 s.ToString().c_str());

@@ -7,6 +7,8 @@
 #include <arrow/util/byte_size.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/db/doc.h>
+#include "db/index/column/vector_column/vector_column_params.h"
+#include "db/sqlengine/analyzer/query_info.h"
 
 namespace zvec::sqlengine {
 
@@ -24,19 +26,87 @@ class QueryResultDoc final : private ailego::MemoryReservation, public Doc {
   }
 };
 
-// Admit the Arrow slice before converting variable-width fields. Split the
-// charge by actual output capacity after conversion, so retaining one row
-// never keeps the whole batch charged.
-inline void reserve_query_result(ailego::MemoryReservation &memory,
-                                 const arrow::RecordBatch &batch,
-                                 size_t fields) {
-  const auto bytes = arrow::util::ReferencedBufferSize(batch);
-  if (!bytes.ok() || *bytes < 0 || static_cast<uint64_t>(*bytes) > SIZE_MAX)
-    throw std::bad_alloc();
-  memory.add(static_cast<size_t>(*bytes));
-  memory.add_array(batch.num_rows(), sizeof(QueryResultDoc) + sizeof(Doc::Ptr));
-  memory.add_array(batch.num_rows(),
-                   fields * sizeof(std::pair<const std::string, Doc::Value>));
-}
+// Keep budget refusals distinct from allocation errors raised by segment reads.
+struct QueryResultBudgetError final : std::bad_alloc {};
+
+// Admit result storage before conversion, then transfer each row's charge to
+// its last shared owner. GroupBy returns Docs by value, so its reservation
+// covers construction only.
+class QueryResultBudget {
+ public:
+  QueryResultBudget(bool buffered, const QueryInfo &info, size_t rows) try
+      : enabled_(buffered &&
+                 ailego::MemoryLimitPool::get_instance().capacity()),
+        fields_(info.select_item_schema_ptrs().size()) {
+    if (!enabled_) return;
+    // The select list already contains all projected vector fields.
+    memory_.add_array(rows, sizeof(QueryResultDoc) + sizeof(Doc::Ptr));
+    using Field = std::pair<const std::string, Doc::Value>;
+    memory_.add_array(rows, fields_ * sizeof(Field));
+  } catch (const std::bad_alloc &) {
+    throw QueryResultBudgetError();
+  }
+
+  bool enabled() const {
+    return enabled_;
+  }
+
+  Doc::Ptr make_doc() const {
+    return enabled_ ? std::make_shared<QueryResultDoc>()
+                    : std::make_shared<Doc>();
+  }
+
+  // One atomic charge lets a failed batch retry with fewer rows.
+  template <typename ArrowData>
+  bool try_reserve_payload(const ArrowData &data, bool can_split = false) try {
+    if (!enabled_) return true;
+    const auto bytes = arrow::util::ReferencedBufferSize(data);
+    if (!bytes.ok() || *bytes < 0 || static_cast<uint64_t>(*bytes) > SIZE_MAX)
+      return false;
+    // A smaller fetch can free its own source buffers instead of waiting
+    // for other queries to release capacity.
+    if (can_split)
+      memory_.add<false>(static_cast<size_t>(*bytes));
+    else
+      memory_.add(static_cast<size_t>(*bytes));
+    return true;
+  } catch (const std::bad_alloc &) {
+    return false;
+  }
+
+  // The fetched buffer is temporary. Only the copy belongs to the result.
+  ailego::MemoryReservation reserve_vector(
+      const vector_column_params::VectorDataBuffer &buffer) try {
+    ailego::MemoryReservation source;
+    if (!enabled_) return source;
+    using namespace vector_column_params;
+    if (auto *dense = std::get_if<DenseVectorBuffer>(&buffer.vector_buffer)) {
+      source.add(dense->data.capacity());
+      memory_.add(dense->data.size());
+    } else {
+      const auto &sparse = std::get<SparseVectorBuffer>(buffer.vector_buffer);
+      source.add(sparse.indices.capacity());
+      source.add(sparse.values.capacity());
+      memory_.add(sparse.indices.size());
+      memory_.add(sparse.values.size());
+    }
+    return source;
+  } catch (const std::bad_alloc &) {
+    throw QueryResultBudgetError();
+  }
+
+  void publish(DocPtrList &docs, size_t first = 0) try {
+    if (!enabled_) return;
+    for (size_t i = first; i < docs.size(); ++i)
+      static_cast<QueryResultDoc &>(*docs[i]).adopt(memory_, fields_);
+  } catch (const std::bad_alloc &) {
+    throw QueryResultBudgetError();
+  }
+
+ private:
+  bool enabled_;
+  size_t fields_;
+  ailego::MemoryReservation memory_;
+};
 
 }  // namespace zvec::sqlengine
