@@ -17,10 +17,12 @@
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <utility>
 #include <vector>
 #include <roaring.hh>
 #include <roaring64map.hh>
 #include <roaring/roaring.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
@@ -145,8 +147,10 @@ class ConcurrentRoaringBitmap64 {
         identifier_("Roaring bitmap[32-bit]"),
         bitmap32_(std::make_unique<roaring::Roaring>()) {}
 
-  explicit ConcurrentRoaringBitmap64(const std::string &name)
+  explicit ConcurrentRoaringBitmap64(const std::string &name,
+                                     bool buffered = false)
       : name_(name),
+        buffered_(buffered),
         is_32bit_(true),
         identifier_("Roaring bitmap[" + name_ + ", 32-bit]"),
         bitmap32_(std::make_unique<roaring::Roaring>()) {}
@@ -160,17 +164,26 @@ class ConcurrentRoaringBitmap64 {
                                                      std::defer_lock);
       std::lock(lock, other_lock);
 
-      name_ = other.name_;
-      is_32bit_ = other.is_32bit_;
-      identifier_ = other.identifier_;
-
+      ailego::MemoryReservation memory;
+      const bool empty = other.is_32bit_ ? other.bitmap32_->isEmpty()
+                                         : other.bitmap64_->isEmpty();
+      if (other.buffered_ && !empty)
+        memory.add(memory_allowance(other.encoded_size()));
+      std::unique_ptr<roaring::Roaring> bitmap32;
+      std::unique_ptr<roaring::Roaring64Map> bitmap64;
       if (other.is_32bit_) {
-        bitmap32_ = std::make_unique<roaring::Roaring>(*other.bitmap32_);
-        bitmap64_.reset();
+        bitmap32 = std::make_unique<roaring::Roaring>(*other.bitmap32_);
       } else {
-        bitmap64_ = std::make_unique<roaring::Roaring64Map>(*other.bitmap64_);
-        bitmap32_.reset();
+        bitmap64 = std::make_unique<roaring::Roaring64Map>(*other.bitmap64_);
       }
+      buffered_ = other.buffered_;
+      name_ = other.name_;
+      identifier_ = other.identifier_;
+      bitmap32_ = std::move(bitmap32);
+      bitmap64_ = std::move(bitmap64);
+      is_32bit_ = other.is_32bit_;
+      memory_ = std::move(memory);
+      reset_growth();
     }
     return *this;
   }
@@ -204,16 +217,7 @@ class ConcurrentRoaringBitmap64 {
  public:
   bool contains(size_t pos) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    if (is_32bit_) {
-      // A 32-bit bitmap cannot hold an id above UINT32_MAX; truncating the cast
-      // would alias it to a low id (e.g. (1<<32)+7 -> 7) and report a hit.
-      if (pos > std::numeric_limits<uint32_t>::max()) {
-        return false;
-      }
-      return bitmap32_->contains(static_cast<uint32_t>(pos));
-    } else {
-      return bitmap64_->contains(static_cast<uint64_t>(pos));
-    }
+    return contains_locked(pos);
   }
 
   // Checks membership for `ids[0..count)` under a single shared lock and
@@ -304,35 +308,61 @@ class ConcurrentRoaringBitmap64 {
   }
 
 
-  void add(size_t pos) {
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (ailego_unlikely(pos > std::numeric_limits<uint32_t>::max() &&
-                        is_32bit_)) {
-      upgrade_from_32_to_64();
+  // Dropping a staged write (including on WAL retry) releases both charges.
+  class PendingAdd {
+   public:
+    PendingAdd() = default;
+    PendingAdd(PendingAdd &&other) noexcept {
+      *this = std::move(other);
     }
-    if (is_32bit_) {
-      return bitmap32_->add(static_cast<uint32_t>(pos));
-    } else {
-      return bitmap64_->add(static_cast<uint64_t>(pos));
+    PendingAdd &operator=(PendingAdd &&other) noexcept {
+      owner_ = std::exchange(other.owner_, nullptr);
+      generation_ = other.generation_;
+      pos_ = other.pos_;
+      remaining_ = other.remaining_;
+      steady_delta_ = std::move(other.steady_delta_);
+      transient_upgrade_ = std::move(other.transient_upgrade_);
+      return *this;
     }
-  }
+    explicit operator bool() const {
+      return owner_ != nullptr;
+    }
 
+   private:
+    friend class ConcurrentRoaringBitmap64;
+    const ConcurrentRoaringBitmap64 *owner_{nullptr};
+    uint64_t generation_{0};
+    size_t pos_{0};
+    size_t remaining_{0};
+    ailego::MemoryReservation steady_delta_;
+    ailego::MemoryReservation transient_upgrade_;
+  };
+
+  Result<PendingAdd> prepare_add(size_t pos) const;
+  Status add(size_t pos, PendingAdd pending);
+  Status add(size_t pos) {
+    return add(pos, PendingAdd{});
+  }
 
   void clear() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    bitmap32_.reset();
-    bitmap64_.reset();
     if (is_32bit_) {
       bitmap32_ = std::make_unique<roaring::Roaring>();
+      bitmap64_.reset();
     } else {
       bitmap64_ = std::make_unique<roaring::Roaring64Map>();
+      bitmap32_.reset();
     }
+    memory_.retain_at_most(0);
+    reset_growth();
   }
 
 
   //! Remove all values in the closed interval [min, max]
   void remove_range_closed(uint64_t min, uint64_t max) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    reset_growth();
+
     if (!is_32bit_) {
       return bitmap64_->removeRangeClosed(min, max);
     }
@@ -360,6 +390,38 @@ class ConcurrentRoaringBitmap64 {
   using FILE = ailego::File;
 
 
+  bool contains_locked(size_t pos) const {
+    if (is_32bit_) {
+      return pos <= std::numeric_limits<uint32_t>::max() &&
+             bitmap32_->contains(static_cast<uint32_t>(pos));
+    } else {
+      return bitmap64_->contains(static_cast<uint64_t>(pos));
+    }
+  }
+
+  size_t encoded_size() const {
+    return is_32bit_ ? bitmap32_->getSizeInBytes()
+                     : bitmap64_->getSizeInBytes();
+  }
+
+  // The steady allowance covers container capacities, directory growth and
+  // map nodes. Retain the high-water charge after removals. The 32->64 copy
+  // is admitted separately and lives only through the upgrade.
+  static constexpr size_t kMultiplier = 16;
+  static constexpr size_t kSlack = 64 * 1024;
+  static size_t memory_allowance(size_t encoded) {
+    if (encoded > (std::numeric_limits<size_t>::max() - kSlack) / kMultiplier)
+      throw std::bad_alloc();
+    return encoded * kMultiplier + kSlack;
+  }
+
+  PendingAdd prepare_locked(size_t pos) const;
+
+  void reset_growth() {
+    prepaid_adds_ = 0;
+    ++generation_;
+  }
+
   template <typename... Args>
   std::string debug_str(Args &&...args) {
     std::ostringstream oss;
@@ -369,23 +431,13 @@ class ConcurrentRoaringBitmap64 {
   }
 
 
-  void upgrade_from_32_to_64() {
-    if (ailego_unlikely(!is_32bit_)) {
-      LOG_WARN("%s: bitmap is already 64-bit", identifier_.c_str());
-      return;
-    }
-    bitmap64_ = std::make_unique<roaring::Roaring64Map>(
-        roaring::Roaring64Map{std::move(*bitmap32_)});
-    is_32bit_ = false;
-    bitmap32_.reset();
-    identifier_ = "Roaring bitmap[" + name_ + ", 64-bit]";
-    LOG_DEBUG("%s: upgraded to 64-bit", identifier_.c_str());
-  }
-
-
   std::string name_;
+  bool buffered_{false};
   bool is_32bit_;
   std::string identifier_;
+  ailego::MemoryReservation memory_;
+  size_t prepaid_adds_{0};
+  uint64_t generation_{0};
   std::unique_ptr<roaring::Roaring> bitmap32_{nullptr};
   std::unique_ptr<roaring::Roaring64Map> bitmap64_{nullptr};
   // Serialize snapshot I/O separately so readers can use the in-memory bitmap.

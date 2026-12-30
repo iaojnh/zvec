@@ -1205,7 +1205,7 @@ TEST(PlanLifetimeTest,
     for (size_t i = 0; i < kTotal; ++i) {
       rows[i] = static_cast<int>(i);
     }
-    std::vector<uint64_t> out_ids;
+    DocIdBuffer out_ids;
     auto st = DocMaterializer::materialize_global_doc_ids(seg, rows, &out_ids);
     ASSERT_TRUE(st.ok()) << st.message();
     ASSERT_EQ(seg.batch_sizes.size(), 3u);
@@ -1213,9 +1213,13 @@ TEST(PlanLifetimeTest,
       EXPECT_LE(sz, 4096u);
     }
     ASSERT_EQ(out_ids.size(), kTotal);
-    for (size_t i = 0; i < kTotal; ++i) {
-      ASSERT_EQ(out_ids[i], 100000ULL + static_cast<uint64_t>(rows[i]));
-    }
+    size_t index = 0;
+    auto read = out_ids.for_each([&](uint64_t id) {
+      EXPECT_EQ(id, 100000ULL + static_cast<uint64_t>(rows[index++]));
+      return Status::OK();
+    });
+    ASSERT_TRUE(read.ok()) << read.message();
+    EXPECT_EQ(index, kTotal);
   }
 }
 
@@ -4396,7 +4400,13 @@ TEST(PlanLifetimeTest,
         *schema, {seg0, seg1, seg2},
         make_qinfo(static_cast<size_t>(std::numeric_limits<int32_t>::max())));
     ASSERT_TRUE(ids.has_value()) << ids.error().message();
-    EXPECT_EQ(*ids, (std::vector<uint64_t>{210, 220, 105, 115}));
+    std::vector<uint64_t> result;
+    ASSERT_TRUE(ids->for_each([&](uint64_t id) {
+                     result.push_back(id);
+                     return Status::OK();
+                   })
+                    .ok());
+    EXPECT_EQ(result, (std::vector<uint64_t>{210, 220, 105, 115}));
     EXPECT_EQ(seg0->fetch_calls.load(), 0);
     EXPECT_EQ(seg1->fetch_calls.load(), 0);
   }
@@ -5939,7 +5949,7 @@ TEST(PlanLifetimeTest, HighDeletionHeavyBatchPreFiltersLiveRows) {
       return pred_(id);
     }
 
-    bool collect_unfiltered_offsets_bounded(
+    Result<bool> collect_unfiltered_offsets_bounded(
         uint64_t base_row, size_t count, size_t max_live,
         std::vector<uint32_t> *out_offsets) const override {
       ++collect_calls_;

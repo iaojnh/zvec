@@ -91,9 +91,9 @@ size_t compute_next_batch_limit(size_t current_rows, int64_t batch_bytes,
                             max_rows);
 }
 
-void append_all_non_deleted(size_t num_rows, uint64_t base_row,
-                            const IndexFilter *live_del, size_t max_take,
-                            std::vector<uint32_t> *out_offsets) {
+Status append_all_non_deleted(size_t num_rows, uint64_t base_row,
+                              const IndexFilter *live_del, size_t max_take,
+                              std::vector<uint32_t> *out_offsets) {
   const size_t cap = std::min(max_take, num_rows);
   out_offsets->reserve(std::min<size_t>(cap, 4096));
   if (!live_del) {
@@ -101,13 +101,16 @@ void append_all_non_deleted(size_t num_rows, uint64_t base_row,
     for (size_t i = 0; i < cap; ++i) {
       (*out_offsets)[i] = static_cast<uint32_t>(i);
     }
-    return;
+    return Status::OK();
   }
   for (size_t i = 0; i < num_rows && out_offsets->size() < max_take; ++i) {
-    if (!live_del->is_filtered(base_row + static_cast<uint64_t>(i))) {
+    auto deleted = live_del->is_filtered_checked(base_row + i);
+    if (!deleted) return deleted.error();
+    if (!*deleted) {
       out_offsets->push_back(static_cast<uint32_t>(i));
     }
   }
+  return Status::OK();
 }
 
 Status extract_offsets_from_bool_datum(const arrow::Datum &datum,
@@ -125,8 +128,8 @@ Status extract_offsets_from_bool_datum(const arrow::Datum &datum,
   if (datum.is_scalar()) {
     const auto &scalar = datum.scalar_as<arrow::BooleanScalar>();
     if (scalar.is_valid && scalar.value) {
-      append_all_non_deleted(expected_rows, base_row, live_del, max_take,
-                             out_offsets);
+      return append_all_non_deleted(expected_rows, base_row, live_del, max_take,
+                                    out_offsets);
     }
     return Status::OK();
   }
@@ -146,7 +149,11 @@ Status extract_offsets_from_bool_datum(const arrow::Datum &datum,
     while (word != 0 && out_offsets->size() < max_take) {
       const uint32_t local_row = static_cast<uint32_t>(pos) +
                                  static_cast<uint32_t>(ailego_ctz64(word));
-      if (!live_del || !live_del->is_filtered(base_row + local_row)) {
+      auto deleted = live_del
+                         ? live_del->is_filtered_checked(base_row + local_row)
+                         : Result<bool>(false);
+      if (!deleted) return deleted.error();
+      if (!*deleted) {
         out_offsets->push_back(local_row);
       }
       word &= (word - 1);
@@ -492,8 +499,10 @@ std::optional<Status> try_eval_high_deletion_heavy_batch(
   const size_t num_rows = static_cast<size_t>(batch.num_rows());
   const size_t max_live = num_rows / 4;
   std::vector<uint32_t> live_offsets;
-  if (!live_del.collect_unfiltered_offsets_bounded(base_row, num_rows, max_live,
-                                                   &live_offsets)) {
+  auto bounded = live_del.collect_unfiltered_offsets_bounded(
+      base_row, num_rows, max_live, &live_offsets);
+  if (!bounded) return bounded.error();
+  if (!*bounded) {
     return std::nullopt;
   }
   if (live_offsets.empty()) {
@@ -560,7 +569,9 @@ std::optional<Status> try_eval_high_deletion_heavy_batch(
     const uint32_t orig_off = live_offsets[co];
     // Re-check winners against live deletions so deletes arriving mid-batch
     // remain visible while skipping per-row checks on non-matching rows.
-    if (!live_del.is_filtered(base_row + orig_off)) {
+    auto deleted = live_del.is_filtered_checked(base_row + orig_off);
+    if (!deleted) return deleted.error();
+    if (!*deleted) {
       out_offsets->push_back(orig_off);
       if (out_offsets->size() >= max_take) {
         break;
@@ -583,9 +594,8 @@ Status extract_batch_selected_offsets(const arrow::RecordBatch &batch,
     return Status::OK();
   }
   if (!bound_expr) {
-    append_all_non_deleted(static_cast<size_t>(num_rows), base_row, live_del,
-                           max_take, out_offsets);
-    return Status::OK();
+    return append_all_non_deleted(static_cast<size_t>(num_rows), base_row,
+                                  live_del, max_take, out_offsets);
   }
   if (live_del != nullptr) {
     if (auto status = try_eval_high_deletion_heavy_batch(

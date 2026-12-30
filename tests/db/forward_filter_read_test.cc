@@ -275,6 +275,25 @@ class ForwardFilterReadTest : public testing::TestWithParam<bool> {
     ++filter.forward_rows_;
   }
 
+  static IndexFilter::Ptr unreadable_mapping() {
+    class UnreadableMapping final : public IndexFilter {
+     public:
+      bool is_filtered(uint64_t) const override {
+        ADD_FAILURE() << "Unchecked deletion lookup";
+        return false;
+      }
+      Result<bool> is_filtered_checked(uint64_t) const override {
+        return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                          "Document ID page unavailable"));
+      }
+    };
+    return std::make_shared<UnreadableMapping>();
+  }
+
+  static void fail_deletion_lookup(sqlengine::DocFilter &filter) {
+    filter.delete_filter_ = unreadable_mapping();
+  }
+
   static bool uses_sealed_deletion(const sqlengine::DocFilter &filter) {
     return filter.sealed_deletion_ != nullptr;
   }
@@ -1949,6 +1968,15 @@ TEST_P(ForwardFilterReadTest, LiteralPredicatesAreEvaluatedOnBothPaths) {
   }
 }
 
+TEST_P(ForwardFilterReadTest, UnreadableDeletionMappingFailsRecall) {
+  ASSERT_NO_FATAL_FAILURE(create(24));
+  auto candidate = filter({"i32"}, cp::literal(true));
+  ASSERT_TRUE(candidate->compute_filter().ok());
+  fail_deletion_lookup(*candidate);
+  EXPECT_TRUE(candidate->is_filtered(0));
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, candidate->callback_error().code());
+}
+
 TEST_P(ForwardFilterReadTest, BitmapRejectsRowsInsertedAfterScan) {
   ASSERT_NO_FATAL_FAILURE(create(24));
   auto info = std::make_shared<sqlengine::QueryInfo>();
@@ -3118,9 +3146,10 @@ TEST_P(IpcForwardFilterReadTest,
     }
 
     mutable std::atomic<int> gid_materialize_flushes{0};
+    IndexFilter::Ptr deletions;
 
     const IndexFilter::Ptr get_filter() override {
-      return nullptr;
+      return deletions;
     }
 
     uint64_t doc_count_snapshot() const override {
@@ -3202,16 +3231,27 @@ TEST_P(IpcForwardFilterReadTest,
   auto seg2 = std::make_shared<SealedViewDeleteSegment>(kSegRows, 0, 300000);
 
   auto ids = sqlengine::ScalarScanExecutor::execute_doc_ids(
-      *schema, {seg0, seg1, seg2}, qinfo);
+      *schema, {seg0, seg1, seg2}, qinfo, /*buffered=*/true);
   ASSERT_TRUE(ids.has_value()) << ids.error().message();
   ASSERT_EQ(ids->size(), kHitsPerSeg * 2);
-  for (size_t i = 0; i < kHitsPerSeg; ++i) {
-    EXPECT_EQ((*ids)[i], 200000u + i);
-    EXPECT_EQ((*ids)[kHitsPerSeg + i], 100000u + i);
-  }
+  size_t pos = 0;
+  auto read = ids->for_each([&](uint64_t id) {
+    EXPECT_EQ(id, (pos < kHitsPerSeg ? 200000u : 100000u) + pos % kHitsPerSeg);
+    ++pos;
+    return Status::OK();
+  });
+  ASSERT_TRUE(read.ok()) << read.message();
+  EXPECT_EQ(pos, kHitsPerSeg * 2);
   EXPECT_EQ(seg1->gid_materialize_flushes.load(), 2);
   EXPECT_EQ(seg0->gid_materialize_flushes.load(), 2);
   EXPECT_EQ(seg2->gid_materialize_flushes.load(), 0);
+
+  // An error in an older segment must discard already staged newer matches.
+  seg0->deletions = unreadable_mapping();
+  auto failed = sqlengine::ScalarScanExecutor::execute_doc_ids(
+      *schema, {seg0, seg1, seg2}, qinfo, /*buffered=*/true);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED);
 }
 
 TEST_P(ForwardFilterReadTest,

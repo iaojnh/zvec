@@ -19,6 +19,7 @@
 #include <zvec/db/doc.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
+#include "db/common/doc_id_buffer.h"
 #include "db/index/segment/segment.h"
 #include "db/sqlengine/analyzer/query_info.h"
 
@@ -37,9 +38,9 @@ class ScalarScanExecutor {
   // Fast ID-only execution path for internal delete_by_filter queries:
   // skips Doc / pk / shared_ptr materialization and returns matching
   // GLOBAL_DOC_ID values directly.
-  static Result<std::vector<uint64_t>> execute_doc_ids(
+  static Result<DocIdBuffer> execute_doc_ids(
       const CollectionSchema &schema, const std::vector<Segment::Ptr> &segments,
-      const QueryInfo::Ptr &base_query_info);
+      const QueryInfo::Ptr &base_query_info, bool buffered = false);
 };
 
 }  // namespace zvec::sqlengine

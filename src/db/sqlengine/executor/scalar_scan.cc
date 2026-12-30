@@ -69,14 +69,13 @@ struct MatchedRowCollector {
 
   const Segment *segment{nullptr};
   size_t limit{0};
-  std::vector<uint64_t> *out_doc_ids{nullptr};
+  DocIdBuffer *out_doc_ids{nullptr};
   std::vector<int> *out_local_rows{nullptr};
   std::vector<int> rows;
   size_t total_collected{0};
   Status status{Status::OK()};
 
-  MatchedRowCollector(const Segment *seg, size_t max_rows,
-                      std::vector<uint64_t> *doc_ids,
+  MatchedRowCollector(const Segment *seg, size_t max_rows, DocIdBuffer *doc_ids,
                       std::vector<int> *local_rows, size_t reserve_hint)
       : segment(seg),
         limit(max_rows),
@@ -91,6 +90,14 @@ struct MatchedRowCollector {
 
   size_t remaining() const {
     return total_collected < limit ? limit - total_collected : 0;
+  }
+
+  bool deleted(const IndexFilter *filter, uint64_t id) {
+    if (!filter) return false;
+    auto result = filter->is_filtered_checked(id);
+    if (result) return *result;
+    status = result.error();
+    return true;
   }
 
   bool push(int row) {
@@ -135,7 +142,7 @@ struct MatchedRowCollector {
 Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
                                const cp::Expression *forward_filter,
                                size_t remaining, DocPtrList *out_docs,
-                               std::vector<uint64_t> *out_doc_ids,
+                               DocIdBuffer *out_doc_ids,
                                std::vector<int> *out_local_rows = nullptr) {
   if (remaining == 0) {
     return Status::OK();
@@ -188,9 +195,7 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
             "Inverted candidate row ID out of range: id=", id);
         return false;
       }
-      if (del_ptr && del_ptr->is_filtered(id)) {
-        return true;
-      }
+      if (collector.deleted(del_ptr, id)) return collector.status.ok();
       return collector.push(static_cast<int>(id));
     };
     if (inv->roaring_bitmap() != nullptr) {
@@ -257,9 +262,7 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
         return collector.status.ok() && collector.remaining() > 0;
       };
       auto visit = [&](uint64_t id) -> bool {
-        if (del_ptr && del_ptr->is_filtered(id)) {
-          return true;
-        }
+        if (collector.deleted(del_ptr, id)) return collector.status.ok();
         batch_rows[batch_len++] = static_cast<int64_t>(id);
         if (batch_len == 64) {
           return flush_pred();
@@ -331,9 +334,7 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
               "Inverted candidate row ID out of range: id=", id);
           return false;
         }
-        if (del_ptr && del_ptr->is_filtered(id)) {
-          return true;
-        }
+        if (collector.deleted(del_ptr, id)) return collector.status.ok();
         batch_ids.push_back(static_cast<int>(id));
         if (batch_ids.size() >= batch_cap) {
           return flush_arrow();
@@ -369,7 +370,7 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
 Status run_single_pass_forward_scan(
     const Segment::Ptr &segment, QueryInfo &seg_info,
     const cp::Expression *forward_filter, size_t remaining,
-    DocPtrList *out_docs, std::vector<uint64_t> *out_doc_ids,
+    DocPtrList *out_docs, DocIdBuffer *out_doc_ids,
     std::vector<int> *out_local_rows = nullptr) {
   std::vector<std::string> scan_cols;
   std::unordered_set<std::string> seen;
@@ -472,14 +473,18 @@ Status run_single_pass_forward_scan(
         }
         const auto *id_arr =
             static_cast<const arrow::UInt64Array *>(id_col.get());
+        DocIdBuffer::Writer ids(*out_doc_ids);
         for (uint32_t off : selected_offsets) {
           const int64_t idx = static_cast<int64_t>(off);
           if (id_arr->IsNull(idx)) {
             return Status::InternalError(
                 "Null GLOBAL_DOC_ID encountered in scan batch");
           }
-          out_doc_ids->push_back(id_arr->Value(idx));
+          auto s = ids.push(id_arr->Value(idx));
+          if (!s.ok()) return s;
         }
+        auto s = ids.flush();
+        if (!s.ok()) return s;
         produced += selected_offsets.size();
       } else {
         auto ms = DocMaterializer::materialize_batch_rows(
@@ -503,7 +508,7 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
                                 QueryInfo &seg_info,
                                 const cp::Expression *forward_filter,
                                 size_t remaining, DocPtrList *out_docs,
-                                std::vector<uint64_t> *out_doc_ids,
+                                DocIdBuffer *out_doc_ids,
                                 std::vector<int> *out_local_rows = nullptr) {
   if (remaining == 0) {
     return Status::OK();
@@ -579,9 +584,11 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
       }
     } else {
       for (uint64_t row = 0; row < limit && collector.remaining() > 0; ++row) {
-        if (!del_ptr->is_filtered(row)) {
-          if (!collector.push(static_cast<int>(row))) break;
+        if (collector.deleted(del_ptr, row)) {
+          if (!collector.status.ok()) return collector.status;
+          continue;
         }
+        if (!collector.push(static_cast<int>(row))) break;
       }
     }
   } else {
@@ -626,9 +633,11 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
           for (size_t i = 0; i < n && collector.remaining() > 0; ++i) {
             if (batch_matches[i]) {
               const uint64_t row = base + i;
-              if (!del_ptr || !del_ptr->is_filtered(row)) {
-                if (!collector.push(static_cast<int>(row))) break;
+              if (collector.deleted(del_ptr, row)) {
+                if (!collector.status.ok()) return collector.status;
+                continue;
               }
+              if (!collector.push(static_cast<int>(row))) break;
             }
           }
         }
@@ -700,7 +709,7 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
 
 Status run_prepared_scalar_segment(PreparedSegment &plan, size_t remaining,
                                    DocPtrList *out_docs,
-                                   std::vector<uint64_t> *out_doc_ids,
+                                   DocIdBuffer *out_doc_ids,
                                    std::vector<int> *out_local_rows = nullptr) {
   const cp::Expression *filter_ptr =
       plan.forward_expr.has_value() ? &(*plan.forward_expr) : nullptr;
@@ -717,8 +726,7 @@ Status run_prepared_scalar_segment(PreparedSegment &plan, size_t remaining,
 Status execute_scalar_impl(const CollectionSchema &schema,
                            const std::vector<Segment::Ptr> &segments,
                            const QueryInfo::Ptr &base_query_info,
-                           DocPtrList *out_docs,
-                           std::vector<uint64_t> *out_doc_ids) {
+                           DocPtrList *out_docs, DocIdBuffer *out_doc_ids) {
   if (!base_query_info) {
     return Status::InvalidArgument("query_info is null");
   }
@@ -829,7 +837,7 @@ Status execute_scalar_impl(const CollectionSchema &schema,
   struct SlotResult {
     Status status{Status::OK()};
     std::vector<int> local_rows;
-    std::vector<uint64_t> doc_ids;
+    DocIdBuffer doc_ids;
     std::exception_ptr exception;
   };
 
@@ -863,6 +871,7 @@ Status execute_scalar_impl(const CollectionSchema &schema,
             continue;
           }
           if (stream_parallel_doc_ids) {
+            slots[k].doc_ids = DocIdBuffer(out_doc_ids->buffered());
             slots[k].status = run_prepared_scalar_segment(
                 plans[k].value(), remaining, nullptr, &slots[k].doc_ids,
                 nullptr);
@@ -906,17 +915,9 @@ Status execute_scalar_impl(const CollectionSchema &schema,
         if (!slots[k].status.ok()) {
           return slots[k].status;
         }
-        if (!slots[k].doc_ids.empty()) {
-          if (out_doc_ids->empty() && slots[k].doc_ids.size() <= need) {
-            out_doc_ids->swap(slots[k].doc_ids);
-          } else {
-            const size_t take = std::min(need, slots[k].doc_ids.size());
-            out_doc_ids->insert(
-                out_doc_ids->end(), slots[k].doc_ids.begin(),
-                slots[k].doc_ids.begin() + static_cast<std::ptrdiff_t>(take));
-          }
-          std::vector<uint64_t>().swap(slots[k].doc_ids);
-        }
+        auto s = out_doc_ids->append_prefix(std::move(slots[k].doc_ids), need);
+        if (!s.ok()) return s;
+        slots[k].doc_ids = DocIdBuffer();
         continue;
       }
 
@@ -969,10 +970,10 @@ Result<DocPtrList> ScalarScanExecutor::execute(
   return docs;
 }
 
-Result<std::vector<uint64_t>> ScalarScanExecutor::execute_doc_ids(
+Result<DocIdBuffer> ScalarScanExecutor::execute_doc_ids(
     const CollectionSchema &schema, const std::vector<Segment::Ptr> &segments,
-    const QueryInfo::Ptr &base_query_info) {
-  std::vector<uint64_t> ids;
+    const QueryInfo::Ptr &base_query_info, bool buffered) {
+  DocIdBuffer ids(buffered);
   auto s =
       execute_scalar_impl(schema, segments, base_query_info, nullptr, &ids);
   if (!s.ok()) {

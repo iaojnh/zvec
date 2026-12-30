@@ -638,9 +638,9 @@ Result<GroupResults> NativeExecutor::execute_group_by(
   return tl::make_unexpected(Status::InternalError("GroupBy execution failed"));
 }
 
-Result<std::vector<uint64_t>> NativeExecutor::execute_doc_ids(
+Result<DocIdBuffer> NativeExecutor::execute_doc_ids(
     const CollectionSchema &schema, const std::vector<Segment::Ptr> &segments,
-    QueryInfo::Ptr query_info, ailego::ThreadPool * /*pool*/) {
+    QueryInfo::Ptr query_info, ailego::ThreadPool * /*pool*/, bool buffered) {
   if (!query_info) {
     return tl::make_unexpected(
         Status::InvalidArgument("query_info is null:", schema.name()));
@@ -651,9 +651,10 @@ Result<std::vector<uint64_t>> NativeExecutor::execute_doc_ids(
         "Document ID scans only support scalar filters"));
   }
   if (segments.empty()) {
-    return std::vector<uint64_t>{};
+    return DocIdBuffer(buffered);
   }
-  return ScalarScanExecutor::execute_doc_ids(schema, segments, query_info);
+  return ScalarScanExecutor::execute_doc_ids(schema, segments, query_info,
+                                             buffered);
 }
 
 }  // namespace zvec::sqlengine

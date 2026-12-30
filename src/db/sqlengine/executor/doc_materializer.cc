@@ -940,12 +940,13 @@ Status DocMaterializer::materialize_batch_rows(const Segment &segment,
   return Status::OK();
 }
 
-Status DocMaterializer::materialize_global_doc_ids(
-    const Segment &segment, const std::vector<int> &rows,
-    std::vector<uint64_t> *out_ids) {
+Status DocMaterializer::materialize_global_doc_ids(const Segment &segment,
+                                                   const std::vector<int> &rows,
+                                                   DocIdBuffer *out_ids) {
   if (rows.empty()) {
     return Status::OK();
   }
+  DocIdBuffer::Writer ids(*out_ids);
   auto &mutable_seg = const_cast<Segment &>(segment);
   auto prepared = mutable_seg.prepare_forward_read({GLOBAL_DOC_ID}, false);
   if (!prepared.ok() && prepared.status().IsOutOfMemory()) {
@@ -976,7 +977,8 @@ Status DocMaterializer::materialize_global_doc_ids(
         if (span.validity && !arrow::bit_util::GetBit(span.validity, abs_idx)) {
           return Status::InternalError("Null GLOBAL_DOC_ID encountered");
         }
-        out_ids->push_back(load_typed<uint64_t>(span.values, abs_idx));
+        auto status = ids.push(load_typed<uint64_t>(span.values, abs_idx));
+        if (!status.ok()) return status;
       }
     } else {
       const auto &arrays = col.arrays();
@@ -995,10 +997,11 @@ Status DocMaterializer::materialize_global_doc_ids(
         if (arr->IsNull(loc->offset)) {
           return Status::InternalError("Null GLOBAL_DOC_ID encountered");
         }
-        out_ids->push_back(arr->Value(loc->offset));
+        auto status = ids.push(arr->Value(loc->offset));
+        if (!status.ok()) return status;
       }
     }
-    return Status::OK();
+    return ids.flush();
   }
 
   std::vector<int> batch_rows;
@@ -1046,11 +1049,12 @@ Status DocMaterializer::materialize_global_doc_ids(
     for (const auto &chunk : doc_id_col->chunks()) {
       const auto *arr = static_cast<const arrow::UInt64Array *>(chunk.get());
       for (int64_t i = 0; i < arr->length(); ++i) {
-        out_ids->push_back(arr->Value(i));
+        auto status = ids.push(arr->Value(i));
+        if (!status.ok()) return status;
       }
     }
   }
-  return Status::OK();
+  return ids.flush();
 }
 
 }  // namespace zvec::sqlengine

@@ -198,7 +198,12 @@ bool DocFilter::is_deleted(uint64_t id) const {
     return false;
   }
   const auto &active_del = sealed_deletion_ ? sealed_deletion_ : delete_filter_;
-  return active_del->is_filtered(id);
+  auto deleted = active_del->is_filtered_checked(id);
+  if (!deleted) {
+    record_callback_error(deleted.error());
+    return true;
+  }
+  return *deleted;
 }
 
 bool DocFilter::is_excluded_by_invert(uint64_t id) const {
