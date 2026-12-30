@@ -1,8 +1,6 @@
 name: Index Portability
 
 on:
-  push:
-    branches: [test/index-portability-v1]
   workflow_dispatch:
     inputs:
       resume_from:
@@ -31,13 +29,6 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 4
-      - name: Use the original tested commit with the new orchestration scripts
-        shell: bash
-        run: |
-          git checkout --detach 01679a63910a3dc9521d5281d83524c1e40d21f7
-          git restore --source="$GITHUB_SHA" --worktree -- tests/db/portability/{exchange,run,report,test_portability}.py
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -45,9 +36,10 @@ jobs:
         if: runner.os == 'Linux'
         run: python -m unittest discover -s tests/db/portability
       - name: Select unfinished round trips and check runner availability
+        if: github.run_attempt != '1' || inputs.resume_from != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          PORTABILITY_BASELINE: '52746224957/2'
+          PORTABILITY_BASELINE: ${{ inputs.resume_from }}
         run: python -u tests/db/portability/exchange.py resume
       - name: Fetch native build dependencies
         run: git submodule update --init --recursive --jobs 4
