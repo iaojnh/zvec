@@ -1203,6 +1203,10 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
   ASSERT_EQ(0, read_index->close());
   read_index.reset();
   ASSERT_EQ(0u, memory_pool.metadata_used());
+  // The caller still owns every hit after the reader has been closed.
+  EXPECT_GE(memory_pool.used(),
+            hits.doc_list_.size() * sizeof(zvec::core::IndexDocument));
+  hits = SearchResult{};
   ASSERT_EQ(0u, memory_pool.used());
   zvec::test_util::RemoveTestFiles(index_name + "*");
   ASSERT_EQ(0, memory_pool.init(100 * 1024 * 1024));
@@ -5639,6 +5643,59 @@ void ExpectRefinedIdsMatchSearch(const SearchResult &expected,
 
 }  // namespace
 
+
+TEST(IndexInterface, PreparedFlatAppendPublishesOnlyOnCommit) {
+  auto &pool = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const std::string path = "prepared_flat_append.index";
+  auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
+    zvec::test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  constexpr uint32_t kDim = 768;
+  auto config = FlatIndexParamBuilder()
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_dimension(kDim)
+                    .build();
+  auto index = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_TRUE(index);
+  ASSERT_EQ(
+      0, index->open(path, {StorageOptions::StorageType::kBufferPool, true}));
+  std::vector<float> data(kDim, 1.0f);
+  const VectorData value{DenseVector{data.data()}};
+  std::unique_ptr<zvec::core::IndexStreamer::PreparedAdd> write;
+  auto param = FlatQueryParamBuilder().with_topk(128).build();
+  auto verify = [&](uint32_t expected) {
+    SearchResult results;
+    ASSERT_EQ(0, index->search(value, param, &results));
+    ASSERT_EQ(expected, results.doc_list_.size());
+    for (const auto &doc : results.doc_list_) EXPECT_EQ(0, doc.score());
+  };
+  uint32_t count = 0;
+  // Drop both an unpublished first block and an append across nullable gaps.
+  for (uint32_t id : {0u, 1u, 7u, 64u, 65u}) {
+    data[0] = 2;
+    ASSERT_EQ(0, index->prepare_add(value, id, &write));
+    ASSERT_TRUE(write);
+    write.reset();
+    data[0] = 1;
+    ASSERT_NO_FATAL_FAILURE(verify(count));
+    ASSERT_EQ(0, index->prepare_add(value, id, &write));
+    ASSERT_TRUE(write);
+    data[0] = 3;  // The prepared bytes must not borrow the caller's input.
+    write->commit();
+    write.reset();
+    data[0] = 1;
+    ASSERT_NO_FATAL_FAILURE(verify(++count));
+  }
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kBufferPool,
+                                  false, true}));
+  ASSERT_NO_FATAL_FAILURE(verify(count));
+  ASSERT_EQ(0, index->close());
+}
 
 TEST(IndexInterface, BufferedRefinerResultLifetimeAndAdmission) {
   auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();

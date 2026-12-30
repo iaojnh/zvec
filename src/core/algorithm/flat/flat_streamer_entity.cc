@@ -1602,6 +1602,13 @@ int FlatContiguousStreamerEntity::add(uint64_t key, const void *vec,
   return FlatStreamerEntity::add(key, vec, size);
 }
 
+int FlatContiguousStreamerEntity::prepare_add_vector_with_id(
+    uint32_t id, const void *query, uint32_t size,
+    std::unique_ptr<IndexStreamer::PreparedAdd> *out) {
+  degrade_to_mmap();
+  return FlatStreamerEntity::prepare_add_vector_with_id(id, query, size, out);
+}
+
 int FlatContiguousStreamerEntity::add_vector_with_id(uint32_t id,
                                                      const void *query,
                                                      uint32_t element_size) {
@@ -2835,8 +2842,8 @@ int FlatStreamerEntity::write_unpublished_holes(IndexStorage::Segment &segment,
 
 int FlatStreamerEntity::write_target_and_header(
     IndexStorage::Segment &segment, uint32_t block_index, uint32_t slot,
-    uint64_t key, const void *data, size_t size,
-    const BlockHeader &header) const {
+    uint64_t key, const void *data, size_t size, const BlockHeader &header,
+    std::unique_ptr<IndexStorage::Segment::PreparedWrite> *prepared) const {
   const size_t vector_offset = get_block_vector_offset(block_index, slot);
   const size_t key_offset = get_block_key_offset(block_index, slot);
   const size_t header_offset = get_block_header_offset(block_index);
@@ -2873,6 +2880,8 @@ int FlatStreamerEntity::write_target_and_header(
       first = 2;
     }
   }
+  if (prepared)
+    return segment.prepare_write_batch(writes + first, 3 - first, prepared);
   if (!segment.write_batch(writes + first, 3 - first))
     return segment.write_error();
   return 0;
@@ -2911,6 +2920,71 @@ int FlatStreamerEntity::add_to_block(const BlockLocation &block, uint64_t key,
   return 0;
 }
 
+// DB rows append in ordinal order (nullable columns may leave holes).
+// Keep the header writes pinned and invisible until the WAL has been applied.
+// New blocks are unreachable until the head pointer is published.
+class FlatStreamerEntity::PreparedVectorAdd final
+    : public IndexStreamer::PreparedAdd {
+ public:
+  explicit PreparedVectorAdd(FlatStreamerEntity &owner)
+      : entity(owner), lock(owner.mutex_) {}
+
+  ~PreparedVectorAdd() override {
+    if (touched.empty()) return;
+    head.reset();
+    block.reset();
+    for (const auto &entry : touched) entry.segment->resize(entry.size);
+    entity.sync_segment_first_ids(first_segment);
+  }
+
+  void commit() noexcept override {
+    if (!block && !head) return;
+    if (block) block->commit();
+    if (head) head->commit();
+    if (entity.use_key_info_map_) {
+      std::unique_lock<ailego::SharedMutex> guard(entity.key_info_map_lock_);
+      entity.publish_key_locked(id, location, key);
+    }
+    entity.meta_.header.block_count += added_blocks;
+    entity.meta_.header.total_vector_count = id + 1;
+    entity.published_count_.store(id + 1, std::memory_order_release);
+    entity.meta_dirty_ = true;
+    touched.clear();
+    head.reset();
+    block.reset();
+    lock.unlock();
+  }
+
+  FlatStreamerEntity &entity;
+  std::unique_lock<std::mutex> lock;
+  KeyMap::node_type key;
+  uint32_t id{0};
+  VectorLocation location{};
+  uint32_t added_blocks{0};
+  std::unique_ptr<IndexStorage::Segment::PreparedWrite> block, head;
+  struct OriginalSize {
+    IndexStorage::Segment::Pointer segment;
+    size_t size;
+  };
+  size_t first_segment{0};
+  ailego::BudgetedVector<OriginalSize> touched;
+};
+
+int FlatStreamerEntity::prepare_add_vector_with_id(
+    uint32_t id, const void *query, uint32_t size,
+    std::unique_ptr<IndexStreamer::PreparedAdd> *out) try {
+  if (!out || *out || !storage_->vec_buffer_pool() || use_external_vector_)
+    return IndexError_InvalidArgument;
+  auto pending = std::make_unique<PreparedVectorAdd>(*this);
+  if (id < vector_count()) return IndexError_InvalidArgument;
+  pending->id = id;
+  int ret = add_by_id(id, query, size, pending.get());
+  if (!ret) *out = std::move(pending);
+  return ret;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
 int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
                                            uint32_t size) try {
   if (use_external_vector_) {
@@ -2919,6 +2993,13 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     return status == IndexError_Duplicate ? 0 : status;
   }
   std::lock_guard<std::mutex> lock(mutex_);
+  return add_by_id(id, query, size, nullptr);
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+int FlatStreamerEntity::add_by_id(uint32_t id, const void *query, uint32_t size,
+                                  PreparedVectorAdd *prepared) try {
   if (size != index_meta_.element_size()) return IndexError_Mismatch;
 
   const size_t start_count = vector_count();
@@ -2965,10 +3046,17 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
       const uint32_t target_slot = old_head_header.vector_count + hole_count;
       BlockHeader next_header = old_head_header;
       next_header.vector_count = static_cast<uint16_t>(target_slot + 1);
-      status =
-          write_target_and_header(*old_head_segment, old_head.block_index,
-                                  target_slot, id, query, size, next_header);
+      status = write_target_and_header(
+          *old_head_segment, old_head.block_index, target_slot, id, query, size,
+          next_header, prepared ? &prepared->block : nullptr);
       if (status != 0) return status;
+      if (prepared) {
+        prepared->key = std::move(pending);
+        prepared->location = VectorLocation(
+            old_head.segment_id, false,
+            get_block_vector_offset(old_head.block_index, target_slot));
+        return 0;
+      }
       if (publish_key) {
         std::unique_lock<ailego::SharedMutex> key_lock(key_info_map_lock_);
         const VectorLocation loc(
@@ -3096,6 +3184,37 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
         remaining -= rows_in_block;
       }
 
+      if (prepared) {
+        auto hd_segment = get_segment(0);
+        if (!hd_segment) return IndexError_WriteData;
+        if (old_head_free_slots) {
+          BlockHeader full = old_head_header;
+          full.vector_count = static_cast<uint16_t>(block_rows);
+          const IndexStorage::SegmentData patch{
+              get_block_header_offset(old_head.block_index), sizeof(full),
+              &full};
+          status = old_head_segment->prepare_write_batch(&patch, 1,
+                                                         &prepared->block);
+          if (status != 0) return status;
+        }
+        const IndexStorage::SegmentData patch{0, sizeof(prev_block),
+                                              &prev_block};
+        status = hd_segment->prepare_write_batch(&patch, 1, &prepared->head);
+        if (status != 0) return status;
+        prepared->key = std::move(pending);
+        prepared->location = target_location;
+        prepared->added_blocks = added_blocks;
+        prepared->first_segment = first_touched_seg;
+        prepared->touched.reserve(inline_touched_count + heap_touched.size());
+        for (size_t i = 0; i < inline_touched_count; ++i) {
+          const auto &entry = inline_touched[i];
+          prepared->touched.push_back({entry.segment, entry.original_size});
+        }
+        for (const auto &entry : heap_touched)
+          prepared->touched.push_back({entry.segment, entry.original_size});
+        committed = true;  // The pending handle now owns rollback.
+        return 0;
+      }
       if (old_head_free_slots == 0) {
         status = update_head_block(prev_block);
         if (status != 0) return status;

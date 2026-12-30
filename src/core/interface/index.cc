@@ -1246,6 +1246,20 @@ int Index::fetch(const uint32_t doc_id, VectorDataBuffer *vector_data_buffer) {
   return _dense_fetch(doc_id, vector_data_buffer);
 }
 
+int Index::prepare_add(
+    const VectorData &vector_data, uint32_t doc_id,
+    std::unique_ptr<core::IndexStreamer::PreparedAdd> *out) try {
+  if (!out || *out || is_sparse_ || !is_open_ || is_read_only_ ||
+      pending_quantizer_training_ || !storage_ || !storage_->vec_buffer_pool())
+    return core::IndexError_Unsupported;
+  auto &context = acquire_context();
+  if (!context) return core::IndexError_Runtime;
+  AILEGO_DEFER([&] { context->reset(); });
+  return _dense_add(vector_data, doc_id, context, out);
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+}
+
 int Index::add(const VectorData &vector_data, const uint32_t doc_id) {
   if (pending_quantizer_training_) return core::IndexError_NoReady;
   if (!is_open_) {
@@ -1347,6 +1361,14 @@ int Index::search(const VectorData &vector_data,
       if (group.group_count && group.group_topk > SIZE_MAX / group.group_count)
         return core::IndexError_NoMemory;
       rows = size_t(group.group_topk) * group.group_count;
+    }
+    // A small IVF segment may receive the collection-wide topk. Bound
+    // result admission just like its heap, including repeated explicit keys.
+    if (param_.index_type == IndexType::kIVF && !has_group_by) {
+      const size_t candidates = search_param->bf_pks
+                                    ? search_param->bf_pks->size()
+                                    : streamer_->stats().loaded_count();
+      rows = std::min(rows, candidates);
     }
     // DiskANN can bypass the page cache entirely. Its read buffers use
     // process RSS admission even when a single page would exceed capacity.
@@ -1549,26 +1571,42 @@ int Index::_sparse_fetch(const uint32_t doc_id,
 
 int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
                       core::IndexContext::Pointer &context) {
+  return _dense_add(vector_data, doc_id, context, nullptr);
+}
+
+int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
+                      core::IndexContext::Pointer &context,
+                      std::unique_ptr<core::IndexStreamer::PreparedAdd> *out) {
   if (!std::holds_alternative<DenseVector>(vector_data.vector)) {
     LOG_ERROR("Invalid vector data");
     return core::IndexError_Runtime;
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector_data.vector);
   const auto add = [&](const void *data, const core::IndexQueryMeta &meta) {
+    if (out) {
+      auto *writer =
+          dynamic_cast<core::IndexStreamer::DenseWriter *>(streamer_.get());
+      if (!writer) return static_cast<int>(core::IndexError_Unsupported);
+      return writer->prepare_add_with_id(doc_id, data, meta, context, out);
+    }
     const int ret = streamer_->add_with_id_impl(doc_id, data, meta, context);
     if (ret == 0) return 0;
     LOG_ERROR("Failed to add vector");
     return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   };
+  ailego::BudgetedStringWorkspace transformed;
+  if (out && (turbo_quantizer_ || reformer_))
+    transformed.reserve(std::max(input_vector_meta_.element_size(),
+                                 streamer_vector_meta_.element_size()));
   if (turbo_quantizer_ != nullptr) {
-    auto *new_vector = context->mutable_features();
+    auto *new_vector = out ? &transformed.value : context->mutable_features();
     new_vector->resize(turbo_quantizer_->quantized_datapoint_vector_length());
     turbo_quantizer_->quantize_data(dense_vector.data, new_vector->data());
     return add(new_vector->data(), streamer_vector_meta_);
   }
   if (reformer_ != nullptr) {
     core::IndexQueryMeta new_meta;
-    auto *new_vector = context->mutable_features();
+    auto *new_vector = out ? &transformed.value : context->mutable_features();
     int ret;
     ret = reformer_->convert(dense_vector.data, input_vector_meta_, new_vector,
                              &new_meta);

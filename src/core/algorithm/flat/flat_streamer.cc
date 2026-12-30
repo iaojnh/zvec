@@ -347,6 +347,24 @@ int FlatStreamer<BATCH_SIZE>::add_impl(uint64_t pkey, const void *query,
 }
 
 template <size_t BATCH_SIZE>
+int FlatStreamer<BATCH_SIZE>::prepare_add_with_id(
+    uint32_t id, const void *query, const IndexQueryMeta &qmeta,
+    Context::Pointer &context, std::unique_ptr<PreparedAdd> *out) {
+  if (state_ != STATE_OPENED || use_external_vector_)
+    return IndexError_Unsupported;
+  if (!query || qmeta.dimension() != meta_.dimension() ||
+      qmeta.data_type() != meta_.data_type() ||
+      qmeta.element_size() != meta_.element_size())
+    return IndexError_InvalidArgument;
+  if (!dynamic_cast<FlatStreamerContext<BATCH_SIZE> *>(context.get()))
+    return IndexError_Cast;
+  READ_LOCK_GUARD_DEFER(dump_mutex_, dump_lock);
+  if (!dump_lock.try_lock()) return IndexError_Unsupported;
+  return entity_->prepare_add_vector_with_id(id, query, qmeta.element_size(),
+                                             out);
+}
+
+template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::add_with_id_impl(uint32_t id, const void *query,
                                                const IndexQueryMeta &qmeta,
                                                Context::Pointer &context) {

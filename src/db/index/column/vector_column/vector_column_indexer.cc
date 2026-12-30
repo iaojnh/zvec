@@ -54,9 +54,13 @@ Status VectorColumnIndexer::create_proxima_index(
           ? core_interface::StorageOptions::StorageType::kMMAP
           : core_interface::StorageOptions::StorageType::kBufferPool;
 
-  if (0 != index->open(this->index_file_path(),
-                       {storage_type, read_options.create_new,
-                        read_options.read_only})) {
+  const int ret = index->open(
+      this->index_file_path(),
+      {storage_type, read_options.create_new, read_options.read_only});
+  if (ret == core::IndexError_NoMemory)
+    return Status(StatusCode::RESOURCE_EXHAUSTED,
+                  "Vector index exceeds budget");
+  if (ret != 0) {
     return Status::InternalError("Failed to open index");
   }
 
@@ -136,6 +140,21 @@ Status VectorColumnIndexer::merge(
   if (ret != 0) {
     return Status::InternalError("Failed to merge index");
   }
+  return Status::OK();
+}
+
+Status VectorColumnIndexer::prepare_insert(
+    const vector_column_params::VectorData &vector_data, uint32_t doc_id,
+    std::unique_ptr<PreparedAdd> *out) {
+  if (!index || is_sparse_)
+    return Status::InvalidArgument("Expected a dense writer");
+  auto data = ProximaEngineHelper::convert_to_engine_vector(vector_data, false);
+  if (!data) return data.error();
+  const int ret = index->prepare_add(*data, doc_id, out);
+  if (ret == core::IndexError_NoMemory)
+    return Status(StatusCode::RESOURCE_EXHAUSTED, "Flat write exceeds budget");
+  if (ret != 0)
+    return Status::InternalError("Failed to prepare Flat write: ", ret);
   return Status::OK();
 }
 

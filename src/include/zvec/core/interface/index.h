@@ -154,6 +154,8 @@ class ZVEC_CORE_API Index {
   // TODO: static reduce
 
   virtual int add(const VectorData &vector, uint32_t doc_id);
+  int prepare_add(const VectorData &vector, uint32_t doc_id,
+                  std::unique_ptr<core::IndexStreamer::PreparedAdd> *out);
 
   virtual int fetch(const uint32_t doc_id,
                     VectorDataBuffer *vector_data_buffer);
@@ -206,6 +208,9 @@ class ZVEC_CORE_API Index {
                   core::IndexContext::Pointer &context);
   int _dense_add(const VectorData &vector, const uint32_t doc_id,
                  core::IndexContext::Pointer &context);
+  int _dense_add(const VectorData &vector, const uint32_t doc_id,
+                 core::IndexContext::Pointer &context,
+                 std::unique_ptr<core::IndexStreamer::PreparedAdd> *out);
   int _sparse_search(const VectorData &query,
                      const BaseIndexQueryParam::Pointer &search_param,
                      SearchResult *result,

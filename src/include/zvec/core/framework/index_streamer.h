@@ -33,6 +33,23 @@ class IndexStreamer : public IndexRunner {
   //! Index Streamer Pointer
   typedef std::shared_ptr<IndexStreamer> Pointer;
 
+  class PreparedAdd {
+   public:
+    virtual ~PreparedAdd() = default;
+    // The index must stay open until the operation is committed or dropped.
+    // Dropping the handle does not publish the target vector.
+    virtual void commit() noexcept = 0;
+  };
+
+  // Optional capability. Keep the existing streamer vtable unchanged.
+  class DenseWriter {
+   public:
+    virtual ~DenseWriter() = default;
+    virtual int prepare_add_with_id(uint32_t, const void *,
+                                    const IndexQueryMeta &, Context::Pointer &,
+                                    std::unique_ptr<PreparedAdd> *) = 0;
+  };
+
   //! Destructor
   ~IndexStreamer() override = default;
 

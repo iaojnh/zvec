@@ -2335,7 +2335,7 @@ TEST_P(ParquetReadBudgetTest, RejectedFirstRowCreatesNoVectorFiles) {
   ASSERT_NO_FATAL_FAILURE(verify_rows(1));
 }
 
-TEST_P(ParquetReadBudgetTest, VectorInitFailurePreservesPendingWal) {
+TEST_P(ParquetReadBudgetTest, VectorInitFailurePrecedesWalAndAllowsRetry) {
   ASSERT_NO_FATAL_FAILURE(open_buffered(vector_write_schema()));
   // Fail the second index after the raw index has already been created.
   const auto blocked = std::filesystem::path(
@@ -2346,20 +2346,15 @@ TEST_P(ParquetReadBudgetTest, VectorInitFailurePreservesPendingWal) {
   auto result = collection_->insert(docs);
   ASSERT_TRUE(result.has_value()) << result.error().message();
   ASSERT_FALSE(result->front().ok());
-  EXPECT_NE(result->front().message().find("Close and reopen"),
+  EXPECT_EQ(result->front().message().find("Close and reopen"),
             std::string::npos);
-  ASSERT_TRUE(collection_->sync_wal().ok());
   const auto wal = FileHelper::MakeWalPath(path_, 0, 0);
-  ASSERT_TRUE(FileHelper::FileExists(wal));
-  const auto bytes = std::filesystem::file_size(wal);
-  ASSERT_GT(bytes, 0u);
-  EXPECT_EQ(collection_->flush().code(), StatusCode::FAILED_PRECONDITION);
-  EXPECT_EQ(collection_->close().code(), StatusCode::FAILED_PRECONDITION);
-  collection_.reset();
-  EXPECT_EQ(std::filesystem::file_size(wal), bytes);
+  EXPECT_FALSE(FileHelper::FileExists(wal));
+  EXPECT_FALSE(FileHelper::FileExists(
+      FileHelper::MakeVectorIndexPath(path_, "vec", 0, 1)));
   ASSERT_TRUE(std::filesystem::remove(blocked / "child"));
   ASSERT_TRUE(std::filesystem::remove(blocked));
-  ASSERT_NO_FATAL_FAILURE(open_for_replay());
+  ASSERT_NO_FATAL_FAILURE(insert_rows(docs));
   ASSERT_TRUE(collection_->flush().ok());
   ASSERT_NO_FATAL_FAILURE(reopen());
   auto rows = collection_->fetch({"p0"});

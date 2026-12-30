@@ -68,7 +68,7 @@ struct ReadOptions {
   bool use_mmap{true};
   bool create_new{false};
   bool read_only{false};
-  // Writable vector blocks use mmap even in a buffered segment.
+  // Sparse writers still use mmap inside buffered segments.
   bool buffered_segment{false};
 };
 

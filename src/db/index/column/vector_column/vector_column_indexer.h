@@ -78,6 +78,9 @@ class VectorColumnIndexer {
 
 
   //! Insert vector
+  using PreparedAdd = core::IndexStreamer::PreparedAdd;
+  Status prepare_insert(const vector_column_params::VectorData &vector_data,
+                        uint32_t doc_id, std::unique_ptr<PreparedAdd> *out);
   Status insert(const vector_column_params::VectorData &vector_data,
                 uint32_t doc_id);
   // TODO: batch insert

@@ -27,7 +27,7 @@ namespace core {
 /*! Flat Streamer
  */
 template <size_t BATCH_SIZE>
-class FlatStreamer : public IndexStreamer {
+class FlatStreamer : public IndexStreamer, public IndexStreamer::DenseWriter {
  public:
   using ContextPointer = IndexStreamer::Context::UPointer;
 
@@ -57,6 +57,11 @@ class FlatStreamer : public IndexStreamer {
   //! Add a vector into index
   int add_impl(uint64_t pkey, const void *query, const IndexQueryMeta &qmeta,
                Context::UPointer &context) override;
+
+  int prepare_add_with_id(uint32_t id, const void *query,
+                          const IndexQueryMeta &qmeta,
+                          Context::Pointer &context,
+                          std::unique_ptr<PreparedAdd> *out) override;
 
   int add_with_id_impl(uint32_t id, const void *query,
                        const IndexQueryMeta &qmeta,

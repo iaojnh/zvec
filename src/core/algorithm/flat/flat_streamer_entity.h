@@ -297,6 +297,10 @@ class FlatStreamerEntity {
     }
   }
 
+  virtual int prepare_add_vector_with_id(
+      uint32_t id, const void *query, uint32_t size,
+      std::unique_ptr<IndexStreamer::PreparedAdd> *out);
+
   virtual int add_vector_with_id(const uint32_t id, const void *query,
                                  const uint32_t element_size);
 
@@ -738,10 +742,14 @@ class FlatStreamerEntity {
                               uint32_t hole_count, size_t vec_size) const;
 
   //! Write a target row and its block header using BufferPool streaming rules.
-  int write_target_and_header(IndexStorage::Segment &segment,
-                              uint32_t block_index, uint32_t slot, uint64_t key,
-                              const void *data, size_t size,
-                              const BlockHeader &header) const;
+  class PreparedVectorAdd;
+  int add_by_id(uint32_t id, const void *query, uint32_t size,
+                PreparedVectorAdd *prepared);
+  int write_target_and_header(
+      IndexStorage::Segment &segment, uint32_t block_index, uint32_t slot,
+      uint64_t key, const void *data, size_t size, const BlockHeader &header,
+      std::unique_ptr<IndexStorage::Segment::PreparedWrite> *prepared =
+          nullptr) const;
 
   //! Add a record to a block
   int add_to_block(const BlockLocation &block, uint64_t key, const void *data,
@@ -1041,6 +1049,10 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
   int close() override;
 
   int add(uint64_t key, const void *vec, size_t size) override;
+  int prepare_add_vector_with_id(
+      uint32_t id, const void *query, uint32_t size,
+      std::unique_ptr<IndexStreamer::PreparedAdd> *out) override;
+
   int add_vector_with_id(uint32_t id, const void *query,
                          uint32_t element_size) override;
 

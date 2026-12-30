@@ -470,10 +470,9 @@ class SegmentImpl : public Segment,
   const std::vector<BlockMeta> &get_persist_block_metas(
       BlockType type, const std::string &col_name = "") const;
 
-  VectorColumnIndexer::Ptr create_vector_indexer(const std::string &field_name,
-                                                 const FieldSchema &field,
-                                                 BlockID block_id,
-                                                 bool is_quantized = false);
+  Result<VectorColumnIndexer::Ptr> create_vector_indexer(
+      const std::string &field_name, const FieldSchema &field, BlockID block_id,
+      bool is_quantized = false);
 
   Result<VectorColumnIndexer::Ptr> merge_vector_indexer(
       const std::string &index_file_path, const FieldSchema &field,
@@ -484,21 +483,26 @@ class SegmentImpl : public Segment,
   template <typename ValueType>
   Status insert_scalar(InvertedColumnIndexer::Ptr &indexer, const Doc &doc,
                        const FieldSchema::Ptr &field);
+  using PendingVectors =
+      ailego::BudgetedVector<std::unique_ptr<VectorColumnIndexer::PreparedAdd>>;
   template <typename ValueType>
   Status insert_vector(VectorColumnIndexer::Ptr &indexer, const Doc &doc,
-                       const FieldSchema::Ptr &field);
+                       const FieldSchema::Ptr &field, PendingVectors *pending);
 
   Status reserve_scalar_write(const Doc &doc,
                               ailego::MemoryReservation &memory) const;
   Status insert_scalar_indexer(Doc &doc);
   Status insert_fts_indexer(Doc &doc);
-  Status insert_vector_indexer(Doc &doc);
+  Status insert_vector_indexer(const Doc &doc,
+                               PendingVectors *pending = nullptr);
   using PendingForward = MemForwardStore::Pending;
   struct PendingWrite {
     PendingForward forward;
+    PendingVectors vectors;
     DeleteStore::PendingAdd deletion;
   };
-  Status prepare_forward(const Doc &doc, PendingForward *prepared);
+  Status prepare_forward(const Doc &doc, PendingWrite *prepared,
+                         size_t wal_bytes = 0);
   Status internal_insert(Doc &doc, uint64_t previous_id,
                          PendingWrite prepared = {});
   Status internal_delete(const Doc &doc, DeleteStore::PendingAdd deletion = {});
@@ -1133,36 +1137,39 @@ Status SegmentImpl::insert_scalar(InvertedColumnIndexer::Ptr &indexer,
 
 template <typename ValueType>
 Status SegmentImpl::insert_vector(VectorColumnIndexer::Ptr &indexer,
-                                  const Doc &doc,
-                                  const FieldSchema::Ptr &field) {
-  auto value = doc.get<ValueType>(field->name());
-  if (value.has_value()) {
+                                  const Doc &doc, const FieldSchema::Ptr &field,
+                                  PendingVectors *pending) {
+  if (doc.has_value(field->name())) {
+    const auto &value = doc.get_ref<ValueType>(field->name());
     vector_column_params::VectorData vector_data;
     if constexpr (std::is_same_v<ValueType,
                                  std::pair<std::vector<uint32_t>,
                                            std::vector<float16_t>>>) {
-      const std::vector<uint32_t> &sparse_indices = value.value().first;
-      const std::vector<float16_t> &sparse_value = value.value().second;
+      const std::vector<uint32_t> &sparse_indices = value.first;
+      const std::vector<float16_t> &sparse_value = value.second;
       vector_data.vector = vector_column_params::SparseVector{
           (uint32_t)sparse_indices.size(), (void *)sparse_indices.data(),
           (void *)sparse_value.data()};
     } else if constexpr (std::is_same_v<ValueType,
                                         std::pair<std::vector<uint32_t>,
                                                   std::vector<float>>>) {
-      const std::vector<uint32_t> &sparse_indices = value.value().first;
-      const std::vector<float> &sparse_value = value.value().second;
+      const std::vector<uint32_t> &sparse_indices = value.first;
+      const std::vector<float> &sparse_value = value.second;
       vector_data.vector = vector_column_params::SparseVector{
           (uint32_t)sparse_indices.size(), (void *)sparse_indices.data(),
           (void *)sparse_value.data()};
     } else {
-      vector_data.vector =
-          vector_column_params::DenseVector{value.value().data()};
+      vector_data.vector = vector_column_params::DenseVector{value.data()};
     }
 
     auto &mem_block_meta = segment_meta_->writing_forward_block().value();
     auto &block_doc_id = mem_block_meta.doc_count_;
 
-    return indexer->insert(vector_data, block_doc_id);
+    if (!pending) return indexer->insert(vector_data, block_doc_id);
+    std::unique_ptr<VectorColumnIndexer::PreparedAdd> write;
+    auto status = indexer->prepare_insert(vector_data, block_doc_id, &write);
+    if (status.ok()) pending->push_back(std::move(write));
+    return status;
   } else {
     LOG_WARN("Field %s not found or is null for doc: %s", field->name().c_str(),
              doc.to_detail_string().c_str());
@@ -1251,8 +1258,13 @@ Status SegmentImpl::insert_scalar_indexer(Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::insert_vector_indexer(Doc &doc) {
+Status SegmentImpl::insert_vector_indexer(const Doc &doc,
+                                          PendingVectors *pending) {
   for (const auto &field : collection_schema_->vector_fields()) {
+    // Only dense buffered writes have a pre-WAL phase. Sparse and mmap
+    // writers still append during apply, exactly once.
+    if (bool(pending) != (!options_.enable_mmap_ && !field->is_sparse_vector()))
+      continue;
     std::vector<VectorColumnIndexer::Ptr> indexers;
     auto m_indexer = get_memory_vector_indexer(field->name());
     if (!m_indexer) {
@@ -1287,38 +1299,45 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
       auto data_type = field->data_type();
       switch (data_type) {
         case DataType::VECTOR_BINARY32:
-          status = insert_vector<std::vector<uint32_t>>(indexer, doc, field);
+          status = insert_vector<std::vector<uint32_t>>(indexer, doc, field,
+                                                        pending);
           break;
         case DataType::VECTOR_BINARY64:
-          status = insert_vector<std::vector<uint64_t>>(indexer, doc, field);
+          status = insert_vector<std::vector<uint64_t>>(indexer, doc, field,
+                                                        pending);
           break;
         case DataType::VECTOR_FP16:
-          status = insert_vector<std::vector<float16_t>>(indexer, doc, field);
+          status = insert_vector<std::vector<float16_t>>(indexer, doc, field,
+                                                         pending);
           break;
         case DataType::VECTOR_FP32:
-          status = insert_vector<std::vector<float>>(indexer, doc, field);
+          status =
+              insert_vector<std::vector<float>>(indexer, doc, field, pending);
           break;
         case DataType::VECTOR_FP64:
-          status = insert_vector<std::vector<double>>(indexer, doc, field);
+          status =
+              insert_vector<std::vector<double>>(indexer, doc, field, pending);
           break;
         // case DataType::VECTOR_INT4:
-        //   status = InsertVector<std::vector<int8_t>>(indexer, doc, field);
-        //   break;
+        //   status = InsertVector<std::vector<int8_t>>(indexer, doc, field,
+        //   pending); break;
         case DataType::VECTOR_INT8:
-          status = insert_vector<std::vector<int8_t>>(indexer, doc, field);
+          status =
+              insert_vector<std::vector<int8_t>>(indexer, doc, field, pending);
           break;
         case DataType::VECTOR_INT16:
-          status = insert_vector<std::vector<int16_t>>(indexer, doc, field);
+          status =
+              insert_vector<std::vector<int16_t>>(indexer, doc, field, pending);
           break;
         case DataType::SPARSE_VECTOR_FP16:
           status = insert_vector<
               std::pair<std::vector<uint32_t>, std::vector<float16_t>>>(
-              indexer, doc, field);
+              indexer, doc, field, pending);
           break;
         case DataType::SPARSE_VECTOR_FP32:
           status = insert_vector<
-              std::pair<std::vector<uint32_t>, std::vector<float>>>(indexer,
-                                                                    doc, field);
+              std::pair<std::vector<uint32_t>, std::vector<float>>>(
+              indexer, doc, field, pending);
           break;
         default:
           status = Status::InvalidArgument(
@@ -1333,8 +1352,8 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::prepare_forward(const Doc &doc,
-                                    PendingForward *prepared) try {
+Status SegmentImpl::prepare_forward(const Doc &doc, PendingWrite *prepared,
+                                    size_t wal_bytes) try {
   if (!memory_store_) {
     auto s = init_memory_forward();
     CHECK_RETURN_STATUS(s);
@@ -1349,8 +1368,24 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
   // seg_mtx_ protects the next ID. Keep the predecessor in the UPDATE WAL.
   auto row = memory_store_->prepare_insert(doc, doc_id_allocator_.load());
   if (!row) return row.error();
-  *prepared = std::move(*row);
-  return Status::OK();
+  prepared->forward = std::move(*row);
+  if (!memory_store_->num_rows() && memory_vector_indexers_.empty()) {
+    const auto &fields = collection_schema_->vector_fields();
+    if (std::none_of(fields.begin(), fields.end(), [](const auto &field) {
+          return !field->is_sparse_vector();
+        }))
+      return Status::OK();
+    // Reject an oversized first row before allocating block IDs or files.
+    // Recheck after staging vectors, since their page pins share this budget.
+    if (wal_bytes) {
+      auto status = memory_store_->check_flush_workspace(
+          prepared->forward.get(), wal_bytes);
+      CHECK_RETURN_STATUS(status);
+    }
+    auto status = init_memory_components();
+    CHECK_RETURN_STATUS(status);
+  }
+  return insert_vector_indexer(doc, &prepared->vectors);
 } catch (const std::bad_alloc &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED,
                 "Insufficient memory for buffered write");
@@ -1366,12 +1401,11 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
         if (!pending) return pending.error();
         prepared.deletion = std::move(*pending);
       }
-      auto s = prepare_forward(doc, &prepared.forward);
+      auto s = prepare_forward(doc, &prepared);
       CHECK_RETURN_STATUS(s);
     }
-    // Admission can leave an empty forward store. Allocate the block IDs
-    // and create vector files only when applying the first WAL write.
-    if (memory_store_->num_rows() == 0) {
+    // Sparse-only and scalar-only schemas keep their existing apply path.
+    if (!memory_store_->num_rows() && memory_vector_indexers_.empty()) {
       auto s = init_memory_components();
       CHECK_RETURN_STATUS(s);
     }
@@ -1416,6 +1450,8 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
   if (!s.ok() && (wal_apply_pending_ || s != Status::AlreadyExists())) {
     return s;
   }
+
+  for (auto &write : prepared.vectors) write->commit();
 
   auto &mem_block = segment_meta_->writing_forward_block().value();
   mem_block.max_doc_id_ = g_doc_id;
@@ -6489,7 +6525,7 @@ Status SegmentImpl::load_vector_index_blocks() {
   return Status::OK();
 }
 
-VectorColumnIndexer::Ptr SegmentImpl::create_vector_indexer(
+Result<VectorColumnIndexer::Ptr> SegmentImpl::create_vector_indexer(
     const std::string &field_name, const FieldSchema &field, BlockID block_id,
     bool is_quantized) {
   std::string index_file_path;
@@ -6513,13 +6549,14 @@ VectorColumnIndexer::Ptr SegmentImpl::create_vector_indexer(
 
   auto vector_indexer =
       std::make_shared<VectorColumnIndexer>(index_file_path, field);
-  vector_column_params::ReadOptions options{true, true};
+  vector_column_params::ReadOptions options{
+      options_.enable_mmap_ || field.is_sparse_vector(), true};
   options.buffered_segment = uses_buffer_storage();
   auto status = vector_indexer->open(options);
   if (!status.ok()) {
     LOG_ERROR("Failed to open vector indexer for field: %s, err: %s",
               field.to_string().c_str(), status.message().c_str());
-    return nullptr;
+    return tl::make_unexpected(status);
   }
   return vector_indexer;
 }
@@ -6557,6 +6594,13 @@ Status SegmentImpl::init_memory_components() {
   AILEGO_DEFER([&]() {
     if (!committed) {
       if (options_.enable_mmap_) memory_store_.reset();
+      // A failed second file must not leave the first one on disk.
+      if (!options_.enable_mmap_) {
+        for (auto &entry : memory_vector_indexers_)
+          (void)entry.second->destroy();
+        for (auto &entry : quant_memory_vector_indexers_)
+          (void)entry.second->destroy();
+      }
       memory_vector_indexers_.clear();
       quant_memory_vector_indexers_.clear();
       memory_vector_block_ids_.clear();
@@ -6606,11 +6650,8 @@ Status SegmentImpl::init_memory_components() {
       const BlockID block_id = static_cast<BlockID>(next_vector_block_id++);
       auto vector_indexer =
           create_vector_indexer(field->name(), normal_field, block_id);
-      if (!vector_indexer) {
-        return Status::InternalError("Create vector column indexer failed: ",
-                                     field->name());
-      }
-      memory_vector_indexers_.insert({field->name(), vector_indexer});
+      if (!vector_indexer) return vector_indexer.error();
+      memory_vector_indexers_.insert({field->name(), *vector_indexer});
     } else {
       // first create normal vector indexer
       FieldSchema normal_field(*field);
@@ -6622,11 +6663,8 @@ Status SegmentImpl::init_memory_components() {
       const BlockID block_id = static_cast<BlockID>(next_vector_block_id++);
       auto vector_indexer =
           create_vector_indexer(field->name(), normal_field, block_id);
-      if (!vector_indexer) {
-        return Status::InternalError("Create vector column indexer failed: ",
-                                     field->name());
-      }
-      memory_vector_indexers_.insert({field->name(), vector_indexer});
+      if (!vector_indexer) return vector_indexer.error();
+      memory_vector_indexers_.insert({field->name(), *vector_indexer});
 
       // Uniform and PQ quantizers require dataset-level training.
       // Until optimize creates that index, retain only the raw writer Flat.
@@ -6647,12 +6685,9 @@ Status SegmentImpl::init_memory_components() {
       auto quant_vector_indexer = create_vector_indexer(
           field->name(), normal_quant_field, quant_block_id, true);
 
-      if (!quant_vector_indexer) {
-        return Status::InternalError("Create vector column indexer failed: ",
-                                     field->name());
-      }
+      if (!quant_vector_indexer) return quant_vector_indexer.error();
       quant_memory_vector_indexers_.insert(
-          {field->name(), quant_vector_indexer});
+          {field->name(), *quant_vector_indexer});
     }
   }
 
@@ -6935,7 +6970,7 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingWrite *prepared) {
       return Status::InvalidArgument("Document exceeds WAL length limit");
     }
     if (stage_forward) {
-      auto s = prepare_forward(doc, &prepared->forward);
+      auto s = prepare_forward(doc, prepared, buf.size());
       CHECK_RETURN_STATUS(s);
       return memory_store_->check_flush_workspace(prepared->forward.get(),
                                                   buf.size());
@@ -7163,8 +7198,8 @@ size_t SegmentImpl::count_writing_vector_block_ids() const {
 
 size_t SegmentImpl::needed_writing_lifecycle_block_ids() const {
   size_t needed = reserved_next_writing_block_id_.has_value() ? 0 : 1;
-  if (!memory_store_ ||
-      (!options_.enable_mmap_ && !memory_store_->num_rows())) {
+  if (!memory_store_ || (!options_.enable_mmap_ && !memory_store_->num_rows() &&
+                         memory_vector_indexers_.empty())) {
     needed += count_writing_vector_block_ids();
   }
   return needed;
