@@ -165,6 +165,9 @@ SQLEngine::~SQLEngine() = default;
 SQLEngineImpl::SQLEngineImpl(zvec::Profiler::Ptr profiler)
     : profiler_(std::move(profiler)) {}
 
+SQLEngineImpl::SQLEngineImpl(zvec::Profiler::Ptr profiler, bool budget_results)
+    : profiler_(std::move(profiler)), budget_results_(budget_results) {}
+
 Result<DocPtrList> SQLEngineImpl::execute(
     CollectionSchema::Ptr collection, SearchQuery query,
     const std::vector<Segment::Ptr> &segments) try {
@@ -208,7 +211,10 @@ Result<DocPtrList> SQLEngineImpl::execute(
   }
   return docs;
 } catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::INTERNAL_ERROR, std::string{}));
+  return tl::make_unexpected(Status(budget_results_
+                                        ? StatusCode::RESOURCE_EXHAUSTED
+                                        : StatusCode::INTERNAL_ERROR,
+                                    std::string{}));
 }
 
 Result<GroupResults> SQLEngineImpl::execute_group_by(

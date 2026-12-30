@@ -61,6 +61,7 @@ Status VectorColumnIndexer::create_proxima_index(
   }
 
   read_options_ = read_options;
+  budget_results_ = !read_options.use_mmap;
   return Status::OK();
 }
 

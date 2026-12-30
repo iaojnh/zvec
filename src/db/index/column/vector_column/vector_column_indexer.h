@@ -127,6 +127,10 @@ class VectorColumnIndexer {
     return index;
   }
 
+  bool budget_results() const {
+    return budget_results_;
+  }
+
   // for ut
  protected:
   VectorColumnIndexer() = default;
@@ -144,6 +148,7 @@ class VectorColumnIndexer {
 
  protected:
   friend ProximaEngineHelper;
+  bool budget_results_{false};
   core_interface::Index::Pointer index;
   FieldSchema field_schema_{};
   std::string index_file_path_{};

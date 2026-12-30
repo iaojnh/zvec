@@ -392,6 +392,7 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
     if (count == 0) {
       return DocPtrList{};
     }
+    QueryResultBudget output(budgeted, output_info, count);
     QueryBuffer<Doc *> doc_ptrs(budgeted, count);
     DocPtrList docs(count);
     for (size_t i = 0; i < count; ++i) {
@@ -400,10 +401,11 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
     }
     auto s = DocMaterializer::materialize_single_segment(
         *segments[0], output_info, rows.values, scores.values.data(),
-        doc_ptrs.values.data());
+        doc_ptrs.values.data(), &output);
     if (!s.ok()) {
       return tl::make_unexpected(s);
     }
+    output.publish(docs);
     return docs;
   }
 
@@ -440,6 +442,7 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
     return DocPtrList{};
   }
 
+  QueryResultBudget output(budgeted, output_info, winners.size());
   QueryBuffer<Doc *> doc_ptrs(budgeted, winners.size());
   QueryBuffer<RowTarget> targets(budgeted);
   targets.reserve(winners.size());
@@ -452,10 +455,11 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
   }
   candidates.release();
   auto ms = DocMaterializer::materialize(segments, output_info, targets.values,
-                                         true, doc_ptrs.values.data());
+                                         true, doc_ptrs.values.data(), &output);
   if (!ms.ok()) {
     return tl::make_unexpected(ms);
   }
+  output.publish(docs);
   return docs;
 } catch (const QueryBufferAllocationError &) {
   return tl::make_unexpected(
@@ -606,18 +610,19 @@ Result<GroupResults> NativeExecutor::execute_group_by(
 
   // Pre-size final GroupResults and materialize winning docs in-place without
   // intermediate shared_ptr<Doc> allocations or moves.
+  const bool budgeted = any_buffered_segment(segments);
+  size_t total_docs = 0;
+  for (const auto &g : groups) total_docs += g.docs.size();
+  QueryResultBudget output(budgeted, *query_info, total_docs);
   GroupResults result;
   result.reserve(groups.size());
-  size_t total_docs = 0;
   for (auto &g : groups) {
-    total_docs += g.docs.size();
     GroupResult gr;
     gr.group_by_value_ = std::move(g.group_id);
     gr.docs_.resize(g.docs.size());
     result.emplace_back(std::move(gr));
   }
 
-  const bool budgeted = any_buffered_segment(segments);
   QueryBuffer<Doc *> out_doc_ptrs(budgeted);
   QueryBuffer<RowTarget> targets(budgeted);
   out_doc_ptrs.reserve(total_docs);
@@ -632,8 +637,9 @@ Result<GroupResults> NativeExecutor::execute_group_by(
     }
   }
 
-  auto ms = DocMaterializer::materialize(segments, *query_info, targets.values,
-                                         true, out_doc_ptrs.values.data());
+  auto ms =
+      DocMaterializer::materialize(segments, *query_info, targets.values, true,
+                                   out_doc_ptrs.values.data(), &output);
   if (!ms.ok()) {
     return tl::make_unexpected(ms);
   }

@@ -557,8 +557,8 @@ Status materialize_scalars_from_table(const arrow::Table &table,
 
 Status fetch_and_materialize_scalars_batched(
     const Segment &segment, const std::vector<std::string> &selected_cols,
-    const QueryInfo &query_info, const std::vector<int> &rows,
-    Doc *const *docs) {
+    const QueryInfo &query_info, const std::vector<int> &rows, Doc *const *docs,
+    QueryResultBudget *budget) {
   const size_t total = rows.size();
   if (total == 0) {
     return Status::OK();
@@ -635,6 +635,7 @@ Status fetch_and_materialize_scalars_batched(
     if (!table) {
       return Status::InternalError("Cannot fetch winning scalar rows");
     }
+    if (budget) budget->reserve_payload(*table);
     auto s = materialize_scalars_from_table(*table, query_info,
                                             ordered_docs + offset, count);
     if (!s.ok()) {
@@ -662,7 +663,8 @@ Status fetch_and_materialize_scalars_batched(
 Status materialize_vectors_for_segment(const Segment &segment,
                                        const QueryInfo &query_info,
                                        const std::vector<int> &rows,
-                                       Doc *const *docs) {
+                                       Doc *const *docs,
+                                       QueryResultBudget *budget) {
   if (!query_info.is_include_vector()) {
     if (!query_info.selected_vector_fields().empty()) {
       return Status::InternalError(
@@ -682,6 +684,8 @@ Status materialize_vectors_for_segment(const Segment &segment,
       if (!fetched) {
         return fetched.error();
       }
+      auto scratch = budget ? budget->reserve_vector(fetched.value())
+                            : ailego::MemoryReservation{};
       auto s = ConvertVectorDataBufferToDocFieldChecked(
           *field.field_schema_ptr, fetched.value(), docs[i]);
       if (!s.ok()) {
@@ -756,8 +760,8 @@ Result<bool> try_materialize_cached(const Segment &segment,
 
 Status materialize_segment_rows(const Segment &segment,
                                 const QueryInfo &query_info,
-                                const std::vector<int> &rows,
-                                Doc *const *docs) {
+                                const std::vector<int> &rows, Doc *const *docs,
+                                QueryResultBudget *budget) {
   if (rows.empty()) {
     return Status::OK();
   }
@@ -782,22 +786,22 @@ Status materialize_segment_rows(const Segment &segment,
     }
     if (!*done) {
       s = fetch_and_materialize_scalars_batched(segment, selected_scalar_cols,
-                                                query_info, rows, docs);
+                                                query_info, rows, docs, budget);
     }
   }
   if (!s.ok()) {
     return s;
   }
-  return materialize_vectors_for_segment(segment, query_info, rows, docs);
+  return materialize_vectors_for_segment(segment, query_info, rows, docs,
+                                         budget);
 }
 
 }  // namespace
 
-Status DocMaterializer::materialize_single_segment(const Segment &segment,
-                                                   const QueryInfo &query_info,
-                                                   const std::vector<int> &rows,
-                                                   const float *scores,
-                                                   Doc *const *out_docs) try {
+Status DocMaterializer::materialize_single_segment(
+    const Segment &segment, const QueryInfo &query_info,
+    const std::vector<int> &rows, const float *scores, Doc *const *out_docs,
+    QueryResultBudget *budget) try {
   if (rows.empty()) {
     return Status::OK();
   }
@@ -806,16 +810,16 @@ Status DocMaterializer::materialize_single_segment(const Segment &segment,
       out_docs[i]->set_score(scores[i]);
     }
   }
-  return materialize_segment_rows(segment, query_info, rows, out_docs);
-} catch (const QueryBufferAllocationError &) {
+  return materialize_segment_rows(segment, query_info, rows, out_docs, budget);
+} catch (const std::bad_alloc &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
 Status DocMaterializer::materialize(const std::vector<Segment::Ptr> &segments,
                                     const QueryInfo &query_info,
                                     const std::vector<RowTarget> &targets,
-                                    bool write_scores,
-                                    Doc *const *out_docs) try {
+                                    bool write_scores, Doc *const *out_docs,
+                                    QueryResultBudget *budget) try {
   if (targets.empty()) {
     return Status::OK();
   }
@@ -848,7 +852,7 @@ Status DocMaterializer::materialize(const std::vector<Segment::Ptr> &segments,
       docs.values.push_back(out_docs[t.out_idx]);
     }
     return materialize_segment_rows(*segments[first_seg], query_info,
-                                    rows.values, docs.values.data());
+                                    rows.values, docs.values.data(), budget);
   }
 
   // Group targets by segment so each segment is accessed once; output order is
@@ -893,15 +897,15 @@ Status DocMaterializer::materialize(const std::vector<Segment::Ptr> &segments,
   seg_to_group.release();
 
   for (const auto &group : groups.values) {
-    auto s =
-        materialize_segment_rows(*segments[group.segment], query_info,
-                                 group.rows.values, group.docs.values.data());
+    auto s = materialize_segment_rows(*segments[group.segment], query_info,
+                                      group.rows.values,
+                                      group.docs.values.data(), budget);
     if (!s.ok()) {
       return s;
     }
   }
   return Status::OK();
-} catch (const QueryBufferAllocationError &) {
+} catch (const std::bad_alloc &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
@@ -911,6 +915,16 @@ Status DocMaterializer::materialize_batch_rows(
     size_t count, DocPtrList *docs) try {
   if (count == 0) {
     return Status::OK();
+  }
+  QueryResultBudget output(segment.uses_buffer_storage(), query_info, count);
+  if (segment.uses_buffer_storage()) {
+    // Filters may select just a few rows from a wide Arrow batch.
+    for (size_t i = 0; i < count;) {
+      size_t end = i + 1;
+      while (end < count && rows[end] == rows[end - 1] + 1) ++end;
+      output.reserve_payload(*batch.Slice(rows[i], end - i));
+      i = end;
+    }
   }
   const size_t start_idx = docs->size();
   docs->resize(start_idx + count);
@@ -1020,7 +1034,7 @@ Status DocMaterializer::materialize_batch_rows(
       local_rows.values[i] = static_cast<int>(base_row + rows[i]);
     }
     auto s = materialize_vectors_for_segment(
-        segment, query_info, local_rows.values, batch_docs.data());
+        segment, query_info, local_rows.values, batch_docs.data(), &output);
     if (!s.ok()) {
       return s;
     }
@@ -1029,8 +1043,9 @@ Status DocMaterializer::materialize_batch_rows(
         "Column not found in output without include_vector: [",
         query_info.selected_vector_fields().front().field_name, "]");
   }
+  output.publish(*docs, start_idx);
   return Status::OK();
-} catch (const QueryBufferAllocationError &) {
+} catch (const std::bad_alloc &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 

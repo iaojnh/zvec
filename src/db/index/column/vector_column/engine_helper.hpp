@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <zvec/ailego/pattern/expected.hpp>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include <zvec/db/doc.h>
@@ -137,7 +138,12 @@ class ProximaEngineHelper {
         // Public Query must retain the general refiner's selection at tied
         // cutoffs. Sorting the compact results cannot recover an omitted ID.
         core_interface::SearchResult result;
-        if (index->search(vector_data, params, &result) != 0) {
+        const int ret = index->search(vector_data, params, &result);
+        if (ret == core::IndexError_NoMemory) {
+          return Status(StatusCode::RESOURCE_EXHAUSTED,
+                        "Refiner exceeds budget");
+        }
+        if (ret != 0) {
           return Status::InternalError("Failed to search vector");
         }
         const size_t count = std::min<size_t>(topk, result.doc_list_.size());
@@ -150,9 +156,14 @@ class ProximaEngineHelper {
           std::fill(output_scores + count, output_scores + topk,
                     std::numeric_limits<float>::quiet_NaN());
         }
-      } else if (index->search_internal_ids(vector_data, params, output_ids,
-                                            output_scores) != 0) {
-        return Status::InternalError("Failed to search vector");
+      } else {
+        const int ret = index->search_internal_ids(vector_data, params,
+                                                   output_ids, output_scores);
+        if (ret == core::IndexError_NoMemory) {
+          return Status(StatusCode::RESOURCE_EXHAUSTED,
+                        "Internal ID search exceeds budget");
+        }
+        if (ret != 0) return Status::InternalError("Failed to search vector");
       }
       return Status::OK();
     };

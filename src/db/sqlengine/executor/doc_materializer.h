@@ -21,10 +21,32 @@
 #include <zvec/db/doc.h>
 #include <zvec/db/status.h>
 #include "db/common/doc_id_buffer.h"
+#include "db/common/read_doc_budget.h"
+#include "db/sqlengine/executor/query_buffer.h"
 #include "db/index/segment/segment.h"
 #include "db/sqlengine/analyzer/query_info.h"
 
 namespace zvec::sqlengine {
+
+// The native executor writes directly into Docs. Admit the output before
+// conversion, then hand each shared Doc its own reservation, as Fetch does.
+class QueryResultBudget : public detail::ReadDocBudget {
+ public:
+  QueryResultBudget(bool buffered, const QueryInfo &info, size_t count) try
+      : ReadDocBudget(buffered) {
+    reserve_rows(count, info.select_item_schema_ptrs().size() +
+                            info.selected_vector_fields().size());
+  } catch (const std::bad_alloc &) {
+    throw QueryBufferAllocationError();
+  }
+
+  void publish(DocPtrList &docs, size_t first = 0) try {
+    for (size_t i = first; i < docs.size(); ++i)
+      docs[i] = retain(std::move(docs[i]));
+  } catch (const std::bad_alloc &) {
+    throw QueryBufferAllocationError();
+  }
+};
 
 struct RowTarget {
   size_t segment{0};
@@ -41,7 +63,8 @@ class DocMaterializer {
   static Status materialize(const std::vector<Segment::Ptr> &segments,
                             const QueryInfo &query_info,
                             const std::vector<RowTarget> &targets,
-                            bool write_scores, Doc *const *out_docs);
+                            bool write_scores, Doc *const *out_docs,
+                            QueryResultBudget *budget = nullptr);
 
   // Materialize winning row targets from a single segment directly into
   // `out_docs[0..rows.size()-1]` (fast path avoiding cross-segment bucketing).
@@ -49,7 +72,8 @@ class DocMaterializer {
                                            const QueryInfo &query_info,
                                            const std::vector<int> &rows,
                                            const float *scores,
-                                           Doc *const *out_docs);
+                                           Doc *const *out_docs,
+                                           QueryResultBudget *budget = nullptr);
 
   // Single-pass materialization for Writing/Parquet scans: writes selected row
   // offsets `rows[0..count-1]` of `batch` directly into newly appended Docs in

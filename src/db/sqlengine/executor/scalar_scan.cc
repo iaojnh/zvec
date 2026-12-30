@@ -49,6 +49,8 @@ Status materialize_rows_into_docs(const Segment &segment,
   if (rows.empty()) {
     return Status::OK();
   }
+  QueryResultBudget output(segment.uses_buffer_storage(), query_info,
+                           rows.size());
   const size_t start = out_docs->size();
   out_docs->resize(start + rows.size());
   QueryBuffer<Doc *> ptrs(segment.uses_buffer_storage(), rows.size());
@@ -57,8 +59,10 @@ Status materialize_rows_into_docs(const Segment &segment,
     ptrs.values[i] = doc.get();
     (*out_docs)[start + i] = std::move(doc);
   }
-  return DocMaterializer::materialize_single_segment(
-      segment, query_info, rows, nullptr, ptrs.values.data());
+  auto status = DocMaterializer::materialize_single_segment(
+      segment, query_info, rows, nullptr, ptrs.values.data(), &output);
+  if (status.ok()) output.publish(*out_docs, start);
+  return status;
 }
 
 // Bounded row collector shared across scalar scan paths.
