@@ -18,10 +18,12 @@
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index.h>
-#include "algorithm/diskann/diskann_read_memory.h"
 #include "algorithm/flat/flat_streamer.h"
+#include "query_memory.h"
 
 namespace zvec::core_interface {
+
+using ailego::AllocationBudget;
 
 namespace {
 
@@ -62,13 +64,14 @@ int Index::search_internal_ids(const VectorData &vector_data,
   }
 
   const size_t topk = search_param->topk;
-  const bool buffered = budget_query();
   if (search_param->refiner_param && !search_param->bf_pks &&
       !search_param->is_linear) {
     const int ret = _search_refine_internal_ids(vector_data, search_param,
                                                 output_ids, output_scores);
     if (ret != core::IndexError_NotImplemented) return ret;
   }
+  const auto budget = query_budget(search_param);
+  const bool buffered = budget.buffers != AllocationBudget::kHeap;
   if (RequiresSearchFallback(search_param)) {
     thread_local SearchResult shared_result;
     // Fetched rows can own charged storage even after the index closes.
@@ -94,42 +97,35 @@ int Index::search_internal_ids(const VectorData &vector_data,
   if (acquired.status() != 0 || !context) return acquired.status();
 
   int ret = _prepare_for_search(vector_data, search_param, context);
-  ailego::BudgetedStringWorkspace transformed;
-  if (buffered && (turbo_quantizer_ || reformer_)) {
-    transformed.reserve(std::max(input_vector_meta_.element_size(),
-                                 streamer_vector_meta_.element_size()));
-  }
+  if (ret != 0) return ret;
+  QueryReservation query_memory;
+  std::string transformed;
+  query_memory.reserve(transformed, transformed_query_size(), budget.buffers);
   const void *query = nullptr;
   core::IndexQueryMeta query_meta;
-  if (ret == 0) {
-    ret = _prepare_dense_query(vector_data, &transformed.value, &query,
-                               &query_meta);
-  }
+  ret = _prepare_dense_query(vector_data, &transformed, &query, &query_meta);
+  if (ret != 0) return ret;
 
   thread_local std::vector<uint64_t> shared_keys;
   thread_local std::vector<float> shared_scores;
-  ailego::MemoryReservation keys_memory, scores_memory;
+  QueryReservation keys_memory, scores_memory;
   std::vector<uint64_t> local_keys;
   std::vector<float> local_scores;
   const bool local = buffered || is_diskann();
   auto &keys = local ? local_keys : shared_keys;
   auto &score_buffer = local ? local_scores : shared_scores;
   auto *scores = output_scores ? &score_buffer : nullptr;
-  if (ret == 0) {
-    if (buffered) {
-      ailego::ReserveVectorCapacity(keys, keys_memory, topk);
-      if (scores) ailego::ReserveVectorCapacity(*scores, scores_memory, topk);
-    }
-    ret = streamer_->search_candidates_impl(query, query_meta, keys, context,
-                                            scores);
-  }
+  keys_memory.reserve(keys, topk, budget.buffers);
+  if (scores) scores_memory.reserve(*scores, topk, budget.buffers);
+  ret = streamer_->search_candidates_impl(query, query_meta, keys, context,
+                                          scores);
   if (ret == 0) {
     const size_t count = std::min(topk, keys.size());
     if (output_scores && scores->size() != keys.size()) {
       ret = core::IndexError_Runtime;
     } else if (output_scores) {
-      ret = _normalize_buffer_scores(vector_data, keys.data(), scores->data(),
-                                     count, is_diskann());
+      ret = normalize_buffer_scores(vector_data, keys.data(), scores->data(),
+                                    count, budget.scores);
     }
     if (ret == 0) {
       for (size_t i = 0; i < count; ++i) {
@@ -143,11 +139,12 @@ int Index::search_internal_ids(const VectorData &vector_data,
       }
     }
   }
-  context->reset();
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
-  if (!query_contexts_ && !budget_query()) throw;
+  if (!query_contexts_ &&
+      query_budget(search_param).buffers == AllocationBudget::kHeap)
+    throw;
   return core::IndexError_NoMemory;
 }
 
@@ -191,36 +188,23 @@ int Index::_search_refine_internal_ids(
   auto &context = acquired.get();
   if (acquired.status() != 0 || !context) return acquired.status();
   int ret = _prepare_for_search(vector_data, search_param, context);
-  if (ret != 0) {
-    context->reset();
-    return ret;
-  }
+  if (ret != 0) return ret;
   const int coarse_topk = _get_coarse_search_topk(search_param);
-  if (coarse_topk < 0) {
-    context->reset();
-    return coarse_topk;
-  }
+  if (coarse_topk < 0) return coarse_topk;
   // Call-local ownership prevents an idle query worker retaining charged
   // candidates or encodings after the index is closed. Keep mmap reuse.
-  const bool buffered = budget_query() || reference->budget_query();
-  thread_local std::string shared_coarse, shared_reference;
+  const auto budget = query_budget(search_param);
+  const bool buffered = budget.buffers != AllocationBudget::kHeap;
+  thread_local std::string shared_coarse;
   thread_local std::vector<uint64_t> shared_keys;
-  ailego::BudgetedStringWorkspace coarse, refined;
-  ailego::MemoryReservation candidate_memory;
+  QueryReservation coarse_memory, candidate_memory;
+  std::string coarse;
   std::vector<uint64_t> local_keys;
   auto &keys = buffered ? local_keys : shared_keys;
-  auto &coarse_query_storage = buffered ? coarse.value : shared_coarse;
-  auto &reference_query_storage = buffered ? refined.value : shared_reference;
-  if (buffered) {
-    ailego::ReserveVectorCapacity(keys, candidate_memory, coarse_topk);
-    if (turbo_quantizer_ || reformer_)
-      coarse.reserve(std::max(input_vector_meta_.element_size(),
-                              streamer_vector_meta_.element_size()));
-    if (reference->turbo_quantizer_ || reference->reformer_)
-      refined.reserve(
-          std::max(reference->input_vector_meta_.element_size(),
-                   reference->streamer_vector_meta_.element_size()));
-  }
+  auto &coarse_query_storage = buffered ? coarse : shared_coarse;
+  candidate_memory.reserve(keys, coarse_topk, budget.buffers);
+  coarse_memory.reserve(coarse_query_storage, transformed_query_size(),
+                        budget.buffers);
   context->set_topk(coarse_topk);
   context->set_fetch_vector(false);
   const void *query = nullptr;
@@ -231,87 +215,84 @@ int Index::_search_refine_internal_ids(
     ret =
         _execute_dense_search(query, query_meta, search_param, context, &keys);
   }
-  if (ret == 0) {
-    auto &reference_context = reference->acquire_context();
-    if (!reference_context) {
-      ret = core::IndexError_Runtime;
-    } else {
-      // Pooled Flat contexts may have served a different query/index. The
-      // radius is applied to coarse candidates, not the reference metric.
-      reference_context->set_fetch_vector(false);
-      reference_context->reset_filter();
-      reference_context->reset_threshold();
-      _set_group_by_on_context(search_param, reference_context);
-      ret = reference->_prepare_dense_query(
-          vector_data, &reference_query_storage, &query, &query_meta);
-      if (ret == 0) {
-        const size_t topk = search_param->topk;
-        int fast_status = core::IndexError_NotImplemented;
-        auto run_fast = [&](int64_t *ids, float *scores) {
-          fast_status = flat->search_by_p_keys_fast(
-              query, keys, ids, scores, topk, query_meta, reference_context);
-          if (fast_status != 0 || !scores) return fast_status;
-          return reference->_normalize_buffer_scores(vector_data, ids, scores,
-                                                     topk, is_diskann());
-        };
-        if (buffered && output_scores && reference->reformer_ &&
-            keys.size() >= topk) {
-          // Normalize before publishing. A rejected normalization buffer must
-          // not expose a mix of new IDs and stale scores to the caller.
-          ailego::BudgetedVector<int64_t> ids(topk);
-          ailego::BudgetedVector<float> scores(topk);
-          ret = run_fast(ids.data(), scores.data());
-          if (ret == 0) {
-            std::copy(ids.begin(), ids.end(), output_ids);
-            std::copy(scores.begin(), scores.end(), output_scores);
-          }
-        } else if (is_diskann() && output_scores && reference->reformer_ &&
-                   keys.size() >= topk) {
-          // A reformer can fail after the fast path has produced its scores.
-          core::DiskAnnReadVector<int64_t> ids;
-          core::DiskAnnReadVector<float> scores;
-          try {
-            ids.resize(topk);
-            scores.resize(topk);
-          } catch (const std::bad_alloc &) {
-            // The existing refiner fallback can publish its result directly.
-          }
-          if (ids.size() == topk && scores.size() == topk) {
-            ret = run_fast(ids.data(), scores.data());
-            if (ret == 0) {
-              std::copy(ids.begin(), ids.end(), output_ids);
-              std::copy(scores.begin(), scores.end(), output_scores);
-            }
-          }
-        } else {
-          ret = run_fast(output_ids, output_scores);
-        }
-        if (fast_status == core::IndexError_NotImplemented) {
-          // The coarse search has already completed. Reuse its candidates
-          // with the ordinary refiner instead of repeating the entire search.
-          reference_context->reset();
-          std::vector<std::vector<uint64_t>> candidates(1);
-          candidates[0].swap(keys);
-          ailego::MemoryReservation fallback_memory;
-          if (buffered) {
-            fallback_memory.add_array(topk, sizeof(core::IndexDocument));
-          }
-          thread_local SearchResult shared_result;
-          SearchResult local_result;
-          auto &result = buffered ? local_result : shared_result;
-          ret = reference->_refine_dense_candidates(vector_data, search_param,
-                                                    candidates, &result);
-          candidates[0].swap(keys);
-          if (ret == 0) {
-            CopySearchResult(result, search_param->topk, output_ids,
-                             output_scores);
-          }
+  if (ret != 0) return ret;
+  const size_t topk = search_param->topk;
+  int fast_status = core::IndexError_NotImplemented;
+  {
+    // Release the fast path's context and query storage before the fallback
+    // acquires the same Flat slot and prepares its own query.
+    QueryContext acquired_reference(*reference);
+    auto &reference_context = acquired_reference.get();
+    if (acquired_reference.status() != 0 || !reference_context)
+      return acquired_reference.status();
+    // Pooled Flat contexts may have served a different query/index. The
+    // radius is applied to coarse candidates, not the reference metric.
+    reference_context->set_fetch_vector(false);
+    reference_context->reset_filter();
+    reference_context->reset_threshold();
+    _set_group_by_on_context(search_param, reference_context);
+    thread_local std::string shared_reference;
+    QueryReservation reference_memory;
+    std::string refined;
+    auto &reference_query_storage = buffered ? refined : shared_reference;
+    reference_memory.reserve(reference_query_storage,
+                             reference->transformed_query_size(),
+                             budget.buffers);
+    ret = reference->_prepare_dense_query(vector_data, &reference_query_storage,
+                                          &query, &query_meta);
+    if (ret != 0) return ret;
+    auto run_fast = [&](int64_t *ids, float *scores) {
+      fast_status = flat->search_by_p_keys_fast(query, keys, ids, scores, topk,
+                                                query_meta, reference_context);
+      if (fast_status != 0 || !scores) return fast_status;
+      return reference->normalize_buffer_scores(vector_data, ids, scores, topk,
+                                                budget.scores);
+    };
+    if (budget.scores != AllocationBudget::kHeap && output_scores &&
+        reference->reformer_ && keys.size() >= topk) {
+      // Normalize before publishing. A rejected normalization buffer must
+      // not expose a mix of new IDs and stale scores to the caller.
+      ailego::ConditionalBudgetedVector<int64_t> ids{
+          ailego::ConditionalBudgetedAllocator<int64_t>(budget.scores)};
+      ailego::ConditionalBudgetedVector<float> scores{
+          ailego::ConditionalBudgetedAllocator<float>(budget.scores)};
+      try {
+        ids.resize(topk);
+        scores.resize(topk);
+      } catch (const std::bad_alloc &) {
+        if (budget.scores != AllocationBudget::kProcess) throw;
+        // The existing refiner fallback can publish its result directly.
+      }
+      if (ids.size() == topk && scores.size() == topk) {
+        ret = run_fast(ids.data(), scores.data());
+        if (ret == 0) {
+          std::copy(ids.begin(), ids.end(), output_ids);
+          std::copy(scores.begin(), scores.end(), output_scores);
         }
       }
-      reference_context->reset();
+    } else {
+      ret = run_fast(output_ids, output_scores);
+    }
+    acquired_reference.keep_on_success(fast_status == 0 ? ret : fast_status);
+  }
+  if (fast_status == core::IndexError_NotImplemented) {
+    // The coarse search has already completed. Reuse its candidates
+    // with the ordinary refiner instead of repeating the entire search.
+    std::vector<std::vector<uint64_t>> candidates(1);
+    ResultReservation fallback_memory(budget.buffers);
+    fallback_memory.reserve(topk);
+    candidates[0].swap(keys);
+    thread_local SearchResult shared_result;
+    SearchResult local_result;
+    auto &result = buffered ? local_result : shared_result;
+    ret = reference->refine_dense_candidates(vector_data, search_param,
+                                             candidates, &result,
+                                             budget.buffers);
+    candidates[0].swap(keys);
+    if (ret == 0) {
+      CopySearchResult(result, search_param->topk, output_ids, output_scores);
     }
   }
-  context->reset();
   acquired.keep_on_success(ret);
   return ret;
 }
@@ -320,6 +301,23 @@ template <typename Id>
 int Index::_normalize_buffer_scores(const VectorData &vector_data,
                                     const Id *output_ids, float *output_scores,
                                     size_t count, bool process_rss) {
+  return normalize_buffer_scores(
+      vector_data, output_ids, output_scores, count,
+      process_rss ? AllocationBudget::kProcess : query_budget(nullptr).buffers);
+}
+
+// Preserve the two existing protected C++ entry points for derived indexes.
+template int Index::_normalize_buffer_scores(const VectorData &,
+                                             const int64_t *, float *, size_t,
+                                             bool);
+template int Index::_normalize_buffer_scores(const VectorData &,
+                                             const uint64_t *, float *, size_t,
+                                             bool);
+
+template <typename Id>
+int Index::normalize_buffer_scores(const VectorData &vector_data,
+                                   const Id *output_ids, float *output_scores,
+                                   size_t count, AllocationBudget budget) {
   if (!output_scores || count == 0) return 0;
   if (metric_ && metric_->support_normalize()) {
     for (size_t i = 0; i < count; ++i) {
@@ -335,15 +333,10 @@ int Index::_normalize_buffer_scores(const VectorData &vector_data,
   if (!std::holds_alternative<DenseVector>(vector_data.vector)) {
     return core::IndexError_Runtime;
   }
-  core::DiskAnnReadReservation normalization_memory;
-  ailego::MemoryReservation workspace;
+  QueryReservation normalization_memory;
   core::IndexDocumentList documents;
-  if (budget_query())
-    ailego::ReserveVectorCapacity(documents, workspace, count);
-  else if (process_rss)
-    normalization_memory.reserve(documents, count);
-  else
-    documents.reserve(count);
+  normalization_memory.reserve(documents, count, budget);
+  if (budget == AllocationBudget::kHeap) documents.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     documents.emplace_back(static_cast<uint64_t>(output_ids[i]),
                            output_scores[i]);

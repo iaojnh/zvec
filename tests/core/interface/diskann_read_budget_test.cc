@@ -368,6 +368,49 @@ TEST_P(DiskAnnReadBudgetTest, SearchAndFetchWith4095ByteCache) {
   ASSERT_EQ(0, index->close());
 }
 
+TEST_P(DiskAnnReadBudgetTest, CompactResultsCanExceedPageCache) {
+  const auto path = (directory_ / "compact.index").string();
+  const auto param = parameters(false);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317, 1024));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(4095));
+  auto &rss = ailego::MemoryLimitPool::get_instance();
+  ASSERT_TRUE(rss.configure_process_rss_limit(kHighRss));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_TRUE(index);
+  ASSERT_EQ(0, index->open(path, {GetParam(), false, true}));
+  const VectorData input{DenseVector{rows.data()}};
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->list_size = kDocs;
+  // Even just the keys exceed the page cache. The read fits in RSS.
+  query->topk = kDocs;
+  SearchResult expected;
+  ASSERT_EQ(0, index->search(input, query, &expected));
+  ASSERT_EQ(query->topk, expected.doc_list_.size());
+  std::vector<int64_t> ids(query->topk, -2);
+  std::vector<float> scores(query->topk, -1);
+  ASSERT_TRUE(rss.configure_process_rss_limit(1));
+  EXPECT_EQ(
+      core::IndexError_NoMemory,
+      index->search_internal_ids(input, query, ids.data(), scores.data()));
+  EXPECT_EQ(-2, ids.front());
+  EXPECT_EQ(-1, scores.front());
+  ASSERT_TRUE(rss.configure_process_rss_limit(kHighRss));
+  ASSERT_EQ(
+      0, index->search_internal_ids(input, query, ids.data(), scores.data()));
+  for (size_t i = 0; i < ids.size(); ++i) {
+    EXPECT_EQ(expected.doc_list_[i].key(), static_cast<uint64_t>(ids[i]));
+    EXPECT_FLOAT_EQ(expected.doc_list_[i].score(), scores[i]);
+  }
+  std::fill(ids.begin(), ids.end(), -2);
+  ASSERT_EQ(0, index->search_internal_ids(input, query, ids.data(), nullptr));
+  for (size_t i = 0; i < ids.size(); ++i) {
+    EXPECT_EQ(expected.doc_list_[i].key(), static_cast<uint64_t>(ids[i]));
+  }
+  EXPECT_EQ(0u, rss.stats().page_used);
+  ASSERT_EQ(0, index->close());
+}
+
 TEST(DiskAnnVisitBitmapBudgetTest, RejectsAndRetriesWith4095ByteCache) {
   auto &payload = ailego::PoolPayloadBudget::get_instance();
   auto &rss = ailego::MemoryLimitPool::get_instance();

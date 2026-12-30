@@ -305,7 +305,22 @@ class ZVEC_CORE_API Index {
  private:
   bool restore_before_open_{false};
 
-  bool budget_query() const;
+  struct QueryBudget {
+    ailego::AllocationBudget buffers;
+    ailego::AllocationBudget scores;
+  };
+  QueryBudget query_budget(
+      const BaseIndexQueryParam::Pointer &search_param) const;
+  size_t transformed_query_size() const;
+  template <typename Id>
+  int normalize_buffer_scores(const VectorData &query, const Id *ids,
+                              float *scores, size_t count,
+                              ailego::AllocationBudget budget);
+  int refine_dense_candidates(const VectorData &query,
+                              const BaseIndexQueryParam::Pointer &search_param,
+                              const std::vector<std::vector<uint64_t>> &keys,
+                              SearchResult *result,
+                              ailego::AllocationBudget budget);
 
   bool is_diskann() const {
     return param_.index_type == IndexType::kDiskAnn;
