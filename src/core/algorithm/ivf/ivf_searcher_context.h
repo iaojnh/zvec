@@ -61,6 +61,12 @@ class IVFSearcherContext : public IndexSearcher::Context {
     return &results_[idx];
   }
 
+  // Index::search moves the list out of this context. Transfer its charge
+  // at the same time, leaving the heap reservation here until reset().
+  ailego::MemoryReservation take_result_memory(size_t count) {
+    return result_memory_.take(count * sizeof(IndexDocument));
+  }
+
   inline IndexDocumentHeap *result_heap() {
     return &result_heap_;
   }

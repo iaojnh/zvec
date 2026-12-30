@@ -14,6 +14,7 @@
 
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <zvec/db/config.h>
 #include <zvec/db/status.h>
 #include "db/common/constants.h"
@@ -30,10 +31,14 @@ static void ExitLogHandler() {
   LogUtil::Shutdown();
 }
 
+uint64_t GlobalConfig::ConfigData::effective_memory_limit_bytes()
+    const noexcept {
+  if (memory_limit_bytes != kAutoMemoryLimit) return memory_limit_bytes;
+  return CgroupUtil::get_memory_limit() * DEFAULT_MEMORY_LIMIT_RATIO;
+}
+
 GlobalConfig::ConfigData::ConfigData()
-    : memory_limit_bytes(CgroupUtil::get_memory_limit() *
-                         DEFAULT_MEMORY_LIMIT_RATIO),
-      log_config(std::make_shared<ConsoleLogConfig>()),
+    : log_config(std::make_shared<ConsoleLogConfig>()),
       query_thread_count(CgroupUtil::get_cpu_limit()),
       query_thread_binding(false),
       invert_to_forward_scan_ratio(0.9),
@@ -43,12 +48,13 @@ GlobalConfig::ConfigData::ConfigData()
       optimize_thread_binding(false) {}
 
 Status GlobalConfig::validate(const ConfigData &config) const {
-  if (config.memory_limit_bytes < MIN_MEMORY_LIMIT_BYTES) {
+  const auto limit = config.effective_memory_limit_bytes();
+  if (limit < MIN_MEMORY_LIMIT_BYTES) {
     return Status::InvalidArgument("memory_limit_bytes must be greater than ",
                                    MIN_MEMORY_LIMIT_BYTES);
   }
 
-  if (config.memory_limit_bytes > CgroupUtil::get_memory_limit()) {
+  if (limit > CgroupUtil::get_memory_limit()) {
     return Status::InvalidArgument("memory_limit_bytes must be less than ",
                                    CgroupUtil::get_memory_limit());
   }
@@ -117,15 +123,27 @@ Status GlobalConfig::validate(const ConfigData &config) const {
 }
 
 Status GlobalConfig::initialize(const ConfigData &config) {
-  // Use atomic compare-exchange to ensure only one initialization
-  bool expected = false;
-  if (!initialized_.compare_exchange_strong(expected, true)) {
+  // Publish success only after the shared budget is ready. A failed attempt
+  // must not let later callers bypass validation or resource initialization.
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  const bool explicit_limit =
+      config.memory_limit_bytes != ConfigData::kAutoMemoryLimit;
+  if (initialized_.load()) {
+    if (explicit_limit &&
+        config.memory_limit_bytes != config_.memory_limit_bytes) {
+      return Status::InvalidArgument(
+          "Memory limit cannot change after initialization");
+    }
     return Status::OK();
   }
 
   auto s = validate(config);
   CHECK_RETURN_STATUS(s);
 
+  s = GlobalResource::Instance().initialize_memory(
+      config.effective_memory_limit_bytes(), explicit_limit);
+  CHECK_RETURN_STATUS(s);
   config_ = config;
 
   s = LogUtil::Init(log_dir(), log_file_basename(), int(log_level()),
@@ -138,11 +156,12 @@ Status GlobalConfig::initialize(const ConfigData &config) {
   }
 
   GlobalResource::Instance().initialize();
+  initialized_.store(true);
   return Status::OK();
 }
 
 uint64_t GlobalConfig::memory_limit_bytes() const noexcept {
-  return config_.memory_limit_bytes;
+  return config_.effective_memory_limit_bytes();
 }
 
 FACTORY_REGISTER_LOGGER(AppendLogger);

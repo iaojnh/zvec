@@ -53,6 +53,7 @@
 #include <gtest/gtest.h>
 #include <magic_enum/magic_enum.hpp>
 #include <rocksdb/db.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
@@ -65,6 +66,7 @@
 #include "db/index/storage/wal/local_wal_file.h"
 #include "index/utils/utils.h"
 #include "zvec/ailego/utility/float_helper.h"
+#include "zvec/db/config.h"
 #include "zvec/db/doc.h"
 #include "zvec/db/index_params.h"
 #include "zvec/db/options.h"
@@ -74,7 +76,6 @@
 #include "zvec/db/schema.h"
 #include "zvec/db/status.h"
 #include "zvec/db/type.h"
-#include "../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec;
 using namespace zvec::test;
@@ -84,8 +85,6 @@ std::string col_path = "test_collection";
 class CollectionTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    ::zvec::ailego::PoolPayloadBudget::get_instance().init(2 * 1024ll * 1024ll *
-                                                           1024ll);
     FileHelper::RemoveDirectory(col_path);
   }
 
@@ -216,6 +215,82 @@ class DirectoryWriteBlockerForTest {
   bool enabled_{false};
   std::string skip_reason_;
 };
+
+TEST_F(CollectionTest, StorageModeFollowsOpenCollectionsAndManifest) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto schema = make_schema();
+  const CollectionOptions mmap{false, true};
+  const CollectionOptions buffered{false, false};
+  auto first = Collection::CreateAndOpen(col_path, schema, mmap);
+  ASSERT_TRUE(first.has_value()) << first.error().message();
+  EXPECT_EQ(0u, pool.process_rss_limit());
+  auto conflict = Collection::CreateAndOpen("demo", schema, buffered);
+  ASSERT_FALSE(conflict.has_value());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION, conflict.error().code());
+  EXPECT_FALSE(std::filesystem::exists("demo"));
+  ASSERT_TRUE(first.value()->close().ok());
+
+  auto second = Collection::CreateAndOpen("demo", schema, buffered);
+  ASSERT_TRUE(second.has_value()) << second.error().message();
+  EXPECT_EQ(GlobalConfig::Instance().memory_limit_bytes(), pool.capacity());
+  EXPECT_EQ(pool.capacity(), pool.process_rss_limit());
+  // The stored mmap mode wins even when the caller requests BufferPool.
+  auto blocked = Collection::Open(col_path, CollectionOptions{true, false});
+  ASSERT_FALSE(blocked.has_value());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION, blocked.error().code());
+  ASSERT_TRUE(second.value()->close().ok());
+  EXPECT_EQ(0u, pool.process_rss_limit());
+
+  // Reopening BufferPool with the default mmap option also uses the manifest.
+  auto reader = Collection::Open("demo", CollectionOptions{true, true});
+  ASSERT_TRUE(reader.has_value()) << reader.error().message();
+  EXPECT_EQ(pool.capacity(), pool.process_rss_limit());
+  reader.value().reset();
+  EXPECT_EQ(0u, pool.process_rss_limit());
+  auto reopened = Collection::Open(col_path, buffered);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  EXPECT_EQ(0u, pool.process_rss_limit());
+}
+
+TEST_F(CollectionTest, FailedRecoveryReleasesStorageMode) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  auto schema = make_schema();
+  auto created = Collection::CreateAndOpen(col_path, schema, {false, false});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  ASSERT_TRUE(created.value()->close().ok());
+  // Fail after the manifest has selected BufferPool.
+  ASSERT_TRUE(
+      FileHelper::RemoveDirectory(FileHelper::MakeSegmentPath(col_path, 0)));
+  auto failed = Collection::Open(col_path, {true, true});
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(0u, pool.process_rss_limit());
+  auto mmap = Collection::CreateAndOpen("demo", schema, {false, true});
+  ASSERT_TRUE(mmap.has_value()) << mmap.error().message();
+}
+
+TEST_F(CollectionTest, ConcurrentOpenAdmitsOnlyOneStorageMode) {
+  auto schema = make_schema();
+  std::atomic<int> ready{0};
+  Collection::Ptr opened[2];
+  auto run = [&](int i) {
+    ++ready;
+    while (ready.load() != 2) std::this_thread::yield();
+    auto result = Collection::CreateAndOpen(i ? "demo" : col_path, schema,
+                                            {false, i != 0});
+    if (result.has_value()) {
+      opened[i] = std::move(result.value());
+    } else {
+      EXPECT_EQ(StatusCode::FAILED_PRECONDITION, result.error().code());
+    }
+  };
+  std::thread first(run, 0);
+  std::thread second(run, 1);
+  first.join();
+  second.join();
+  EXPECT_NE(opened[0] != nullptr, opened[1] != nullptr);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  EXPECT_EQ(opened[0] ? pool.capacity() : 0u, pool.process_rss_limit());
+}
 
 TEST_F(CollectionTest, Feature_CreateAndOpen_General) {
   auto func = [&](bool enable_mmap) {
@@ -971,7 +1046,7 @@ TEST_F(CollectionTest, Feature_Insert_General) {
   }
 }
 
-TEST_F(CollectionTest, OptimizeBudgetsNullBitmapBeforeFirstFlush) {
+TEST_F(CollectionTest, OptimizeBudgetsNullBitmapBeforeSeal) {
   options_ = CollectionOptions{false, false, DEFAULT_MAX_BUFFER_SIZE};
   auto schema = make_schema("inverted_null_budget");
   ASSERT_TRUE(schema
@@ -989,7 +1064,11 @@ TEST_F(CollectionTest, OptimizeBudgetsNullBitmapBeforeFirstFlush) {
   }
   ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), docs.size()));
 
-  // The first flush serializes 512 alternating NULLs before seal() runs.
+  // Drain the Parquet writer before applying pressure. A delete-only WAL
+  // still forces the inverted bitmap flush before seal(), with no new batch
+  // to encode first. Delete a non-null row to keep all 512 NULLs.
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->delete_({"1"}), 1));
   auto &pool = ailego::MemoryLimitPool::get_instance();
   for (int i = 0; i < 4; ++i) {
     ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);

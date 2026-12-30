@@ -7043,11 +7043,26 @@ Status SegmentImpl::finish_memory_components(
     }
   };
 
+  // The writer has been flushed. Stage a separate reader so old blocks do
+  // not keep writable page locks and writeback buffers. Keep the live writer
+  // intact until every reader (including quantized copies) can be published.
+  auto persisted_indexer = [this](const VectorColumnIndexer::Ptr &writer)
+      -> Result<VectorColumnIndexer::Ptr> {
+    if (options_.enable_mmap_ || writer->field_schema().is_sparse_vector())
+      return writer;
+    auto reader = std::make_shared<VectorColumnIndexer>(
+        writer->index_file_path(), writer->field_schema());
+    auto status = reader->open(vector_column_params::ReadOptions{
+        /*use_mmap=*/false, /*create_new=*/false, /*read_only=*/true});
+    if (!status.ok()) return tl::make_unexpected(status);
+    return reader;
+  };
+
   using VectorIndexerMap =
       std::unordered_map<std::string, std::vector<VectorColumnIndexer::Ptr>>;
   std::optional<VectorIndexerMap> staged_vector_indexers;
   std::vector<std::pair<std::vector<VectorColumnIndexer::Ptr> *,
-                        VectorColumnIndexer::Ptr *>>
+                        VectorColumnIndexer::Ptr>>
       vector_targets;
   bool need_staged_vectors = false;
   for (const auto &[column_name, _] : memory_vector_indexers_) {
@@ -7069,18 +7084,20 @@ Status SegmentImpl::finish_memory_components(
                                             block.max_doc_id_,
                                             block.doc_count_,
                                             {column_name}});
+    auto reader = persisted_indexer(indexer);
+    if (!reader) return reader.error();
     if (staged_vector_indexers) {
-      (*staged_vector_indexers)[column_name].push_back(indexer);
+      (*staged_vector_indexers)[column_name].push_back(std::move(*reader));
     } else {
       auto &vec = vector_indexers_.find(column_name)->second;
       reserve_one(vec);
-      vector_targets.emplace_back(&vec, &indexer);
+      vector_targets.emplace_back(&vec, std::move(*reader));
     }
   }
 
   std::optional<VectorIndexerMap> staged_quant_vector_indexers;
   std::vector<std::pair<std::vector<VectorColumnIndexer::Ptr> *,
-                        VectorColumnIndexer::Ptr *>>
+                        VectorColumnIndexer::Ptr>>
       quant_targets;
   bool need_staged_quant = false;
   for (const auto &[column_name, _] : quant_memory_vector_indexers_) {
@@ -7103,12 +7120,15 @@ Status SegmentImpl::finish_memory_components(
                                             block.max_doc_id_,
                                             block.doc_count_,
                                             {column_name}});
+    auto reader = persisted_indexer(indexer);
+    if (!reader) return reader.error();
     if (staged_quant_vector_indexers) {
-      (*staged_quant_vector_indexers)[column_name].push_back(indexer);
+      (*staged_quant_vector_indexers)[column_name].push_back(
+          std::move(*reader));
     } else {
       auto &vec = quant_vector_indexers_.find(column_name)->second;
       reserve_one(vec);
-      quant_targets.emplace_back(&vec, &indexer);
+      quant_targets.emplace_back(&vec, std::move(*reader));
     }
   }
 
@@ -7133,14 +7153,14 @@ Status SegmentImpl::finish_memory_components(
     vector_indexers_.swap(*staged_vector_indexers);
   } else {
     for (auto &[vec, indexer] : vector_targets) {
-      vec->push_back(std::move(*indexer));
+      vec->push_back(std::move(indexer));
     }
   }
   if (staged_quant_vector_indexers) {
     quant_vector_indexers_.swap(*staged_quant_vector_indexers);
   } else {
     for (auto &[vec, indexer] : quant_targets) {
-      vec->push_back(std::move(*indexer));
+      vec->push_back(std::move(indexer));
     }
   }
 

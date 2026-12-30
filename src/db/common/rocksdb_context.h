@@ -141,8 +141,8 @@ struct RocksdbContext {
   Status validate_and_set_db_path(const std::string &db_path,
                                   bool should_exist);
 
-  void prepare_options(std::shared_ptr<rocksdb::MergeOperator> merge_op,
-                       bool read_only);
+  Status prepare_options(std::shared_ptr<rocksdb::MergeOperator> merge_op,
+                         bool read_only);
 
   Status flush_unlocked();
 

@@ -440,6 +440,18 @@ Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
     VectorIndexResults *vector_index_results =
         dynamic_cast<VectorIndexResults *>(index_results.get());
     if (vector_index_results != nullptr) {
+      // A single ranked block with segment-local IDs needs no translation
+      // or merge. Keep the original result and its payload reservations.
+      if (buffered && indexers_.size() == 1 && block_offsets_[i] == 0 &&
+          vector_index_results->docs().size() <= query_params.topk &&
+          std::is_sorted(vector_index_results->docs().begin(),
+                         vector_index_results->docs().end(),
+                         [&](const auto &lhs, const auto &rhs) {
+                           return IsBetterScore(metric_type_, lhs.score(),
+                                                rhs.score());
+                         })) {
+        return result;
+      }
       vector_results.add_block(block_offsets_[i], vector_index_results);
     }
   }

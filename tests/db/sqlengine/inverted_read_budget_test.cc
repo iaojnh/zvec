@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
+#include "db/common/global_resource.h"
 #include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/planner/invert_search.h"
 #include "tests/test_util.h"
@@ -31,7 +32,11 @@ class PostingSegment : public MockSegment {
 class InvertedReadBudgetTest : public testing::Test {
  protected:
   void SetUp() override {
-    ASSERT_EQ(0, pool.init(16u << 20));
+    // Leave space for the long term and reversed term in the shared cache.
+    // The tests below still reduce workspace to the same byte thresholds.
+    ASSERT_TRUE(GlobalResource::Instance().initialize_memory(64u << 20).ok());
+    // The RocksDB cache is reserved once for the lifetime of this process.
+    baseline = pool.external_used();
     test_util::RemoveTestPath(path);
     const FieldSchema field{"tags", DataType::ARRAY_STRING, true,
                             std::make_shared<InvertIndexParams>()};
@@ -48,8 +53,7 @@ class InvertedReadBudgetTest : public testing::Test {
   void TearDown() override {
     segment.reset();
     test_util::RemoveTestPath(path);
-    EXPECT_EQ(0u, pool.external_used());
-    EXPECT_EQ(0, pool.init(0));
+    EXPECT_EQ(baseline, pool.external_used());
   }
 
   QueryNode::Ptr condition(QueryNodeOp op, std::vector<std::string> values,
@@ -69,6 +73,7 @@ class InvertedReadBudgetTest : public testing::Test {
   }
 
   const std::string path{"./inverted_read_budget"};
+  size_t baseline{0};
   ailego::MemoryLimitPool &pool = ailego::MemoryLimitPool::get_instance();
   std::shared_ptr<PostingSegment> segment = std::make_shared<PostingSegment>();
 };
@@ -80,7 +85,7 @@ TEST_F(InvertedReadBudgetTest, RetainsChargeThroughFilterAndIterator) {
   ASSERT_TRUE(result);
   ASSERT_EQ(2u, (*result)->count());
   const size_t bytes = pool.external_used();
-  ASSERT_GT(bytes, 0u);
+  ASSERT_GT(bytes, baseline);
   auto filter = (*result)->make_filter();
   auto iter = (*result)->create_iterator();
   result->reset();
@@ -92,7 +97,7 @@ TEST_F(InvertedReadBudgetTest, RetainsChargeThroughFilterAndIterator) {
   ASSERT_TRUE(iter->valid());
   EXPECT_EQ(0u, iter->doc_id());
   iter.reset();
-  EXPECT_EQ(0u, pool.external_used());
+  EXPECT_EQ(baseline, pool.external_used());
 }
 
 TEST_F(InvertedReadBudgetTest, MissingTermsAndNegationOnSealedIndex) {
@@ -125,7 +130,7 @@ TEST_F(InvertedReadBudgetTest, PressurePropagatesAndRetrySucceeds) {
     ailego::MemoryReservation pressure;
     pressure.add(pool.available() - 1024);
     const auto before = pool.external_used();
-    DocFilter filter(segment, info, nullptr, nullptr);
+    DocFilter filter(segment, info, nullptr, ForwardFilterMode::kNone);
     EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, filter.compute_filter().code());
     EXPECT_EQ(before, pool.external_used());
     segment->buffered = false;
@@ -196,7 +201,7 @@ TEST_F(InvertedReadBudgetTest, LongStringLookupsBudgetTemporaryKeys) {
     // IN streams lookups, so one additional key must suffice for both terms.
     pressure.retain_at_most(pressure.bytes() - length);
     auto retry = search.exec_invert_cond_tree(cond.get());
-    ASSERT_TRUE(retry);
+    ASSERT_TRUE(retry) << retry.error().message();
     EXPECT_EQ(1u, (*retry)->count());
     EXPECT_TRUE((*retry)->contains(0));
   }
@@ -224,7 +229,7 @@ TEST_F(InvertedReadBudgetTest, CompoundConditionReleasesBothSidesOnFailure) {
   expr->set_right(condition(QueryNodeOp::Q_CONTAIN_ANY, {"a"}));
   auto one = search.exec_invert_cond_tree(left.get());
   ASSERT_TRUE(one);
-  const size_t retained = pool.external_used();
+  const size_t retained = pool.external_used() - baseline;
   ASSERT_GT(retained, 0u);
   one->reset();
   {
@@ -240,7 +245,7 @@ TEST_F(InvertedReadBudgetTest, CompoundConditionReleasesBothSidesOnFailure) {
   auto result = search.exec_invert_cond_tree(expr.get());
   ASSERT_TRUE(result);
   EXPECT_EQ(2u, (*result)->count());
-  EXPECT_EQ(retained, pool.external_used());
+  EXPECT_EQ(baseline + retained, pool.external_used());
 }
 
 TEST(InvertedPostingReadTest, RejectsTruncatedPortableBitmap) {

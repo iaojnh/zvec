@@ -85,7 +85,10 @@ class ZVEC_API GlobalConfig : public ailego::Singleton<GlobalConfig> {
 
   // Configuration data structure
   struct ConfigData {
-    uint64_t memory_limit_bytes;
+    // Leave unset for automatic sizing. An explicit limit requires BufferPool,
+    // even if its value equals the automatically calculated budget.
+    static constexpr uint64_t kAutoMemoryLimit = UINT64_MAX;
+    uint64_t memory_limit_bytes{kAutoMemoryLimit};
 
     // log
     std::shared_ptr<LogConfig> log_config;
@@ -106,6 +109,7 @@ class ZVEC_API GlobalConfig : public ailego::Singleton<GlobalConfig> {
     bool optimize_thread_binding;
 
     ConfigData();
+    uint64_t effective_memory_limit_bytes() const noexcept;
   };
 
   // initialize the configuration (can only be called once)

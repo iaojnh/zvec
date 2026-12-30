@@ -7,6 +7,7 @@ cc_library(
     SRCS *.cc
     LIBS    glog
             zvec_ailego
+            zvec_core
             roaring
             rocksdb
             utf8proc

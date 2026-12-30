@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -36,25 +37,32 @@ class CountingBitmapResult : public InvertedSearchResult {
  public:
   using InvertedSearchResult::InvertedSearchResult;
   size_t count() const override {
-    ++count_calls;
+    if (on_count) on_count();
     return InvertedSearchResult::count();
   }
-  mutable size_t count_calls{0};
+  std::function<void()> on_count;
 };
 
 class BitmapIndexer : public MockInvertIndexer {
  public:
-  BitmapIndexer() {
-    auto bitmap = roaring_bitmap_create();
-    roaring_bitmap_add(bitmap, 2);
-    roaring_bitmap_add(bitmap, 7);
-    result = std::make_shared<CountingBitmapResult>(bitmap);
-  }
   InvertedSearchResult::Ptr search(const std::string &,
                                    CompareOp) const override {
     if (std::this_thread::get_id() != owner) worker_seen = true;
-    return result;
+    if (result) return result;
+    // The indexer must not keep the caller's bitmap reservation alive.
+    auto bitmap = roaring_bitmap_create();
+    if (range_end) {
+      roaring_bitmap_add_range(bitmap, 0, range_end);
+    } else {
+      roaring_bitmap_add(bitmap, 2);
+      roaring_bitmap_add(bitmap, 7);
+    }
+    auto hits = std::make_shared<CountingBitmapResult>(bitmap);
+    hits->on_count = on_count;
+    return hits;
   }
+  uint32_t range_end{0};
+  std::function<void()> on_count;
   const std::thread::id owner{std::this_thread::get_id()};
   mutable std::atomic<bool> worker_seen{false};
   std::shared_ptr<CountingBitmapResult> result;
@@ -199,17 +207,69 @@ class RankedSegment : public MockSegment {
     ++fetches;
     arrow::StringBuilder ids(query_memory_pool());
     for (int row : rows) {
-      ARROW_RETURN_NOT_OK(ids.Append(std::to_string(row)));
+      ARROW_RETURN_NOT_OK(ids.Append(prefix + std::to_string(row)));
     }
     ARROW_ASSIGN_OR_RAISE(auto array, ids.Finish());
     return arrow::Table::Make(
         arrow::schema({arrow::field(USER_ID, arrow::utf8())}), {array});
   }
+  std::string prefix;
   mutable size_t fetches{0};
 
  private:
   bool buffered_;
 };
+
+TEST_F(QueryBudgetTest, EachProjectedFieldReservesOneSlot) {
+  FieldSchema scalar("ordinal", DataType::INT32, false);
+  FieldSchema vector("embedding", DataType::VECTOR_FP32, 8, false);
+  QueryInfo query;
+  query.add_select_item_schema_ptr("ordinal", &scalar);
+  query.set_include_vector(true);
+  query.add_select_item_schema_ptr("embedding", &vector);
+  size_t expected;
+  {
+    detail::ReadDocBudget rows(true);
+    rows.reserve_rows(1, 2);
+    expected = pool.external_used();
+  }
+  QueryResultBudget result(true, query, 1);
+  EXPECT_EQ(pool.external_used(), expected);
+}
+
+TEST_F(QueryBudgetTest, ScanDoesNotReserveFilterOnlyStringsForOutput) {
+  RankedSegment segment(true);
+  arrow::StringBuilder builder;
+  ASSERT_TRUE(builder.Append("p").ok());
+  auto keys = builder.Finish().ValueOrDie();
+  ASSERT_TRUE(builder.Append(std::string(512u << 10, 'x')).ok());
+  auto strings = builder.Finish().ValueOrDie();
+  auto batch = arrow::RecordBatch::Make(
+      arrow::schema({arrow::field(USER_ID, arrow::utf8()),
+                     arrow::field("payload", arrow::utf8())}),
+      1, {keys, strings});
+
+  const auto pressure = pool.available() - (64u << 10);
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  const uint32_t row = 0;
+  DocPtrList docs;
+  auto status = DocMaterializer::materialize_batch_rows(
+      segment, QueryInfo{}, *batch, 0, &row, 1, &docs);
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_EQ(docs.size(), 1u);
+  EXPECT_EQ(docs.front()->pk(), "p");
+  docs.clear();
+
+  FieldSchema field("payload", DataType::STRING, false);
+  QueryInfo projected;
+  projected.add_select_item_schema_ptr("payload", &field);
+  status = DocMaterializer::materialize_batch_rows(segment, projected, *batch,
+                                                   0, &row, 1, &docs);
+  EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(pool.external_used(), baseline + pressure);
+}
 
 TEST_F(QueryBudgetTest, RankedWorkspaceRefusalsReleaseAndRetry) {
   auto buffered = std::make_shared<RankedSegment>(true);
@@ -243,16 +303,23 @@ TEST_F(QueryBudgetTest, RankedWorkspaceRefusalsReleaseAndRetry) {
   constexpr size_t rows_scores = n * (sizeof(int) + sizeof(float));
   constexpr size_t ptrs = n * sizeof(Doc *);
   refuse({buffered}, rows_scores);
+  // Admit the result rows so the original workspace failure points are hit.
+  size_t output;
+  {
+    QueryResultBudget reservation(true, query, n);
+    output = pool.external_used() - baseline;
+  }
+  refuse({buffered}, rows_scores + output);
   EXPECT_EQ(buffered->fetches, 0u);
-  refuse({buffered}, rows_scores + ptrs);
+  refuse({buffered}, rows_scores + output + ptrs);
   EXPECT_EQ(buffered->fetches, 1u);
 
   // A buffered segment in any position requires a charged global heap.
   refuse({mmap, buffered}, 0);
   constexpr size_t heap_and_ptrs = n * sizeof(RankedDoc) + ptrs;
-  refuse({buffered, buffered}, heap_and_ptrs);
+  refuse({buffered, buffered}, heap_and_ptrs + output);
   // RowTargets fit. Segment bucketing needs more than the released heap.
-  refuse({buffered, buffered}, heap_and_ptrs + n * sizeof(RowTarget));
+  refuse({buffered, buffered}, heap_and_ptrs + output + n * sizeof(RowTarget));
   EXPECT_EQ(buffered->fetches, 1u);
   auto single = run({buffered});
   ASSERT_TRUE(single);
@@ -264,7 +331,33 @@ TEST_F(QueryBudgetTest, RankedWorkspaceRefusalsReleaseAndRetry) {
   EXPECT_EQ((*multi)[1]->pk(), "0");
   EXPECT_EQ((*multi)[2]->pk(), "1");
   EXPECT_EQ((*multi)[3]->pk(), "1");
+  const auto both = pool.external_used();
+  single->clear();
+  EXPECT_LT(pool.external_used(), both);
+  EXPECT_GT(pool.external_used(), baseline);
+  multi->clear();
   EXPECT_EQ(pool.external_used(), baseline);
+}
+
+TEST_F(QueryBudgetTest, ResultCopyRetriesWithSmallerSourceBatches) {
+  RankedSegment segment(true);
+  segment.prefix.assign((32u << 10) - 1, 'x');
+  QueryInfo query;
+  const std::vector<int> rows{1, 0};
+  Doc first, second;
+  Doc *docs[] = {&first, &second};
+  // Two 32 KiB keys fit, but their source and both copies cannot coexist.
+  const auto pressure = pool.available() - (112u << 10);
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  QueryResultBudget budget(true, query, rows.size());
+  auto status = DocMaterializer::materialize_single_segment(
+      segment, query, rows, nullptr, docs, &budget);
+  ASSERT_TRUE(status.ok()) << status.message();
+  EXPECT_EQ(segment.fetches, 3u);
+  EXPECT_EQ(first.pk(), segment.prefix + "1");
+  EXPECT_EQ(second.pk(), segment.prefix + "0");
 }
 
 TEST_F(QueryBudgetTest, MaterializerRefusesSortBufferBeforeFetch) {
@@ -296,14 +389,15 @@ TEST_F(QueryBudgetTest, RequiredKeyRefusalAndRetry) {
   auto segment = std::make_shared<QuerySegment>(true);
   DocFilter filter(segment, MakeQuery(), nullptr, ForwardFilterMode::kNone);
   {
-    const auto pressure = pool.available();
-    ASSERT_TRUE(pool.try_charge_external(pressure));
-    auto release =
-        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    // Exhaust the budget after the bitmap lookup, before allocating keys.
+    ailego::MemoryReservation pressure;
+    segment->indexer->on_count = [&] { pressure.add<false>(pool.available()); };
     const auto waits = pool.stats().capacity_waits;
     EXPECT_EQ(filter.compute_filter(1.0f).code(),
               StatusCode::RESOURCE_EXHAUSTED);
     EXPECT_GT(pool.stats().capacity_waits, waits);
+    EXPECT_GT(pressure.bytes(), 0u);
+    segment->indexer->on_count = {};
     DocFilter mmap(std::make_shared<QuerySegment>(false), MakeQuery(), nullptr,
                    ForwardFilterMode::kNone);
     ASSERT_TRUE(mmap.compute_filter(1.0f).ok());
@@ -325,23 +419,26 @@ TEST_F(QueryBudgetTest, FtsKeyRefusalKeepsBitmapWithoutWaiting) {
   query->set_fts_cond_info(std::make_shared<FtsCondInfo>(
       "text", std::make_unique<fts::TermNode>("apple")));
   CollectionSchema schema("test");
+  size_t count_calls = 0;
   {
-    const auto pressure = pool.available() - (2 * sizeof(uint64_t) - 1);
-    ASSERT_TRUE(pool.try_charge_external(pressure));
-    auto release =
-        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    ailego::MemoryReservation pressure;
+    segment->indexer->on_count = [&] {
+      ++count_calls;
+      pressure.add<false>(pool.available() - (2 * sizeof(uint64_t) - 1));
+    };
     const auto waits = pool.stats().capacity_waits;
     ASSERT_TRUE(NativeExecutor::execute(schema, {segment}, query));
     EXPECT_EQ(waits, pool.stats().capacity_waits);
     EXPECT_FALSE(segment->candidate_count.has_value());
     EXPECT_TRUE(segment->checked_filter);
-    EXPECT_EQ(baseline + pressure, pool.external_used());
+    EXPECT_EQ(baseline + pressure.bytes(), pool.external_used());
+    segment->indexer->on_count = [&] { ++count_calls; };
   }
   ASSERT_TRUE(NativeExecutor::execute(schema, {segment}, query));
   EXPECT_EQ(2u, segment->candidate_count);
   EXPECT_EQ(baseline + 2 * sizeof(uint64_t), segment->during_search);
   EXPECT_EQ(pool.external_used(), baseline);
-  EXPECT_EQ(segment->indexer->result->count_calls, 2u);
+  EXPECT_EQ(count_calls, 2u);
 }
 
 TEST_F(QueryBudgetTest, FtsZeroMatchesDoNotDependOnIteratorAllocation) {
@@ -364,16 +461,20 @@ TEST_F(QueryBudgetTest, FtsZeroMatchesDoNotDependOnIteratorAllocation) {
 }
 
 TEST_F(QueryBudgetTest, FtsIteratorBorrowsAdmittedCandidates) {
-  DocFilter filter(std::make_shared<QuerySegment>(true), MakeQuery(), nullptr,
-                   ForwardFilterMode::kNone);
-  const auto pressure = pool.available() - 2 * sizeof(uint64_t);
-  ASSERT_TRUE(pool.try_charge_external(pressure));
-  auto release =
-      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  auto segment = std::make_shared<QuerySegment>(true);
+  ailego::MemoryReservation pressure;
+  segment->indexer->on_count = [&] {
+    pressure.add<false>(pool.available() - 2 * sizeof(uint64_t));
+  };
+  DocFilter filter(segment, MakeQuery(), nullptr, ForwardFilterMode::kNone);
   ASSERT_TRUE(
       filter.compute_filter(1.0f, QueryKeys::Admission::kOptional).ok());
   auto keys = filter.take_bf_keys();
   ASSERT_TRUE(keys);
+  EXPECT_EQ(pool.external_used(),
+            baseline + pressure.bytes() + 2 * sizeof(uint64_t));
+  // Consume the space returned by the bitmap before borrowing the IDs.
+  pressure.add<false>(pool.available());
   fts::FtsQueryParams params;
   auto &ids = params.candidate_ids.emplace(std::move(keys->ids));
   ASSERT_EQ(ids.size(), 2u);
@@ -444,9 +545,13 @@ TEST_F(QueryBudgetTest, ScalarSerialAndParallelRefusalReleasesRows) {
   auto first = std::make_shared<QuerySegment>(true);
   auto second = std::make_shared<QuerySegment>(true);
   first->rows_ = second->rows_ = 32768;
+  first->indexer->range_end = second->indexer->range_end = 8192;
   auto query = MakeQuery();
+  query->set_query_topn(8192);
   CollectionSchema schema("test");
-  const auto pressure = pool.available();
+  // Allow both bitmap lookups but not a 16 -> 32 KiB row buffer growth
+  // while the old buffer and the 8 KiB bitmap are still live.
+  const auto pressure = pool.available() - (52u << 10);
   ASSERT_TRUE(pool.try_charge_external(pressure));
   auto release =
       ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });

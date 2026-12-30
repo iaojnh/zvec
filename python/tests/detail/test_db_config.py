@@ -131,6 +131,23 @@ class TestDbConfigInitialization:
 
 class TestDbConfigMemoryLimitValidation:
     @run_in_subprocess
+    def test_explicit_limit_requires_buffer_pool(self):
+        zvec.init(memory_limit_mb=512, query_threads=2, optimize_threads=1)
+        schema = zvec.CollectionSchema(
+            name="budget", fields=[zvec.FieldSchema("value", zvec.DataType.INT32)]
+        )
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "collection")
+            with pytest.raises(ValueError, match="enable_mmap=false"):
+                zvec.create_and_open(path, schema)
+            assert not os.path.exists(path)
+            collection = zvec.create_and_open(
+                path, schema, zvec.CollectionOption(enable_mmap=False)
+            )
+            collection.close()
+            zvec.open(path).close()
+
+    @run_in_subprocess
     def test_memory_limit_min_valid(self):
         # MIN_MEMORY_LIMIT_BYTES is 100M
         with pytest.raises(RuntimeError):

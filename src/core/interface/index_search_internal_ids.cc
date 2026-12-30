@@ -216,7 +216,10 @@ int Index::_search_refine_internal_ids(
   }
   // Call-local ownership prevents an idle query worker retaining charged
   // candidates or encodings after the index is closed. Keep mmap reuse.
-  const bool buffered = budget_query() || reference->budget_query();
+  const bool diskann_bp =
+      is_diskann() && storage_ && storage_->vec_buffer_pool();
+  const bool buffered =
+      diskann_bp || budget_query() || reference->budget_query();
   thread_local std::string shared_coarse, shared_reference;
   thread_local std::vector<uint64_t> shared_keys;
   ailego::BudgetedStringWorkspace coarse, refined;
@@ -225,8 +228,6 @@ int Index::_search_refine_internal_ids(
   auto &keys = buffered ? local_keys : shared_keys;
   auto &coarse_query_storage = buffered ? coarse.value : shared_coarse;
   auto &reference_query_storage = buffered ? refined.value : shared_reference;
-  const bool diskann_bp =
-      is_diskann() && storage_ && storage_->vec_buffer_pool();
   core::DiskAnnReadReservation key_memory(diskann_bp);
   if (buffered) {
     if (!diskann_bp)
@@ -234,7 +235,8 @@ int Index::_search_refine_internal_ids(
     if (turbo_quantizer_ || reformer_)
       coarse.reserve(std::max(input_vector_meta_.element_size(),
                               streamer_vector_meta_.element_size()));
-    if (reference->turbo_quantizer_ || reference->reformer_)
+    if (reference->budget_query() &&
+        (reference->turbo_quantizer_ || reference->reformer_))
       refined.reserve(
           std::max(reference->input_vector_meta_.element_size(),
                    reference->streamer_vector_meta_.element_size()));
@@ -316,7 +318,7 @@ int Index::_search_refine_internal_ids(
           std::vector<std::vector<uint64_t>> candidates(1);
           candidates[0].swap(keys);
           ailego::MemoryReservation fallback_memory;
-          if (buffered) {
+          if (reference->budget_query()) {
             fallback_memory.add_array(topk, sizeof(core::IndexDocument));
           }
           thread_local SearchResult shared_result;

@@ -58,8 +58,21 @@ endif()
 
 foreach(CC_SRCS ${ALL_TEST_SRCS})
   get_filename_component(CC_TARGET ${CC_SRCS} NAME_WE)
+  # The forward suite needs an explicit 100 MiB limit for BP tests.
+  # An explicit limit rules out mmap for the lifetime of that process.
+  set(MMAP_FILTER "")
+  set(STORAGE_ARGS "")
+  if(CC_TARGET STREQUAL "forward_filter_collection_test")
+    set(MMAP_FILTER "PersistedStores/*/1")
+  elseif(CC_TARGET STREQUAL "ivf_filtered_query_test")
+    set(MMAP_FILTER "StorageAndQuantization/*/2:StorageAndQuantization/*/3")
+  endif()
+  if(MMAP_FILTER)
+    set(STORAGE_ARGS "--gtest_filter=-${MMAP_FILTER}")
+  endif()
   cc_gmock(
     NAME ${CC_TARGET} STRICT
+    ARGS ${STORAGE_ARGS}
     DEFS DISKANN_STRESS_TESTS=${DISKANN_STRESS_TESTS}
     LIBS zvec zvec_core zvec_db_test_utils
     ${CMAKE_THREAD_LIBS_INIT}
@@ -69,6 +82,16 @@ foreach(CC_SRCS ${ALL_TEST_SRCS})
     LDFLAGS ${APPLE_FRAMEWORK_LIBS}
   )
   db_test_force_load_core(${CC_TARGET})
+  if(MMAP_FILTER)
+    set(MMAP_DIR "${CMAKE_BINARY_DIR}/test_tmp/${CC_TARGET}_mmap")
+    file(MAKE_DIRECTORY "${MMAP_DIR}")
+    add_test(NAME ${CC_TARGET}_mmap
+             COMMAND $<TARGET_FILE:${CC_TARGET}> "--gtest_filter=${MMAP_FILTER}"
+             WORKING_DIRECTORY "${MMAP_DIR}")
+    add_custom_command(TARGET unittest.${CC_TARGET} POST_BUILD
+                       COMMAND $<TARGET_FILE:${CC_TARGET}> "--gtest_filter=${MMAP_FILTER}"
+                       WORKING_DIRECTORY "${MMAP_DIR}")
+  endif()
   cc_test_suite(zvec ${CC_TARGET})
 endforeach()
 

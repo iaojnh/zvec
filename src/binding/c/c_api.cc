@@ -499,10 +499,16 @@ zvec_error_code_t zvec_config_log_set_overdue_days(zvec_log_config_t *config,
 // Configuration Data Management Functions
 // ============================================================================
 
+// The C getter reports the effective default until the caller sets a value.
+// Preserve the exact setter value, including invalid inputs, until validation.
+struct zvec_config_data_t {
+  zvec::GlobalConfig::ConfigData data;
+  bool memory_limit_set{false};
+};
+
 zvec_config_data_t *zvec_config_data_create(void) {
   try {
-    auto *config = new zvec::GlobalConfig::ConfigData();
-    return reinterpret_cast<zvec_config_data_t *>(config);
+    return new zvec_config_data_t();
   } catch (const std::exception &e) {
     SET_LAST_ERROR(ZVEC_ERROR_INTERNAL_ERROR, e.what());
     return nullptr;
@@ -510,9 +516,7 @@ zvec_config_data_t *zvec_config_data_create(void) {
 }
 
 void zvec_config_data_destroy(zvec_config_data_t *config) {
-  if (config) {
-    delete reinterpret_cast<zvec::GlobalConfig::ConfigData *>(config);
-  }
+  delete config;
 }
 
 zvec_error_code_t zvec_config_data_set_memory_limit(zvec_config_data_t *config,
@@ -521,8 +525,8 @@ zvec_error_code_t zvec_config_data_set_memory_limit(zvec_config_data_t *config,
     SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT, "Config pointer is null");
     return ZVEC_ERROR_INVALID_ARGUMENT;
   }
-  auto *cpp_config = reinterpret_cast<zvec::GlobalConfig::ConfigData *>(config);
-  cpp_config->memory_limit_bytes = memory_limit_bytes;
+  config->data.memory_limit_bytes = memory_limit_bytes;
+  config->memory_limit_set = true;
   return ZVEC_OK;
 }
 
@@ -530,9 +534,8 @@ uint64_t zvec_config_data_get_memory_limit(const zvec_config_data_t *config) {
   if (!config) {
     return 0;
   }
-  auto *cpp_config =
-      reinterpret_cast<const zvec::GlobalConfig::ConfigData *>(config);
-  return cpp_config->memory_limit_bytes;
+  return config->memory_limit_set ? config->data.memory_limit_bytes
+                                  : config->data.effective_memory_limit_bytes();
 }
 
 zvec_error_code_t zvec_config_data_set_log_config(zvec_config_data_t *config,
@@ -543,12 +546,10 @@ zvec_error_code_t zvec_config_data_set_log_config(zvec_config_data_t *config,
     return ZVEC_ERROR_INVALID_ARGUMENT;
   }
 
-  auto *cpp_config = reinterpret_cast<zvec::GlobalConfig::ConfigData *>(config);
-
   // Convert raw pointer to shared_ptr for C++ internal use
   auto *log_config_raw =
       reinterpret_cast<zvec::GlobalConfig::LogConfig *>(log_config);
-  cpp_config->log_config = std::shared_ptr<zvec::GlobalConfig::LogConfig>(
+  config->data.log_config = std::shared_ptr<zvec::GlobalConfig::LogConfig>(
       log_config_raw, [](zvec::GlobalConfig::LogConfig *ptr) { delete ptr; });
 
   return ZVEC_OK;
@@ -559,13 +560,11 @@ zvec_log_type_t zvec_config_data_get_log_type(const zvec_config_data_t *config) 
     return ZVEC_LOG_TYPE_CONSOLE;
   }
 
-  const auto *cpp_config =
-      reinterpret_cast<const zvec::GlobalConfig::ConfigData *>(config);
-  if (!cpp_config->log_config) {
+  if (!config->data.log_config) {
     return ZVEC_LOG_TYPE_CONSOLE;
   }
 
-  if (cpp_config->log_config->get_logger_type() == zvec::FILE_LOG_TYPE_NAME) {
+  if (config->data.log_config->get_logger_type() == zvec::FILE_LOG_TYPE_NAME) {
     return ZVEC_LOG_TYPE_FILE;
   }
   return ZVEC_LOG_TYPE_CONSOLE;
@@ -577,8 +576,7 @@ zvec_error_code_t zvec_config_data_set_query_thread_count(zvec_config_data_t *co
     SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT, "Config pointer is null");
     return ZVEC_ERROR_INVALID_ARGUMENT;
   }
-  auto *cpp_config = reinterpret_cast<zvec::GlobalConfig::ConfigData *>(config);
-  cpp_config->query_thread_count = thread_count;
+  config->data.query_thread_count = thread_count;
   return ZVEC_OK;
 }
 
@@ -586,9 +584,7 @@ uint32_t zvec_config_data_get_query_thread_count(const zvec_config_data_t *confi
   if (!config) {
     return 1;
   }
-  auto *cpp_config =
-      reinterpret_cast<const zvec::GlobalConfig::ConfigData *>(config);
-  return cpp_config->query_thread_count;
+  return config->data.query_thread_count;
 }
 
 zvec_error_code_t zvec_config_data_set_invert_to_forward_scan_ratio(
@@ -597,8 +593,7 @@ zvec_error_code_t zvec_config_data_set_invert_to_forward_scan_ratio(
     SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT, "Config pointer is null");
     return ZVEC_ERROR_INVALID_ARGUMENT;
   }
-  auto *cpp_config = reinterpret_cast<zvec::GlobalConfig::ConfigData *>(config);
-  cpp_config->invert_to_forward_scan_ratio = ratio;
+  config->data.invert_to_forward_scan_ratio = ratio;
   return ZVEC_OK;
 }
 
@@ -607,9 +602,7 @@ float zvec_config_data_get_invert_to_forward_scan_ratio(
   if (!config) {
     return 0.0f;
   }
-  auto *cpp_config =
-      reinterpret_cast<const zvec::GlobalConfig::ConfigData *>(config);
-  return cpp_config->invert_to_forward_scan_ratio;
+  return config->data.invert_to_forward_scan_ratio;
 }
 
 zvec_error_code_t zvec_config_data_set_brute_force_by_keys_ratio(
@@ -618,8 +611,7 @@ zvec_error_code_t zvec_config_data_set_brute_force_by_keys_ratio(
     SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT, "Config pointer is null");
     return ZVEC_ERROR_INVALID_ARGUMENT;
   }
-  auto *cpp_config = reinterpret_cast<zvec::GlobalConfig::ConfigData *>(config);
-  cpp_config->brute_force_by_keys_ratio = ratio;
+  config->data.brute_force_by_keys_ratio = ratio;
   return ZVEC_OK;
 }
 
@@ -628,9 +620,7 @@ float zvec_config_data_get_brute_force_by_keys_ratio(
   if (!config) {
     return 0.0f;
   }
-  auto *cpp_config =
-      reinterpret_cast<const zvec::GlobalConfig::ConfigData *>(config);
-  return cpp_config->brute_force_by_keys_ratio;
+  return config->data.brute_force_by_keys_ratio;
 }
 
 zvec_error_code_t zvec_config_data_set_fts_brute_force_by_keys_ratio(
@@ -639,8 +629,7 @@ zvec_error_code_t zvec_config_data_set_fts_brute_force_by_keys_ratio(
     SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT, "Config pointer is null");
     return ZVEC_ERROR_INVALID_ARGUMENT;
   }
-  auto *cpp_config = reinterpret_cast<zvec::GlobalConfig::ConfigData *>(config);
-  cpp_config->fts_brute_force_by_keys_ratio = ratio;
+  config->data.fts_brute_force_by_keys_ratio = ratio;
   return ZVEC_OK;
 }
 
@@ -649,9 +638,7 @@ float zvec_config_data_get_fts_brute_force_by_keys_ratio(
   if (!config) {
     return 0.0f;
   }
-  auto *cpp_config =
-      reinterpret_cast<const zvec::GlobalConfig::ConfigData *>(config);
-  return cpp_config->fts_brute_force_by_keys_ratio;
+  return config->data.fts_brute_force_by_keys_ratio;
 }
 
 zvec_error_code_t zvec_config_data_set_optimize_thread_count(
@@ -660,8 +647,7 @@ zvec_error_code_t zvec_config_data_set_optimize_thread_count(
     SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT, "Config pointer is null");
     return ZVEC_ERROR_INVALID_ARGUMENT;
   }
-  auto *cpp_config = reinterpret_cast<zvec::GlobalConfig::ConfigData *>(config);
-  cpp_config->optimize_thread_count = thread_count;
+  config->data.optimize_thread_count = thread_count;
   return ZVEC_OK;
 }
 
@@ -670,9 +656,7 @@ uint32_t zvec_config_data_get_optimize_thread_count(
   if (!config) {
     return 1;
   }
-  auto *cpp_config =
-      reinterpret_cast<const zvec::GlobalConfig::ConfigData *>(config);
-  return cpp_config->optimize_thread_count;
+  return config->data.optimize_thread_count;
 }
 
 // =============================================================================
@@ -689,20 +673,15 @@ zvec_error_code_t zvec_initialize(const zvec_config_data_t *config) {
 
   ZVEC_TRY_RETURN_ERROR(
       "Initialization failed",
-      // Convert to C++ configuration object
-      zvec::GlobalConfig::ConfigData cpp_config{};
-
-      if (config) {
-        auto *cpp_config_data =
-            reinterpret_cast<const zvec::GlobalConfig::ConfigData *>(config);
-        cpp_config = *cpp_config_data;  // Copy the C++ ConfigData
-      } else {
-        // Initialize with default configuration
-        cpp_config = zvec::GlobalConfig::ConfigData{};
+      if (config && config->memory_limit_set &&
+          config->data.memory_limit_bytes == zvec::GlobalConfig::ConfigData::kAutoMemoryLimit) {
+        SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT, "Invalid memory limit");
+        return ZVEC_ERROR_INVALID_ARGUMENT;
       }
 
       // Initialize global configuration
-      auto status = zvec::GlobalConfig::Instance().initialize(cpp_config);
+      auto status = zvec::GlobalConfig::Instance().initialize(
+          config ? config->data : zvec::GlobalConfig::ConfigData{});
       if (!status.ok()) {
         SET_LAST_ERROR(ZVEC_ERROR_INTERNAL_ERROR, status.message());
         return ZVEC_ERROR_INTERNAL_ERROR;

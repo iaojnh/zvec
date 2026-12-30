@@ -34,8 +34,25 @@ class QueryResultBudget : public detail::ReadDocBudget {
  public:
   QueryResultBudget(bool buffered, const QueryInfo &info, size_t count) try
       : ReadDocBudget(buffered) {
-    reserve_rows(count, info.select_item_schema_ptrs().size() +
-                            info.selected_vector_fields().size());
+    // The select list already includes the requested vector fields.
+    reserve_rows(count, info.select_item_schema_ptrs().size());
+  } catch (const std::bad_alloc &) {
+    throw QueryBufferAllocationError();
+  }
+
+  // Tag only budget failures. Exceptions from a segment fetch keep the
+  // executor's existing error mapping.
+  template <typename ArrowData>
+  void reserve_payload(const ArrowData &data,
+                       bool wait_for_reclaim = true) try {
+    ReadDocBudget::reserve_payload(data, wait_for_reclaim);
+  } catch (const std::bad_alloc &) {
+    throw QueryBufferAllocationError();
+  }
+
+  ailego::MemoryReservation reserve_vector(
+      const vector_column_params::VectorDataBuffer &buffer) try {
+    return ReadDocBudget::reserve_vector(buffer);
   } catch (const std::bad_alloc &) {
     throw QueryBufferAllocationError();
   }

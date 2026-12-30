@@ -619,6 +619,15 @@ Status fetch_and_materialize_scalars_batched(
     }
 
     auto table_res = segment.fetch(selected_cols, *req_rows);
+    if (budget && table_res.ok() && *table_res) {
+      try {
+        budget->reserve_payload(**table_res, /*wait_for_reclaim=*/count == 1);
+      } catch (const QueryBufferAllocationError &) {
+        // Release the source before retrying. No rows were copied and
+        // reserve_payload either admits the entire batch or charges nothing.
+        table_res = arrow::Status::OutOfMemory("Query result exceeds budget");
+      }
+    }
     if (!table_res.ok()) {
       if (should_retry_multirow_fetch(table_res.status(), count)) {
         if (offset == 0) {
@@ -635,7 +644,6 @@ Status fetch_and_materialize_scalars_batched(
     if (!table) {
       return Status::InternalError("Cannot fetch winning scalar rows");
     }
-    if (budget) budget->reserve_payload(*table);
     auto s = materialize_scalars_from_table(*table, query_info,
                                             ordered_docs + offset, count);
     if (!s.ok()) {
@@ -811,7 +819,7 @@ Status DocMaterializer::materialize_single_segment(
     }
   }
   return materialize_segment_rows(segment, query_info, rows, out_docs, budget);
-} catch (const std::bad_alloc &) {
+} catch (const QueryBufferAllocationError &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
@@ -905,7 +913,7 @@ Status DocMaterializer::materialize(const std::vector<Segment::Ptr> &segments,
     }
   }
   return Status::OK();
-} catch (const std::bad_alloc &) {
+} catch (const QueryBufferAllocationError &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
@@ -918,11 +926,25 @@ Status DocMaterializer::materialize_batch_rows(
   }
   QueryResultBudget output(segment.uses_buffer_storage(), query_info, count);
   if (segment.uses_buffer_storage()) {
-    // Filters may select just a few rows from a wide Arrow batch.
+    // Scan batches also include predicate-only columns. Only output columns
+    // will be copied into the selected rows.
+    const auto &fields = query_info.get_selected_scalar_field_names();
+    std::shared_ptr<arrow::RecordBatch> projected;
+    if (static_cast<size_t>(batch.num_columns()) > fields.size()) {
+      std::vector<int> indices;
+      indices.reserve(fields.size());
+      for (const auto &name : fields)
+        indices.push_back(batch.schema()->GetFieldIndex(name));
+      auto selected = batch.SelectColumns(indices);
+      if (!selected.ok())
+        return status_from_arrow(selected.status(), "Project scan result: ");
+      projected = std::move(*selected);
+    }
+    const auto &payload = projected ? *projected : batch;
     for (size_t i = 0; i < count;) {
       size_t end = i + 1;
       while (end < count && rows[end] == rows[end - 1] + 1) ++end;
-      output.reserve_payload(*batch.Slice(rows[i], end - i));
+      output.reserve_payload(*payload.Slice(rows[i], end - i));
       i = end;
     }
   }
@@ -1045,7 +1067,7 @@ Status DocMaterializer::materialize_batch_rows(
   }
   output.publish(*docs, start_idx);
   return Status::OK();
-} catch (const std::bad_alloc &) {
+} catch (const QueryBufferAllocationError &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 

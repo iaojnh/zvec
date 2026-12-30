@@ -4,6 +4,7 @@
 #include <arrow/api.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
+#include "db/common/global_resource.h"
 #include "db/index/column/inverted_column/inverted_rocksdb_merger.h"
 #include "db/index/segment/segment_helper.h"
 #include "tests/test_util.h"
@@ -123,7 +124,9 @@ TEST(InvertedPostingMergeTest, SmallListsDeduplicateAndTruncationFails) {
 class InvertedBuildBudgetTest : public testing::Test {
  protected:
   void SetUp() override {
-    ASSERT_EQ(0, pool.init(16u << 20));
+    ASSERT_TRUE(GlobalResource::Instance().initialize_memory(16u << 20).ok());
+    // The RocksDB cache is reserved once for the lifetime of this process.
+    baseline = pool.external_used();
     test_util::RemoveTestPath(path);
     const FieldSchema field{"tags", DataType::ARRAY_STRING, true,
                             std::make_shared<InvertIndexParams>()};
@@ -136,10 +139,10 @@ class InvertedBuildBudgetTest : public testing::Test {
   void TearDown() override {
     index.reset();
     test_util::RemoveTestPath(path);
-    EXPECT_EQ(0u, pool.external_used());
-    EXPECT_EQ(0, pool.init(0));
+    EXPECT_EQ(baseline, pool.external_used());
   }
   const std::string path{"./inverted_build_budget"};
+  size_t baseline{0};
   ailego::MemoryLimitPool &pool = ailego::MemoryLimitPool::get_instance();
   InvertedIndexer::Ptr index;
 };
@@ -190,7 +193,7 @@ TEST_F(InvertedBuildBudgetTest, SealPressureKeepsEveryColumnWritable) {
   ASSERT_TRUE(index->seal({}, nullptr, true).ok());
   EXPECT_TRUE(column->is_sealed());
   EXPECT_TRUE(price->is_sealed());
-  EXPECT_EQ(0u, pool.external_used());
+  EXPECT_EQ(baseline, pool.external_used());
 }
 
 TEST_F(InvertedBuildBudgetTest, RefusesBeforeRowAndRetriesWithDuplicateTerms) {
@@ -219,7 +222,7 @@ TEST_F(InvertedBuildBudgetTest, RefusesBeforeRowAndRetriesWithDuplicateTerms) {
     EXPECT_EQ(before, pool.external_used());
   }
   ASSERT_TRUE(SegmentHelper::ReduceScalarIndex(index, batch, 0, true).ok());
-  EXPECT_EQ(0u, pool.external_used());
+  EXPECT_EQ(baseline, pool.external_used());
   EXPECT_EQ(2u, column->search_array_len(3, CompareOp::EQ)->count());
   EXPECT_EQ(2u, column->multi_search({"x"}, CompareOp::CONTAIN_ANY)->count());
 }

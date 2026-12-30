@@ -15,6 +15,7 @@
 
 #include "rocksdb_context.h"
 #include <algorithm>
+#include <atomic>
 #include <rocksdb/comparator.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/memtablerep.h>
@@ -24,6 +25,7 @@
 #include <rocksdb/table_properties.h>
 #include <rocksdb/utilities/checkpoint.h>
 #include <zvec/ailego/logger/logger.h>
+#include "db/common/global_resource.h"
 
 
 namespace zvec {
@@ -52,7 +54,9 @@ Status RocksdbContext::create(Args args) {
   }
 
   create_opts_.create_if_missing = true;
-  prepare_options(std::move(args.merge_op), /*read_only=*/false);
+  if (auto s = prepare_options(std::move(args.merge_op), /*read_only=*/false);
+      !s.ok())
+    return s;
 
   rocksdb::DB *db;
   rocksdb::Status s = rocksdb::DB::Open(create_opts_, args.db_path, &db);
@@ -158,7 +162,8 @@ Status RocksdbContext::open(Args args, bool read_only) {
   }
 
   create_opts_.create_if_missing = false;
-  prepare_options(std::move(args.merge_op), read_only);
+  if (auto s = prepare_options(std::move(args.merge_op), read_only); !s.ok())
+    return s;
 
   rocksdb::Status s;
   std::vector<std::string> existing_cf_names{};
@@ -272,8 +277,11 @@ Status RocksdbContext::validate_and_set_db_path(const std::string &db_path,
 }
 
 
-void RocksdbContext::prepare_options(
+Status RocksdbContext::prepare_options(
     std::shared_ptr<rocksdb::MergeOperator> merge_op, bool read_only) {
+  auto &resources = GlobalResource::Instance();
+  if (auto s = resources.initialize_memory(); !s.ok()) return s;
+
   // Increase parallelism with default thread count (typically 16)
   create_opts_.IncreaseParallelism();
 
@@ -308,8 +316,9 @@ void RocksdbContext::prepare_options(
     create_opts_.write_buffer_size = 8 << 20;
   }
 
-  // Create default cache
-  table_options.block_cache = nullptr;
+  // All column families, including those opened read-only, share the cache.
+  table_options.block_cache = resources.rocksdb_cache();
+  table_options.cache_index_and_filter_blocks = true;
 
   auto table_factory = NewBlockBasedTableFactory(table_options);
   create_opts_.table_factory.reset(table_factory);
@@ -317,8 +326,7 @@ void RocksdbContext::prepare_options(
   // Enable statistics
   create_opts_.statistics = rocksdb::CreateDBStatistics();
 
-  // Disable external write buffer manager, let RocksDB manage it
-  create_opts_.write_buffer_manager = nullptr;
+  create_opts_.write_buffer_manager = resources.write_buffer_manager();
 
   // Reduce preallocation size for manifest file to 512KB to save disk space
   create_opts_.manifest_preallocation_size = 512 * 1024;
@@ -335,15 +343,17 @@ void RocksdbContext::prepare_options(
       create_opts_.memtable_factory =
           std::make_shared<rocksdb::SkipListFactory>();
     } else {
+      // Each live column family allocates its entire bucket array, even when
+      // empty. Keep it within one arena block so a flush can release memory.
+      const size_t buckets =
+          create_opts_.arena_block_size / sizeof(std::atomic<void *>);
       create_opts_.memtable_factory.reset(rocksdb::NewHashSkipListRepFactory(
-          1000000,  // bucket_count
-          4,        // skiplist_height
-          4         // skiplist_branching_factor
-          ));
+          buckets, /*skiplist_height=*/4, /*skiplist_branching_factor=*/4));
     }
     create_opts_.allow_concurrent_memtable_write = false;
     read_opts_.total_order_seek = true;
   }
+  return Status::OK();
 }
 
 

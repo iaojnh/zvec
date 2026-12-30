@@ -36,7 +36,6 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/config.h>
-#include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
 #include "db/common/read_doc_budget.h"
@@ -65,9 +64,9 @@ namespace zvec::test {
 namespace {
 // Death tests can open a collection before the budget tests. Configure the
 // process-wide pool before either fixture initializes GlobalResource.
-Status InitializeForwardTestConfig() {
+Status InitializeForwardTestConfig(bool mmap) {
   GlobalConfig::ConfigData config;
-  config.memory_limit_bytes = MIN_MEMORY_LIMIT_BYTES;
+  if (!mmap) config.memory_limit_bytes = MIN_MEMORY_LIMIT_BYTES;
   config.query_thread_count = 4;
   config.invert_to_forward_scan_ratio = 0;
   return GlobalConfig::Instance().initialize(config);
@@ -151,8 +150,18 @@ class ForwardAccessProbe final : public ailego::Logger {
 
 class ForwardFilterCollectionTest : public testing::TestWithParam<bool> {
  protected:
+  GlobalResource::CollectionLease pool_test_lease_;
   void SetUp() override {
-    ASSERT_TRUE(InitializeForwardTestConfig().ok());
+    ASSERT_TRUE(InitializeForwardTestConfig(GetParam()).ok());
+    if (!GetParam()) {
+      // These fixtures inject an exact number of available pool bytes.
+      // Hold the BP lease across reopens so host RSS and allocator retention
+      // cannot independently reject the injection or the test's input.
+      ASSERT_TRUE(pool_test_lease_.acquire(false).ok());
+      ASSERT_TRUE(
+          ailego::MemoryLimitPool::get_instance().configure_process_rss_limit(
+              0));
+    }
     FileHelper::RemoveDirectory(path_);
     probe_ = std::make_shared<ForwardAccessProbe>();
     previous_ = ailego::LoggerBroker::Register(probe_);
@@ -1374,7 +1383,7 @@ TEST_P(ManifestFailureTest,
 class ManifestSaveDeathTest : public testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
-    ASSERT_TRUE(InitializeForwardTestConfig().ok());
+    ASSERT_TRUE(InitializeForwardTestConfig(GetParam()).ok());
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     if (!::testing::internal::InDeathTestChild()) {
       FileHelper::RemoveDirectory(path_);
@@ -2205,20 +2214,29 @@ TEST_P(ParquetReadBudgetTest, ScalarQueryDoesNotChargeIteratorRowIds) {
   CollectionSchema schema("scalar_query");
   schema.add_field(
       std::make_shared<FieldSchema>("value", DataType::INT32, false));
-  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
-  std::vector<Doc> docs(1024);
-  for (int i = 0; i < 1024; ++i) {
-    docs[i].set_pk("k" + std::to_string(i));
-    docs[i].set<int32_t>("value", i);
+  // Allow one batch to reach the row limit before the byte limit.
+  auto created = Collection::CreateAndOpen(
+      path_, schema, CollectionOptions{false, false, 512u << 20});
+  ASSERT_TRUE(created) << created.error().message();
+  collection_ = std::move(*created);
+  // Fill one write batch before injecting pressure so building the Arrow
+  // tail does not itself consume the iterator's row ID allowance.
+  for (int start = 0; start < 8192; start += 1024) {
+    std::vector<Doc> docs(1024);
+    for (int i = 0; i < 1024; ++i) {
+      docs[i].set_pk("k" + std::to_string(start + i));
+      docs[i].set<int32_t>("value", start + i);
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
   }
-  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
 
-  // Filtering the unflushed batch needs 8 KiB of row IDs before selection.
+  // Filtering the unflushed batch would need 64 KiB of row IDs before
+  // selection.
   SearchQuery q;
   q.filter_ = "value = 17";
   q.include_vector_ = false;
   q.output_fields_ = std::vector<std::string>{"value"};
-  Pressure pressure(4u << 10);
+  Pressure pressure(48u << 10);
   ASSERT_TRUE(pressure.active());
   auto result = collection_->query(q);
   ASSERT_TRUE(result.has_value()) << result.error().message();
@@ -2364,6 +2382,57 @@ TEST_P(ParquetReadBudgetTest, VectorInitFailurePrecedesWalAndAllowsRetry) {
   EXPECT_EQ(rows->at("p0")->get_ref<std::vector<float>>("vec"),
             docs.front().get_ref<std::vector<float>>("vec"));
 }
+
+TEST_P(ParquetReadBudgetTest, FlushedFlatBlocksReleaseWriterMetadata) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(vector_write_schema()));
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  // Holding the two writable page tables per block would exhaust this pool.
+  for (int i = 0; i < 20; ++i) {
+    auto row = write_row(i);
+    row.set<std::vector<float>>("vec", {static_cast<float>(i), 1, 2, 3});
+    ASSERT_NO_FATAL_FAILURE(insert_rows({row}));
+    const auto before = pool.metadata_used();
+    auto status = collection_->flush();
+    ASSERT_TRUE(status.ok()) << status.message();
+    EXPECT_LT(pool.metadata_used(), before);
+  }
+  ASSERT_NO_FATAL_FAILURE(verify_rows(20));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(verify_rows(20));
+}
+
+#ifndef _WIN32
+TEST_P(ParquetReadBudgetTest, QuantizedFlatReaderFailureKeepsWriterAndWal) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(vector_write_schema()));
+  auto row = write_row(0);
+  row.set<std::vector<float>>("vec", {0, 1, 2, 3});
+  ASSERT_NO_FATAL_FAILURE(insert_rows({row}));
+  const auto wal = FileHelper::MakeWalPath(path_, 0, 0);
+  const auto path = FileHelper::MakeQuantizeVectorIndexPath(path_, "vec", 0, 2);
+  const auto hidden = path + ".hidden";
+  // The writer can flush its open descriptor, but opening the second reader
+  // must fail. No staged raw reader may replace the current writer yet.
+  std::filesystem::rename(path, hidden);
+  auto status = collection_->flush();
+  std::filesystem::rename(hidden, path);
+  ASSERT_FALSE(status.ok());
+  EXPECT_TRUE(FileHelper::FileExists(wal));
+  auto check = [&] {
+    auto rows = collection_->fetch({"p0"});
+    ASSERT_TRUE(rows) << rows.error().message();
+    ASSERT_NE(rows->at("p0"), nullptr);
+    EXPECT_EQ(rows->at("p0")->get_ref<std::vector<float>>("vec"),
+              row.get_ref<std::vector<float>>("vec"));
+    EXPECT_EQ(rows->at("p0")->doc_id(), 0u);
+  };
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_TRUE(collection_->flush().ok());
+  EXPECT_FALSE(FileHelper::FileExists(wal));
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check());
+}
+#endif
 
 TEST_P(ParquetReadBudgetTest,
        ReplayFailureReportsRecordWithoutLiveWriteAdvice) {
@@ -2684,6 +2753,11 @@ TEST_P(ParquetReadBudgetTest, RetainedBatchesSurviveInterruptedEncoding) {
 TEST_P(ParquetReadBudgetTest, FlushRetryPreservesDeleteSnapshot) {
   // The fixture deletes pk_60 and replaces pk_61 with value -1.
   ASSERT_NO_FATAL_FAILURE(create(10000));
+  // Make the pending scalar batch larger than the newly reclaimable
+  // writer pages. The extra row is outside the nearest eight.
+  auto tail = doc(999);
+  ASSERT_TRUE(tail.set<std::string>("label", std::string(1u << 20, 'a')));
+  ASSERT_NO_FATAL_FAILURE(insert_rows({tail}));
   {
     Pressure pressure(4096);
     ASSERT_TRUE(pressure.active());
@@ -3224,7 +3298,8 @@ TEST_P(ParquetReadBudgetTest, DuplicatePointKeysShareOneDocumentBudget) {
   doc.set<std::string>("payload", std::string(64u << 10, 'a'));
   ASSERT_NO_FATAL_FAILURE(insert_rows({doc}));
 
-  Pressure pressure(92u << 10);
+  // Allow the pending Arrow data and one result, but not two results.
+  Pressure pressure(160u << 10);
   ASSERT_TRUE(pressure.active());
   auto result = collection_->fetch({"k0", "k0"}, std::nullopt, true);
   ASSERT_TRUE(result) << result.error().message();
@@ -3366,12 +3441,14 @@ TEST_P(ParquetReadBudgetTest, CachedColumnCopyPhaseOomFallsBackToStreaming) {
   auto cold = collection_->query(q);
   ASSERT_TRUE(cold.has_value()) << cold.error().message();
   ASSERT_EQ(cold->size(), 768u);
+  const auto cold_keys = keys(cold);
+  cold->clear();
   for (int i = 0; i < 4; ++i)
     ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
   ASSERT_TRUE(collection_->fetch({"p0"}).has_value());
   auto warm = collection_->query(q);
   ASSERT_TRUE(warm.has_value()) << warm.error().message();
-  EXPECT_EQ(keys(warm), keys(cold));
+  EXPECT_EQ(keys(warm), cold_keys);
   for (const auto &doc : *warm) {
     ASSERT_NE(doc, nullptr);
     EXPECT_EQ(doc->get<int32_t>("tag"), 1);
@@ -3532,7 +3609,7 @@ TEST_P(ParquetReadBudgetTest, MultiBlockListCopyOomNeverPublishesPartialRows) {
 
 TEST_P(ParquetReadBudgetTest, MultirowFetchOomHalvesBatchForMaterializeAndBf) {
   // 1. Materializer path: FLAT top-4,096 projecting 8 KiB strings with 256-row
-  // flushed blocks and 24 MiB remaining in the managed pool.
+  // flushed blocks. The returned strings alone need 32 MiB.
   {
     CollectionSchema schema("parquet_oom_materialize");
     schema.set_max_doc_count_per_segment(10000);
@@ -3573,6 +3650,13 @@ TEST_P(ParquetReadBudgetTest, MultirowFetchOomHalvesBatchForMaterializeAndBf) {
 
     {
       Pressure pressure(24u << 20);
+      ASSERT_TRUE(pressure.active());
+      auto res = collection_->query(q);
+      ASSERT_FALSE(res.has_value());
+      EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    }
+    {
+      Pressure pressure(48u << 20);
       ASSERT_TRUE(pressure.active());
       auto res = collection_->query(q);
       ASSERT_TRUE(res.has_value()) << res.error().message();
@@ -3677,11 +3761,13 @@ TEST_P(ParquetReadBudgetTest, MultirowFetchOomHalvesBatchForMaterializeAndBf) {
   }
 }
 
-TEST_P(ParquetReadBudgetTest, CrossSegmentDdlFailurePreservesPublishedFiles) {
+class StorageModeBudgetTest : public ParquetReadBudgetTest {};
+
+TEST_P(StorageModeBudgetTest, CrossSegmentDdlFailurePreservesPublishedFiles) {
   // Exhaust block IDs only on segment 1. Neither a destructive rewrite
   // nor a newly staged snapshot may change segment 0 after a failed DDL.
-  for (bool mmap : {true, false}) {
-    SCOPED_TRACE(mmap);
+  {
+    const bool mmap = GetParam();
     CollectionSchema schema("ddl_failure");
     schema.set_max_doc_count_per_segment(1000);
     for (const auto *name : {"value", "other"})
@@ -3952,10 +4038,10 @@ TEST_P(ParquetReadBudgetTest, PagedDeleteMatchesAcrossBlocksAndReopen) {
   EXPECT_EQ(100u, collection_->stats()->doc_count);
 }
 
-TEST_P(ParquetReadBudgetTest, ConsecutiveDocIdsNeedNoReplacementArray) {
+TEST_P(StorageModeBudgetTest, ConsecutiveDocIdsNeedNoReplacementArray) {
   constexpr int kRows = 32 * 1024;
-  for (bool mmap : {false, true}) {
-    SCOPED_TRACE(mmap);
+  {
+    const bool mmap = GetParam();
     const CollectionOptions options{false, mmap};
     auto created = Collection::CreateAndOpen(path_, id_schema(), options);
     ASSERT_TRUE(created.has_value()) << created.error().message();
@@ -4278,6 +4364,9 @@ TEST_P(ParquetReadBudgetTest,
 }
 
 #endif
+
+INSTANTIATE_TEST_SUITE_P(PersistedStores, StorageModeBudgetTest,
+                         testing::Bool());
 
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));

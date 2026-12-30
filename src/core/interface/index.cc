@@ -30,6 +30,7 @@
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/diskann/diskann_read_memory.h"
+#include "algorithm/ivf/ivf_searcher_context.h"
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "utility/chunk_read_storage.h"
@@ -1344,6 +1345,10 @@ int Index::search(const VectorData &vector_data,
   // Publish only after the whole result has been admitted. A refused retry
   // must leave the previous result (and its owners) intact.
   ailego::MemoryReservation result_memory;
+  auto *ivf_context =
+      buffered && !search_param->refiner_param
+          ? dynamic_cast<core::IVFSearcherContext *>(context.get())
+          : nullptr;
   size_t diskann_pending = 0;
   AILEGO_DEFER([&] {
     if (diskann_pending) {
@@ -1381,7 +1386,7 @@ int Index::search(const VectorData &vector_data,
               bytes))
         return core::IndexError_NoMemory;
       diskann_pending = bytes;
-    } else {
+    } else if (!ivf_context) {
       result_memory.add_array(rows, sizeof(core::IndexDocument));
     }
     if (!is_diskann() && search_param->fetch_vector && !is_sparse_ &&
@@ -1485,6 +1490,9 @@ int Index::search(const VectorData &vector_data,
       return core::IndexError_NoMemory;
     }
   }
+  if (ret == 0 && ivf_context)
+    result_memory.absorb(
+        ivf_context->take_result_memory(pending.doc_list_.size()));
   if (context) {
     context->reset();
   }

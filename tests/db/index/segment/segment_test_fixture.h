@@ -19,7 +19,6 @@
 #include <stdexcept>
 #include <string>
 #include <gtest/gtest.h>
-#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "db/common/file_helper.h"
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
@@ -35,7 +34,6 @@ class SegmentTest : public testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
     ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
-    zvec::ailego::MemoryLimitPool::get_instance().init(MIN_MEMORY_LIMIT_BYTES);
 
     FileHelper::RemoveDirectory(col_path_);
     FileHelper::CreateDirectory(col_path_);
