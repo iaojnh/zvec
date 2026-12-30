@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <stdexcept>
 #include <zvec/db/status.h>
@@ -131,7 +132,10 @@ class DocIdMap {
   // Fail explicitly rather than returning a false empty segment on read error.
   template <typename Filter>
   size_t count_filtered(const Filter &filter) const {
-    if (!buffered_) return std::count_if(raw_.begin(), raw_.end(), filter);
+    if (empty()) return 0;
+    if (!buffered_) return filter(raw_.data(), raw_.size());
+    std::array<uint64_t, 256> ids;
+    size_t used = 0;
     size_t count = 0;
     Run current{0, first_};
     for (size_t r = 1; r <= runs_; ++r) {
@@ -142,10 +146,15 @@ class DocIdMap {
         next = *run;
       }
       for (size_t i = current.local; i < next.local; ++i) {
-        count += filter(current.global + (i - current.local));
+        ids[used++] = current.global + (i - current.local);
+        if (used == ids.size()) {
+          count += filter(ids.data(), used);
+          used = 0;
+        }
       }
       current = next;
     }
+    if (used) count += filter(ids.data(), used);
     return count;
   }
 

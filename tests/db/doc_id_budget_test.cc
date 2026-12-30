@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
@@ -55,8 +56,10 @@ TEST_F(DocIdBudgetTest, ContiguousAndGappedRanges) {
   EXPECT_EQ(100001u, *ids.find(start + 100011));
   ASSERT_FALSE(ids.find(start + 100001));
   EXPECT_EQ(StatusCode::NOT_FOUND, ids.find(start + 100001).error().code());
-  EXPECT_EQ(50001u,
-            ids.count_filtered([](uint64_t id) { return id % 2 == 0; }));
+  EXPECT_EQ(50001u, ids.count_filtered([](const uint64_t *values, size_t n) {
+    return std::count_if(values, values + n,
+                         [](uint64_t id) { return id % 2 == 0; });
+  }));
   EXPECT_FALSE(ids.append(start + 100011).ok());
 }
 
@@ -98,7 +101,10 @@ TEST_F(DocIdBudgetTest, ReuseSmallAndOverflowSlotsAcrossFailures) {
   EXPECT_FALSE(ids.find(132));
   EXPECT_EQ(66u, ids.find(131).value());
   EXPECT_EQ(67u, ids.find(135).value());
-  EXPECT_EQ(2u, ids.count_filtered([](uint64_t id) { return id % 2; }));
+  EXPECT_EQ(2u, ids.count_filtered([](const uint64_t *values, size_t n) {
+    return std::count_if(values, values + n,
+                         [](uint64_t id) { return id % 2; });
+  }));
 }
 
 TEST_F(DocIdBudgetTest, ReplayAcrossChunksAndStopOnFailure) {
@@ -125,6 +131,46 @@ TEST_F(DocIdBudgetTest, ReplayAcrossChunksAndStopOnFailure) {
                    })
                    .ok());
   EXPECT_EQ(513u, seen);
+}
+
+TEST_F(DocIdBudgetTest, MergeWorkerPrefixesAndRetryRejectedBatch) {
+  for (bool buffered : {false, true}) {
+    SCOPED_TRACE(buffered);
+    DocIdBuffer merged(buffered);
+    for (uint64_t start : {2000, 1000}) {
+      DocIdBuffer part(buffered);
+      DocIdBuffer::Writer writer(part);
+      for (size_t i = 0; i < 600; ++i) ASSERT_TRUE(writer.push(start + i).ok());
+      ASSERT_TRUE(writer.flush().ok());
+      ASSERT_TRUE(
+          merged.append_prefix(std::move(part), start == 2000 ? 600 : 513)
+              .ok());
+    }
+    ASSERT_EQ(1113u, merged.size());
+    size_t index = 0;
+    auto read = merged.for_each([&](uint64_t id) {
+      EXPECT_EQ(index < 600 ? 2000 + index : 1000 + index - 600, id);
+      ++index;
+      return Status::OK();
+    });
+    EXPECT_TRUE(read.ok());
+    EXPECT_EQ(index, merged.size());
+  }
+
+  DocIdBuffer matches;
+  DocIdBuffer::Writer writer(matches);
+  ASSERT_TRUE(writer.push(42).ok());
+  {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const auto bytes = pool.available();
+    ASSERT_TRUE(pool.try_charge_external(bytes));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(bytes); });
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, writer.flush().code());
+    EXPECT_EQ(0u, matches.size());
+  }
+  ASSERT_TRUE(writer.flush().ok());
+  EXPECT_EQ(1u, matches.size());
 }
 
 TEST_F(DocIdBudgetTest, CloneAndReloadHaveIndependentReservations) {

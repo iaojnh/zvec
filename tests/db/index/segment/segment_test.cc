@@ -686,8 +686,13 @@ TEST_P(SegmentTest, DeletePropagatesIdMapFailureAndRetriesOnReplay) {
 
   // A doc-ID delete has no key to remove. A keyed delete must report the error.
   ASSERT_TRUE(segment->Delete(1).ok());
+  // Live writes and WAL replay add different context to the same IDMap error.
+  const auto remove_error = id_map_->remove("pk_0");
+  ASSERT_EQ(StatusCode::INTERNAL_ERROR, remove_error.code());
   auto status = segment->Delete("pk_0");
-  ASSERT_EQ(StatusCode::INTERNAL_ERROR, status.code());
+  ASSERT_EQ(remove_error.code(), status.code());
+  EXPECT_NE(status.message().find(remove_error.message()), std::string::npos)
+      << status.message();
   EXPECT_FALSE(delete_store_->is_deleted(0));
   uint64_t id;
   ASSERT_TRUE(id_map_->get("pk_0", &id).ok());
@@ -702,7 +707,10 @@ TEST_P(SegmentTest, DeletePropagatesIdMapFailureAndRetriesOnReplay) {
   };
   auto failed = reopen();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_NE(failed.error().message().find(status.message()), std::string::npos);
+  EXPECT_EQ(remove_error.code(), failed.error().code());
+  EXPECT_NE(failed.error().message().find(remove_error.message()),
+            std::string::npos)
+      << failed.error().message();
   ASSERT_TRUE(id_map_->close().ok());
   ASSERT_TRUE(id_map_->open(path, false, false).ok());
   auto recovered = reopen();
@@ -915,6 +923,75 @@ TEST_P(SegmentTest, Dump) {
   status = segment->dump();
   EXPECT_FALSE(status.ok());
   EXPECT_EQ(status.code(), StatusCode::NOT_SUPPORTED);
+}
+
+TEST_P(SegmentTest, FreezeBeforePreparingForReuse) {
+  auto segment = create_segment_with_docs(4);
+  ASSERT_TRUE(segment);
+  EXPECT_FALSE(segment->is_frozen());
+  EXPECT_FALSE(segment->requires_writer_switch());
+  auto active = segment->prepare_for_reuse(nullptr);
+  ASSERT_FALSE(active.has_value());
+  EXPECT_EQ(active.error().code(), StatusCode::NOT_SUPPORTED);
+
+  ASSERT_TRUE(segment->dump(Segment::DumpMode::kFreeze).ok());
+  EXPECT_TRUE(segment->is_frozen());
+  EXPECT_TRUE(segment->requires_writer_switch());
+  auto column = segment->get_scalar_indexer("int32");
+  ASSERT_TRUE(column);
+  EXPECT_FALSE(column->is_sealed());
+  auto doc = test::TestHelper::CreateDoc(4, *schema_);
+  EXPECT_EQ(segment->insert(doc).code(), StatusCode::NOT_SUPPORTED);
+  // The old writer is frozen but the switch has not finished yet.
+  auto switching = segment->prepare_for_reuse(nullptr);
+  ASSERT_FALSE(switching.has_value());
+  EXPECT_EQ(switching.error().code(), StatusCode::NOT_SUPPORTED);
+  segment->remove_writing_forward_block();
+
+  std::atomic<bool> stop{true};
+  auto cancelled = segment->prepare_for_reuse(&stop);
+  ASSERT_FALSE(cancelled.has_value());
+  EXPECT_EQ(cancelled.error().code(), StatusCode::CANCELLED);
+  EXPECT_FALSE(column->is_sealed());
+
+  stop.store(false);
+  auto decision = segment->prepare_for_reuse(&stop);
+  ASSERT_TRUE(decision.has_value()) << decision.error().message();
+  EXPECT_EQ(*decision, Segment::ReuseDecision::kReuse);
+  EXPECT_TRUE(column->is_sealed());
+}
+
+TEST_P(SegmentTest, PartiallySealedWriterStillNeedsFreeze) {
+  auto segment = create_segment_with_docs(4);
+  ASSERT_TRUE(segment);
+  ASSERT_TRUE(segment->flush().ok());
+  auto column = segment->get_scalar_indexer("int32");
+  ASSERT_TRUE(column);
+  ASSERT_TRUE(column->seal().ok());
+  EXPECT_TRUE(segment->requires_writer_switch());
+  EXPECT_FALSE(segment->is_frozen());
+  auto doc = test::TestHelper::CreateDoc(4, *schema_);
+  EXPECT_EQ(segment->insert(doc).code(), StatusCode::NOT_SUPPORTED);
+  ASSERT_TRUE(segment->dump().ok());
+  EXPECT_TRUE(segment->is_frozen());
+}
+
+TEST_P(SegmentTest, ReopenedFrozenInputNeedsRebuildWithoutSealMarker) {
+  auto segment = create_segment_with_docs(4);
+  ASSERT_TRUE(segment);
+  ASSERT_TRUE(segment->dump(Segment::DumpMode::kFreeze).ok());
+  segment->remove_writing_forward_block();
+  auto meta = segment->meta();
+  segment.reset();
+
+  options_.read_only_ = true;
+  auto reopened = Segment::Open(col_path_, *schema_, *meta, id_map_,
+                                delete_store_, version_manager_, options_);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  EXPECT_TRUE((*reopened)->is_frozen());
+  auto decision = (*reopened)->prepare_for_reuse(nullptr);
+  ASSERT_TRUE(decision.has_value()) << decision.error().message();
+  EXPECT_EQ(*decision, Segment::ReuseDecision::kRebuild);
 }
 
 TEST_P(SegmentTest, DocCount) {
