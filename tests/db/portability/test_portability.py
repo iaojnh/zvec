@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -33,9 +34,11 @@ from run import (
     identity,
     main,
     pack,
+    passed_cases,
     plan,
     read_result,
     restore,
+    reused_cases,
     unpack,
 )
 
@@ -50,6 +53,45 @@ def job(host, created, completed, conclusion="success"):
             "runner_name": "" if conclusion == "cancelled" else "runner",
         }
     )
+
+
+def partial_report():
+    rows = []
+    for case in plan():
+        row = {**case._asdict(), "phases": [], "status": "MISSING"}
+        rows.append(row)
+        if "macos-arm64" in (case.source, case.target):
+            continue
+        row["status"] = "PASS"
+        for phase in PHASES:
+            p = identity(case, phase, "rev")
+            p.update(status="PASS", attempt=1, commands=[])
+            if row["phases"]:
+                prev = row["phases"][-1]
+                data = json.dumps(prev, indent=2)
+                if prev["host"] == "windows-x64":
+                    data = data.replace("\n", "\r\n")
+                p["input_sha256"] = hashlib.sha256(data.encode()).hexdigest()
+            for mode in case.commands(phase):
+                score = {"correct": 60, "total": 60}
+                p["commands"].append(
+                    {
+                        "mode": mode,
+                        "exit": 0,
+                        "steps": ["close"],
+                        "unchanged": True,
+                        "query": score,
+                        "filtered-query": score,
+                    }
+                )
+            row["phases"].append(p)
+    return {
+        "scope": "Cross-platform",
+        "run_id": os.environ["GITHUB_RUN_ID"],
+        "revision": "rev",
+        "attempt": 1,
+        "cases": rows,
+    }
 
 
 class PortabilityTest(unittest.TestCase):
@@ -67,6 +109,76 @@ class PortabilityTest(unittest.TestCase):
         for phase in ("cross", "return"):
             assert len({c.path(self.root, phase) for c in cases}) == 24
         assert not set(plan("macos-arm64")).intersection(cases)
+
+    @patch.dict(os.environ, GITHUB_RUN_ID="54")
+    def test_reject_wrong_checkpoint_and_broken_chain(self):
+        report = partial_report()
+        for inputs in (("55", 1, "rev"), ("54", 2, "rev"), ("54", 1, "other")):
+            with self.assertRaises(ValueError):  # noqa: PT027
+                passed_cases(report, *inputs)
+        row = next(r for r in report["cases"] if r["status"] == "PASS")
+        row["phases"][-1]["input_sha256"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "inconsistent"):  # noqa: PT027
+            passed_cases(report, "54", 1, "rev")
+
+    @patch.dict(
+        os.environ,
+        GITHUB_REPOSITORY="org/repo",
+        GITHUB_RUN_ID="54",
+        GITHUB_RUN_ATTEMPT="2",
+        GITHUB_STEP_SUMMARY="",
+        PORTABILITY_BASELINE="",
+    )
+    @patch("exchange.gh")
+    @patch("run.execute")
+    def test_only_unfinished_cases_after_missing_mac(self, execute_mock, gh):
+        def download(name, directory, *, run_id):
+            assert name == "a1-index-portability-report"
+            assert run_id == "54"
+            directory.mkdir()
+            (directory / "report.json").write_text(
+                json.dumps(partial_report()), encoding="utf-8"
+            )
+
+        gh.side_effect = [
+            set(),
+            {"a1-index-portability-report"},
+            {"completed"},
+        ]
+        with (
+            patch("exchange.tested_revision", return_value="rev"),
+            patch("exchange.download", download),
+            self.assertRaisesRegex(SystemExit, "macOS"),  # noqa: PT027
+        ):
+            collect("resume", "linux-x64", self.root, 120)
+        assert len(reused_cases(self.root)) == 8
+        with (
+            patch("run.tested_revision", return_value="rev"),
+            patch("sys.argv", ["run.py", "report", "--root", str(self.root)]),
+        ):
+            assert main() == 1
+        result = json.loads((self.root / "report.json").read_text(encoding="utf-8"))
+        assert result["counts"] == {"PASS": 8, "MISSING": 16, "FAIL": 0, "ERROR": 0}
+        assert result["reused_passes"] == 8
+        assert result["new_passes"] == 0
+        for host in RUNNERS:
+            for phase in PHASES:
+                with (
+                    patch("run.native_host", return_value=host),
+                    patch(
+                        "sys.argv",
+                        ["run.py", phase, "--root", str(self.root), "--host", host],
+                    ),
+                ):
+                    assert main() == 0
+        for phase in ("cross", "return"):
+            selected = [
+                c.args[2] for c in execute_mock.call_args_list if c.args[3] == phase
+            ]
+            assert len(selected) == 16
+            assert set(selected) == {
+                c for c in plan() if "macos-arm64" in (c.source, c.target)
+            }
 
     @patch.dict(
         os.environ,

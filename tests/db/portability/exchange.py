@@ -19,13 +19,23 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-from run import PHASES, RUNNERS, native_host, retained
+from run import (
+    PHASES,
+    RUNNERS,
+    native_host,
+    passed_cases,
+    plan,
+    retained,
+    reused_cases,
+    tested_revision,
+)
 
 
 def gh(*args):
@@ -88,14 +98,14 @@ def artifacts(api):
     )
 
 
-def download(name, directory):
+def download(name, directory, *, run_id=None):
     # Keep interrupted downloads invisible to the result reader.
     directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory.parent) as temp:
         gh(
             "run",
             "download",
-            os.environ["GITHUB_RUN_ID"],
+            run_id or os.environ["GITHUB_RUN_ID"],
             "--repo",
             os.environ["GITHUB_REPOSITORY"],
             "--name",
@@ -107,16 +117,86 @@ def download(name, directory):
     sys.stdout.write(f"Received {name}\n")
 
 
+def checkpoints(root, attempt, available):
+    current = os.environ["GITHUB_RUN_ID"]
+    revision = tested_revision()
+    reports = []
+    baseline = os.environ.get("PORTABILITY_BASELINE")
+    if baseline:
+        match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", baseline)
+        if not match:
+            raise ValueError("Expected a baseline run_id/attempt")
+        run_id, number = match.groups()
+        api = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}/attempts/{number}"
+        if gh(
+            "api",
+            api,
+            "--jq",
+            'select(.status == "completed" and .head_repository.id == .repository.id and .path == ".github/workflows/10-index-portability.yml") | .head_sha',
+        ) != {revision}:
+            raise ValueError(
+                "Baseline must use the same repository, workflow and tested commit"
+            )
+        reports.append((run_id, int(number)))
+    for number in range(attempt - 1, 0, -1):
+        if f"a{number}-index-portability-report" in available:
+            reports.append((current, number))
+            break
+    passed = {}
+    for run_id, number in reports:
+        directory = root / f"report-{run_id}-{number}"
+        download(f"a{number}-index-portability-report", directory, run_id=run_id)
+        report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+        passed.update(passed_cases(report, run_id, number, revision))
+    (root / "reused.json").write_text(
+        json.dumps(list(passed.values())), encoding="utf-8"
+    )
+    pending = [case for case in plan() if case not in passed]
+    sys.stdout.write(
+        f"Reusing {len(passed)} completed round trips, {len(pending)} pending\n"
+    )
+    return pending
+
+
+def wait_for_mac(api, attempt, root):
+    # When every outstanding route needs a Mac, don't compile two probes
+    # just to discover that macOS never acquired a runner.
+    deadline = time.monotonic() + 5400
+    while time.monotonic() < deadline:
+        state = gh(
+            "api",
+            f"{api}/attempts/{attempt}/jobs",
+            "--jq",
+            '.jobs[] | select(.name == "Portability (macos-arm64)") | if (.runner_name // "") != "" then "assigned" else .status end',
+        )
+        if "assigned" in state:
+            return
+        if "completed" in state:
+            break
+        time.sleep(30)
+    reason = "macOS runner unavailable. No remaining round trip can run."
+    (root / "blocked.txt").write_text(reason, encoding="utf-8")
+    raise SystemExit(reason)
+
+
 def resume(api, attempt, host, root):
-    sources = inherited_jobs(api, attempt)
+    root.mkdir(parents=True, exist_ok=True)
+    sources = inherited_jobs(api, attempt) if attempt > 1 else {}
+    available = artifacts(api) if attempt > 1 else set()
+    pending = checkpoints(root, attempt, available)
+    if (
+        host != "macos-arm64"
+        and "macos-arm64" not in sources
+        and pending
+        and all("macos-arm64" in (case.source, case.target) for case in pending)
+    ):
+        wait_for_mac(api, attempt, root)
     if not sources:
         return
     sys.stdout.write(f"Retaining completed jobs from attempts {sources}\n")
-    root.mkdir(parents=True, exist_ok=True)
     (root / "resume.json").write_text(json.dumps(sources), encoding="utf-8")
     # A retained peer has already consumed this host's original data and
     # changes. Preserve those exact inputs, even when this host failed later.
-    available = artifacts(api)
     for phase in ("generate", "cross"):
         directory = f"data-{phase}-{host}"
         for number in range(attempt - 1, 0, -1):
@@ -133,7 +213,14 @@ def collect(phase, host, root, timeout):
         resume(api, attempt, host, root)
         return
     sources = retained(root)
-    pending = set(RUNNERS) - {host}
+    reused = reused_cases(root)
+    # Linux also needs receipts for routes between the other two platforms.
+    pending = {
+        case.owner(phase)
+        for case in plan()
+        if case not in reused
+        and (host == "linux-x64" or host in (case.source, case.target))
+    } - {host}
     deadline = time.monotonic() + timeout
     finished = set()
     root.mkdir(parents=True, exist_ok=True)

@@ -197,44 +197,107 @@ def receipt_hash(root, case, phase):
     ).hexdigest()
 
 
+def validate(record, case, phase, expected, attempt):
+    if any(record.get(k) != value for k, value in expected.items()):
+        raise ValueError(
+            "Wrong run, source, destination, phase, configuration or commit"
+        )
+    if not 1 <= record["attempt"] <= attempt:
+        raise ValueError("Invalid run attempt")
+    if record["status"] not in {"PASS", "FAIL", "ERROR", "MISSING"}:
+        raise ValueError("Unknown status")
+    if record["status"] == "PASS":
+        modes = [item["mode"] for item in record["commands"] if item["exit"] == 0]
+        if modes != case.commands(phase):
+            raise ValueError("Incomplete sequence of successful commands")
+        for cmd in record["commands"]:
+            if not cmd["steps"] or cmd["steps"][-1] != "close":
+                raise ValueError("Incomplete operation log")
+            if cmd["mode"].startswith("check") and not cmd["unchanged"]:
+                raise ValueError("Missing read-only integrity check")
+            if not cmd["mode"].startswith("create"):
+                for key in ("query", "filtered-query"):
+                    if cmd[key]["total"] != 60 or not 0 <= cmd[key]["correct"] <= 60:
+                        raise ValueError("Invalid query measurements")
+
+
+def tested_revision():
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    return head if os.environ.get("GITHUB_SHA") else head + " (workspace)"
+
+
+def case_key(row):
+    return Case(*(row[key] for key in Case._fields))
+
+
+def passed_cases(report, run_id, attempt, revision):
+    if (report["scope"], report["run_id"], report["attempt"], report["revision"]) != (
+        "Cross-platform",
+        run_id,
+        attempt,
+        revision,
+    ):
+        raise ValueError(
+            "Report does not match the requested run, attempt and tested commit"
+        )
+    rows = report["cases"]
+    if len(rows) != len(plan()) or {case_key(row) for row in rows} != set(plan()):
+        raise ValueError("Report does not contain exactly the planned round trips")
+    passed = {}
+    for row in rows:
+        if row["status"] != "PASS":
+            continue
+        case = case_key(row)
+        # A new run can include an explicitly selected baseline. Re-load those
+        # cases from their original report, never from an indirect reference.
+        if row["phases"][0]["run_id"] != run_id:
+            continue
+        digest = None
+        for phase, record in zip(PHASES, row["phases"], strict=True):
+            expected = {**identity(case, phase, revision), "run_id": run_id}
+            validate(record, case, phase, expected, attempt)
+            if record["status"] != "PASS" or (
+                digest and record["input_sha256"] != digest
+            ):
+                raise ValueError(f"Incomplete or inconsistent round trip: {case}")
+            # Reconstruct the exact JSON bytes written by the native runner.
+            raw = json.dumps(record, indent=2)
+            if record["host"] == "windows-x64":
+                raw = raw.replace("\n", "\r\n")
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        passed[case] = {**row, "reused": True}
+    return passed
+
+
+def reused_cases(root):
+    path = root / "reused.json"
+    if not path.exists():
+        return {}
+    return {case_key(row): row for row in json.loads(path.read_text(encoding="utf-8"))}
+
+
 def read_result(root, case, phase, revision, *, inputs=None):
     expected = identity(case, phase, revision)
     path = case.path(root, phase).with_suffix(".json")
     if not path.exists():
         reason = root / f"missing-{phase}-{case.owner(phase)}.txt"
+        if not reason.exists():
+            reason = root / "blocked.txt"
         detail = reason.read_text(encoding="utf-8") if reason.exists() else "no result"
         return {**expected, "status": "MISSING", "error": f"{path.name} / {detail}"}
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-        if any(record.get(k) != value for k, value in expected.items()):
-            raise ValueError(
-                "Wrong run, source, destination, phase, configuration or commit"
-            )
-        attempt = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
-        if not 1 <= record["attempt"] <= attempt:
-            raise ValueError("Invalid run attempt")
-        if record["status"] not in {"PASS", "FAIL", "ERROR", "MISSING"}:
-            raise ValueError("Unknown status")
-        if record["status"] == "PASS":
-            if phase != "generate":
-                prev = PHASES[PHASES.index(phase) - 1]
-                if record["input_sha256"] != receipt_hash(inputs or root, case, prev):
-                    raise ValueError("Input receipt mismatch. Re-run all jobs.")
-            modes = [item["mode"] for item in record["commands"] if item["exit"] == 0]
-            if modes != case.commands(phase):
-                raise ValueError("Incomplete sequence of successful commands")
-            for cmd in record["commands"]:
-                if not cmd["steps"] or cmd["steps"][-1] != "close":
-                    raise ValueError("Incomplete operation log")
-                if cmd["mode"].startswith("check") and not cmd["unchanged"]:
-                    raise ValueError("Missing read-only integrity check")
-                if not cmd["mode"].startswith("create"):
-                    for key in ("query", "filtered-query"):
-                        if (
-                            cmd[key]["total"] != 60
-                            or not 0 <= cmd[key]["correct"] <= 60
-                        ):
-                            raise ValueError("Invalid query measurements")
+        validate(
+            record,
+            case,
+            phase,
+            expected,
+            int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+        )
+        if record["status"] == "PASS" and phase != "generate":
+            prev = PHASES[PHASES.index(phase) - 1]
+            if record["input_sha256"] != receipt_hash(inputs or root, case, prev):
+                raise ValueError("Input receipt mismatch. Start a fresh run.")
         return record
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as error:
         return {**expected, "status": "ERROR", "error": f"{path.name} / {error}"}
@@ -327,16 +390,13 @@ def main():
         sys.stdout.write(json.dumps({"include": matrix}) + "\n")
         return 0
 
-    revision = (
-        os.environ.get("GITHUB_SHA")
-        or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        + " (workspace)"
-    )
+    revision = tested_revision()
     local = args.action == "local"
     host = native_host()
     if args.action in (*PHASES, "verify") and host != args.host:
         parser.error(f"Expected --host {host} for native execution")
-    cases = plan(host if local else None)
+    reused = {} if local else reused_cases(args.root)
+    cases = [c for c in plan(host if local else None) if c not in reused]
     sources = retained(args.root) if not local else {}
     if args.action == "verify":
         # Keep incomplete native work eligible for GitHub's failed-job rerun.
@@ -357,16 +417,20 @@ def main():
     for phase in phases:
         # Generation is shared by all destinations of a given source.
         tasks = {c.path(args.root, phase): c for c in cases if c.owner(phase) == host}
+        if not tasks:
+            sys.stdout.write(f"No pending {phase} tasks for {host}\n")
         for case in tasks.values():
             if not restore(args.root, case, phase, revision, sources):
                 execute(args.root, args.probe.resolve(), case, phase, revision)
     if local or args.action == "report":
         rows = [
-            {
+            reused[case]
+            if case in reused
+            else {
                 **case._asdict(),
                 "phases": [read_result(args.root, case, p, revision) for p in PHASES],
             }
-            for case in cases
+            for case in plan(host if local else None)
         ]
         return write_report(args.root, rows, revision, list(RUNNERS), local)
     return 0

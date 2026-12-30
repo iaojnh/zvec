@@ -80,6 +80,7 @@ def details(case):
         case["target"],
         case["index"].upper(),
         case["state"],
+        stages[0].get("run_id", "—"),
         *(
             LABELS[p["status"]] + (f" a{p['attempt']}" if "attempt" in p else "")
             for p in stages
@@ -88,7 +89,9 @@ def details(case):
         indexed or "—",
         recall(commands, "query"),
         recall(commands, "filtered-query"),
-        case["status"],
+        "PASS (reused)"
+        if case.get("reused") and case["status"] == "PASS"
+        else case["status"],
     ]
 
 
@@ -100,7 +103,12 @@ def diagnostics(lines, cases):
             if "env" in phase:
                 # Blocked cases have no probe output. Keep the environment
                 # captured by an executed case on this same runner.
-                key = (phase["host"], phase["phase"], phase.get("attempt", 1))
+                key = (
+                    phase["host"],
+                    phase["phase"],
+                    phase.get("run_id", "—"),
+                    phase.get("attempt", 1),
+                )
                 if key not in environments or "compiler" in phase["env"]:
                     environments[key] = phase["env"]
         failure = failed_phase(case)
@@ -141,6 +149,7 @@ def diagnostics(lines, cases):
         [
             "Host",
             "Phase",
+            "Run",
             "Attempt",
             "Runner",
             "OS",
@@ -153,6 +162,7 @@ def diagnostics(lines, cases):
             [
                 host,
                 phase,
+                run_id,
                 attempt,
                 env.get("runner", "—"),
                 env["os"],
@@ -161,7 +171,7 @@ def diagnostics(lines, cases):
                 env["page_bytes"],
                 env["mapping_bytes"],
             ]
-            for (host, phase, attempt), env in environments.items()
+            for (host, phase, run_id, attempt), env in environments.items()
         ),
     )
 
@@ -171,6 +181,7 @@ def write_report(root, cases, revision, platforms, local):
         failure = failed_phase(case)
         case["status"] = failure["status"] if failure else "PASS"
     counts = Counter(c["status"] for c in cases)
+    reused = sum(1 for c in cases if c.get("reused") and c["status"] == "PASS")
     ok = bool(cases) and counts["PASS"] == len(cases)
     scope = "Local loopback" if local else "Cross-platform"
     verdict = "FAILED" if counts["FAIL"] or counts["ERROR"] else "INCOMPLETE"
@@ -185,10 +196,15 @@ def write_report(root, cases, revision, platforms, local):
             ["> Local rehearsal only. None of the 24 cross-platform cases ran.", ""]
         )
     else:
+        if os.environ.get("GITHUB_SHA", revision) != revision:
+            lines.extend([f"Workflow revision `{os.environ['GITHUB_SHA']}`", ""])
         lines.extend(
             [
                 f"Run {os.environ.get('GITHUB_RUN_ID', '—')} · attempt {os.environ.get('GITHUB_RUN_ATTEMPT', '1')}. "
                 "Each aN identifies the attempt that executed that phase.",
+                "",
+                f"Reused passes: **{reused}** · scheduled for this attempt: **{len(cases) - reused}** "
+                f"· new passes: **{counts['PASS'] - reused}**",
                 "",
             ]
         )
@@ -228,6 +244,7 @@ def write_report(root, cases, revision, platforms, local):
             "Target",
             "Index",
             "State",
+            "Run",
             "Generate",
             "Cross",
             "Return",
@@ -246,7 +263,11 @@ def write_report(root, cases, revision, platforms, local):
         "run_id": os.environ.get("GITHUB_RUN_ID", "local"),
         "attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
         "revision": revision,
+        "workflow_revision": os.environ.get("GITHUB_SHA", revision),
         "passed": ok,
+        "reused_passes": reused,
+        "new_passes": counts["PASS"] - reused,
+        "planned_this_attempt": len(cases) - reused,
         "counts": {k: counts[k] for k in STATUS},
         "cases": cases,
     }

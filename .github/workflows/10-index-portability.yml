@@ -1,7 +1,14 @@
 name: Index Portability
 
 on:
+  push:
+    branches: [test/index-portability-v1]
   workflow_dispatch:
+    inputs:
+      resume_from:
+        description: Optional completed run_id/attempt for this same commit
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -25,13 +32,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: recursive
+          fetch-depth: 4
+      - name: Use the original tested commit with the new orchestration scripts
+        shell: bash
+        run: |
+          git checkout --detach 01679a63910a3dc9521d5281d83524c1e40d21f7
+          git restore --source="$GITHUB_SHA" --worktree -- tests/db/portability/{exchange,run,report,test_portability}.py
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Test the portability harness
         if: runner.os == 'Linux'
         run: python -m unittest discover -s tests/db/portability
+      - name: Select unfinished round trips and check runner availability
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PORTABILITY_BASELINE: '52746224957/2'
+        run: python -u tests/db/portability/exchange.py resume
+      - name: Fetch native build dependencies
+        run: git submodule update --init --recursive --jobs 4
       - uses: ilammy/msvc-dev-cmd@v1.13.0
         if: runner.os == 'Windows'
         with:
@@ -72,18 +91,13 @@ jobs:
             "-D$arrow=${RUNNER_TEMP//\\//}/zvec-arrow-cache"
           cmake --build build --target collection_portability --parallel 4
 
-      - name: Identify retained jobs and recover their exact inputs
-        if: github.run_attempt != '1'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -u tests/db/portability/exchange.py resume
       - name: Generate and check local collections
         run: python tests/db/portability/run.py generate --host ${{ matrix.host }}
       - uses: actions/upload-artifact@v7
         with:
           name: a${{ github.run_attempt }}-data-generate-${{ matrix.host }}
           path: build/portability/data-generate-${{ matrix.host }}/
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 7
 
       - name: Receive original collections from peers
@@ -96,7 +110,7 @@ jobs:
         with:
           name: a${{ github.run_attempt }}-data-cross-${{ matrix.host }}
           path: build/portability/data-cross-${{ matrix.host }}/
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 7
 
       - name: Receive modified collections from peers
@@ -109,7 +123,7 @@ jobs:
         with:
           name: a${{ github.run_attempt }}-data-return-${{ matrix.host }}
           path: build/portability/data-return-${{ matrix.host }}/
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 7
 
       - name: Check all native tasks before marking this host successful
