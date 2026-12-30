@@ -43,6 +43,7 @@
 #include <zvec/db/status.h>
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
+#include "db/common/doc_id_buffer.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
 #include "db/common/profiler.h"
@@ -52,6 +53,7 @@
 #include "db/doc_iterator_internal.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/common/delete_store.h"
+#include "db/index/common/doc_id_map.h"
 #include "db/index/common/id_map.h"
 #include "db/index/common/identifier_validation.h"
 #include "db/index/common/index_filter.h"
@@ -656,7 +658,7 @@ Result<std::string> CollectionImpl::path() const {
   return path_;
 }
 
-Result<CollectionStats> CollectionImpl::stats() const {
+Result<CollectionStats> CollectionImpl::stats() const try {
   std::shared_lock<std::shared_mutex> lock(schema_handle_mtx_);
 
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
@@ -706,6 +708,8 @@ Result<CollectionStats> CollectionImpl::stats() const {
   }
 
   return stats;
+} catch (const DocIdMap::ReadError &error) {
+  return tl::make_unexpected(error.status());
 }
 
 Result<CollectionSchema> CollectionImpl::schema() const {
@@ -1131,7 +1135,12 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     // A later upsert may exist only in the new writer's unsynced WAL.
     // Never purge its checkpointed predecessor during this compaction.
     if (!persist_segments.empty() && !delete_store_->empty()) {
-      compact_filter = delete_store_->clone()->make_filter();
+      try {
+        compact_filter = delete_store_->clone()->make_filter();
+      } catch (const std::bad_alloc &) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "Insufficient compaction snapshot budget");
+      }
     }
   }
 
@@ -1317,7 +1326,7 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
 Result<std::vector<SegmentTask::Ptr>> CollectionImpl::prepare_compact_tasks(
     const CollectionSchema::Ptr &schema,
     const std::vector<Segment::Ptr> &segments, int concurrency,
-    const IndexFilter::Ptr filter) {
+    const IndexFilter::Ptr filter) try {
   std::vector<SegmentTask::Ptr> tasks;
   if (segments.empty()) return tasks;
 
@@ -1380,6 +1389,8 @@ Result<std::vector<SegmentTask::Ptr>> CollectionImpl::prepare_compact_tasks(
   auto s = prepare_group(/*last=*/true);
   CHECK_RETURN_STATUS_EXPECTED(s);
   return tasks;
+} catch (const DocIdMap::ReadError &error) {
+  return tl::make_unexpected(error.status());
 }
 
 Status CollectionImpl::validate(const std::string &column,
@@ -2019,12 +2030,13 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   // collection state: hold write_mtx_ shared across the scan to exclude
   // concurrent write batches. Plain queries tolerate a mid-write view and skip
   // this; delete needs the stronger guarantee.
-  auto ret = [&]() -> Result<std::vector<uint64_t>> {
+  auto ret = [&]() -> Result<DocIdBuffer> {
     std::shared_lock<std::shared_mutex> write_lock(write_mtx_);
     auto applied = writing_segment_->check_wal_applied();
     CHECK_RETURN_STATUS_EXPECTED(applied);
     return sql_engine_->execute_doc_ids(schema_, std::move(query),
-                                        get_all_segments_unsafe());
+                                        get_all_segments_unsafe(),
+                                        !options_.enable_mmap_);
   }();
   if (!ret.has_value()) {
     return ret.error();
@@ -2038,15 +2050,13 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
     auto s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS(s);
   }
-  for (uint64_t doc_id : ret.value()) {
-    Status s = writing_segment_->Delete(doc_id);
+  return ret->for_each([&](uint64_t doc_id) {
+    auto s = writing_segment_->Delete(doc_id);
     if (!s.ok()) {
       LOG_ERROR("Delete doc_id: %zu failed", (size_t)doc_id);
-      return s;
     }
-  }
-
-  return Status::OK();
+    return s;
+  });
 }
 
 Result<DocPtrList> CollectionImpl::query(const SearchQuery &query) const {
@@ -2197,11 +2207,25 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
     if (!indexer || !indexer->has_searchable_indexers()) continue;
     searched = true;
     auto filter = segment->get_filter();
-    params.filter = filter.get();
+    // The core callback only returns bool. Discard partial results if a
+    // pageable document ID could not be read by any search worker.
+    std::atomic<StatusCode> read_error{StatusCode::OK};
+    EasyIndexFilter checked([&](uint64_t id) {
+      auto result = filter->is_filtered_checked(id);
+      if (result) return *result;
+      auto expected = StatusCode::OK;
+      read_error.compare_exchange_strong(expected, result.error().code());
+      return true;
+    });
+    params.filter = filter ? &checked : nullptr;
     auto status = indexer->search_internal_ids(
         vector_data, params, out.ids.data(),
         out.scores.empty() ? nullptr : out.scores.data());
     CHECK_RETURN_STATUS_EXPECTED(status);
+    if (read_error.load() != StatusCode::OK) {
+      return tl::make_unexpected(
+          Status(read_error.load(), "Document ID read failed during recall"));
+    }
     // The read-only collection contract makes this property immutable.
     if (!segment->has_identity_doc_ids()) {
       status = segment->get_global_doc_ids(out.ids);
@@ -2852,12 +2876,11 @@ Status CollectionImpl::recover_idmap_and_delete_store() {
   // delete store
   std::string delete_store_path = FileHelper::MakeFilePath(
       path_, FileID::DELETE_FILE, v.delete_snapshot_path_suffix());
-  delete_store_ =
-      DeleteStore::CreateAndLoad(schema_->name(), delete_store_path);
-  if (!delete_store_) {
-    return Status::InternalError("recovery delete store failed, path: ",
-                                 delete_store_path);
-  }
+  auto deletions =
+      std::make_shared<DeleteStore>(schema_->name(), !options_.enable_mmap_);
+  auto loaded = deletions->load(delete_store_path);
+  CHECK_RETURN_STATUS(loaded);
+  delete_store_ = std::move(deletions);
 
   return Status::OK();
 }
@@ -3062,7 +3085,8 @@ Status CollectionImpl::create_idmap_and_delete_store() {
 
   std::string delete_store_path =
       FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, 0);
-  delete_store_ = std::make_shared<DeleteStore>(schema_->name());
+  delete_store_ =
+      std::make_shared<DeleteStore>(schema_->name(), !options_.enable_mmap_);
   // Publish the empty snapshot before the initial manifest can reference it.
   return delete_store_->create_initial_snapshot(delete_store_path);
 }
@@ -3273,7 +3297,13 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
       impl->segments = get_all_persist_segments();
     }
 
-    impl->delete_store = delete_store_->clone();
+    try {
+      impl->delete_store = delete_store_->clone();
+    } catch (const std::bad_alloc &) {
+      return tl::make_unexpected(
+          Status(StatusCode::RESOURCE_EXHAUSTED,
+                 "Insufficient iterator snapshot budget"));
+    }
   }
 
   impl->filter = impl->delete_store->make_filter();

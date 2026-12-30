@@ -3126,70 +3126,128 @@ TEST_P(ParquetReadBudgetTest, RejectedCacheGrowthKeepsPrefixFlushable) {
   }
 }
 
-TEST_P(ParquetReadBudgetTest, StagedDocIdGrowthPreservesFlushHeadroom) {
-  constexpr int kRows = 32 * 1024;
-  struct Scenario {
-    size_t headroom_kib;
-    bool accepted;
-    bool rotated;
-  };
-  // With a full 256 KiB ID array and a pending 256 KiB string, the next
-  // row needs a 512 KiB replacement. Exercise each side of both watermarks.
-  for (const auto &scenario :
-       {Scenario{1792, false, false}, Scenario{2200, true, true},
-        Scenario{2460, true, false}}) {
-    SCOPED_TRACE(scenario.headroom_kib);
-    auto schema = id_schema();
-    schema.add_field(
-        std::make_shared<FieldSchema>("label", DataType::STRING, true));
-    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
-    ASSERT_TRUE(persist_ids(collection_, kRows - 1));
-    Doc last = id_row(kRows - 1);
-    last.set<std::string>("label", std::string(256 << 10, 'x'));
-    ASSERT_NO_FATAL_FAILURE(insert_rows({last}));
-    ASSERT_TRUE(collection_->sync_wal().ok());
-    const auto wal = FileHelper::MakeWalPath(path_, 0, 1);
-    ASSERT_TRUE(FileHelper::FileExists(wal));
-    const auto bytes = std::filesystem::file_size(wal);
-    std::vector<Doc> next{id_row(kRows)};
-    {
-      Pressure pressure(scenario.headroom_kib << 10);
-      ASSERT_TRUE(pressure.active());
-      auto result = collection_->insert(next);
-      ASSERT_TRUE(result.has_value()) << result.error().message();
-      ASSERT_EQ(result->size(), 1u);
-      const auto &status = result->front();
-      ASSERT_EQ(status.ok(), scenario.accepted) << status.message();
-      EXPECT_EQ(FileHelper::FileExists(wal), !scenario.rotated);
-      if (!scenario.accepted) {
-        ASSERT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
-        EXPECT_EQ(std::filesystem::file_size(wal), bytes);
-      }
-      // A refusal must leave the prefix flushable under the same pressure.
-      auto flushed = collection_->flush();
-      ASSERT_TRUE(flushed.ok()) << flushed.message();
-    }
-    ASSERT_NO_FATAL_FAILURE(reopen());
-    auto rows = collection_->fetch({last.pk_ref(), next.front().pk_ref()});
-    ASSERT_TRUE(rows.has_value()) << rows.error().message();
-    ASSERT_NE(rows->at(last.pk_ref()), nullptr);
-    EXPECT_EQ(rows->at(last.pk_ref())->doc_id(), kRows - 1);
-    EXPECT_EQ(rows->at(last.pk_ref())->get_ref<std::string>("label"),
-              last.get_ref<std::string>("label"));
-    const auto &key = next.front().pk_ref();
-    if (scenario.accepted) {
-      ASSERT_NE(rows->at(key), nullptr);
-      EXPECT_EQ(rows->at(key)->doc_id(), kRows);
-    } else {
-      EXPECT_TRUE(!rows->count(key) || !rows->at(key));
-    }
-    ASSERT_TRUE(collection_->close().ok());
-    collection_.reset();
-    FileHelper::RemoveDirectory(path_);
+TEST_P(ParquetReadBudgetTest, FailedUpsertReleasesDeletionBudget) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(write_schema()));
+  Doc seed;
+  seed.set_pk("first");
+  seed.set<std::string>("label", "old");
+  ASSERT_NO_FATAL_FAILURE(insert_rows({seed}));
+  ASSERT_TRUE(collection_->flush().ok());
+  {
+    // Enough workspace for a small insert, but not if a failed update
+    // retains the first bitmap reservation.
+    Pressure pressure(224 << 10);
+    ASSERT_TRUE(pressure.active());
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const auto before = pool.external_used();
+    std::vector<Doc> docs{seed};
+    docs.front().set<std::string>("label", std::string(512 << 10, 'x'));
+    auto refused = collection_->upsert(docs);
+    ASSERT_TRUE(refused && refused->size() == 1);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, refused->front().code());
+    EXPECT_EQ(before, pool.external_used());
+    seed.set_pk("second");
+    ASSERT_NO_FATAL_FAILURE(insert_rows({seed}));
   }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"first", "second"});
+  ASSERT_TRUE(rows && rows->at("first") && rows->at("second"));
+  EXPECT_EQ("old", rows->at("first")->get<std::string>("label"));
 }
 
-TEST_P(ParquetReadBudgetTest, DocIdBudgetAppliesOnlyToBufferedSegments) {
+TEST_P(ParquetReadBudgetTest, SmallCompactedGapsOpenReadOnly) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(id_schema()));
+  ASSERT_TRUE(persist_ids(collection_, 10));
+  auto removed = collection_->delete_({"k1", "k3", "k5", "k7"});
+  ASSERT_TRUE(removed && removed->size() == 4);
+  for (const auto &s : *removed) ASSERT_TRUE(s.ok());
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  const auto path = std::filesystem::absolute(path_);
+#ifndef _WIN32
+  // Disable both temporary storage locations for the read-only open.
+  const auto cwd = std::filesystem::current_path();
+  const auto scratch = path / "readonly";
+  ASSERT_TRUE(std::filesystem::create_directory(scratch));
+  const char *tmp = std::getenv("TMPDIR");
+  const bool had_tmp = tmp != nullptr;
+  const std::string saved = tmp ? tmp : "";
+  AILEGO_DEFER([&] {
+    std::filesystem::current_path(cwd);
+    if (had_tmp) {
+      ::setenv("TMPDIR", saved.c_str(), 1);
+    } else {
+      ::unsetenv("TMPDIR");
+    }
+    std::filesystem::permissions(scratch, std::filesystem::perms::owner_all);
+  });
+  std::filesystem::permissions(scratch, std::filesystem::perms::owner_read |
+                                            std::filesystem::perms::owner_exec);
+  std::filesystem::current_path(scratch);
+  ASSERT_EQ(0, ::setenv("TMPDIR", scratch.c_str(), 1));
+#endif
+  auto ro = Collection::Open(path.string(), CollectionOptions{true, false});
+  ASSERT_TRUE(ro) << ro.error().message();
+  auto stats = (*ro)->stats();
+  ASSERT_TRUE(stats);
+  EXPECT_EQ(6u, stats->doc_count);
+  auto rows = (*ro)->fetch({"k0", "k3", "k8", "k9"});
+  ASSERT_TRUE(rows && rows->at("k0") && rows->at("k8") && rows->at("k9"));
+  EXPECT_EQ(nullptr, rows->at("k3"));
+  EXPECT_EQ(8u, rows->at("k8")->doc_id());
+  EXPECT_EQ(9, rows->at("k9")->get<int32_t>("n"));
+}
+
+TEST_P(ParquetReadBudgetTest, BitmapRefusalPrecedesWalAndAllowsRetry) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(id_schema()));
+  std::vector<Doc> docs{id_row(0)};
+  ASSERT_NO_FATAL_FAILURE(insert_rows(docs));
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  const auto wal = FileHelper::MakeWalPath(path_, 0, 0);
+  const auto before = std::filesystem::file_size(wal);
+  {
+    Pressure pressure(32 << 10);
+    ASSERT_TRUE(pressure.active());
+    auto result = collection_->delete_({"k0"});
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ(result->front().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_NE(result->front().message().find("deletion bitmap"),
+              std::string::npos);
+  }
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  EXPECT_EQ(before, std::filesystem::file_size(wal));
+  auto row = collection_->fetch({"k0"});
+  ASSERT_TRUE(row && row->at("k0"));
+  auto retry = collection_->delete_({"k0"});
+  ASSERT_TRUE(retry && retry->front().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_EQ(0u, collection_->stats()->doc_count);
+}
+
+TEST_P(ParquetReadBudgetTest, PagedDeleteMatchesAcrossBlocksAndReopen) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(id_schema()));
+  ASSERT_TRUE(persist_ids(collection_, 2048));
+  std::vector<Doc> tail{id_row(2048)};
+  ASSERT_NO_FATAL_FAILURE(insert_rows(tail));
+  auto invalid = collection_->delete_by_filter("n >= ");
+  EXPECT_FALSE(invalid.ok());
+  EXPECT_EQ(2049u, collection_->stats()->doc_count);
+  auto status = collection_->delete_by_filter("n >= 100 AND n < 2049");
+  ASSERT_TRUE(status.ok()) << status.message();
+  EXPECT_EQ(100u, collection_->stats()->doc_count);
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto result = collection_->fetch({"k99", "k100", "k2048"});
+  ASSERT_TRUE(result) << result.error().message();
+  EXPECT_NE(result->at("k99"), nullptr);
+  EXPECT_EQ(result->at("k100"), nullptr);
+  EXPECT_EQ(result->at("k2048"), nullptr);
+  EXPECT_EQ(100u, collection_->stats()->doc_count);
+}
+
+TEST_P(ParquetReadBudgetTest, ConsecutiveDocIdsNeedNoReplacementArray) {
   constexpr int kRows = 32 * 1024;
   for (bool mmap : {false, true}) {
     SCOPED_TRACE(mmap);
@@ -3212,69 +3270,43 @@ TEST_P(ParquetReadBudgetTest, DocIdBudgetAppliesOnlyToBufferedSegments) {
       ASSERT_TRUE(std::filesystem::remove(wal));
     }
     {
-      // The 256 KiB array is full. The replacement needs another 512 KiB.
+      // An array of IDs would need a 512 KiB replacement at this boundary.
       Pressure pressure(384 << 10);
       ASSERT_TRUE(pressure.active());
       auto result = collection_->insert(next);
       ASSERT_TRUE(result.has_value()) << result.error().message();
       ASSERT_EQ(result->size(), 1u);
-      const auto &status = result->front();
-      if (mmap) {
-        ASSERT_TRUE(status.ok()) << status.message();
-      } else {
-        ASSERT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
-        EXPECT_NE(status.message().find("grow segment document IDs"),
-                  std::string::npos)
-            << status.message();
-        for (const auto &file :
-             std::filesystem::directory_iterator(path_ + "/0")) {
-          EXPECT_NE(file.path().extension(), ".wal");
-        }
-      }
-    }
-    if (!mmap) {
-      // The replacement fits, but keeping both arrays charged against the
-      // future flush estimate would incorrectly reject this small row.
-      Pressure pressure(640 << 10);
-      ASSERT_TRUE(pressure.active());
-      ASSERT_NO_FATAL_FAILURE(insert_rows(next));
+      ASSERT_TRUE(result->front().ok()) << result->front().message();
     }
     ASSERT_TRUE(collection_->flush().ok());
     ASSERT_TRUE(collection_->close().ok());
     collection_.reset();
     {
-      Pressure pressure(128 << 10);
+      Pressure pressure(512 << 10);
       ASSERT_TRUE(pressure.active());
       auto opened = Collection::Open(path_, options);
-      if (!mmap) {
-        ASSERT_FALSE(opened.has_value());
-        ASSERT_EQ(opened.error().code(), StatusCode::RESOURCE_EXHAUSTED);
-        EXPECT_NE(
-            opened.error().message().find("load persisted segment blocks"),
-            std::string::npos)
-            << opened.error().message();
-      } else {
-        ASSERT_TRUE(opened.has_value()) << opened.error().message();
-      }
+      ASSERT_TRUE(opened.has_value()) << opened.error().message();
+      auto stats = (*opened)->stats();
+      ASSERT_TRUE(stats.has_value()) << stats.error().message();
+      EXPECT_EQ(kRows + 1, stats->doc_count);
     }
     FileHelper::RemoveDirectory(path_);
   }
 }
 
 #if GTEST_HAS_DEATH_TEST
-TEST_P(ParquetReadBudgetTest, ReservesOnlyReplayedDocIds) {
+TEST_P(ParquetReadBudgetTest, ContiguousReplayReusesOneRange) {
   ASSERT_NO_FATAL_FAILURE(seed_doc_id_wal());
   {
-    // Growing 384 KiB to 768 KiB would exceed this budget while both arrays
-    // are live. The validated WAL needs just one additional ID.
-    Pressure pressure(1 << 20);
+    // Extending the last range no longer needs a second 384 KiB array.
+    Pressure pressure(512 << 10);
     ASSERT_TRUE(pressure.active());
     ASSERT_NO_FATAL_FAILURE(open_for_replay());
   }
   ASSERT_NO_FATAL_FAILURE(verify_replayed_id());
 }
 
-TEST_P(ParquetReadBudgetTest, DocIdGrowthRefusalPreservesWalForRetry) {
+TEST_P(ParquetReadBudgetTest, ReplayBudgetRefusalPreservesWalForRetry) {
   ASSERT_NO_FATAL_FAILURE(seed_doc_id_wal());
   std::filesystem::path wal;
   for (const auto &file : std::filesystem::directory_iterator(path_ + "/0")) {
@@ -3291,20 +3323,19 @@ TEST_P(ParquetReadBudgetTest, DocIdGrowthRefusalPreservesWalForRetry) {
   const auto original = read_wal();
   ASSERT_FALSE(original.empty());
   {
-    // Even an exact reservation must temporarily hold both 384 KiB arrays.
-    Pressure pressure(736 << 10);
+    Pressure pressure(32 << 10);
     ASSERT_TRUE(pressure.active());
     auto failed = Collection::Open(path_, CollectionOptions{false, false});
     ASSERT_FALSE(failed.has_value());
-    ASSERT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED)
-        << failed.error().message();
-    EXPECT_NE(
-        failed.error().message().find("reserve document IDs for WAL replay"),
-        std::string::npos)
+    EXPECT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED)
         << failed.error().message();
     EXPECT_EQ(read_wal(), original);
   }
-  ASSERT_NO_FATAL_FAILURE(open_for_replay());
+  {
+    Pressure pressure(1 << 20);
+    ASSERT_TRUE(pressure.active());
+    ASSERT_NO_FATAL_FAILURE(open_for_replay());
+  }
   ASSERT_TRUE(collection_->flush().ok());
   EXPECT_FALSE(FileHelper::FileExists(wal.string()));
   ASSERT_NO_FATAL_FAILURE(reopen());

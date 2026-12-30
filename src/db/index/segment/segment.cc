@@ -60,6 +60,7 @@
 #include "db/index/column/vector_column/vector_column_indexer.h"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "db/index/common/doc_field_converter.h"
+#include "db/index/common/doc_id_map.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
 #include "db/index/segment/segment_helper.h"
@@ -99,8 +100,12 @@ class SegmentImpl : public Segment,
                        SegmentImpl::Ptr impl)
         : delete_store_(delete_store), impl_(impl) {}
 
-    bool is_filtered(uint64_t id) const override;
-    bool collect_unfiltered_offsets_bounded(
+    bool is_filtered(uint64_t id) const override {
+      auto result = is_filtered_checked(id);
+      return !result || *result;
+    }
+    Result<bool> is_filtered_checked(uint64_t id) const override;
+    Result<bool> collect_unfiltered_offsets_bounded(
         uint64_t base_row, size_t count, size_t max_live,
         std::vector<uint32_t> *out_offsets) const override;
 
@@ -459,22 +464,21 @@ class SegmentImpl : public Segment,
   Status insert_scalar_indexer(Doc &doc);
   Status insert_fts_indexer(Doc &doc);
   Status insert_vector_indexer(Doc &doc);
-  using DocIds = ailego::ConditionalBudgetedVector<uint64_t>;
-  struct PendingForward {
-    MemForwardStore::Pending row;
-    std::optional<DocIds> grown_ids;
+  using PendingForward = MemForwardStore::Pending;
+  struct PendingWrite {
+    PendingForward forward;
+    DeleteStore::PendingAdd deletion;
   };
   Status prepare_forward(const Doc &doc, PendingForward *prepared);
   Status internal_insert(Doc &doc, uint64_t previous_id,
-                         PendingForward &&prepared = {});
-  Status internal_delete(const Doc &doc);
+                         PendingWrite prepared = {});
+  Status internal_delete(const Doc &doc, DeleteStore::PendingAdd deletion = {});
 
   Status recover();
   Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id,
                                      ailego::MemoryReservation &decoded) const;
-  Status append_wal(const Doc &doc, PendingForward *prepared = nullptr);
-  Status apply_wal(Doc &doc, uint64_t previous_id = INVALID_DOC_ID,
-                   PendingForward &&prepared = {});
+  Status append_wal(const Doc &doc, PendingWrite *prepared);
+  Status apply_wal(Doc &doc, uint64_t previous_id, PendingWrite prepared);
   Status remove_retired_wal();
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
@@ -640,10 +644,11 @@ class SegmentImpl : public Segment,
 
   // Leaf lock for doc_ids_ mutations and lock-free-of-seg_mtx_ point lookups
   // in get_global_doc_id(). Lock order: seg_mtx_ -> doc_ids_mtx_. Never hold
-  // doc_ids_mtx_ while acquiring any other lock or awaiting FTS iterators.
+  // doc_ids_mtx_ while acquiring another segment lock or awaiting FTS
+  // iterators. Range reads can pin a page in the private scratch storage.
   mutable std::shared_mutex doc_ids_mtx_;
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
-  DocIds doc_ids_;
+  DocIdMap doc_ids_;
 
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
@@ -744,21 +749,21 @@ class SegmentImpl::CombinedRecordBatchReader : public arrow::RecordBatchReader {
 // SegmentImpl implementation
 ////////////////////////////////////////////////////////////////////////////////////
 
-bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
+Result<bool> SegmentImpl::SegmentIndexFilter::is_filtered_checked(
+    uint64_t id) const {
   auto impl = impl_.lock();
-  if (!impl) return false;
-  auto result = impl->get_global_doc_id(id);
-  if (!result.has_value()) {
-    return false;
+  if (!impl || id > UINT32_MAX) return false;
+  auto result = impl->get_global_doc_id(static_cast<uint32_t>(id));
+  if (!result) {
+    // Keep the existing behavior for a row beyond the segment.
+    if (result.error().code() == StatusCode::INVALID_ARGUMENT) return false;
+    return tl::make_unexpected(std::move(result.error()));
   }
-  uint64_t doc_id = result.value();
-  if (delete_store_ && delete_store_->is_deleted(doc_id)) {
-    return true;
-  }
-  return false;
+  return delete_store_ && delete_store_->is_deleted(*result);
 }
 
-bool SegmentImpl::SegmentIndexFilter::collect_unfiltered_offsets_bounded(
+Result<bool>
+SegmentImpl::SegmentIndexFilter::collect_unfiltered_offsets_bounded(
     uint64_t base_row, size_t count, size_t max_live,
     std::vector<uint32_t> *out_offsets) const {
   out_offsets->clear();
@@ -789,7 +794,9 @@ bool SegmentImpl::SegmentIndexFilter::collect_unfiltered_offsets_bounded(
       for (size_t i = 0; i < n; ++i) {
         const uint64_t row = base_row + static_cast<uint64_t>(pos + i);
         if (row < total) {
-          gids[valid_count++] = impl->doc_ids_[static_cast<size_t>(row)];
+          auto gid = impl->doc_ids_.at(static_cast<size_t>(row));
+          if (!gid) return tl::make_unexpected(gid.error());
+          gids[valid_count++] = *gid;
           valid[i] = true;
         } else {
           valid[i] = false;
@@ -867,13 +874,7 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
 
   // All persisted doc IDs must be loaded before checking identity.
   if (options_.read_only_) {
-    has_identity_doc_ids_ = true;
-    for (size_t i = 0; i < doc_ids_.size(); ++i) {
-      if (doc_ids_[i] != i) {
-        has_identity_doc_ids_ = false;
-        break;
-      }
-    }
+    has_identity_doc_ids_ = doc_ids_.identity();
   }
 
   return Status::OK();
@@ -881,7 +882,7 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
 
 Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
   options_ = options;
-  doc_ids_ = DocIds(DocIds::allocator_type(!options_.enable_mmap_));
+  doc_ids_ = DocIdMap(!options_.enable_mmap_);
   filter_ =
       std::make_shared<SegmentIndexFilter>(delete_store_, shared_from_this());
 
@@ -992,11 +993,11 @@ uint64_t SegmentImpl::doc_count_snapshot() const {
 }
 
 uint64_t SegmentImpl::doc_count(const IndexFilter::Ptr filter) {
-  uint64_t total = doc_ids_.size();
-  if (!filter) {
-    return total;
-  }
-  return total - filter->count_filtered(doc_ids_.data(), doc_ids_.size());
+  if (!filter) return doc_ids_.size();
+  return doc_ids_.size() -
+         doc_ids_.count_filtered([&](const uint64_t *ids, size_t n) {
+           return filter->count_filtered(ids, n);
+         });
 }
 
 bool SegmentImpl::has_record() {
@@ -1252,24 +1253,17 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
     auto s = init_memory_forward();
     CHECK_RETURN_STATUS(s);
   }
-  // seg_mtx_ excludes writers while we copy. Keep the original array live
-  // until WAL append succeeds so a refusal cannot consume flush headroom.
-  if (doc_ids_.size() == doc_ids_.capacity()) {
-    if (doc_ids_.size() > doc_ids_.max_size() / 2) throw std::bad_alloc();
-    const size_t count = std::max<size_t>(1, doc_ids_.size() * 2);
-    auto &next = prepared->grown_ids.emplace(doc_ids_.get_allocator());
-    try {
-      next.reserve(count);
-    } catch (const std::bad_alloc &) {
-      return Status(StatusCode::RESOURCE_EXHAUSTED,
-                    "Insufficient memory to grow segment document IDs");
-    }
-    next.insert(next.end(), doc_ids_.cbegin(), doc_ids_.cend());
+  // Stage any new ID range before the WAL. The visible size changes only
+  // after all the indexes have accepted the row.
+  {
+    std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+    auto status = doc_ids_.prepare_append(doc_id_allocator_.load());
+    CHECK_RETURN_STATUS(status);
   }
   // seg_mtx_ protects the next ID. Keep the predecessor in the UPDATE WAL.
   auto row = memory_store_->prepare_insert(doc, doc_id_allocator_.load());
   if (!row) return row.error();
-  prepared->row = std::move(*row);
+  *prepared = std::move(*row);
   return Status::OK();
 } catch (const std::bad_alloc &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -1277,21 +1271,17 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
 }
 
 Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
-                                    PendingForward &&prepared) {
+                                    PendingWrite prepared) {
   if (!options_.enable_mmap_) {
     // Replay has no append step. Admit the row before changing the ID map.
-    if (!prepared.row) {
-      auto s = prepare_forward(doc, &prepared);
-      CHECK_RETURN_STATUS(s);
-    }
-    if (prepared.grown_ids) {
-      {
-        std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-        doc_ids_.swap(*prepared.grown_ids);
+    if (!prepared.forward) {
+      if (previous_id != INVALID_DOC_ID) {
+        auto pending = delete_store_->prepare_mark_deleted(previous_id);
+        if (!pending) return pending.error();
+        prepared.deletion = std::move(*pending);
       }
-      // Returning memory to the pool can take locks. Release outside the
-      // leaf lock and before the index writers need their own workspace.
-      prepared.grown_ids.reset();
+      auto s = prepare_forward(doc, &prepared.forward);
+      CHECK_RETURN_STATUS(s);
     }
     // Admission can leave an empty forward store. Allocate the block IDs
     // and create vector files only when applying the first WAL write.
@@ -1312,12 +1302,13 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
   auto s = id_map_->upsert(doc.pk_ref(), g_doc_id);
   CHECK_RETURN_STATUS(s);
   if (previous_id != INVALID_DOC_ID) {
-    delete_store_->mark_deleted(previous_id);
+    s = delete_store_->mark_deleted(previous_id, std::move(prepared.deletion));
+    CHECK_RETURN_STATUS(s);
   }
 
   // write forward
-  if (prepared.row) {
-    memory_store_->commit_insert(std::move(prepared.row));
+  if (prepared.forward) {
+    memory_store_->commit_insert(std::move(prepared.forward));
   } else {
     s = memory_store_->insert(doc);
     CHECK_RETURN_STATUS(s);
@@ -1346,20 +1337,26 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
 
   {
     std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-    doc_ids_.push_back(g_doc_id);
+    doc_ids_.commit_append(g_doc_id);
   }
 
   return Status::OK();
 }
 
-Status SegmentImpl::internal_delete(const Doc &doc) {
+Status SegmentImpl::internal_delete(const Doc &doc,
+                                    DeleteStore::PendingAdd deletion) {
+  // Only replay arrives without the live writer's pre-WAL reservation.
+  if (!options_.enable_mmap_ && !deletion) {
+    auto pending = delete_store_->prepare_mark_deleted(doc.doc_id());
+    if (!pending) return pending.error();
+    deletion = std::move(*pending);
+  }
   // Keep the row visible and retryable if removing its primary key fails.
   if (!doc.pk_ref().empty()) {
     auto s = id_map_->remove(doc.pk_ref());
     CHECK_RETURN_STATUS(s);
   }
-  delete_store_->mark_deleted(doc.doc_id());
-  return Status::OK();
+  return delete_store_->mark_deleted(doc.doc_id(), std::move(deletion));
 }
 
 static Status BufferedWalApplyFailure(const Status &status) {
@@ -1373,9 +1370,9 @@ static Status BufferedWalApplyFailure(const Status &status) {
 // Live writes only. Recovery already applies the original WAL privately and
 // does not install the WAL handle until the entire replay succeeds.
 Status SegmentImpl::apply_wal(Doc &doc, uint64_t previous_id,
-                              PendingForward &&prepared) try {
+                              PendingWrite prepared) try {
   auto status = doc.get_operator() == Operator::DELETE
-                    ? internal_delete(doc)
+                    ? internal_delete(doc, std::move(prepared.deletion))
                     : internal_insert(doc, previous_id, std::move(prepared));
   if (status.ok()) wal_apply_pending_ = false;
   if (!wal_apply_pending_) return status;
@@ -1411,7 +1408,7 @@ Status SegmentImpl::insert(Doc &doc) {
 
   doc.set_operator(Operator::INSERT);
 
-  PendingForward prepared;
+  PendingWrite prepared;
   s = append_wal(doc, &prepared);
   CHECK_RETURN_STATUS(s);
 
@@ -1434,7 +1431,7 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
   doc.set_doc_id(previous_id);
   doc.set_operator(Operator::UPDATE);
 
-  PendingForward prepared;
+  PendingWrite prepared;
   auto s = append_wal(doc, &prepared);
   CHECK_RETURN_STATUS(s);
 
@@ -1458,7 +1455,7 @@ Status SegmentImpl::upsert(Doc &doc) {
     doc.set_doc_id(previous_id);
   }
   doc.set_operator(replacing ? Operator::UPDATE : Operator::INSERT);
-  PendingForward prepared;
+  PendingWrite prepared;
   s = append_wal(doc, &prepared);
   doc.set_operator(Operator::UPSERT);
   if (!s.ok()) {
@@ -1492,10 +1489,11 @@ Status SegmentImpl::Delete(const std::string &pk) {
   mutable_doc.set_operator(Operator::DELETE);
 
   // append WAL
-  s = append_wal(mutable_doc);
+  PendingWrite prepared;
+  s = append_wal(mutable_doc, &prepared);
   CHECK_RETURN_STATUS(s);
 
-  return apply_wal(mutable_doc);
+  return apply_wal(mutable_doc, INVALID_DOC_ID, std::move(prepared));
 }
 
 // Note: Here we have no way to determine if g_doc_id is valid
@@ -1513,9 +1511,10 @@ Status SegmentImpl::Delete(uint64_t g_doc_id) {
   mutable_doc.set_operator(Operator::DELETE);
 
   // append WAL
-  auto s = append_wal(mutable_doc);
+  PendingWrite prepared;
+  auto s = append_wal(mutable_doc, &prepared);
   CHECK_RETURN_STATUS(s);
-  return apply_wal(mutable_doc);
+  return apply_wal(mutable_doc, INVALID_DOC_ID, std::move(prepared));
 }
 
 
@@ -1606,6 +1605,13 @@ arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
     return Doc::Ptr(nullptr);
   }
 
+  auto global_id = doc_ids_.at(row);
+  if (!global_id) {
+    if (global_id.error().code() == StatusCode::RESOURCE_EXHAUSTED)
+      return arrow::Status::OutOfMemory(global_id.error().message());
+    return arrow::Status::IOError(global_id.error().message());
+  }
+
   // Fast path: when all persisted blocks share the anchor layout, check
   // whether the single owning block contains every requested column.
   if (blocks.size() == offsets.size()) {
@@ -1625,8 +1631,8 @@ arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
         if (all_in_block) {
           auto *store =
               dynamic_cast<BufferPoolForwardStore *>(persist_stores_[i].get());
-          return store ? store->fetch_doc_result(
-                             columns, schema, row - offsets[i], doc_ids_[row])
+          return store ? store->fetch_doc_result(columns, schema,
+                                                 row - offsets[i], *global_id)
                        : arrow::Result<Doc::Ptr>(Doc::Ptr(nullptr));
         }
       }
@@ -1691,10 +1697,10 @@ arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
 
   auto doc = std::make_shared<Doc>();
   for (const auto &group : groups) {
-    ARROW_ASSIGN_OR_RAISE(const bool ok,
-                          group.store->fetch_doc_fields_result(
-                              group.cols, group.fields, group.block_row,
-                              doc_ids_[row], doc.get()));
+    ARROW_ASSIGN_OR_RAISE(
+        const bool ok,
+        group.store->fetch_doc_fields_result(
+            group.cols, group.fields, group.block_row, *global_id, doc.get()));
     if (!ok) {
       return Doc::Ptr(nullptr);
     }
@@ -1732,18 +1738,13 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_result(
     return Doc::Ptr(nullptr);
   }
 
-  int segment_doc_id = 0;
-  auto it = std::lower_bound(doc_ids_.begin(), doc_ids_.end(), g_doc_id);
-  if (it != doc_ids_.end() && *it == g_doc_id) {
-    segment_doc_id = static_cast<int>(std::distance(doc_ids_.begin(), it));
-  } else {
-    LOG_ERROR(
-        "g_doc_id[%zu] not found in doc_ids_[%zu], min_doc_id[%zu] "
-        "max_doc_id[%zu], meta[%s]",
-        (size_t)g_doc_id, doc_ids_.size(), (size_t)doc_ids_.front(),
-        (size_t)doc_ids_.back(), segment_meta_->to_string_formatted().c_str());
-    return Doc::Ptr(nullptr);
+  auto position = doc_ids_.find(g_doc_id);
+  if (!position) {
+    if (position.error().code() == StatusCode::NOT_FOUND)
+      return Doc::Ptr(nullptr);
+    return tl::make_unexpected(position.error());
   }
+  const int segment_doc_id = static_cast<int>(*position);
 
   FetchProjection local_projection;
   std::shared_ptr<const FetchProjection> cached_projection;
@@ -2115,9 +2116,12 @@ Result<DocPtrList> SegmentImpl::fetch_batch_mmap(
   rows.reserve(doc_ids.size());
   positions.reserve(doc_ids.size());
   for (size_t pos = 0; pos < doc_ids.size(); ++pos) {
-    auto it = std::lower_bound(doc_ids_.begin(), doc_ids_.end(), doc_ids[pos]);
-    if (it == doc_ids_.end() || *it != doc_ids[pos]) continue;
-    rows.push_back(static_cast<int>(it - doc_ids_.begin()));
+    auto position = doc_ids_.find(doc_ids[pos]);
+    if (!position) {
+      if (position.error().code() == StatusCode::NOT_FOUND) continue;
+      return tl::make_unexpected(position.error());
+    }
+    rows.push_back(static_cast<int>(*position));
     positions.push_back(pos);
   }
   if (rows.empty()) return result;
@@ -2198,9 +2202,12 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
   std::vector<RowTarget> targets;
   targets.reserve(doc_ids.size());
   for (size_t pos = 0; pos < doc_ids.size(); ++pos) {
-    auto it = std::lower_bound(doc_ids_.begin(), doc_ids_.end(), doc_ids[pos]);
-    if (it == doc_ids_.end() || *it != doc_ids[pos]) continue;
-    targets.push_back({static_cast<int>(it - doc_ids_.begin()), pos});
+    auto position = doc_ids_.find(doc_ids[pos]);
+    if (!position) {
+      if (position.error().code() == StatusCode::NOT_FOUND) continue;
+      return tl::make_unexpected(position.error());
+    }
+    targets.push_back({static_cast<int>(*position), pos});
   }
   if (targets.empty()) return result;
 
@@ -4611,7 +4618,7 @@ class PersistedDeletionFilter final : public IndexFilter {
     return delete_store_->is_deleted(doc_id);
   }
 
-  bool collect_unfiltered_offsets_bounded(
+  Result<bool> collect_unfiltered_offsets_bounded(
       uint64_t base_row, size_t count, size_t max_live,
       std::vector<uint32_t> *out_offsets) const override {
     out_offsets->clear();
@@ -6112,8 +6119,7 @@ const std::vector<BlockMeta> &SegmentImpl::get_persist_block_metas(
 }
 
 Status SegmentImpl::load_persist_scalar_blocks() try {
-  DocIds ids{DocIds::allocator_type(!options_.enable_mmap_)};
-  ids.reserve(segment_meta_->doc_count());
+  DocIdMap ids(!options_.enable_mmap_, segment_meta_->doc_count());
   for (const auto &block : segment_meta_->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
       auto forward_path = FileHelper::MakeForwardBlockPath(
@@ -6161,13 +6167,16 @@ Status SegmentImpl::load_persist_scalar_blocks() try {
           return Status::InternalError("Array type mismatch");
         }
         auto *values = uint64_array->raw_values();
-        ids.insert(ids.end(), values, values + uint64_array->length());
+        for (int64_t i = 0; i < uint64_array->length(); ++i) {
+          auto appended = ids.append(values[i]);
+          CHECK_RETURN_STATUS(appended);
+        }
       }
     }
   }
 
   std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-  doc_ids_.swap(ids);
+  std::swap(doc_ids_, ids);
   return Status::OK();
 } catch (const std::bad_alloc &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -6532,20 +6541,6 @@ Status SegmentImpl::recover() {
   bool streamed = false;
   for (bool replay : {false, true}) {
     if (replay) {
-      // Open has not published this segment yet. Reserve once while the old
-      // IDs are still charged, avoiding geometric growth for a short WAL.
-      if (!options_.enable_mmap_ && additional_ids != 0) {
-        try {
-          if (additional_ids > doc_ids_.max_size() - doc_ids_.size()) {
-            throw std::bad_alloc();
-          }
-          doc_ids_.reserve(doc_ids_.size() + additional_ids);
-        } catch (const std::bad_alloc &) {
-          return recovery_error(0, Status(StatusCode::RESOURCE_EXHAUSTED,
-                                          "Insufficient memory to reserve "
-                                          "document IDs for WAL replay"));
-        }
-      }
       if (additional_ids != 0 && !memory_store_ &&
           !collection_schema_->vector_fields().empty()) {
         // After validation, reclaim the previous writer's unpublished indexes
@@ -6706,7 +6701,7 @@ Result<Doc::Ptr> SegmentImpl::read_wal_document(
       Status::InternalError("Cannot decode the document. ", error.what()));
 }
 
-Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
+Status SegmentImpl::append_wal(const Doc &doc, PendingWrite *prepared) {
   auto applied = check_wal_applied();
   CHECK_RETURN_STATUS(applied);
   if (requires_writer_switch_unsafe()) {
@@ -6718,7 +6713,15 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
   }
   ailego::MemoryReservation wal_memory;
   std::vector<uint8_t> buf;
+  const bool stage_forward =
+      !options_.enable_mmap_ && doc.get_operator() != Operator::DELETE;
   auto stage = [&]() -> Status {
+    // Upserts of existing keys reach the WAL as UPDATE with the old ID.
+    if (!options_.enable_mmap_ && doc.get_operator() != Operator::INSERT) {
+      auto pending = delete_store_->prepare_mark_deleted(doc.doc_id());
+      if (!pending) return pending.error();
+      prepared->deletion = std::move(*pending);
+    }
     // Recheck block IDs after every rotation, before creating the WAL.
     if (doc.get_operator() != Operator::DELETE) {
       auto s = ensure_writing_block_id_headroom();
@@ -6745,17 +6748,11 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
     if (buf.size() > std::numeric_limits<uint32_t>::max()) {
       return Status::InvalidArgument("Document exceeds WAL length limit");
     }
-    if (prepared && !options_.enable_mmap_) {
-      auto s = prepare_forward(doc, prepared);
+    if (stage_forward) {
+      auto s = prepare_forward(doc, &prepared->forward);
       CHECK_RETURN_STATUS(s);
-      size_t released_before_flush = 0;
-      if (prepared->grown_ids &&
-          DocIds::allocator_type::charged(doc_ids_.data())) {
-        released_before_flush =
-            DocIds::allocator_type::charge_bytes(doc_ids_.capacity());
-      }
-      return memory_store_->check_flush_workspace(
-          prepared->row.get(), buf.size(), released_before_flush);
+      return memory_store_->check_flush_workspace(prepared->forward.get(),
+                                                  buf.size());
     }
     return Status::OK();
   };
@@ -6765,11 +6762,12 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
     CHECK_RETURN_STATUS(s);
   }
   auto status = stage();
-  if (status.code() == StatusCode::RESOURCE_EXHAUSTED && prepared &&
-      !options_.enable_mmap_ && memory_store_ && memory_store_->num_rows()) {
-    // Drop the row, store lock, replacement IDs and WAL buffer before
-    // checking whether we can checkpoint the accepted prefix. Retry once.
-    *prepared = {};
+  if (status.code() == StatusCode::RESOURCE_EXHAUSTED && stage_forward &&
+      memory_store_ && memory_store_->num_rows()) {
+    // Release the staged row, its lock, the deletion reservation and WAL
+    // buffer before checkpointing the accepted prefix. Try only once and
+    // never rotate a WAL when external pressure also blocks that checkpoint.
+    *prepared = PendingWrite{};
     std::vector<uint8_t>().swap(buf);
     wal_memory.retain_at_most(0);
     if (!memory_store_->check_flush_workspace().ok()) return status;
@@ -7170,7 +7168,9 @@ Status SegmentImpl::get_global_doc_ids(std::vector<int64_t> &doc_ids) const {
     if (doc_id < 0 || static_cast<size_t>(doc_id) >= n) {
       return Status::InvalidArgument("segment_doc_id out of range: ", doc_id);
     }
-    doc_id = static_cast<int64_t>(doc_ids_[doc_id]);
+    auto global = doc_ids_.at(static_cast<size_t>(doc_id));
+    if (!global) return global.error();
+    doc_id = static_cast<int64_t>(*global);
   }
   return Status::OK();
 }
@@ -7185,7 +7185,7 @@ Result<uint64_t> SegmentImpl::get_global_doc_id(uint32_t segment_doc_id) const {
     return tl::make_unexpected(
         Status::InvalidArgument("segment_doc_id out of range"));
   }
-  return doc_ids_[segment_doc_id];
+  return doc_ids_.at(segment_doc_id);
 }
 
 

@@ -22,6 +22,7 @@
 #include <zvec/db/query.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
+#include "db/common/doc_id_buffer.h"
 #include "db/index/column/common/index_results.h"
 #include "db/index/segment/segment.h"
 #include "db/sqlengine/analyzer/query_info.h"
@@ -51,9 +52,10 @@ class NativeExecutor {
       const CollectionSchema &schema, const std::vector<Segment::Ptr> &segments,
       QueryInfo::Ptr query_info, ailego::ThreadPool *pool = nullptr);
 
-  static Result<std::vector<uint64_t>> execute_doc_ids(
+  static Result<DocIdBuffer> execute_doc_ids(
       const CollectionSchema &schema, const std::vector<Segment::Ptr> &segments,
-      QueryInfo::Ptr query_info, ailego::ThreadPool *pool = nullptr);
+      QueryInfo::Ptr query_info, ailego::ThreadPool *pool = nullptr,
+      bool buffered = false);
 
   // Bounded-window multi-segment ranked merge + direct Doc materialization.
   // Exposed for direct unit testing of window scheduling, tie-breaking, and

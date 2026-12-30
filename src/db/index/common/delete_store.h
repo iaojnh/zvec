@@ -31,8 +31,9 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
  public:
   using Ptr = std::shared_ptr<DeleteStore>;
 
-  explicit DeleteStore(std::string collection_name)
-      : collection_name_(std::move(collection_name)) {};
+  explicit DeleteStore(std::string collection_name, bool buffered = false)
+      : collection_name_(std::move(collection_name)),
+        bitmap_(collection_name_, buffered) {}
 
   ~DeleteStore() {
     LOG_INFO("Closed delete store");
@@ -114,10 +115,18 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
     modified_since_last_flush_ = false;
   }
 
-  void mark_deleted(uint64_t doc_id) {
-    bitmap_.add(doc_id);
+  using PendingAdd = ConcurrentRoaringBitmap64::PendingAdd;
+
+  Result<PendingAdd> prepare_mark_deleted(uint64_t doc_id) const {
+    return bitmap_.prepare_add(doc_id);
+  }
+
+  Status mark_deleted(uint64_t doc_id, PendingAdd pending = {}) {
+    auto status = bitmap_.add(doc_id, std::move(pending));
+    if (!status.ok()) return status;
     empty_.store(false, std::memory_order_release);
     modified_since_last_flush_ = true;
+    return Status::OK();
   }
 
   bool is_deleted(uint64_t doc_id) const {

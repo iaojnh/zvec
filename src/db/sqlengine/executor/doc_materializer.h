@@ -20,6 +20,7 @@
 #include <arrow/record_batch.h>
 #include <zvec/db/doc.h>
 #include <zvec/db/status.h>
+#include "db/common/doc_id_buffer.h"
 #include "db/index/segment/segment.h"
 #include "db/sqlengine/analyzer/query_info.h"
 
@@ -63,7 +64,7 @@ class DocMaterializer {
   // fetches only GLOBAL_DOC_ID without constructing Doc / pk / shared_ptr.
   static Status materialize_global_doc_ids(const Segment &segment,
                                            const std::vector<int> &rows,
-                                           std::vector<uint64_t> *out_ids);
+                                           DocIdBuffer *out_ids);
 };
 
 }  // namespace zvec::sqlengine

@@ -657,6 +657,24 @@ TEST_P(SegmentTest, DeleteDoc) {
   EXPECT_EQ(count, 8);
 }
 
+TEST_P(SegmentTest, FailedKeyDeleteReleasesFirstBitmapReservation) {
+  delete_store_ =
+      std::make_shared<DeleteStore>(col_name_, !options_.enable_mmap_);
+  auto segment = create_segment_with_docs(1);
+  ASSERT_NE(segment, nullptr);
+  ASSERT_TRUE(segment->flush().ok());
+  const auto path = id_map_->working_dir();
+  ASSERT_TRUE(id_map_->close().ok());
+  ASSERT_TRUE(id_map_->open(path, false, true).ok());
+
+  // A read-only ID map rejects removal after the WAL append.
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t before = pool.external_used();
+  EXPECT_EQ(StatusCode::INTERNAL_ERROR, segment->Delete("pk_0").code());
+  EXPECT_TRUE(delete_store_->empty());
+  EXPECT_EQ(before, pool.external_used());
+}
+
 TEST_P(SegmentTest, DeletePropagatesIdMapFailureAndRetriesOnReplay) {
   auto segment = create_segment_with_docs(2);
   ASSERT_NE(segment, nullptr);

@@ -271,9 +271,9 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
   return tl::make_unexpected(Status(StatusCode::INTERNAL_ERROR, std::string{}));
 }
 
-Result<std::vector<uint64_t>> SQLEngineImpl::execute_doc_ids(
+Result<DocIdBuffer> SQLEngineImpl::execute_doc_ids(
     CollectionSchema::Ptr collection, SearchQuery query,
-    const std::vector<Segment::Ptr> &segments) try {
+    const std::vector<Segment::Ptr> &segments, bool buffered) try {
   auto query_info = build_query_info(collection, query, nullptr,
                                      /*scalar_only=*/true);
   if (!query_info) {
@@ -285,18 +285,18 @@ Result<std::vector<uint64_t>> SQLEngineImpl::execute_doc_ids(
         "Document ID scans only support scalar filters"));
   }
   if (segments.empty()) {
-    return std::vector<uint64_t>{};
+    return DocIdBuffer(buffered);
   }
   if (query_info.value()->is_filter_unsatisfiable()) {
     LOG_WARN("filter is unsatisfiable: %s",
              query_info.value()->to_string().c_str());
-    return std::vector<uint64_t>{};
+    return DocIdBuffer(buffered);
   }
 
   global_init();
   ScopedProfilerStage stage_guard(profiler_, "native_execute_doc_ids");
-  auto ids = NativeExecutor::execute_doc_ids(*collection, segments,
-                                             std::move(query_info.value()));
+  auto ids = NativeExecutor::execute_doc_ids(
+      *collection, segments, std::move(query_info.value()), nullptr, buffered);
   if (!ids) {
     if (ids.error().code() == StatusCode::RESOURCE_EXHAUSTED ||
         (ids.error().code() == StatusCode::INTERNAL_ERROR &&
