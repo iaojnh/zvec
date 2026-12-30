@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -24,7 +25,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from run import PHASES, RUNNERS, native_host
+from run import PHASES, RUNNERS, native_host, retained
 
 
 def gh(*args):
@@ -34,68 +35,149 @@ def gh(*args):
     return set(result.stdout.splitlines())
 
 
+def completed_jobs(api, attempt):
+    rows = gh(
+        "api",
+        f"{api}/attempts/{attempt}/jobs",
+        "--jq",
+        '.jobs[] | select(.status == "completed") | {name, conclusion, '
+        "created_at, completed_at, runner_name} | @json",
+    )
+    jobs = {job["name"]: job for job in map(json.loads, rows)}
+    return {
+        host: jobs[f"Portability ({host})"]
+        for host in RUNNERS
+        if f"Portability ({host})" in jobs
+    }
+
+
+def inherited_jobs(api, attempt):
+    # Actions copies successful jobs into the new attempt with a new job ID
+    # and creation time, but retains the original execution timestamps.
+    inherited = {
+        host: job["completed_at"]
+        for host, job in completed_jobs(api, attempt).items()
+        if job["conclusion"] == "success" and job["completed_at"] < job["created_at"]
+    }
+    sources = {}
+    for number in range(attempt - 1, 0, -1):
+        if not inherited:
+            break
+        for host, job in completed_jobs(api, number).items():
+            if (
+                host in inherited
+                and job["conclusion"] == "success"
+                and job["created_at"] <= job["completed_at"] == inherited[host]
+            ):
+                sources[host] = number
+                del inherited[host]
+    if inherited:
+        raise ValueError(
+            f"Cannot identify original jobs for {inherited}. Re-run all jobs."
+        )
+    return sources
+
+
+def artifacts(api):
+    return gh(
+        "api",
+        f"{api}/artifacts?per_page=100",
+        "--paginate",
+        "--jq",
+        ".artifacts[] | select(.expired == false) | .name",
+    )
+
+
+def download(name, directory):
+    # Keep interrupted downloads invisible to the result reader.
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory.parent) as temp:
+        gh(
+            "run",
+            "download",
+            os.environ["GITHUB_RUN_ID"],
+            "--repo",
+            os.environ["GITHUB_REPOSITORY"],
+            "--name",
+            name,
+            "--dir",
+            temp,
+        )
+        Path(temp).rename(directory)
+    sys.stdout.write(f"Received {name}\n")
+
+
+def resume(api, attempt, host, root):
+    sources = inherited_jobs(api, attempt)
+    if not sources:
+        return
+    sys.stdout.write(f"Retaining completed jobs from attempts {sources}\n")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "resume.json").write_text(json.dumps(sources), encoding="utf-8")
+    # A retained peer has already consumed this host's original data and
+    # changes. Preserve those exact inputs, even when this host failed later.
+    available = artifacts(api)
+    for phase in ("generate", "cross"):
+        directory = f"data-{phase}-{host}"
+        for number in range(attempt - 1, 0, -1):
+            name = f"a{number}-{directory}"
+            if name in available:
+                download(name, root / "prior" / directory)
+                break
+
+
 def collect(phase, host, root, timeout):
-    repo = os.environ["GITHUB_REPOSITORY"]
-    run = os.environ["GITHUB_RUN_ID"]
-    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
-    api = f"repos/{repo}/actions/runs/{run}"
+    api = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+    attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    if phase == "resume":
+        resume(api, attempt, host, root)
+        return
+    sources = retained(root)
     pending = set(RUNNERS) - {host}
     deadline = time.monotonic() + timeout
+    finished = set()
     root.mkdir(parents=True, exist_ok=True)
     while pending:
         try:
-            available = gh(
-                "api",
-                f"{api}/artifacts?per_page=100",
-                "--paginate",
-                "--jq",
-                ".artifacts[] | select(.expired == false) | .name",
-            )
+            available = artifacts(api)
+            missing = set()
             for peer in sorted(pending):
                 directory = f"data-{phase}-{peer}"
-                name = f"a{attempt}-{directory}"
+                name = f"a{sources.get(peer, attempt)}-{directory}"
                 if name not in available:
+                    missing.add(peer)
                     continue
-                # Keep interrupted downloads invisible to the result reader.
                 try:
-                    with tempfile.TemporaryDirectory(dir=root) as temp:
-                        gh(
-                            "run",
-                            "download",
-                            run,
-                            "--repo",
-                            repo,
-                            "--name",
-                            name,
-                            "--dir",
-                            temp,
-                        )
-                        Path(temp).rename(root / directory)
+                    download(name, root / directory)
                 except subprocess.SubprocessError as error:
                     sys.stderr.write(
                         f"Retrying {name} after download failure: {error}\n"
                     )
                     continue
                 pending.remove(peer)
-                sys.stdout.write(f"Received {name}\n")
-            if not pending:
-                return
 
-            # A cancelled or failed peer cannot publish further artifacts.
-            # A successful peer may just have finished uploading. Poll again.
-            stopped = gh(
-                "api",
-                f"{api}/attempts/{attempt}/jobs",
-                "--jq",
-                '.jobs[] | select(.status == "completed" and .conclusion != "success") | .name',
-            )
-            for peer in sorted(pending):
-                if (
-                    f"Portability ({peer})" in stopped
-                    and f"a{attempt}-data-{phase}-{peer}" not in available
-                ):
-                    sys.stdout.write(
-                        f"::warning::{peer} stopped before {phase} handoff\n"
+            if missing:
+                stopped = completed_jobs(api, attempt)
+                for peer in sorted(missing):
+                    job = stopped.get(peer)
+                    if not job:
+                        continue
+                    # Allow one extra listing for just-published artifacts.
+                    if (
+                        job["conclusion"] == "success"
+                        and peer not in sources
+                        and peer not in finished
+                    ):
+                        finished.add(peer)
+                        continue
+                    reason = job["conclusion"]
+                    if not job["runner_name"]:
+                        reason += " (no runner assigned)"
+                    if peer in sources:
+                        reason += f" in attempt {sources[peer]}. Artifact unavailable, re-run all jobs"
+                    sys.stdout.write(f"::warning::{peer} missing {phase}: {reason}\n")
+                    (root / f"missing-{phase}-{peer}.txt").write_text(
+                        reason, encoding="utf-8"
                     )
                     pending.remove(peer)
         except subprocess.SubprocessError as error:
@@ -105,7 +187,6 @@ def collect(phase, host, root, timeout):
         if not pending:
             return
         if remaining <= 0:
-            # The following phase records missing inputs for the affected pairs.
             sys.stdout.write(f"::warning::Missing {phase} from {sorted(pending)}\n")
             return
         time.sleep(min(30, remaining))
@@ -113,7 +194,7 @@ def collect(phase, host, root, timeout):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=PHASES)
+    parser.add_argument("phase", choices=["resume", *PHASES])
     args = parser.parse_args()
     # The first handoff includes the other jobs' queue and build times.
     collect(

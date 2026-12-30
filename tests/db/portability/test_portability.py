@@ -24,9 +24,32 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from exchange import collect
+from exchange import collect, inherited_jobs
 from report import diagnostics, write_report
-from run import PHASES, RUNNERS, identity, pack, plan, read_result, unpack
+from run import (
+    PHASES,
+    RUNNERS,
+    execute,
+    identity,
+    main,
+    pack,
+    plan,
+    read_result,
+    restore,
+    unpack,
+)
+
+
+def job(host, created, completed, conclusion="success"):
+    return json.dumps(
+        {
+            "name": f"Portability ({host})",
+            "conclusion": conclusion,
+            "created_at": created,
+            "completed_at": completed,
+            "runner_name": "" if conclusion == "cancelled" else "runner",
+        }
+    )
 
 
 class PortabilityTest(unittest.TestCase):
@@ -91,7 +114,7 @@ class PortabilityTest(unittest.TestCase):
         gh.side_effect = [
             {"a1-data-generate-windows-x64"},
             set(),
-            {"Portability (macos-arm64)"},
+            {job("macos-arm64", 1, 2, "cancelled")},
             set(),
             set(),
         ]
@@ -100,7 +123,107 @@ class PortabilityTest(unittest.TestCase):
             collect("return", "linux-x64", self.root, 0)
         assert (self.root / "data-generate-windows-x64").is_dir()
         assert not (self.root / "data-generate-macos-arm64").exists()
+        assert "no runner assigned" in (
+            self.root / "missing-generate-macos-arm64.txt"
+        ).read_text(encoding="utf-8")
         sleep.assert_not_called()
+
+    @patch("exchange.gh")
+    def test_retained_job_can_skip_multiple_attempts(self, gh):
+        gh.side_effect = [
+            {job("windows-x64", 5, 2), job("macos-arm64", 5, 6)},
+            {job("windows-x64", 3, 2)},
+            {job("windows-x64", 1, 2)},
+        ]
+        assert inherited_jobs("api", 3) == {"windows-x64": 1}
+
+    @patch.dict(
+        os.environ,
+        GITHUB_REPOSITORY="org/repo",
+        GITHUB_RUN_ID="54",
+        GITHUB_RUN_ATTEMPT="2",
+    )
+    @patch("exchange.time.sleep")
+    @patch("exchange.gh")
+    def test_resume_and_terminal_missing_artifact(self, gh, sleep):
+        mac = job("macos-arm64", 3, 2)
+        win = job("windows-x64", 3, 4)
+        gh.side_effect = [
+            {mac},
+            {job("macos-arm64", 1, 2)},
+            {"a1-data-generate-linux-x64", "a1-data-cross-linux-x64"},
+            set(),
+            set(),
+            {"a1-data-cross-macos-arm64", "a1-data-cross-windows-x64"},
+            set(),
+            {win},
+            set(),
+            {win},
+        ]
+        with patch("exchange.sys.stdout"):
+            collect("resume", "linux-x64", self.root, 120)
+            collect("cross", "linux-x64", self.root, 120)
+        assert (self.root / "prior/data-generate-linux-x64").is_dir()
+        assert (self.root / "prior/data-cross-linux-x64").is_dir()
+        assert (self.root / "data-cross-macos-arm64").is_dir()
+        assert not (self.root / "data-cross-windows-x64").exists()
+        sleep.assert_called_once()
+
+    @patch.dict(os.environ, GITHUB_RUN_ID="54", GITHUB_RUN_ATTEMPT="1")
+    @patch("run.invoke")
+    def test_retry_requires_exact_input_chain(self, invoke):
+        def probe(_probe, _case, mode, db, result):
+            db.mkdir(exist_ok=True)
+            (db / "part").write_text(mode, encoding="utf-8")
+            score = {"total": 60, "correct": 60}
+            result["commands"].append(
+                {
+                    "mode": mode,
+                    "exit": 0,
+                    "steps": ["close"],
+                    "unchanged": True,
+                    "query": score,
+                    "filtered-query": score,
+                }
+            )
+
+        invoke.side_effect = probe
+        case = self.case
+        prior = self.root / "prior"
+        for phase in PHASES:
+            execute(prior, None, case, phase, "rev")
+        sources = {case.source: 1}
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        assert not restore(self.root, case, "generate", "other", sources)
+        with patch.dict(os.environ, GITHUB_RUN_ID="55"):
+            assert not restore(self.root, case, "generate", "rev", sources)
+        assert restore(self.root, case, "generate", "rev", sources)
+        assert not restore(self.root, case, "cross", "rev", {case.target: 1})
+        assert restore(self.root, case, "cross", "rev", sources)
+        execute(self.root, None, case, "return", "rev")
+        results = [read_result(self.root, case, phase, "rev") for phase in PHASES]
+        assert [p["attempt"] for p in results] == [1, 1, 2]
+        assert all(p["status"] == "PASS" for p in results)
+        case.path(self.root, "generate").with_suffix(".json").write_text(
+            "{}", encoding="utf-8"
+        )
+        assert read_result(self.root, case, "cross", "rev")["status"] == "ERROR"
+        assert not restore(self.root, case, "cross", "rev", sources)
+        case.path(prior, "generate").with_suffix(".tar.gz").write_bytes(b"broken")
+        with patch("run.sys.stderr"):
+            assert not restore(self.root, case, "generate", "rev", sources)
+
+    @patch.dict(os.environ, GITHUB_SHA="rev")
+    def test_missing_native_work_is_retryable(self):
+        with (
+            patch("run.native_host", return_value="windows-x64"),
+            patch(
+                "sys.argv",
+                ["run.py", "verify", "--host", "windows-x64", "--root", str(self.root)],
+            ),
+            patch("run.sys.stderr"),
+        ):
+            assert main() == 1
 
     def test_archive_integrity(self):
         db = self.root / "original"

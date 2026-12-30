@@ -80,7 +80,10 @@ def details(case):
         case["target"],
         case["index"].upper(),
         case["state"],
-        *(LABELS[p["status"]] for p in stages),
+        *(
+            LABELS[p["status"]] + (f" a{p['attempt']}" if "attempt" in p else "")
+            for p in stages
+        ),
         rows or "—",
         indexed or "—",
         recall(commands, "query"),
@@ -97,7 +100,7 @@ def diagnostics(lines, cases):
             if "env" in phase:
                 # Blocked cases have no probe output. Keep the environment
                 # captured by an executed case on this same runner.
-                key = (phase["host"], phase["phase"])
+                key = (phase["host"], phase["phase"], phase.get("attempt", 1))
                 if key not in environments or "compiler" in phase["env"]:
                     environments[key] = phase["env"]
         failure = failed_phase(case)
@@ -138,6 +141,7 @@ def diagnostics(lines, cases):
         [
             "Host",
             "Phase",
+            "Attempt",
             "Runner",
             "OS",
             "Compiler",
@@ -149,6 +153,7 @@ def diagnostics(lines, cases):
             [
                 host,
                 phase,
+                attempt,
                 env.get("runner", "—"),
                 env["os"],
                 env.get("compiler", "—"),
@@ -156,7 +161,7 @@ def diagnostics(lines, cases):
                 env["page_bytes"],
                 env["mapping_bytes"],
             ]
-            for (host, phase), env in environments.items()
+            for (host, phase, attempt), env in environments.items()
         ),
     )
 
@@ -178,6 +183,14 @@ def write_report(root, cases, revision, platforms, local):
     if local:
         lines.extend(
             ["> Local rehearsal only. None of the 24 cross-platform cases ran.", ""]
+        )
+    else:
+        lines.extend(
+            [
+                f"Run {os.environ.get('GITHUB_RUN_ID', '—')} · attempt {os.environ.get('GITHUB_RUN_ATTEMPT', '1')}. "
+                "Each aN identifies the attempt that executed that phase.",
+                "",
+            ]
         )
     table(lines, ["Planned", *STATUS], [[len(cases), *(counts[s] for s in STATUS)]])
     lines.extend(
@@ -230,6 +243,8 @@ def write_report(root, cases, revision, platforms, local):
     root.mkdir(parents=True, exist_ok=True)
     output = {
         "scope": scope,
+        "run_id": os.environ.get("GITHUB_RUN_ID", "local"),
+        "attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
         "revision": revision,
         "passed": ok,
         "counts": {k: counts[k] for k in STATUS},

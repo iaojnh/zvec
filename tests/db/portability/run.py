@@ -23,6 +23,7 @@ import json
 import mmap
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -174,6 +175,7 @@ def invoke(probe, case, mode, db, result):
 
 def identity(case, phase, revision):
     return {
+        "run_id": os.environ.get("GITHUB_RUN_ID", "local"),
         "revision": revision,
         "phase": phase,
         "host": case.owner(phase),
@@ -184,20 +186,40 @@ def identity(case, phase, revision):
     }
 
 
-def read_result(root, case, phase, revision):
+def retained(root):
+    path = root / "resume.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def receipt_hash(root, case, phase):
+    return hashlib.sha256(
+        case.path(root, phase).with_suffix(".json").read_bytes()
+    ).hexdigest()
+
+
+def read_result(root, case, phase, revision, *, inputs=None):
     expected = identity(case, phase, revision)
     path = case.path(root, phase).with_suffix(".json")
     if not path.exists():
-        return {**expected, "status": "MISSING", "error": f"No result for {path.name}"}
+        reason = root / f"missing-{phase}-{case.owner(phase)}.txt"
+        detail = reason.read_text(encoding="utf-8") if reason.exists() else "no result"
+        return {**expected, "status": "MISSING", "error": f"{path.name} / {detail}"}
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
         if any(record.get(k) != value for k, value in expected.items()):
             raise ValueError(
-                "Wrong source, destination, phase, configuration or commit"
+                "Wrong run, source, destination, phase, configuration or commit"
             )
+        attempt = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
+        if not 1 <= record["attempt"] <= attempt:
+            raise ValueError("Invalid run attempt")
         if record["status"] not in {"PASS", "FAIL", "ERROR", "MISSING"}:
             raise ValueError("Unknown status")
         if record["status"] == "PASS":
+            if phase != "generate":
+                prev = PHASES[PHASES.index(phase) - 1]
+                if record["input_sha256"] != receipt_hash(inputs or root, case, prev):
+                    raise ValueError("Input receipt mismatch. Re-run all jobs.")
             modes = [item["mode"] for item in record["commands"] if item["exit"] == 0]
             if modes != case.commands(phase):
                 raise ValueError("Incomplete sequence of successful commands")
@@ -218,11 +240,40 @@ def read_result(root, case, phase, revision):
         return {**expected, "status": "ERROR", "error": f"{path.name} / {error}"}
 
 
+def restore(root, case, phase, revision, sources):
+    if (
+        not sources
+        or phase == "return"
+        or (phase == "cross" and case.source not in sources)
+    ):
+        return False
+    prior = root / "prior"
+    record = read_result(prior, case, phase, revision, inputs=root)
+    if record["status"] != "PASS" or record["attempt"] >= int(
+        os.environ["GITHUB_RUN_ATTEMPT"]
+    ):
+        return False
+    path = case.path(prior, phase)
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            unpack(path, Path(folder) / "collection", record)
+    except (OSError, tarfile.TarError, ValueError, KeyError, EOFError) as error:
+        sys.stderr.write(f"Invalid previous archive {path.name}: {error}\n")
+        return False
+    dest = case.path(root, phase)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in (".tar.gz", ".json"):
+        shutil.copyfile(path.with_suffix(suffix), dest.with_suffix(suffix))
+    sys.stdout.write(f"Reused {phase} {path.name} from attempt {record['attempt']}\n")
+    return True
+
+
 def execute(root, probe, case, phase, revision):
     path = case.path(root, phase)
     path.parent.mkdir(parents=True, exist_ok=True)
     result = {
         **identity(case, phase, revision),
+        "attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
         "env": {
             "runner": os.environ.get("RUNNER_NAME", "local"),
             "os": platform.platform(),
@@ -241,6 +292,7 @@ def execute(root, probe, case, phase, revision):
                 if previous["status"] != "PASS":
                     result.update(status="MISSING", error=f"Blocked by {prev}")
                     return
+                result["input_sha256"] = receipt_hash(root, case, prev)
                 unpack(case.path(root, prev), db, previous)
             for mode in case.commands(phase):
                 invoke(probe, case, mode, db, result)
@@ -263,7 +315,9 @@ def execute(root, probe, case, phase, revision):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["plan", *PHASES, "report", "local"])
+    parser.add_argument(
+        "action", choices=["plan", *PHASES, "verify", "report", "local"]
+    )
     parser.add_argument("--root", type=Path, default=Path("build/portability"))
     parser.add_argument("--probe", type=Path, default=Path("build/bin") / PROBE)
     parser.add_argument("--host", choices=RUNNERS)
@@ -280,15 +334,32 @@ def main():
     )
     local = args.action == "local"
     host = native_host()
-    if args.action in PHASES and host != args.host:
+    if args.action in (*PHASES, "verify") and host != args.host:
         parser.error(f"Expected --host {host} for native execution")
     cases = plan(host if local else None)
+    sources = retained(args.root) if not local else {}
+    if args.action == "verify":
+        # Keep incomplete native work eligible for GitHub's failed-job rerun.
+        incomplete = {
+            case.path(args.root, phase).name
+            for phase in PHASES
+            for case in cases
+            if case.owner(phase) == host
+            and read_result(args.root, case, phase, revision)["status"] != "PASS"
+        }
+        if incomplete:
+            sys.stderr.write(
+                f"::error::Incomplete native work on {host}: {sorted(incomplete)}\n"
+            )
+            return 1
+        return 0
     phases = PHASES if local else [args.action] if args.action in PHASES else []
     for phase in phases:
         # Generation is shared by all destinations of a given source.
         tasks = {c.path(args.root, phase): c for c in cases if c.owner(phase) == host}
         for case in tasks.values():
-            execute(args.root, args.probe.resolve(), case, phase, revision)
+            if not restore(args.root, case, phase, revision, sources):
+                execute(args.root, args.probe.resolve(), case, phase, revision)
     if local or args.action == "report":
         rows = [
             {
