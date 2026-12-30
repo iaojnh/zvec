@@ -1,0 +1,80 @@
+name: Portability retry smoke test (text only)
+
+on:
+  push:
+    branches: [test/index-portability-v1]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  exchange:
+    name: Portability (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: linux-x64
+            os: ubuntu-24.04
+          - host: windows-x64
+            os: windows-2022
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: tests/db/portability
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Write a text marker for the handoff test
+        shell: bash
+        run: echo "$GITHUB_RUN_ID $GITHUB_SHA $GITHUB_RUN_ATTEMPT ${{ matrix.host }}" > marker.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: a${{ github.run_attempt }}-data-generate-${{ matrix.host }}
+          path: marker.txt
+          retention-days: 1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: a${{ github.run_attempt }}-data-cross-${{ matrix.host }}
+          path: marker.txt
+          retention-days: 1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: a${{ github.run_attempt }}-data-return-${{ matrix.host }}
+          path: marker.txt
+          retention-days: 1
+      - name: Check the production handoff logic with text markers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "tests/db/portability")
+          from exchange import PHASES, RUNNERS, collect, native_host, retained
+          del RUNNERS["macos-arm64"]
+          host = native_host()
+          peer, = set(RUNNERS) - {host}
+          root = Path("build/portability")
+          attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+          def check(path, origin):
+              expected = f"{os.environ['GITHUB_RUN_ID']} {os.environ['GITHUB_SHA']} 1 {origin}"
+              assert (path / "marker.txt").read_text().strip() == expected, path
+              print("Confirmed original marker:", path)
+          if attempt > 1:
+              assert host == "linux-x64"
+              collect("resume", host, root, 90)
+              assert retained(root) == {"windows-x64": 1}
+              for phase in ("generate", "cross"):
+                  check(root / "prior" / f"data-{phase}-{host}", host)
+          for phase in PHASES:
+              collect(phase, host, root, 90)
+              check(root / f"data-{phase}-{peer}", peer)
+          PY
+      - name: Deliberate first-attempt failure on Linux only
+        if: runner.os == 'Linux' && github.run_attempt == '1'
+        run: exit 1

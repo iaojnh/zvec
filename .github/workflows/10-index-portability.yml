@@ -1,8 +1,6 @@
 name: Index Portability
 
 on:
-  push:
-    branches: [test/index-portability-v1]
   workflow_dispatch:
 
 permissions:
@@ -136,9 +134,3 @@ jobs:
             build/portability/report.md
             build/portability/report.json
           if-no-files-found: error
-      - name: Fork-only retry drill after publishing a passing report
-        if: success() && runner.os == 'Linux' && github.run_attempt == '1'
-        shell: bash
-        run: |
-          echo "::notice::Deliberate post-report failure to exercise Re-run failed jobs on the fork."
-          exit 1
