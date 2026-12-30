@@ -68,6 +68,159 @@ class BufferedFetchSegment : public MockSegment {
   mutable std::vector<size_t> batches;
 };
 
+class ArrayFetchSegment : public BufferedFetchSegment {
+ public:
+  explicit ArrayFetchSegment(DataType type) : type_(type) {}
+
+  std::vector<std::string> items(int row) const {
+    std::vector<std::string> result(32);
+    result.front() = std::to_string(row);
+    result.back() = type_ == DataType::ARRAY_BINARY ? std::string("a\0b", 3)
+                                                   : "last";
+    return result;
+  }
+
+  arrow::Result<TablePtr> fetch(const std::vector<std::string> &,
+                                const std::vector<int> &rows) const override {
+    arrow::StringBuilder keys;
+    std::shared_ptr<arrow::BinaryBuilder> values;
+    if (type_ == DataType::ARRAY_BINARY) {
+      values = std::make_shared<arrow::BinaryBuilder>();
+    } else {
+      values = std::make_shared<arrow::StringBuilder>();
+    }
+    arrow::ListBuilder lists(arrow::default_memory_pool(), values);
+    for (int row : rows) {
+      ARROW_RETURN_NOT_OK(keys.Append(std::to_string(row)));
+      ARROW_RETURN_NOT_OK(lists.Append());
+      for (const auto &value : items(row)) {
+        ARROW_RETURN_NOT_OK(values->Append(value));
+      }
+    }
+    ARROW_ASSIGN_OR_RAISE(auto pk, keys.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto array, lists.Finish());
+    batches.push_back(rows.size());
+    return arrow::Table::Make(
+        arrow::schema({arrow::field(USER_ID, pk->type()),
+                       arrow::field("items", array->type())}),
+        {pk, array});
+  }
+
+ private:
+  DataType type_;
+};
+
+class ArrayResultBudgetTest : public QueryResultBudgetTest,
+                              public testing::WithParamInterface<DataType> {};
+
+TEST_P(ArrayResultBudgetTest, AdmitArrayElementsBeforeConversion) {
+  CollectionSchema schema(
+      "array_budget",
+      {std::make_shared<FieldSchema>("id", DataType::INT32, false),
+       std::make_shared<FieldSchema>("items", GetParam(), false),
+       std::make_shared<FieldSchema>(
+           "vec", DataType::VECTOR_FP32, 4, false,
+           std::make_shared<FlatIndexParams>(MetricType::L2))});
+  auto segment = std::make_shared<ArrayFetchSegment>(GetParam());
+  ailego::ThreadPool workers(1, false);
+  auto query = std::make_shared<QueryInfo>();
+  query->set_query_topn(2);
+  query->add_select_item_schema_ptr("items", schema.get_field("items"));
+  const std::string vector(4 * sizeof(float), '\0');
+  query->set_vector_cond_info(std::make_shared<QueryInfo::QueryVectorCondInfo>(
+      schema.get_field("vec"), vector, core::IndexMeta::DataType::DT_FP32, 4,
+      std::string_view{}, std::string_view{}, nullptr));
+  auto grouped = std::make_shared<QueryInfo>(*query);
+  grouped->set_group_by(std::make_shared<GroupBy>("id", 1, 2));
+  grouped->set_group_by_schema_ptr(schema.get_field("id"));
+  auto rank = [&] {
+    return NativeExecutor::execute(schema, {segment}, query, &workers);
+  };
+  auto group = [&] {
+    return NativeExecutor::execute_group_by(schema, {segment}, grouped,
+                                             &workers);
+  };
+
+  // The Arrow buffers for both rows fit, but even one row needs 32 strings.
+  ailego::MemoryReservation pressure;
+  {
+    QueryResultBudget rows(true, *query, 2);
+    pressure.add(pool.available() - 24 * sizeof(std::string));
+  }
+  const auto held = pool.external_used();
+  auto refused = rank();
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  // A late refusal at publish() would not retry the source in smaller batches.
+  EXPECT_EQ(segment->batches, (std::vector<size_t>{2, 1}));
+  EXPECT_EQ(pool.external_used(), held);
+  segment->batches.clear();
+  auto refused_group = group();
+  ASSERT_FALSE(refused_group);
+  EXPECT_EQ(refused_group.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(segment->batches, (std::vector<size_t>{2, 1}));
+  EXPECT_EQ(pool.external_used(), held);
+
+  pressure.retain_at_most(pressure.bytes() - (16u << 10));
+  const auto before_retry = pool.external_used();
+  auto docs = rank();
+  ASSERT_TRUE(docs) << docs.error().message();
+  ASSERT_EQ(docs->size(), 2u);
+  const auto charged = pool.external_used();
+  EXPECT_GE(charged, before_retry + 64 * sizeof(std::string));
+  auto groups = group();
+  ASSERT_TRUE(groups) << groups.error().message();
+  ASSERT_EQ(groups->size(), 2u);
+  EXPECT_EQ(pool.external_used(), charged);
+  for (size_t i = 0; i < 2; ++i) {
+    const auto &g = (*groups)[i];
+    EXPECT_EQ(g.group_by_value_, "group_" + std::to_string(i));
+    ASSERT_EQ(g.docs_.size(), 1u);
+    const auto &doc = *(*docs)[i];
+    EXPECT_EQ(doc.pk(), std::to_string(i + 1));
+    EXPECT_FLOAT_EQ(doc.score(), 0.1f * (i + 1));
+    EXPECT_EQ(g.docs_[0].pk(), doc.pk());
+    EXPECT_FLOAT_EQ(g.docs_[0].score(), doc.score());
+    const auto expected = segment->items(i + 1);
+    EXPECT_EQ(doc.get<std::vector<std::string>>("items").value(), expected);
+    EXPECT_EQ(g.docs_[0].get<std::vector<std::string>>("items").value(),
+              expected);
+  }
+  docs->clear();
+  EXPECT_EQ(pool.external_used(), before_retry);
+}
+
+INSTANTIATE_TEST_SUITE_P(VariableWidth, ArrayResultBudgetTest,
+                         testing::Values(DataType::ARRAY_STRING,
+                                         DataType::ARRAY_BINARY));
+
+TEST_F(QueryResultBudgetTest, ArraySlotsFollowSelectedRowsAndChunks) {
+  auto values = std::make_shared<arrow::StringBuilder>();
+  arrow::ListBuilder lists(arrow::default_memory_pool(), values);
+  ASSERT_TRUE(lists.Append().ok());
+  ASSERT_TRUE(values->Append("outside slice").ok());
+  ASSERT_TRUE(lists.Append().ok());
+  ASSERT_TRUE(values->Append("").ok());
+  ASSERT_TRUE(values->Append("x").ok());
+  // Arrow permits a null list to span values that are never materialized.
+  ASSERT_TRUE(lists.Append(false).ok());
+  ASSERT_TRUE(values->Append("hidden").ok());
+  auto array = lists.Finish().ValueOrDie();
+  auto schema = arrow::schema({arrow::field("items", array->type())});
+  auto batch = arrow::RecordBatch::Make(schema, 3, {array})->Slice(1, 2);
+  auto table = arrow::Table::FromRecordBatches({batch, batch}).ValueOrDie();
+  auto check = [&](const auto &data, size_t count) {
+    QueryResultBudget budget(true, QueryInfo{}, data.num_rows());
+    const auto before = pool.external_used();
+    ASSERT_TRUE(budget.try_reserve_payload(data));
+    const auto payload = arrow::util::ReferencedBufferSize(data).ValueOrDie();
+    EXPECT_EQ(pool.external_used() - before,
+              payload + count * sizeof(std::string));
+  };
+  check(*batch, 2);
+  check(*table, 4);
+}
+
 TEST_F(QueryResultBudgetTest, MergedResultsReleaseBudgetPerRow) {
   QueryInfo query;
   query.set_query_topn(5);

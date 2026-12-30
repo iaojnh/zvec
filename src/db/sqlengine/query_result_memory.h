@@ -3,6 +3,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <arrow/api.h>
 #include <arrow/util/byte_size.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
@@ -63,12 +64,18 @@ class QueryResultBudget {
     const auto bytes = arrow::util::ReferencedBufferSize(data);
     if (!bytes.ok() || *bytes < 0 || static_cast<uint64_t>(*bytes) > SIZE_MAX)
       return false;
+    size_t total = static_cast<size_t>(*bytes);
+    for (const auto &column : data.columns()) {
+      if (column->type()->id() == arrow::Type::LIST &&
+          !add_string_slots(*column, total))
+        return false;
+    }
     // A smaller fetch can free its own source buffers instead of waiting
     // for other queries to release capacity.
     if (can_split)
-      memory_.add<false>(static_cast<size_t>(*bytes));
+      memory_.add<false>(total);
     else
-      memory_.add(static_cast<size_t>(*bytes));
+      memory_.add(total);
     return true;
   } catch (const std::bad_alloc &) {
     return false;
@@ -104,6 +111,34 @@ class QueryResultBudget {
   }
 
  private:
+  // Arrow accounts for offsets and payload, but converting a string or binary
+  // list also allocates one std::string per element, even for empty strings.
+  static bool add_string_slots(const arrow::Array &array, size_t &bytes) {
+    const auto &list = static_cast<const arrow::ListArray &>(array);
+    const auto type = list.value_type()->id();
+    if (type != arrow::Type::STRING && type != arrow::Type::BINARY) return true;
+    if (list.length() == 0) return true;
+    size_t count = 0;
+    if (list.null_count() == 0) {
+      count = list.value_offset(list.length()) - list.value_offset(0);
+    } else {
+      for (int64_t i = 0; i < list.length(); ++i) {
+        if (list.IsValid(i)) count += list.value_length(i);
+      }
+    }
+    if (count > (SIZE_MAX - bytes) / sizeof(std::string)) return false;
+    bytes += count * sizeof(std::string);
+    return true;
+  }
+
+  static bool add_string_slots(const arrow::ChunkedArray &column,
+                               size_t &bytes) {
+    for (const auto &chunk : column.chunks()) {
+      if (!add_string_slots(*chunk, bytes)) return false;
+    }
+    return true;
+  }
+
   bool enabled_;
   size_t fields_;
   ailego::MemoryReservation memory_;
