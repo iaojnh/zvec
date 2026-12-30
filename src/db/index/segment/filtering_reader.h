@@ -26,7 +26,8 @@ class FilteringReader : public arrow::RecordBatchReader {
  public:
   static std::shared_ptr<FilteringReader> Make(
       std::shared_ptr<arrow::RecordBatchReader> inner_reader,
-      const IndexFilter::Ptr &filter, arrow::MemoryPool *pool) {
+      const IndexFilter::Ptr &filter,
+      arrow::MemoryPool *pool = arrow::default_memory_pool()) {
     return std::make_shared<FilteringReader>(std::move(inner_reader), filter,
                                              pool);
   }
@@ -35,7 +36,8 @@ class FilteringReader : public arrow::RecordBatchReader {
   // column once at construction (the reader schema is stable for its
   // lifetime).
   FilteringReader(std::shared_ptr<arrow::RecordBatchReader> inner_reader,
-                  const IndexFilter::Ptr &filter, arrow::MemoryPool *pool);
+                  const IndexFilter::Ptr &filter,
+                  arrow::MemoryPool *pool = arrow::default_memory_pool());
 
   ~FilteringReader() override = default;
 
