@@ -232,10 +232,10 @@ class GroupResultAccumulator {
       merged_docs.reserve(merged_docs.size() + docs->size());
 
       for (size_t doc_idx = 0; doc_idx < docs->size(); ++doc_idx) {
-        auto doc = std::move((*docs)[doc_idx]);
-        doc.set_key(block_offset + doc.key());
+        auto &result_doc = merged_docs.emplace_back();
+        result_doc.doc = std::move((*docs)[doc_idx]);
+        result_doc.doc.set_key(block_offset + result_doc.doc.key());
 
-        ResultDoc result_doc{std::move(doc), {}, {}};
         if (group_idx < reverted_vectors.size() &&
             doc_idx < reverted_vectors[group_idx].size()) {
           result_doc.reverted_vector =
@@ -246,7 +246,6 @@ class GroupResultAccumulator {
           result_doc.reverted_sparse_values =
               std::move(reverted_sparse_values[group_idx][doc_idx]);
         }
-        merged_docs.emplace_back(std::move(result_doc));
       }
     }
   }
