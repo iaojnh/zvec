@@ -285,9 +285,8 @@ int Index::_search_refine_internal_ids(
     thread_local SearchResult shared_result;
     SearchResult local_result;
     auto &result = buffered ? local_result : shared_result;
-    ret = reference->refine_dense_candidates(vector_data, search_param,
-                                             candidates, &result,
-                                             budget.buffers);
+    ret = reference->refine_dense_candidates(
+        vector_data, search_param, candidates, &result, budget.buffers);
     candidates[0].swap(keys);
     if (ret == 0) {
       CopySearchResult(result, search_param->topk, output_ids, output_scores);

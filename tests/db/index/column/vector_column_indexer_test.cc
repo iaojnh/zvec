@@ -281,8 +281,8 @@ TEST(VectorColumnIndexerTest, BufferedBlockOwnersAndTopKTies) {
                         std::vector<std::string>{"v"});
   }
   auto check_order = [&](MetricType metric, uint32_t topk, bool all_tied) {
-    SCOPED_TRACE(::testing::Message() << "metric=" << static_cast<int>(metric)
-                                      << " topk=" << topk);
+    SCOPED_TRACE(::testing::Message()
+                 << "metric=" << static_cast<int>(metric) << " topk=" << topk);
     block->all_tied = all_tied;
     FieldSchema schema("v", DataType::VECTOR_FP32, 4, false,
                        std::make_shared<FlatIndexParams>(metric));

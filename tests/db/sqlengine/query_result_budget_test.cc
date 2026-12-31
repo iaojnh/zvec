@@ -75,8 +75,8 @@ class ArrayFetchSegment : public BufferedFetchSegment {
   std::vector<std::string> items(int row) const {
     std::vector<std::string> result(32);
     result.front() = std::to_string(row);
-    result.back() = type_ == DataType::ARRAY_BINARY ? std::string("a\0b", 3)
-                                                   : "last";
+    result.back() =
+        type_ == DataType::ARRAY_BINARY ? std::string("a\0b", 3) : "last";
     return result;
   }
 
@@ -138,7 +138,7 @@ TEST_P(ArrayResultBudgetTest, AdmitArrayElementsBeforeConversion) {
   };
   auto group = [&] {
     return NativeExecutor::execute_group_by(schema, {segment}, grouped,
-                                             &workers);
+                                            &workers);
   };
 
   // The Arrow buffers for both rows fit, but even one row needs 32 strings.
