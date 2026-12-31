@@ -322,6 +322,10 @@ class SegmentImpl : public Segment,
   arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) override;
 
+  bool uses_buffer_storage() const override {
+    return !options_.enable_mmap_;
+  }
+
   bool has_identity_doc_ids() const override {
     return has_identity_doc_ids_;
   }

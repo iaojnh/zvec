@@ -35,6 +35,7 @@
 #include "db/sqlengine/executor/segment_planner.h"
 #include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/planner/invert_search.h"
+#include "db/sqlengine/query_result_memory.h"
 
 namespace zvec::sqlengine {
 namespace cp = ::arrow::compute;
@@ -48,16 +49,20 @@ Status materialize_rows_into_docs(const Segment &segment,
   if (rows.empty()) {
     return Status::OK();
   }
+  QueryResultBudget output(segment.uses_buffer_storage(), query_info,
+                           rows.size());
   const size_t start = out_docs->size();
   out_docs->resize(start + rows.size());
   std::vector<Doc *> ptrs(rows.size());
   for (size_t i = 0; i < rows.size(); ++i) {
-    auto doc = std::make_shared<Doc>();
+    auto doc = output.make_doc();
     ptrs[i] = doc.get();
     (*out_docs)[start + i] = std::move(doc);
   }
-  return DocMaterializer::materialize_single_segment(segment, query_info, rows,
-                                                     nullptr, ptrs.data());
+  auto status = DocMaterializer::materialize_single_segment(
+      segment, query_info, rows, nullptr, ptrs.data(), &output);
+  if (status.ok()) output.publish(*out_docs, start);
+  return status;
 }
 
 // Bounded row collector shared across scalar scan paths.
@@ -959,7 +964,7 @@ Status execute_scalar_impl(const CollectionSchema &schema,
 
 Result<DocPtrList> ScalarScanExecutor::execute(
     const CollectionSchema &schema, const std::vector<Segment::Ptr> &segments,
-    const QueryInfo::Ptr &base_query_info) {
+    const QueryInfo::Ptr &base_query_info) try {
   DocPtrList docs;
   auto s =
       execute_scalar_impl(schema, segments, base_query_info, &docs, nullptr);
@@ -967,6 +972,9 @@ Result<DocPtrList> ScalarScanExecutor::execute(
     return tl::make_unexpected(s);
   }
   return docs;
+} catch (const QueryResultBudgetError &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
 }
 
 Result<std::vector<uint64_t>> ScalarScanExecutor::execute_doc_ids(

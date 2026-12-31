@@ -4,9 +4,11 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/config.h>
@@ -148,6 +150,45 @@ class IVFFilteredQueryTest
 
   Collection::Ptr collection_;
 };
+
+TEST_P(IVFFilteredQueryTest, ResultBudgetFollowsEachSharedDocument) {
+  ASSERT_NO_FATAL_FAILURE(create());
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  SearchQuery query;
+  query.topk_ = 5;
+  query.output_fields_ = {"ordinal"};
+  query.include_vector_ = true;
+  query.target_.field_name_ = "embedding";
+  query.target_.query_params_ =
+      std::make_shared<IVFQueryParams>(kCentroidCount);
+  const auto v = Vector(0);
+  query.target_.set_vector(std::string(reinterpret_cast<const char *>(v.data()),
+                                       v.size() * sizeof(float)));
+  auto result = collection_->query(query);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_EQ(5u, result->size());
+  auto held = result->front();
+  collection_.reset();
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const bool mmap = std::get<0>(GetParam());
+  const auto all = pool.external_used();
+  result->front().reset();
+  EXPECT_EQ(all, pool.external_used());
+  result->clear();
+  const auto one = pool.external_used();
+  if (!mmap) {
+    EXPECT_GE(all, one + 4 * sizeof(Doc));
+  }
+  EXPECT_EQ(Vector(0), held->get<std::vector<float>>("embedding").value());
+  std::thread([doc = std::move(held)]() mutable { doc.reset(); }).join();
+  if (mmap) {
+    EXPECT_EQ(all, pool.external_used());
+  } else {
+    EXPECT_GE(one,
+              pool.external_used() + sizeof(Doc) + kDimension * sizeof(float));
+  }
+}
 
 TEST_P(IVFFilteredQueryTest, PreservesFiltersBeforeBuildAfterBuildAndReopen) {
   create();

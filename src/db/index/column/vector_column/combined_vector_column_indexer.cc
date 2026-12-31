@@ -17,6 +17,7 @@
 #include <limits>
 #include <numeric>
 #include <unordered_map>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 
 namespace zvec {
 
@@ -52,7 +53,9 @@ struct ResultDoc {
   std::string reverted_sparse_values;
 };
 
-void SortResults(std::vector<ResultDoc> &docs, MetricType metric_type) {
+template <typename Allocator>
+void SortResults(std::vector<ResultDoc, Allocator> &docs,
+                 MetricType metric_type) {
   std::sort(docs.begin(), docs.end(),
             [metric_type](const ResultDoc &lhs, const ResultDoc &rhs) {
               return IsBetterScore(metric_type, lhs.doc.score(),
@@ -60,15 +63,37 @@ void SortResults(std::vector<ResultDoc> &docs, MetricType metric_type) {
             });
 }
 
+using ResultDocs = ailego::ConditionalBudgetedVector<ResultDoc>;
+
 class VectorResultAccumulator {
  public:
+  VectorResultAccumulator(bool buffered, bool plain_multi_block)
+      : docs_(ResultDocs::allocator_type(buffered)),
+        plain_multi_block_(plain_multi_block) {}
+
   // Collect plain topk results from each block after translating block-local
   // doc IDs back to segment-level IDs.
   void add_block(uint32_t block_offset, VectorIndexResults *results) {
     auto &docs = results->docs();
+    if (plain_multi_block_) {
+      if (docs.empty()) return;
+      if (docs.size() > docs_.max_size() - candidate_count_) {
+        throw std::bad_alloc();
+      }
+      // Only stage actual hits. Leave the source reservation with the block
+      // and avoid relocating earlier candidates when a new block arrives.
+      auto &block = blocks_.emplace_back();
+      block.reserve(docs.size());
+      for (const auto &doc : docs) {
+        block.push_back({block_offset + doc.key(), doc.score(), doc.index()});
+      }
+      candidate_count_ += block.size();
+      return;
+    }
+
+    docs_.reserve(docs_.size() + docs.size());
     auto &reverted_vectors = results->reverted_vector_list();
     auto &reverted_sparse_values = results->reverted_sparse_values_list();
-    docs_.reserve(docs_.size() + docs.size());
 
     for (size_t i = 0; i < docs.size(); ++i) {
       auto doc = std::move(docs[i]);
@@ -88,16 +113,32 @@ class VectorResultAccumulator {
 
   IndexResults::Ptr finish(bool is_sparse, MetricType metric_type,
                            uint32_t topk) {
-    // Finish turns accumulated block docs into the public result format:
-    // rank all docs globally, keep topk, then split ResultDoc back into the
-    // doc list and optional reverted payload lists expected by
-    // VectorIndexResults.
+    core::IndexDocumentList doc_list;
+    if (plain_multi_block_ && candidate_count_ && topk) {
+      const size_t count = std::min<size_t>(topk, candidate_count_);
+      sort_plain(metric_type, count);
+
+      // The full sort buffer is gone before we admit the final array.
+      ailego::MemoryReservation memory;
+      ailego::ReserveVectorCapacity(doc_list, memory, count);
+      std::shared_ptr<void> owner =
+          std::make_shared<ailego::MemoryReservation>(std::move(memory));
+      for (const auto &block : blocks_) {
+        for (const auto &doc : block) {
+          doc_list.emplace_back(doc.key, doc.score, doc.index)
+              .retain_result_owner(owner);
+        }
+      }
+      return std::make_unique<VectorIndexResults>(
+          is_sparse, std::move(doc_list), std::vector<std::string>{},
+          std::vector<std::string>{});
+    }
+
     SortResults(docs_, metric_type);
     if (docs_.size() > topk) {
       docs_.resize(topk);
     }
 
-    core::IndexDocumentList doc_list;
     std::vector<std::string> reverted_vector_list;
     std::vector<std::string> reverted_sparse_values_list;
     doc_list.reserve(docs_.size());
@@ -123,17 +164,56 @@ class VectorResultAccumulator {
   }
 
  private:
-  std::vector<ResultDoc> docs_;
+  struct CompactDoc {
+    uint64_t key;
+    float score;
+    uint32_t index;
+  };
+  using CompactBlock = ailego::BudgetedVector<CompactDoc>;
+
+  void sort_plain(MetricType metric_type, size_t count) {
+    // Preserve the input order, element type and comparator of the original
+    // sort. Sorting CompactDoc directly can change which tied hits survive.
+    ResultDocs sorted(docs_.get_allocator());
+    sorted.reserve(candidate_count_);
+    for (const auto &block : blocks_) {
+      for (const auto &hit : block) {
+        auto &doc = sorted.emplace_back().doc;
+        doc.set_key(hit.key);
+        doc.set_score(hit.score);
+        doc.set_index(hit.index);
+      }
+    }
+    SortResults(sorted, metric_type);
+
+    // Reuse the compact storage for the sorted prefix, even when the first
+    // block has fewer than count hits.
+    size_t rank = 0;
+    for (auto &block : blocks_) {
+      block.resize(std::min(block.size(), count - rank));
+      for (auto &hit : block) {
+        const auto &doc = sorted[rank++].doc;
+        hit = {doc.key(), doc.score(), doc.index()};
+      }
+    }
+  }
+
+  ResultDocs docs_;
+  ailego::BudgetedVector<CompactBlock> blocks_;
+  size_t candidate_count_{0};
+  const bool plain_multi_block_;
 };
 
 class GroupResultAccumulator {
  private:
   struct GroupResult {
     std::string group_id;
-    std::vector<ResultDoc> docs;
+    ResultDocs docs;
   };
 
  public:
+  explicit GroupResultAccumulator(bool buffered) : buffered_(buffered) {}
+
   // Merge same-named groups across blocks. The per-doc payload stays inside
   // ResultDoc until the final GroupVectorIndexResults is materialized.
   void add_block(uint32_t block_offset, GroupVectorIndexResults *results) {
@@ -144,14 +224,18 @@ class GroupResultAccumulator {
     for (size_t group_idx = 0; group_idx < groups.size(); ++group_idx) {
       auto &group = groups[group_idx];
       auto *docs = group.mutable_docs();
-      auto &merged_docs = docs_by_group_[group.group_id()];
+      auto &merged_docs =
+          docs_by_group_
+              .try_emplace(group.group_id(),
+                           ResultDocs::allocator_type(buffered_))
+              .first->second;
       merged_docs.reserve(merged_docs.size() + docs->size());
 
       for (size_t doc_idx = 0; doc_idx < docs->size(); ++doc_idx) {
-        auto doc = std::move((*docs)[doc_idx]);
-        doc.set_key(block_offset + doc.key());
+        auto &result_doc = merged_docs.emplace_back();
+        result_doc.doc = std::move((*docs)[doc_idx]);
+        result_doc.doc.set_key(block_offset + result_doc.doc.key());
 
-        ResultDoc result_doc{std::move(doc), {}, {}};
         if (group_idx < reverted_vectors.size() &&
             doc_idx < reverted_vectors[group_idx].size()) {
           result_doc.reverted_vector =
@@ -162,7 +246,6 @@ class GroupResultAccumulator {
           result_doc.reverted_sparse_values =
               std::move(reverted_sparse_values[group_idx][doc_idx]);
         }
-        merged_docs.emplace_back(std::move(result_doc));
       }
     }
   }
@@ -253,7 +336,8 @@ class GroupResultAccumulator {
   }
 
  private:
-  std::unordered_map<std::string, std::vector<ResultDoc>> docs_by_group_;
+  bool buffered_;
+  std::unordered_map<std::string, ResultDocs> docs_by_group_;
 };
 
 }  // namespace
@@ -293,13 +377,25 @@ CombinedVectorColumnIndexer::CombinedVectorColumnIndexer(
 
 Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
     const vector_column_params::VectorData &vector_data,
-    const vector_column_params::QueryParams &query_params) {
+    const vector_column_params::QueryParams &query_params) try {
   // Search runs each block with block-local query params, then folds those
   // partial results into one segment-level result. The accumulators keep doc
   // IDs and fetched/reverted payloads aligned while final sorting and
   // truncation are deferred until every block has been searched.
-  VectorResultAccumulator vector_results;
-  GroupResultAccumulator group_results;
+  const bool buffered =
+      !indexers_.empty() && indexers_.front()->budget_results();
+  // Only dense, unfetched workspace results can discard their block owners.
+  // DiskANN uses process reservations and fetched vectors may hold page pins.
+  const bool plain_multi_block =
+      buffered && indexers_.size() > 1 && !query_params.fetch_vector &&
+      !query_params.group_by && field_schema_.is_dense_vector() &&
+      ailego::MemoryLimitPool::get_instance().capacity() &&
+      std::all_of(indexers_.begin(), indexers_.end(), [](const auto &indexer) {
+        return indexer->budget_results() &&
+               indexer->field_schema().index_type() != IndexType::DISKANN;
+      });
+  VectorResultAccumulator vector_results(buffered, plain_multi_block);
+  GroupResultAccumulator group_results(buffered);
 
   // query_params.bf_pks is segment level, here we need to convert it to block
   // level
@@ -416,6 +512,9 @@ Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
   }
   return vector_results.finish(field_schema_.is_sparse_vector(), metric_type_,
                                query_params.topk);
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Merging vector results exceeds budget"));
 }
 
 void CombinedVectorColumnIndexer::sort_query_results(MetricType metric_type,

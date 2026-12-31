@@ -2295,8 +2295,8 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     }
     std::promise<int> done;
     std::promise<void> release;
+    SearchResult result;
     std::thread worker([&] {
-      SearchResult result;
       done.set_value(
           index->search(VectorData{DenseVector{row.data()}}, query, &result));
       release.get_future().wait();
@@ -2318,6 +2318,13 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     }
     ASSERT_EQ(0, index->close());
     EXPECT_TRUE(observed->last_entity.expired());
+    // Closing releases the context and model. The caller still owns the
+    // returned array until it drops the result, even on a different thread.
+    ASSERT_EQ(scale < 0 ? 0u : kPqTopK, result.doc_list_.size());
+    EXPECT_EQ(
+        baseline + result.doc_list_.capacity() * sizeof(core::IndexDocument),
+        pool.external_used());
+    result = SearchResult{};
     EXPECT_EQ(baseline, pool.external_used());
     ASSERT_EQ(0, index->open(path, {storage, false}));
     EXPECT_EQ(loaded, pool.external_used());

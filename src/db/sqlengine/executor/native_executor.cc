@@ -35,10 +35,17 @@
 #include "db/sqlengine/executor/scalar_scan.h"
 #include "db/sqlengine/executor/segment_planner.h"
 #include "db/sqlengine/executor/topk_candidates.h"
+#include "db/sqlengine/query_result_memory.h"
 
 namespace zvec::sqlengine {
 namespace cp = ::arrow::compute;
 namespace {
+
+bool has_buffered_segment(const std::vector<Segment::Ptr> &segments) {
+  return std::any_of(segments.begin(), segments.end(), [](const auto &seg) {
+    return seg && seg->uses_buffer_storage();
+  });
+}
 
 // Runs `tasks` in reverse-segment bounded windows of size <= pool->count().
 // On any submission or worker error, drains all submitted workers before
@@ -388,17 +395,21 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
     if (rows.empty()) {
       return DocPtrList{};
     }
+    QueryResultBudget output(has_buffered_segment(segments), output_info,
+                             rows.size());
     DocPtrList docs(rows.size());
     std::vector<Doc *> doc_ptrs(rows.size());
     for (size_t i = 0; i < rows.size(); ++i) {
-      docs[i] = std::make_shared<Doc>();
+      docs[i] = output.make_doc();
       doc_ptrs[i] = docs[i].get();
     }
     auto s = DocMaterializer::materialize_single_segment(
-        *segments[0], output_info, rows, scores.data(), doc_ptrs.data());
+        *segments[0], output_info, rows, scores.data(), doc_ptrs.data(),
+        &output);
     if (!s.ok()) {
       return tl::make_unexpected(s);
     }
+    output.publish(docs);
     return docs;
   }
 
@@ -438,22 +449,28 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
     return DocPtrList{};
   }
 
+  QueryResultBudget output(has_buffered_segment(segments), output_info,
+                           winners.size());
   DocPtrList docs(winners.size());
   std::vector<Doc *> doc_ptrs(winners.size());
   std::vector<RowTarget> targets;
   targets.reserve(winners.size());
   for (size_t i = 0; i < winners.size(); ++i) {
-    docs[i] = std::make_shared<Doc>();
+    docs[i] = output.make_doc();
     doc_ptrs[i] = docs[i].get();
     targets.push_back(
         RowTarget{winners[i].segment, winners[i].row, winners[i].score, i});
   }
   auto ms = DocMaterializer::materialize(segments, output_info, targets, true,
-                                         doc_ptrs.data());
+                                         doc_ptrs.data(), &output);
   if (!ms.ok()) {
     return tl::make_unexpected(ms);
   }
+  output.publish(docs);
   return docs;
+} catch (const QueryResultBudgetError &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(Status(StatusCode::INTERNAL_ERROR, std::string{}));
 } catch (const std::exception &error) {
@@ -600,11 +617,13 @@ Result<GroupResults> NativeExecutor::execute_group_by(
 
   // Pre-size final GroupResults and materialize winning docs in-place without
   // intermediate shared_ptr<Doc> allocations or moves.
+  size_t total_docs = 0;
+  for (const auto &g : groups) total_docs += g.docs.size();
+  QueryResultBudget output(has_buffered_segment(segments), *query_info,
+                           total_docs);
   GroupResults result;
   result.reserve(groups.size());
-  size_t total_docs = 0;
   for (auto &g : groups) {
-    total_docs += g.docs.size();
     GroupResult gr;
     gr.group_by_value_ = std::move(g.group_id);
     gr.docs_.resize(g.docs.size());
@@ -625,11 +644,14 @@ Result<GroupResults> NativeExecutor::execute_group_by(
   }
 
   auto ms = DocMaterializer::materialize(segments, *query_info, targets, true,
-                                         out_doc_ptrs.data());
+                                         out_doc_ptrs.data(), &output);
   if (!ms.ok()) {
     return tl::make_unexpected(ms);
   }
   return result;
+} catch (const QueryResultBudgetError &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(Status(StatusCode::INTERNAL_ERROR, std::string{}));
 } catch (const std::exception &error) {

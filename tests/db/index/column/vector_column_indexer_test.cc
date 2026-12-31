@@ -16,8 +16,11 @@
 #include "db/index/column/vector_column/vector_column_indexer.h"
 #include <cassert>
 #include <cstdint>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
+#include "db/index/column/vector_column/combined_vector_column_indexer.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "tests/test_util.h"
@@ -149,6 +152,229 @@ std::string print_dense_vector(const void *vector, size_t dim,
       break;
   }
   return ss.str();
+}
+
+TEST(VectorColumnIndexerTest, BufferedBlockBudgetAfterTopKTruncation) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const auto path = [](unsigned block) {
+    return "block_budget_" + std::to_string(block) + ".index";
+  };
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    for (unsigned i = 0; i < 3; ++i) test_util::RemoveTestFiles(path(i));
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  constexpr uint32_t kTopk = 8;
+  FieldSchema schema("v", DataType::VECTOR_FP32, 4, false,
+                     std::make_shared<FlatIndexParams>(MetricType::L2));
+  std::vector<VectorColumnIndexer::Ptr> indexers;
+  std::vector<BlockMeta> blocks;
+  std::vector<float> row(4);
+  const vector_column_params::VectorData input{
+      vector_column_params::DenseVector{row.data()}};
+  for (uint32_t b = 0; b < 3; ++b) {
+    test_util::RemoveTestFiles(path(b));
+    auto indexer = std::make_shared<VectorColumnIndexer>(path(b), schema);
+    ASSERT_TRUE(indexer->open({false, true}).ok());
+    for (uint32_t i = 0; i < kTopk; ++i) {
+      // Block 0 wins seven rows, block 1 wins one, block 2 wins none.
+      row[0] = b == 1 && i == 0 ? 0.5f : static_cast<float>(b * kTopk + i);
+      ASSERT_TRUE(indexer->insert(input, i).ok());
+    }
+    indexers.push_back(indexer);
+    blocks.emplace_back(b, BlockType::VECTOR_INDEX, b * kTopk,
+                        (b + 1) * kTopk - 1, kTopk,
+                        std::vector<std::string>{"v"});
+  }
+  row[0] = 0;
+  vector_column_params::QueryParams params;
+  params.topk = kTopk;
+  params.query_params = std::make_shared<QueryParams>(IndexType::FLAT);
+  CombinedVectorColumnIndexer combined(indexers, {}, schema, SegmentMeta{},
+                                       blocks, MetricType::L2);
+  // Warm the index contexts before measuring the result owners alone.
+  ASSERT_TRUE(combined.search(input, params));
+  const auto baseline = pool.external_used();
+  size_t block_bytes = 0;
+  {
+    auto single = indexers.front()->search(input, params);
+    ASSERT_TRUE(single);
+    block_bytes = pool.external_used() - baseline;
+    ASSERT_GE(block_bytes, kTopk * sizeof(core::IndexDocument));
+    RecordProperty("block_bytes", std::to_string(block_bytes));
+  }
+  ASSERT_EQ(baseline, pool.external_used());
+  {
+    auto merged = combined.search(input, params);
+    ASSERT_TRUE(merged);
+    auto *result = dynamic_cast<VectorIndexResults *>(merged->get());
+    ASSERT_NE(nullptr, result);
+    ASSERT_EQ(kTopk, result->count());
+    EXPECT_EQ(0u, result->docs()[0].key());
+    EXPECT_EQ(kTopk, result->docs()[1].key());
+    EXPECT_EQ(kTopk - 2, result->docs().back().key());
+    const auto retained = pool.external_used() - baseline;
+    RecordProperty("merged_bytes", std::to_string(retained));
+    EXPECT_EQ(result->docs().capacity() * sizeof(core::IndexDocument),
+              retained);
+    EXPECT_EQ(0u, result->reverted_vector_list().capacity());
+    EXPECT_EQ(0u, result->reverted_sparse_values_list().capacity());
+    auto held = result->docs()[1];
+    merged->reset();
+    const auto one = pool.external_used() - baseline;
+    RecordProperty("one_hit_bytes", std::to_string(one));
+    EXPECT_EQ(retained, one);
+    EXPECT_EQ(kTopk, held.key());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+  for (const auto &indexer : indexers) ASSERT_TRUE(indexer->close().ok());
+}
+
+TEST(VectorColumnIndexerTest, BufferedBlockOwnersAndTopKTies) {
+  // Reuse the same source to observe when the preceding block's owner dies.
+  class Block : public VectorColumnIndexer {
+   public:
+    Block() {
+      budget_results_ = true;
+    }
+    Result<IndexResults::Ptr> search(
+        const vector_column_params::VectorData &,
+        const vector_column_params::QueryParams &params) override {
+      if (!params.fetch_vector) {
+        EXPECT_TRUE(previous.expired());
+      }
+      auto owner = std::make_shared<ailego::MemoryReservation>();
+      previous = owner;
+      core::IndexDocumentList docs;
+      std::vector<std::string> vectors;
+      if (pressure) {
+        pressure->add(ailego::PoolPayloadBudget::get_instance().available());
+      }
+      for (uint32_t i = 0; i < std::min(rows, params.topk); ++i) {
+        docs.emplace_back(i, all_tied ? 0.0f : static_cast<float>(i), 100 + i);
+        docs.back().retain_result_owner(owner);
+        if (params.fetch_vector) vectors.push_back(std::to_string(i));
+      }
+      owner->add_array(docs.capacity(), sizeof(core::IndexDocument));
+      IndexResults::Ptr result = std::make_shared<VectorIndexResults>(
+          false, std::move(docs), std::move(vectors),
+          std::vector<std::string>{});
+      return result;
+    }
+    std::weak_ptr<void> previous;
+    uint32_t rows{8};
+    bool all_tied{false};
+    ailego::MemoryReservation *pressure{nullptr};
+  };
+
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto cleanup =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto baseline = pool.external_used();
+  auto block = std::make_shared<Block>();
+  std::vector<BlockMeta> blocks;
+  for (uint32_t i = 0; i < 4; ++i) {
+    blocks.emplace_back(i, BlockType::VECTOR_INDEX, i * 8, i * 8 + 7, 8,
+                        std::vector<std::string>{"v"});
+  }
+  auto check_order = [&](MetricType metric, uint32_t topk, bool all_tied) {
+    SCOPED_TRACE(::testing::Message()
+                 << "metric=" << static_cast<int>(metric) << " topk=" << topk);
+    block->all_tied = all_tied;
+    FieldSchema schema("v", DataType::VECTOR_FP32, 4, false,
+                       std::make_shared<FlatIndexParams>(metric));
+    CombinedVectorColumnIndexer combined({block, block, block, block}, {},
+                                         schema, SegmentMeta{}, blocks, metric);
+    vector_column_params::QueryParams params;
+    params.topk = topk;
+    auto plain = combined.search({}, params);
+    ASSERT_TRUE(plain);
+    EXPECT_TRUE(block->previous.expired());
+    auto *actual = dynamic_cast<VectorIndexResults *>(plain->get());
+    ASSERT_NE(nullptr, actual);
+    ASSERT_EQ(std::min(topk, 32u), actual->count());
+    EXPECT_EQ(actual->docs().capacity() * sizeof(core::IndexDocument),
+              pool.external_used() - baseline);
+
+    // The payload-preserving path supplies the original sort's tie order.
+    params.fetch_vector = true;
+    auto fetched = combined.search({}, params);
+    ASSERT_TRUE(fetched);
+    auto *reference = dynamic_cast<VectorIndexResults *>(fetched->get());
+    ASSERT_NE(nullptr, reference);
+    ASSERT_EQ(actual->count(), reference->count());
+    ASSERT_EQ(actual->count(), reference->reverted_vector_list().size());
+    for (size_t i = 0; i < actual->count(); ++i) {
+      const auto &doc = actual->docs()[i];
+      const auto &expected = reference->docs()[i];
+      EXPECT_EQ(expected.key(), doc.key());
+      EXPECT_EQ(expected.score(), doc.score());
+      EXPECT_EQ(expected.index(), doc.index());
+      EXPECT_EQ(std::to_string(doc.key() % 8),
+                reference->reverted_vector_list()[i]);
+    }
+  };
+  for (auto metric : {MetricType::L2, MetricType::IP, MetricType::COSINE}) {
+    check_order(metric, 11, false);  // Four equal scores straddle the cutoff.
+    check_order(metric, 1, true);
+    check_order(metric, 31, true);  // Winners span several compact blocks.
+    check_order(metric, 32, false);
+    check_order(metric, 64, false);  // Fewer actual hits than requested.
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+
+  // Leave room for one full sort buffer plus compact candidates and allocator
+  // headers. A second sort buffer or simultaneous full output would exceed it.
+  FieldSchema schema("v", DataType::VECTOR_FP32, 4, false,
+                     std::make_shared<FlatIndexParams>(MetricType::L2));
+  vector_column_params::QueryParams params;
+  params.topk = 31;
+  {
+    const size_t limit =
+        32 * (sizeof(core::IndexDocument) + 2 * sizeof(std::string) + 64);
+    ASSERT_GT(pool.available(), limit);
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.available() - limit);
+    CombinedVectorColumnIndexer limited({block, block, block, block}, {},
+                                        schema, SegmentMeta{}, blocks,
+                                        MetricType::L2);
+    auto merged = limited.search({}, params);
+    ASSERT_TRUE(merged) << merged.error().message();
+    auto *result = dynamic_cast<VectorIndexResults *>(merged->get());
+    ASSERT_NE(nullptr, result);
+    EXPECT_EQ(params.topk, result->count());
+    EXPECT_EQ(baseline + pressure.bytes() +
+                  result->docs().capacity() * sizeof(core::IndexDocument),
+              pool.external_used());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+
+  // An empty last block needs no storage. Exhaust the remaining budget there
+  // to reject the sort allocation and verify the compact blocks are released.
+  auto tail = std::make_shared<Block>();
+  tail->rows = 0;
+  CombinedVectorColumnIndexer combined({block, block, block, tail}, {}, schema,
+                                       SegmentMeta{}, blocks, MetricType::L2);
+  params.topk = 11;
+  {
+    ailego::MemoryReservation pressure;
+    tail->pressure = &pressure;
+    auto refused = combined.search({}, params);
+    tail->pressure = nullptr;
+    ASSERT_GT(pressure.bytes(), 0u);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, refused.error().code());
+    EXPECT_EQ(baseline + pressure.bytes(), pool.external_used());
+  }
+  ASSERT_TRUE(combined.search({}, params));
+  block->rows = 0;
+  auto empty = combined.search({}, params);
+  ASSERT_TRUE(empty);
+  EXPECT_EQ(0u, (*empty)->count());
+  EXPECT_EQ(baseline, pool.external_used());
 }
 
 TEST(VectorColumnIndexerTest, General) {

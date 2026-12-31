@@ -25,6 +25,8 @@
 
 namespace zvec::sqlengine {
 
+class QueryResultBudget;
+
 struct RowTarget {
   size_t segment{0};
   int32_t row{0};
@@ -40,7 +42,8 @@ class DocMaterializer {
   static Status materialize(const std::vector<Segment::Ptr> &segments,
                             const QueryInfo &query_info,
                             const std::vector<RowTarget> &targets,
-                            bool write_scores, Doc *const *out_docs);
+                            bool write_scores, Doc *const *out_docs,
+                            QueryResultBudget *budget = nullptr);
 
   // Materialize winning row targets from a single segment directly into
   // `out_docs[0..rows.size()-1]` (fast path avoiding cross-segment bucketing).
@@ -48,7 +51,8 @@ class DocMaterializer {
                                            const QueryInfo &query_info,
                                            const std::vector<int> &rows,
                                            const float *scores,
-                                           Doc *const *out_docs);
+                                           Doc *const *out_docs,
+                                           QueryResultBudget *budget = nullptr);
 
   // Single-pass materialization for Writing/Parquet scans: writes selected row
   // offsets `rows[0..count-1]` of `batch` directly into newly appended Docs in

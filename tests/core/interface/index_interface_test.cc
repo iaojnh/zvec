@@ -5550,6 +5550,184 @@ void ExpectRefinedIdsMatchSearch(const SearchResult &expected,
 }  // namespace
 
 
+TEST(IndexInterface, BufferedRefinerResultLifetimeAndAdmission) {
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+  const std::string path = "refiner_result_budget.index";
+  const std::string reference_path = "refiner_reference_budget.index";
+  auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
+    zvec::test_util::RemoveTestFiles(path);
+    zvec::test_util::RemoveTestFiles(reference_path);
+  });
+  constexpr uint32_t kDim = 64;
+  const auto config = FlatIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(kDim)
+                          .build();
+  auto index = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_TRUE(index);
+  ASSERT_EQ(
+      0, index->open(path, {StorageOptions::StorageType::kBufferPool, true}));
+  auto reference = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_TRUE(reference);
+  ASSERT_EQ(0,
+            reference->open(reference_path,
+                            {StorageOptions::StorageType::kBufferPool, true}));
+  std::vector<float> values(kDim, 0.0f);
+  const VectorData query{DenseVector{values.data()}};
+  for (uint32_t i = 0; i < 8; ++i) {
+    values[0] = static_cast<float>(i);
+    ASSERT_EQ(0, index->add(query, i));
+    ASSERT_EQ(0, reference->add(query, i));
+  }
+  values[0] = 0;
+  auto refiner = std::make_shared<RefinerParam>();
+  refiner->reference_index = reference;
+  refiner->scale_factor_ = 2;
+  auto param =
+      FlatQueryParamBuilder().with_topk(3).with_refiner_param(refiner).build();
+  SearchResult result;
+  ASSERT_EQ(0, index->search(query, param, &result));
+  ASSERT_EQ(3u, result.doc_list_.size());
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const auto held = pool.external_used();
+  const auto key = result.doc_list_.front().key();
+  auto oversized = FlatQueryParamBuilder().with_topk(1u << 20).build();
+  EXPECT_EQ(zvec::core::IndexError_NoMemory,
+            index->search(query, oversized, &result));
+  ASSERT_EQ(3u, result.doc_list_.size());
+  EXPECT_EQ(key, result.doc_list_.front().key());
+  EXPECT_EQ(held, pool.external_used());
+
+  // The final three hits fit. Only the expanded candidate list exceeds 64 MiB.
+  refiner->scale_factor_ = 4000000;
+  std::array<int64_t, 3> ids{{-2, -2, -2}};
+  std::array<float, 3> scores{{-1, -1, -1}};
+  EXPECT_EQ(zvec::core::IndexError_NoMemory,
+            index->search(query, param, &result));
+  ASSERT_EQ(3u, result.doc_list_.size());
+  EXPECT_EQ(key, result.doc_list_.front().key());
+  EXPECT_EQ(
+      zvec::core::IndexError_NoMemory,
+      index->search_internal_ids(query, param, ids.data(), scores.data()));
+  EXPECT_EQ((std::array<int64_t, 3>{{-2, -2, -2}}), ids);
+  EXPECT_EQ((std::array<float, 3>{{-1, -1, -1}}), scores);
+  EXPECT_EQ(held, pool.external_used());
+  refiner->scale_factor_ = 2;
+  ASSERT_EQ(
+      0, index->search_internal_ids(query, param, ids.data(), scores.data()));
+  EXPECT_EQ((std::array<int64_t, 3>{{0, 1, 2}}), ids);
+  EXPECT_EQ((std::array<float, 3>{{0, 1, 4}}), scores);
+  const auto before = pool.external_used();
+  std::thread([docs = std::move(result.doc_list_)]() mutable {
+    docs.clear();
+  }).join();
+  EXPECT_GE(before,
+            pool.external_used() + 3 * sizeof(zvec::core::IndexDocument));
+  ASSERT_EQ(0, reference->close());
+  ASSERT_EQ(0, index->close());
+}
+
+TEST(IndexInterface, BufferedRefinerRefusalResetsCoarseRadius) {
+  using Storage = StorageOptions::StorageType;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto previous = budget.capacity();
+  ASSERT_EQ(0, budget.init(16UL << 20));
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const auto previous_limit = pool.process_rss_limit();
+  const std::string coarse_path = "refiner_radius_coarse.index";
+  const std::string fine_path = "refiner_radius_fine.index";
+  auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
+    zvec::test_util::RemoveTestFiles(coarse_path);
+    zvec::test_util::RemoveTestFiles(fine_path);
+    EXPECT_TRUE(pool.configure_process_rss_limit(previous_limit));
+    EXPECT_EQ(0, budget.init(previous));
+  });
+  constexpr uint32_t kDim = 64;
+  const auto fine_param = FlatIndexParamBuilder()
+                              .with_metric_type(MetricType::kL2sq)
+                              .with_data_type(DataType::DT_FP32)
+                              .with_dimension(kDim)
+                              .build();
+  auto fine = IndexFactory::CreateAndInitIndex(*fine_param);
+  ASSERT_TRUE(fine);
+  ASSERT_EQ(0, fine->open(fine_path, {Storage::kBufferPool, true}));
+  std::vector<float> row(kDim);
+  const VectorData input{DenseVector{row.data()}};
+  for (uint32_t i = 0; i < 8; ++i) {
+    row[0] = static_cast<float>(i);
+    ASSERT_EQ(0, fine->add(input, i));
+  }
+  auto refiner = std::make_shared<RefinerParam>();
+  refiner->reference_index = fine;
+  // 3 million candidate keys exceed 16 MiB before running the coarse search.
+  auto rejected = HNSWQueryParamBuilder()
+                      .with_topk(3)
+                      .with_ef_search(100)
+                      .with_radius(0.5f)
+                      .build();
+  auto retry = HNSWQueryParamBuilder().with_topk(3).with_ef_search(100).build();
+  for (auto storage : {Storage::kBufferPool, Storage::kMMAP}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    zvec::test_util::RemoveTestFiles(coarse_path);
+    auto coarse = IndexFactory::CreateAndInitIndex(
+        *HNSWIndexParamBuilder()
+             .with_metric_type(MetricType::kL2sq)
+             .with_data_type(DataType::DT_FP32)
+             .with_dimension(kDim)
+             .build());
+    ASSERT_TRUE(coarse);
+    ASSERT_EQ(0, coarse->open(coarse_path, {storage, true}));
+    for (uint32_t i = 0; i < 8; ++i) {
+      row[0] = static_cast<float>(i);
+      ASSERT_EQ(0, coarse->add(input, i));
+    }
+    row[0] = 0;
+    for (bool refine : {false, true}) {
+      if (!refine && storage == Storage::kMMAP) continue;
+      SCOPED_TRACE(refine);
+      std::array<int64_t, 3> ids{{-2, -2, -2}};
+      std::array<float, 3> scores{{-1, -1, -1}};
+      rejected->refiner_param = refine ? refiner : nullptr;
+      refiner->scale_factor_ = 1000000;
+      if (!refine) ASSERT_TRUE(pool.configure_process_rss_limit(1));
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                coarse->search_internal_ids(input, rejected, ids.data(),
+                                            scores.data()));
+      EXPECT_EQ((std::array<int64_t, 3>{{-2, -2, -2}}), ids);
+      EXPECT_EQ((std::array<float, 3>{{-1, -1, -1}}), scores);
+      if (!refine)
+        ASSERT_TRUE(pool.configure_process_rss_limit(previous_limit));
+      // The first ordinary query on this thread must be free of the radius.
+      retry->refiner_param.reset();
+      ASSERT_EQ(0, coarse->search_internal_ids(input, retry, ids.data(),
+                                               scores.data()));
+      EXPECT_EQ((std::array<int64_t, 3>{{0, 1, 2}}), ids);
+      EXPECT_EQ((std::array<float, 3>{{0, 1, 4}}), scores);
+      if (!refine) continue;
+
+      SearchResult result;
+      ASSERT_EQ(0, coarse->search(input, retry, &result));
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                coarse->search(input, rejected, &result));
+      ASSERT_EQ(3u, result.doc_list_.size());
+      EXPECT_EQ(2u, result.doc_list_.back().key());
+      refiner->scale_factor_ = 2;
+      retry->refiner_param = refiner;
+      ASSERT_EQ(0, coarse->search_internal_ids(input, retry, ids.data(),
+                                               scores.data()));
+      EXPECT_EQ((std::array<int64_t, 3>{{0, 1, 2}}), ids);
+      EXPECT_EQ((std::array<float, 3>{{0, 1, 4}}), scores);
+    }
+    ASSERT_EQ(0, coarse->close());
+  }
+  ASSERT_EQ(0, fine->close());
+}
+
 TEST(IndexInterface, RefineInternalIdsMatchesSearchAcrossStorageModes) {
   constexpr uint32_t kDimension = 128;
   const std::string coarse_path = "docids_refine_coarse.index";

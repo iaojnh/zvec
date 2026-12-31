@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "vector_column_indexer.h"
 #include <zvec/ailego/pattern/expected.hpp>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/db/status.h>
 #include "engine_helper.hpp"
@@ -59,6 +60,7 @@ Status VectorColumnIndexer::create_proxima_index(
     return Status::InternalError("Failed to open index");
   }
 
+  budget_results_ = !read_options.use_mmap;
   return Status::OK();
 }
 
@@ -195,8 +197,13 @@ Result<IndexResults::Ptr> VectorColumnIndexer::search(
   } else {
     engine_query_param->bf_pks = nullptr;
   }
-  if (0 != index->search(engine_vector_data.value(),
-                         std::move(engine_query_param), &search_result)) {
+  const int ret = index->search(engine_vector_data.value(),
+                                std::move(engine_query_param), &search_result);
+  if (ret == core::IndexError_NoMemory) {
+    return tl::make_unexpected(
+        Status(StatusCode::RESOURCE_EXHAUSTED, "Vector search exceeds budget"));
+  }
+  if (ret != 0) {
     return tl::make_unexpected(
         Status::InternalError("Failed to search vector"));
   }

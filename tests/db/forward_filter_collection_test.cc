@@ -2122,12 +2122,15 @@ TEST_P(ParquetReadBudgetTest, CachedColumnCopyPhaseOomFallsBackToStreaming) {
   auto cold = collection_->query(q);
   ASSERT_TRUE(cold.has_value()) << cold.error().message();
   ASSERT_EQ(cold->size(), 768u);
+  // Keep the reference keys without retaining a second set of result payloads.
+  const auto cold_keys = keys(cold);
+  cold->clear();
   for (int i = 0; i < 4; ++i)
     ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
   ASSERT_TRUE(collection_->fetch({"p0"}).has_value());
   auto warm = collection_->query(q);
   ASSERT_TRUE(warm.has_value()) << warm.error().message();
-  EXPECT_EQ(keys(warm), keys(cold));
+  EXPECT_EQ(keys(warm), cold_keys);
   for (const auto &doc : *warm) {
     ASSERT_NE(doc, nullptr);
     EXPECT_EQ(doc->get<int32_t>("tag"), 1);
@@ -2288,7 +2291,7 @@ TEST_P(ParquetReadBudgetTest, MultiBlockListCopyOomNeverPublishesPartialRows) {
 
 TEST_P(ParquetReadBudgetTest, MultirowFetchOomHalvesBatchForMaterializeAndBf) {
   // 1. Materializer path: FLAT top-4,096 projecting 8 KiB strings with 256-row
-  // flushed blocks and 24 MiB remaining in the managed pool.
+  // flushed blocks. The output strings alone require 32 MiB.
   {
     CollectionSchema schema("parquet_oom_materialize");
     schema.set_max_doc_count_per_segment(10000);
@@ -2329,6 +2332,14 @@ TEST_P(ParquetReadBudgetTest, MultirowFetchOomHalvesBatchForMaterializeAndBf) {
 
     {
       Pressure pressure(24u << 20);
+      ASSERT_TRUE(pressure.active());
+      auto res = collection_->query(q);
+      ASSERT_FALSE(res.has_value());
+      EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    }
+    {
+      // The final result fits, but a full source batch plus its copy cannot.
+      Pressure pressure(48u << 20);
       ASSERT_TRUE(pressure.active());
       auto res = collection_->query(q);
       ASSERT_TRUE(res.has_value()) << res.error().message();
